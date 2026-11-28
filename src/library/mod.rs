@@ -10,9 +10,9 @@ pub use probe::{AudioProps, probe_audio};
 pub use scanner::Catalog;
 pub use store::{
     AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, ListeningStats, PlayContext,
-    PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecentCooldowns, RecentPlayRecency, SonicStats,
-    SonicTagEntry, StoredSonicEmbedding, TopArtistEntry, TrackEnrichmentPatch, TrackFeedback,
-    TrackSonicHeadsWrite, TrackSonicWrite,
+    PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecQobuzMapEntry, RecentCooldowns,
+    RecentPlayRecency, SonicStats, SonicTagEntry, StoredSonicEmbedding, TopArtistEntry,
+    TrackEnrichmentPatch, TrackFeedback, TrackSonicHeadsWrite, TrackSonicWrite,
 };
 pub use types::*;
 
@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn store_prefs_credentials_and_search() {
         let cat = Catalog::new_in_memory(vec![]);
-        assert_eq!(cat.schema_version().unwrap(), 4);
+        assert_eq!(cat.schema_version().unwrap(), 5);
 
         cat.set_pref(PREF_STREAM_MODE, "direct").unwrap();
         assert_eq!(
@@ -1051,5 +1051,45 @@ mod tests {
         assert_eq!(after.analyzed_tracks, 0);
         assert_eq!(after.heads_computed_tracks, 0);
         assert!(cat.load_all_track_sonic(mv).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prefer_local_albums_matches_by_normalized_upc_before_title() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let local_alb = Album {
+            id: "local:mbv".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            external_id: "local:mbv".into(),
+            title: "Loveless".into(),
+            artist: "My Bloody Valentine".into(),
+            upc: "887830015998".into(),
+            available: true,
+            ..Default::default()
+        };
+        cat.store()
+            .upsert_album_with_tracks(&local_alb, &[])
+            .unwrap();
+
+        let qobuz_alb = Album {
+            id: "qobuz:999".into(),
+            source: SOURCE_QOBUZ.into(),
+            source_type: SOURCE_TYPE_REMOTE.into(),
+            provider: SOURCE_QOBUZ.into(),
+            external_id: "999".into(),
+            title: "Loveless (2012 Remaster)".into(),
+            artist: "my bloody valentine".into(),
+            upc: "0887830015998".into(), // EAN-13 leading zero
+            artwork_url: "https://example.com/art.jpg".into(),
+            available: true,
+            ..Default::default()
+        };
+
+        let out = cat.prefer_local_albums(vec![qobuz_alb]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "local:mbv");
+        assert!(out[0].in_library);
+        assert_eq!(out[0].artwork_url, "https://example.com/art.jpg");
     }
 }

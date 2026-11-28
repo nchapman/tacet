@@ -1347,21 +1347,30 @@ pub async fn similar_albums(
         return Err(ApiError::bad_request("album id is required"));
     }
     let (limit, _) = parse_page(&qv, 12, 50);
-    let Some(qb) = st.qobuz.as_ref().filter(|q| q.is_connected()) else {
-        return Ok(Json(serde_json::json!({ "items": [] })));
-    };
 
-    let qobuz_id = resolve_similar_qobuz_album_id(&st, qb, &id).await;
-    if qobuz_id.is_empty() {
-        return Ok(Json(serde_json::json!({ "items": [] })));
+    if let Some(rec) = st.recommend() {
+        let resp = rec.similar_albums(&id, limit as usize).await;
+        let val = serde_json::to_value(resp)
+            .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?;
+        return Ok(Json(val));
     }
 
+    // Fallback when RecommendService is not attached (e.g. minimal unit-test AppState)
+    let Some(qb) = st.qobuz.as_ref().filter(|q| q.is_connected()) else {
+        return Ok(Json(serde_json::json!({ "items": [], "signals": [] })));
+    };
+    let qobuz_id = resolve_similar_qobuz_album_id(&st, qb, &id).await;
+    if qobuz_id.is_empty() {
+        return Ok(Json(serde_json::json!({ "items": [], "signals": [] })));
+    }
     let items = match qb.similar_albums(&qobuz_id, limit).await {
         Ok(items) => st.catalog.prefer_local_albums(items),
         Err(crate::qobuz::QobuzError::NotFound) => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    Ok(Json(serde_json::json!({ "items": items })))
+    Ok(Json(
+        serde_json::json!({ "items": items, "signals": ["qobuz"] }),
+    ))
 }
 
 async fn resolve_similar_qobuz_album_id(
@@ -1421,6 +1430,139 @@ pub async fn similar_artists(
         Err(e) => return Err(e.into()),
     };
     Ok(Json(serde_json::json!({ "items": items })))
+}
+
+pub async fn similar_artists_unified(
+    State(st): State<Arc<AppState>>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let name = qv.get("name").map(|s| s.trim()).unwrap_or("");
+    let qobuz_id = match qv
+        .get("qobuzId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let numeric = raw.strip_prefix("qobuz:").unwrap_or(raw);
+            let parsed = numeric
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| ApiError::bad_request("invalid qobuzId"))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    if name.is_empty() && qobuz_id.is_none() {
+        return Err(ApiError::bad_request("artist name or qobuzId is required"));
+    }
+    let (limit, _) = parse_page(&qv, 12, 50);
+    let Some(rec) = st.recommend() else {
+        return Ok(Json(serde_json::json!({ "items": [], "signals": [] })));
+    };
+    let resp = rec.similar_artists(name, qobuz_id, limit as usize).await;
+    let val = serde_json::to_value(resp)
+        .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?;
+    Ok(Json(val))
+}
+
+pub async fn similar_tracks_unified(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return Err(ApiError::bad_request("track id is required"));
+    }
+    let (limit, _) = parse_page(&qv, 16, 50);
+    let Some(rec) = st.recommend() else {
+        return Ok(Json(serde_json::json!({ "items": [], "signals": [] })));
+    };
+    let resp = rec.similar_tracks(&id, limit as usize).await;
+    let val = serde_json::to_value(resp)
+        .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?;
+    Ok(Json(val))
+}
+
+pub async fn recommendations_status(
+    State(st): State<Arc<AppState>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let Some(rec) = st.recommend() else {
+        return Ok(Json(serde_json::json!({
+            "enabled": false,
+            "variant": "mini",
+            "approxSizeMb": 474,
+            "bundleReady": false,
+            "loaded": false,
+            "loading": false,
+            "downloading": false,
+            "hasVibe": false,
+            "hasAcarec": false,
+        })));
+    };
+    Ok(Json(serde_json::to_value(rec.status()).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendationsConfigBody {
+    pub enabled: bool,
+    #[serde(default)]
+    pub variant: Option<String>,
+}
+
+pub async fn recommendations_set_config(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req: RecommendationsConfigBody = parse_strict_json(&body)?;
+    let variant = match req.variant.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(crate::recommend::BundleVariant::parse(raw).ok_or_else(|| {
+                ApiError::bad_request("invalid variant: expected \"mini\", \"lite\", or \"full\"")
+            })?)
+        }
+        _ => None,
+    };
+    let Some(rec) = st.recommend() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "recommendations_unavailable",
+            "recommendation service is not initialized",
+            true,
+        ));
+    };
+    let status = rec.set_config(req.enabled, variant);
+    Ok(Json(serde_json::to_value(status).unwrap_or_default()))
+}
+
+pub async fn recommendations_vibe(
+    State(st): State<Arc<AppState>>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let prompt = qv.get("q").map(|s| s.trim()).unwrap_or("");
+    if prompt.is_empty() {
+        return Err(ApiError::bad_request("query parameter q is required"));
+    }
+    let (limit, _) = parse_page(&qv, 20, 50);
+    let Some(rec) = st.recommend() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "recommendations_unavailable",
+            "recommendation service is not initialized",
+            true,
+        ));
+    };
+    let resp = rec.vibe_tracks(prompt, limit as usize).await.map_err(|e| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "recommendations_unavailable",
+            e,
+            false,
+        )
+    })?;
+    Ok(Json(serde_json::to_value(resp).unwrap_or_default()))
 }
 
 #[cfg(test)]

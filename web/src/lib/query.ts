@@ -153,6 +153,15 @@ export const queryKeys = {
   enrichment: {
     status: ["enrichment", "status"] as const,
   },
+  recommendations: {
+    all: ["recommendations"] as const,
+    status: ["recommendations", "status"] as const,
+    similarArtists: (name: string, qobuzId?: number, limit = 10) =>
+      ["recommendations", "similar-artists", name.toLowerCase(), qobuzId ?? 0, limit] as const,
+    similarTracks: (trackId: string, limit = 20) =>
+      ["recommendations", "similar-tracks", trackId, limit] as const,
+    vibe: (prompt: string, limit = 20) => ["recommendations", "vibe", prompt.toLowerCase(), limit] as const,
+  },
   radio: {
     preview: (kind: string, id: string, limit = 25) => ["radio", "preview", kind, id, limit] as const,
   },
@@ -166,12 +175,14 @@ export function invalidateLibraryQueries(client: QueryClient = queryClient): voi
   void client.invalidateQueries({ queryKey: queryKeys.albums });
   void client.invalidateQueries({ queryKey: queryKeys.qobuz.all });
   void client.invalidateQueries({ queryKey: queryKeys.discover.all });
+  void client.invalidateQueries({ queryKey: queryKeys.recommendations.all });
 }
 
 /** Clears cached Qobuz remote queries and marks library/album queries stale on Qobuz sign-out. */
 export function invalidateQobuzLogout(client: QueryClient = queryClient): void {
   client.removeQueries({ queryKey: queryKeys.qobuz.all });
   client.removeQueries({ queryKey: queryKeys.discover.all });
+  void client.invalidateQueries({ queryKey: queryKeys.recommendations.all });
   void client.invalidateQueries({ queryKey: queryKeys.library.all });
   void client.invalidateQueries({ queryKey: queryKeys.albums });
   if (client === queryClient) {

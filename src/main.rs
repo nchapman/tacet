@@ -217,8 +217,29 @@ fn start_background_workers(
         let q = Arc::clone(&state.manager);
         sonic.set_on_status(move |status| q.broadcast("sonic.status", &status));
     }
+    let sonic_index = Arc::clone(sonic.index());
     state.set_sonic(Arc::clone(&sonic));
     sonic.start();
+
+    let rec_dir = std::env::var("TACET_REC_MODELS_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("models").join("recommender"));
+    let recommend = tacet::recommend::RecommendService::new(
+        Arc::clone(catalog),
+        state.qobuz.clone(),
+        sonic_index,
+        rec_dir,
+        state.shutdown.clone(),
+    );
+    {
+        let q = Arc::clone(&state.manager);
+        recommend.set_on_status(move |status| q.broadcast("recommendations.status", &status));
+    }
+    state.set_recommend(Arc::clone(&recommend));
+    recommend.start();
 }
 
 async fn init_qobuz(catalog: &Arc<Catalog>, app_cache: Arc<Cache>) -> Arc<QobuzClient> {

@@ -5,20 +5,19 @@ pub mod types;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::Utc;
 
-use crate::cache::Cache;
 use crate::library::{Catalog, RecentCooldowns};
 use crate::qobuz::Client as QobuzClient;
+use crate::recommend::RecommendService;
 use crate::sonic::SonicIndex;
 
-use rank::{OpenerRule, RankContext, rank_candidates};
+use rank::{OpenerRule, RankContext, rank_candidates_with_signals};
 use seed::resolve_seed;
 use sources::fallback::candidates_from_fallback;
-use sources::listenbrainz::candidates_from_listenbrainz;
 use sources::qobuz::candidates_from_qobuz;
+use sources::recommender::{candidates_from_recommender, rescore_candidates_with_recommender};
 use sources::sonic::candidates_from_sonic;
 
 pub use types::{
@@ -34,10 +33,7 @@ pub struct RadioEngine {
     catalog: Arc<Catalog>,
     qobuz: Option<Arc<QobuzClient>>,
     sonic_index: Arc<SonicIndex>,
-    cache: Option<Arc<Cache>>,
-    http: reqwest::Client,
-    /// Disabled in offline unit tests that shouldn't hit external ListenBrainz.
-    enable_listenbrainz: bool,
+    recommend: Option<Arc<RecommendService>>,
 }
 
 impl RadioEngine {
@@ -45,26 +41,14 @@ impl RadioEngine {
         catalog: Arc<Catalog>,
         qobuz: Option<Arc<QobuzClient>>,
         sonic_index: Arc<SonicIndex>,
-        cache: Option<Arc<Cache>>,
+        recommend: Option<Arc<RecommendService>>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_default();
         Self {
             catalog,
             qobuz,
             sonic_index,
-            cache,
-            http,
-            enable_listenbrainz: true,
+            recommend,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_listenbrainz(mut self, enabled: bool) -> Self {
-        self.enable_listenbrainz = enabled;
-        self
     }
 
     pub async fn build_station(&self, req: RadioRequest) -> Result<RadioStation, RadioError> {
@@ -91,7 +75,7 @@ impl RadioEngine {
         let fallback_cands =
             candidates_from_fallback(&resolved, &self.catalog, req.scope, fetch_limit);
 
-        // Remote sources (concurrent with per-source timeouts)
+        // Concurrent Qobuz Pattern 1 + Embedded tacet-rec (local + Pattern 2)
         let qobuz_fut = async {
             if req.scope == RadioScope::All
                 && let Some(q) = &self.qobuz
@@ -102,31 +86,22 @@ impl RadioEngine {
                 Vec::new()
             }
         };
-        let lb_fut = async {
-            if self.enable_listenbrainz {
-                candidates_from_listenbrainz(
-                    &resolved,
-                    &self.catalog,
-                    self.qobuz.as_ref(),
-                    self.cache.as_ref(),
-                    &self.http,
-                    req.scope,
-                    fetch_limit,
-                )
-                .await
+        let rec_fut = async {
+            if let Some(ref svc) = self.recommend {
+                candidates_from_recommender(&resolved, svc, req.scope, fetch_limit).await
             } else {
-                Vec::new()
+                (Vec::new(), None)
             }
         };
 
-        let (qobuz_cands, lb_cands) = tokio::join!(qobuz_fut, lb_fut);
+        let (qobuz_cands, (rec_cands, rec_query)) = tokio::join!(qobuz_fut, rec_fut);
 
         let mut all_candidates = Vec::with_capacity(
-            sonic_cands.len() + qobuz_cands.len() + lb_cands.len() + fallback_cands.len(),
+            rec_cands.len() + sonic_cands.len() + qobuz_cands.len() + fallback_cands.len(),
         );
+        all_candidates.extend(rec_cands);
         all_candidates.extend(sonic_cands);
         all_candidates.extend(qobuz_cands);
-        all_candidates.extend(lb_cands);
         all_candidates.extend(fallback_cands);
 
         // Upgrade any remote candidates to local editions via ISRC-first matching before ranking
@@ -135,6 +110,12 @@ impl RadioEngine {
             .prefer_local_tracks(all_candidates.iter().map(|c| c.track.clone()).collect());
         for (cand, upgraded) in all_candidates.iter_mut().zip(upgraded_tracks) {
             cand.track = upgraded;
+        }
+
+        // Unified consensus rescoring: score Qobuz/Sonic/fallback candidates with tacet-rec
+        let rec_engine = self.recommend.as_deref().and_then(RecommendService::engine);
+        if let (Some(eng), Some(rq)) = (rec_engine.as_deref(), rec_query.as_ref()) {
+            rescore_candidates_with_recommender(&mut all_candidates, eng, rq);
         }
 
         let opener_rule = match &req.seed {
@@ -151,7 +132,7 @@ impl RadioEngine {
         };
 
         let mut rng = rand::rng();
-        let ranked = rank_candidates(
+        let ranked = rank_candidates_with_signals(
             all_candidates,
             &RankContext {
                 seed_track: resolved.seed_track.as_ref(),
@@ -164,6 +145,8 @@ impl RadioEngine {
                 now_unix: now,
                 jitter: DEFAULT_JITTER,
             },
+            (!self.sonic_index.is_empty()).then_some(&self.sonic_index),
+            rec_engine.as_deref(),
             &mut rng,
         );
 
@@ -287,7 +270,7 @@ mod tests {
     #[tokio::test]
     async fn local_track_album_and_artist_radio_build_full_stations() {
         let (cat, sonic) = seed_local_library();
-        let engine = RadioEngine::new(cat, None, sonic, None).with_listenbrainz(false);
+        let engine = RadioEngine::new(cat, None, sonic, None);
 
         // 1. Track Radio: seed track pinned at index 0, closest sonic neighbor at index 1
         let track_station = engine

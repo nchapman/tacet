@@ -404,6 +404,7 @@ export interface SnapshotEvent {
   library: LibraryStatus;
   sonic?: SonicStatus | null;
   enrichment?: EnrichmentStatus | null;
+  recommendations?: RecommendStatus | null;
 }
 
 export type QobuzDelivery = "auto" | "force" | "direct";
@@ -501,6 +502,73 @@ export interface RadioStationSummary {
   seedTrackId?: string;
   trackCount: number;
   sourceCounts: Record<string, number>;
+}
+
+export type RecommendBundleVariant = "mini" | "lite" | "full";
+
+export interface RecommendDownloadProgress {
+  currentFile: string;
+  completedFiles: number;
+  totalFiles: number;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
+export interface RecommendLocalIndexStats {
+  matchedTracks: number;
+  totalTracks: number;
+  matchedAlbums: number;
+  totalAlbums: number;
+  matchedArtists: number;
+  totalArtists: number;
+}
+
+export interface RecommendStatus {
+  enabled: boolean;
+  variant: RecommendBundleVariant;
+  approxSizeMb: number;
+  bundleReady: boolean;
+  loaded: boolean;
+  loading: boolean;
+  downloading: boolean;
+  hasVibe: boolean;
+  hasAcarec: boolean;
+  modelVersion?: string;
+  downloadProgress?: RecommendDownloadProgress;
+  localIndex?: RecommendLocalIndexStats;
+  lastError?: string;
+}
+
+export interface UnifiedArtistItem {
+  name: string;
+  qobuzId?: number;
+  artworkUrl?: string;
+  inLibrary: boolean;
+  albumCount: number;
+  trackCount: number;
+  score: number;
+  sources: string[];
+}
+
+export interface UnifiedTrackItem {
+  track: Track;
+  score: number;
+  sources: string[];
+}
+
+export interface UnifiedAlbumsResponse {
+  items: Album[];
+  signals?: string[];
+}
+
+export interface UnifiedArtistsResponse {
+  items: UnifiedArtistItem[];
+  signals?: string[];
+}
+
+export interface UnifiedTracksResponse {
+  items: UnifiedTrackItem[];
+  signals?: string[];
 }
 
 export interface StartRadioResponse {

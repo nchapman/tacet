@@ -3,11 +3,21 @@ import { AlertTriangle, HardDrive, Loader2, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
-import type { LibraryStatus, QobuzStatus } from "@/api/types";
+import type { LibraryStatus, QobuzStatus, RecommendBundleVariant } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
+
+const REC_VARIANT_OPTIONS: ReadonlyArray<{
+  value: RecommendBundleVariant;
+  label: string;
+  size: string;
+}> = [
+  { value: "mini", label: "Mini", size: "~474 MB" },
+  { value: "lite", label: "Lite", size: "~860 MB" },
+  { value: "full", label: "Full", size: "~3.3 GB" },
+];
 
 const SCAN_INTERVAL_OPTIONS = [
   { minutes: 0, label: "Off" },
@@ -100,8 +110,9 @@ export function LibrarySettingsSection({
   const [scanStarting, setScanStarting] = useState(false);
   const [sonicBusy, setSonicBusy] = useState(false);
   const [enrichBusy, setEnrichBusy] = useState(false);
+  const [recBusy, setRecBusy] = useState(false);
 
-  // Live updates arrive via SSE (`sonic.status` / `enrichment.status`) in useTacet;
+  // Live updates arrive via SSE (`sonic.status` / `enrichment.status` / `recommendations.status`) in useTacet;
   // these queries only hydrate on mount if not already populated by the SSE snapshot.
   const sonicQuery = useQuery({
     queryKey: queryKeys.sonic.status,
@@ -115,18 +126,37 @@ export function LibrarySettingsSection({
     staleTime: Number.POSITIVE_INFINITY,
   });
 
+  const recQuery = useQuery({
+    queryKey: queryKeys.recommendations.status,
+    queryFn: ({ signal }) => tacetClient.getRecommendationsStatus({ signal }),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+
   const sonic = sonicQuery.data;
   const enrich = enrichQuery.data;
+  const rec = recQuery.data;
 
-  // Invalidate sonic similarity queries once analysis finishes so views light up immediately.
+  // Invalidate sonic/recommendation queries once background work finishes so views refresh immediately.
   const prevSonicRunningRef = useRef(false);
   useEffect(() => {
     const running = Boolean(sonic?.running || sonic?.downloading);
     if (prevSonicRunningRef.current && !running && sonic && !sonic.lastError) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sonic.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.recommendations.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
     }
     prevSonicRunningRef.current = running;
   }, [sonic, queryClient]);
+
+  const prevRecLoadedRef = useRef(false);
+  useEffect(() => {
+    const loaded = Boolean(rec?.loaded);
+    if (!prevRecLoadedRef.current && loaded) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.recommendations.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
+    }
+    prevRecLoadedRef.current = loaded;
+  }, [rec?.loaded, queryClient]);
 
   const localConfigured = Boolean(libraryStatus?.configured);
   const qobuzConnected = Boolean(qobuzStatus?.authenticated);
@@ -188,6 +218,26 @@ export function LibrarySettingsSection({
     }
   };
 
+  const handleUpdateRec = async (enabled: boolean, variant?: RecommendBundleVariant) => {
+    setRecBusy(true);
+    try {
+      const next = await tacetClient.setRecommendationsConfig(enabled, variant);
+      queryClient.setQueryData(queryKeys.recommendations.status, next);
+      if (enabled && !next.loaded) {
+        onNotify?.(
+          "Recommendation Engine Enabled",
+          next.bundleReady
+            ? "Loading recommendation bundle…"
+            : `Downloading ${next.variant} bundle (~${next.approxSizeMb} MB)…`,
+        );
+      }
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecBusy(false);
+    }
+  };
+
   // Build active stages for the unified transient Activity Strip.
   const activeStages: ActivityStage[] = [];
   if (scanning) {
@@ -201,6 +251,22 @@ export function LibrarySettingsSection({
       label: `Enriching metadata · ${fmtCount(done)} of ${fmtCount(enrich.totalAlbums)} albums`,
       pct,
     });
+  }
+  if (rec?.downloading) {
+    const prog = rec.downloadProgress;
+    const pct =
+      prog && prog.totalBytes > 0
+        ? Math.min(100, Math.round((prog.downloadedBytes / prog.totalBytes) * 100))
+        : undefined;
+    const mbDone = prog ? Math.round(prog.downloadedBytes / (1024 * 1024)) : 0;
+    const mbTotal = prog ? Math.round(prog.totalBytes / (1024 * 1024)) : rec.approxSizeMb;
+    activeStages.push({
+      id: "rec-download",
+      label: `Downloading recommendation engine (${rec.variant}) · ${mbDone} / ${mbTotal} MB`,
+      pct,
+    });
+  } else if (rec?.loading) {
+    activeStages.push({ id: "rec-load", label: `Loading recommendation engine (${rec.variant})…` });
   }
   if (sonic?.downloading) {
     activeStages.push({ id: "sonic-download", label: "Downloading audio model (~25 MB)…" });
@@ -261,6 +327,26 @@ export function LibrarySettingsSection({
       )}
 
       {/* Actionable Attention Notices (silence means healthy) */}
+      {rec?.lastError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-xl border border-red-500/25 bg-red-950/35 px-3.5 py-2 text-xs text-red-200"
+        >
+          <span className="truncate">Recommendation engine error: {rec.lastError}</span>
+          {rec.enabled && !rec.downloading && !rec.loading && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={recBusy}
+              onClick={() => void handleUpdateRec(true, rec.variant)}
+            >
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
+
       {sonic?.lastError && (
         <div
           role="alert"
@@ -401,13 +487,65 @@ export function LibrarySettingsSection({
         />
       </div>
 
+      <div className="border-t border-white/[0.06] pt-4 space-y-3">
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-white">Recommendation engine</div>
+            <p className="text-xs text-muted-foreground">
+              Offline music graph &amp; taste model for unified Similar Albums, Artists, Tracks, and Radio. Downloads an
+              opt-in model bundle on first use.
+            </p>
+            {rec?.loaded && rec.localIndex && (
+              <p className="text-xs text-emerald-300/80 mt-1">
+                Ready ({rec.variant}) · matched {fmtCount(rec.localIndex.matchedAlbums)} of{" "}
+                {fmtCount(rec.localIndex.totalAlbums)} local albums &amp; {fmtCount(rec.localIndex.matchedTracks)} tracks
+              </p>
+            )}
+          </div>
+          <Switch
+            aria-label="Recommendation engine"
+            checked={Boolean(rec?.enabled)}
+            disabled={recBusy || recQuery.isLoading}
+            onCheckedChange={(checked) => void handleUpdateRec(checked)}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">Model bundle size</span>
+          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
+            {REC_VARIANT_OPTIONS.map((opt) => {
+              const active = (rec?.variant ?? "mini") === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
+                  onClick={() => {
+                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
+                  }}
+                  className={cn(
+                    "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                    active
+                      ? "bg-white text-black"
+                      : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
+                  )}
+                >
+                  {opt.label} <span className="opacity-70">{opt.size}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
       {localConfigured && (
         <div className="border-t border-white/[0.06] pt-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-sm font-medium text-white">Sonic analysis</div>
             <p className="text-xs text-muted-foreground">
-              Analyze local audio to power Sonically Similar tracks, albums, and artists. Downloads a ~25 MB model on
-              first use.
+              Analyze local audio to blend acoustic texture into recommendations and radio transitions. Downloads a
+              ~25 MB model on first use.
             </p>
             {sonic?.ffmpegAvailable === false && (
               <p className="text-xs text-amber-300/90 mt-1">Requires ffmpeg on the server.</p>

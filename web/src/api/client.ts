@@ -32,6 +32,8 @@ import type {
   QueuePosition,
   QueueSource,
   RadioPreviewResponse,
+  RecommendBundleVariant,
+  RecommendStatus,
   RegisterPlayerRequest,
   ServerInfo,
   Settings,
@@ -45,6 +47,9 @@ import type {
   StreamMode,
   Track,
   TransportAction,
+  UnifiedAlbumsResponse,
+  UnifiedArtistsResponse,
+  UnifiedTracksResponse,
   UpdatePlayerRequest,
   VolumeEvent,
   ZoneErrorEvent,
@@ -81,6 +86,7 @@ export interface EventHandlers {
   onLibraryUpdated?: (ev: LibraryStatus) => void;
   onSonicStatus?: (ev: SonicStatus) => void;
   onEnrichmentStatus?: (ev: EnrichmentStatus) => void;
+  onRecommendationsStatus?: (ev: RecommendStatus) => void;
   onResync?: () => void;
   onOpen?: () => void;
   onError?: () => void;
@@ -426,6 +432,7 @@ export class TacetClient {
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
     bind<SonicStatus>("sonic.status", handlers.onSonicStatus);
     bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
+    bind<RecommendStatus>("recommendations.status", handlers.onRecommendationsStatus);
     es.addEventListener("resync", () => handlers.onResync?.());
 
     return () => es.close();
@@ -765,12 +772,58 @@ export class TacetClient {
     );
   }
 
-  getSimilarAlbums(albumId: string, limit = 12, opts?: RequestOptions): Promise<{ items: Album[] }> {
+  getSimilarAlbums(albumId: string, limit = 12, opts?: RequestOptions): Promise<UnifiedAlbumsResponse> {
     return this.request(`/api/v1/albums/${encodeURIComponent(albumId)}/similar`, {}, { limit }, opts);
   }
 
   getSimilarArtists(artistId: number, limit = 12, opts?: RequestOptions): Promise<{ items: QobuzArtist[] }> {
     return this.request(`/api/v1/artists/${encodeURIComponent(String(artistId))}/similar`, {}, { limit }, opts);
+  }
+
+  getUnifiedSimilarArtists(
+    name: string,
+    qobuzId?: number,
+    limit = 12,
+    opts?: RequestOptions,
+  ): Promise<UnifiedArtistsResponse> {
+    return this.request(
+      "/api/v1/artists/similar",
+      {},
+      { name, qobuzId: qobuzId && qobuzId > 0 ? qobuzId : undefined, limit },
+      opts,
+    );
+  }
+
+  getUnifiedSimilarTracks(
+    trackId: string,
+    limit = 20,
+    opts?: RequestOptions,
+  ): Promise<UnifiedTracksResponse> {
+    return this.request(`/api/v1/tracks/${encodeURIComponent(trackId)}/similar`, {}, { limit }, opts);
+  }
+
+  getRecommendationsStatus(opts?: RequestOptions): Promise<RecommendStatus> {
+    return this.request("/api/v1/recommendations/status", {}, undefined, opts);
+  }
+
+  setRecommendationsConfig(
+    enabled: boolean,
+    variant?: RecommendBundleVariant,
+    opts?: RequestOptions,
+  ): Promise<RecommendStatus> {
+    return this.request(
+      "/api/v1/recommendations/config",
+      {
+        method: "PUT",
+        body: JSON.stringify(variant ? { enabled, variant } : { enabled }),
+      },
+      undefined,
+      opts,
+    );
+  }
+
+  getVibeTracks(prompt: string, limit = 20, opts?: RequestOptions): Promise<UnifiedTracksResponse> {
+    return this.request("/api/v1/recommendations/vibe", {}, { q: prompt, limit }, opts);
   }
 
   getSonicSimilarTracks(

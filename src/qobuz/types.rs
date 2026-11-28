@@ -861,6 +861,8 @@ pub(crate) struct QDiscoverAlbum {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub upc: String,
+    #[serde(default)]
     pub track_count: i32,
     #[serde(default)]
     pub image: QImage,
@@ -909,6 +911,7 @@ impl QDiscoverAlbum {
             title: self.title.trim().to_string(),
             artist: self.primary_artist(),
             genre: self.genre.name.trim().to_string(),
+            upc: self.upc.trim().to_string(),
             release_date: date_str.trim().to_string(),
             qobuz_genre_id: self.genre.id,
             year,

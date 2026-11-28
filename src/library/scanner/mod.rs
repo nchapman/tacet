@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 
 use super::store::{
     AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, LibraryStore, ListeningStats,
-    PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecentCooldowns, RecentPlayRecency, SonicStats,
-    StoredSonicEmbedding, TrackFeedback, TrackSonicWrite,
+    PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecQobuzMapEntry, RecentCooldowns,
+    RecentPlayRecency, SonicStats, StoredSonicEmbedding, TrackFeedback, TrackSonicWrite,
 };
 use super::types::{
     Album, AlbumFilter, ArtistSummary, FacetFilter, GenreSummary, HeavyRotationAlbum, LibraryError,
@@ -35,8 +35,30 @@ type LocalTrackMap = Arc<HashMap<String, Vec<Track>>>;
 struct LocalLookupCache {
     etag: String,
     albums: LocalAlbumMap,
+    albums_by_upc: LocalAlbumMap,
     tracks: LocalTrackMap,
     tracks_by_isrc: LocalTrackMap,
+}
+
+#[derive(Clone)]
+struct LocalLookupMaps {
+    albums: LocalAlbumMap,
+    albums_by_upc: LocalAlbumMap,
+    tracks: LocalTrackMap,
+    tracks_by_isrc: LocalTrackMap,
+}
+
+fn normalize_upc(raw: &str) -> String {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 8 {
+        return String::new();
+    }
+    let stripped = digits.trim_start_matches('0');
+    if stripped.is_empty() {
+        digits
+    } else {
+        stripped.to_string()
+    }
 }
 
 pub struct Catalog {
@@ -80,6 +102,7 @@ impl Catalog {
             local_lookup: RwLock::new(LocalLookupCache {
                 etag: String::new(),
                 albums: Arc::new(HashMap::new()),
+                albums_by_upc: Arc::new(HashMap::new()),
                 tracks: Arc::new(HashMap::new()),
                 tracks_by_isrc: Arc::new(HashMap::new()),
             }),
@@ -318,16 +341,17 @@ impl Catalog {
         self.store.unified_search(query, limit)
     }
 
-    fn local_lookup_maps(&self) -> (LocalAlbumMap, LocalTrackMap, LocalTrackMap) {
+    fn local_lookup_maps(&self) -> LocalLookupMaps {
         let cur_etag = format!("cat-{}", self.store.catalog_generation());
         {
             let g = self.local_lookup.read().unwrap_or_else(|e| e.into_inner());
             if g.etag == cur_etag && !cur_etag.is_empty() {
-                return (
-                    Arc::clone(&g.albums),
-                    Arc::clone(&g.tracks),
-                    Arc::clone(&g.tracks_by_isrc),
-                );
+                return LocalLookupMaps {
+                    albums: Arc::clone(&g.albums),
+                    albums_by_upc: Arc::clone(&g.albums_by_upc),
+                    tracks: Arc::clone(&g.tracks),
+                    tracks_by_isrc: Arc::clone(&g.tracks_by_isrc),
+                };
             }
         }
         let local_albs = self
@@ -340,14 +364,19 @@ impl Catalog {
             .map(|(v, _)| v)
             .unwrap_or_default();
         let mut alb_map = HashMap::with_capacity(local_albs.len());
+        let mut alb_upc_map = HashMap::new();
         for mut la in local_albs {
+            la.in_library = true;
+            let upc_key = normalize_upc(&la.upc);
+            if !upc_key.is_empty() {
+                alb_upc_map.entry(upc_key).or_insert_with(|| la.clone());
+            }
             let k = format!(
                 "{}|{}",
                 norm_media_key(&la.artist),
                 norm_media_key(&la.title)
             );
             if k != "|" {
-                la.in_library = true;
                 alb_map.entry(k).or_insert(la);
             }
         }
@@ -381,21 +410,28 @@ impl Catalog {
             }
         }
         let albums = Arc::new(alb_map);
+        let albums_by_upc = Arc::new(alb_upc_map);
         let tracks = Arc::new(by_key);
         let tracks_by_isrc = Arc::new(by_isrc);
         let mut g = self.local_lookup.write().unwrap_or_else(|e| e.into_inner());
         g.etag = cur_etag;
         g.albums = Arc::clone(&albums);
+        g.albums_by_upc = Arc::clone(&albums_by_upc);
         g.tracks = Arc::clone(&tracks);
         g.tracks_by_isrc = Arc::clone(&tracks_by_isrc);
-        (albums, tracks, tracks_by_isrc)
+        LocalLookupMaps {
+            albums,
+            albums_by_upc,
+            tracks,
+            tracks_by_isrc,
+        }
     }
 
     pub fn prefer_local_albums(&self, albums: Vec<Album>) -> Vec<Album> {
         if albums.is_empty() {
             return albums;
         }
-        let (local_by_key, _, _) = self.local_lookup_maps();
+        let maps = self.local_lookup_maps();
 
         albums
             .into_iter()
@@ -404,7 +440,16 @@ impl Catalog {
                     a.in_library = true;
                     return a;
                 }
-                if let Some(mut matched) = match_local_album(&local_by_key, &a.artist, &a.title) {
+                let upc_key = normalize_upc(&a.upc);
+                if !upc_key.is_empty()
+                    && let Some(mut matched) = maps.albums_by_upc.get(&upc_key).cloned()
+                {
+                    if matched.artwork_url.is_empty() {
+                        matched.artwork_url = a.artwork_url;
+                    }
+                    return matched;
+                }
+                if let Some(mut matched) = match_local_album(&maps.albums, &a.artist, &a.title) {
                     if matched.artwork_url.is_empty() {
                         matched.artwork_url = a.artwork_url;
                     }
@@ -420,7 +465,9 @@ impl Catalog {
         if tracks.is_empty() {
             return tracks;
         }
-        let (_, by_key, by_isrc) = self.local_lookup_maps();
+        let maps = self.local_lookup_maps();
+        let by_key = &maps.tracks;
+        let by_isrc = &maps.tracks_by_isrc;
 
         tracks
             .into_iter()
@@ -548,6 +595,30 @@ impl Catalog {
 
     pub fn sonic_track_groups(&self, model_version: &str) -> Result<Vec<(String, String, String)>> {
         self.store.sonic_track_groups(model_version)
+    }
+
+    pub fn catalog_generation(&self) -> u64 {
+        self.store.catalog_generation()
+    }
+
+    pub fn get_rec_qobuz_map(
+        &self,
+        entity_type: &str,
+        mbid: &str,
+    ) -> Result<Option<RecQobuzMapEntry>> {
+        self.store.get_rec_qobuz_map(entity_type, mbid)
+    }
+
+    pub fn put_rec_qobuz_map(
+        &self,
+        entity_type: &str,
+        mbid: &str,
+        qobuz_id: &str,
+        payload_json: &str,
+        found: bool,
+    ) -> Result<()> {
+        self.store
+            .put_rec_qobuz_map(entity_type, mbid, qobuz_id, payload_json, found)
     }
 
     pub fn cover_art_by_hash(&self, hash: &str) -> Option<(Vec<u8>, String)> {

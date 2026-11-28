@@ -12,6 +12,7 @@ import type {
   QueueSource,
   RadioSeedKind,
   Track,
+  UnifiedArtistItem,
 } from "@/api/types";
 import { AlbumArt, isArtworkLoaded, markArtworkLoaded, resolveArtworkSrc } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
@@ -54,8 +55,7 @@ interface ArtistDetailSnapshot {
   albums: Album[];
   remoteDetail: QobuzArtistDetail | null;
   remoteOnlyAlbums: Album[];
-  sonicSimilarArtists: ArtistSummary[];
-  similarArtists: QobuzArtistDetail["similarArtists"];
+  similarArtists: UnifiedArtistItem[];
   heroArt?: string;
 }
 
@@ -216,36 +216,32 @@ export function ArtistsView({
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;
-  const inlineSimilar = remoteDetail?.similarArtists;
-  const similarArtistsQuery = useQuery({
-    queryKey: queryKeys.discover.similarArtists(similarArtistId ?? 0),
-    queryFn: ({ signal }) => tacetClient.getSimilarArtists(similarArtistId!, 12, { signal }),
-    enabled:
-      qobuzConnected &&
-      Boolean(similarArtistId && similarArtistId > 0) &&
-      (inlineSimilar?.length ?? 0) === 0 &&
-      !loadingRemote,
-    staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
-    gcTime: QOBUZ_ARTIST_GC_TIME_MS,
-  });
-  const similarArtists = useMemo(
-    () =>
-      (inlineSimilar && inlineSimilar.length > 0 ? inlineSimilar : (similarArtistsQuery.data?.items ?? []))
-        .filter((a) => a.id !== similarArtistId)
-        .slice(0, 10),
-    [inlineSimilar, similarArtistsQuery.data?.items, similarArtistId],
-  );
-  const sonicSimilarArtistsQuery = useQuery({
-    queryKey: queryKeys.sonic.similarArtists(effectiveArtist, 10),
-    queryFn: ({ signal }) => tacetClient.getSonicSimilarArtists(effectiveArtist, 10, { signal }),
+  const unifiedSimilarArtistsQuery = useQuery({
+    queryKey: queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10),
+    queryFn: ({ signal }) =>
+      tacetClient.getUnifiedSimilarArtists(effectiveArtist, similarArtistId, 10, { signal }),
     enabled: Boolean(effectiveArtist),
     staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
     gcTime: QOBUZ_ARTIST_GC_TIME_MS,
   });
-  const sonicSimilarArtists = useMemo(
-    () => (sonicSimilarArtistsQuery.data?.items ?? []).map((it) => it.artist).slice(0, 10),
-    [sonicSimilarArtistsQuery.data?.items],
-  );
+  const similarArtists = useMemo<UnifiedArtistItem[]>(() => {
+    const unified = unifiedSimilarArtistsQuery.data?.items ?? [];
+    if (unified.length > 0) return unified.slice(0, 10);
+    // Immediate fallback to Qobuz inline similar artists while unified query warms up
+    return (remoteDetail?.similarArtists ?? [])
+      .filter((a) => a.id !== similarArtistId)
+      .slice(0, 10)
+      .map((a) => ({
+        name: a.name,
+        qobuzId: a.id,
+        artworkUrl: a.artworkUrl,
+        inLibrary: false,
+        albumCount: a.albumsCount ?? 0,
+        trackCount: 0,
+        score: 0,
+        sources: ["qobuz"],
+      }));
+  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId]);
 
   // Deduplicate Qobuz albums already present in the library section above.
   const remoteOnlyAlbums = useMemo(() => {
@@ -307,11 +303,10 @@ export function ArtistsView({
       albums,
       remoteDetail,
       remoteOnlyAlbums,
-      sonicSimilarArtists,
       similarArtists,
       heroArt,
     });
-  }, [canRevealTarget, effectiveArtist, currentSummary, albums, remoteDetail, remoteOnlyAlbums, sonicSimilarArtists, similarArtists, heroArt]);
+  }, [canRevealTarget, effectiveArtist, currentSummary, albums, remoteDetail, remoteOnlyAlbums, similarArtists, heroArt]);
 
   useEffect(() => {
     if (!mobileDetailOpen && !initialArtist) {
@@ -333,7 +328,6 @@ export function ArtistsView({
           albums,
           remoteDetail,
           remoteOnlyAlbums,
-          sonicSimilarArtists,
           similarArtists,
           heroArt,
         };
@@ -602,39 +596,17 @@ export function ArtistsView({
                 <p className="mt-8 text-sm text-muted-foreground">No albums found for {view.artist}.</p>
               )}
 
-              {/* Sonically Similar Artists (local embedding centroids) */}
-              {view.sonicSimilarArtists.length > 0 && (
-                <section
-                  aria-label="Sonically Similar Artists"
-                  className="mt-10 border-t border-white/[0.08] pt-6 space-y-4"
-                >
+              {/* Unified Similar Artists (Recommendation Engine + Sonic + Qobuz) */}
+              {view.similarArtists.length > 0 && (
+                <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Sonically Similar Artists
+                    Similar Artists
                   </h3>
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                    {view.sonicSimilarArtists.map((sim) => (
+                    {view.similarArtists.map((sim) => (
                       <SimilarArtistCard
-                        key={sim.name}
-                        name={sim.name}
-                        artworkUrl={sim.artworkUrl}
-                        onSelect={onSelectArtist}
-                      />
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {/* Contextual Related Artists */}
-              {(view.similarArtists?.length ?? 0) > 0 && (
-                <section aria-label="Related Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Related Artists
-                  </h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                    {view.similarArtists!.map((sim) => (
-                      <SimilarArtistCard
-                        key={sim.id}
-                        id={sim.id}
+                        key={sim.qobuzId ? `q:${sim.qobuzId}` : sim.name}
+                        id={sim.qobuzId}
                         name={sim.name}
                         artworkUrl={sim.artworkUrl}
                         onSelect={onSelectArtist}

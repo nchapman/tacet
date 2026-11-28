@@ -178,6 +178,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         if (snap.library) setLibraryStatus(snap.library);
         if (snap.sonic) queryClient.setQueryData(queryKeys.sonic.status, snap.sonic);
         if (snap.enrichment) queryClient.setQueryData(queryKeys.enrichment.status, snap.enrichment);
+        if (snap.recommendations) {
+          queryClient.setQueryData(queryKeys.recommendations.status, snap.recommendations);
+        }
       },
       onZonesUpdated: (ev) => {
         replaceZones(ev.zones ?? []);
@@ -258,6 +261,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onSonicStatus: (st) => queryClient.setQueryData(queryKeys.sonic.status, st),
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
+      onRecommendationsStatus: (st) => queryClient.setQueryData(queryKeys.recommendations.status, st),
     });
 
     return unsubscribe;

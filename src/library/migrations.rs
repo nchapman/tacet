@@ -350,6 +350,24 @@ CREATE INDEX IF NOT EXISTS idx_play_events_mbid
     WHERE mb_recording_id != '';
 "#,
     },
+    Migration {
+        version: 5,
+        name: "rec_qobuz_map",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS rec_qobuz_map (
+    entity_type TEXT NOT NULL,
+    mbid        TEXT NOT NULL,
+    qobuz_id    TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '',
+    found       INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, mbid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rec_qobuz_map_updated
+    ON rec_qobuz_map(updated_at);
+"#,
+    },
 ];
 
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {

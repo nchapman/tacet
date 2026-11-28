@@ -1,11 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use tacet_rec::RecommenderEngine;
+
 use crate::library::{RecentCooldowns, SOURCE_TYPE_LOCAL, Track, TrackFeedback, normalize_isrc};
+use crate::recommend::local_index::resolve_track_row;
+use crate::sonic::SonicIndex;
 
 use super::types::{Candidate, CandidateSource, RadioScope};
 
 const ARTIST_WINDOW: usize = 4;
 const MAX_TRACKS_PER_ARTIST: usize = 3;
+const TRANSITION_LOOKAHEAD: usize = 16;
+const TRANSITION_WEIGHT: f32 = 0.12;
 
 /// Optional rule to hoist a matching opener track to index 0 when no exact `seed_track`
 /// is pinned (Album Radio hoists a track from the album; Artist Radio hoists the top
@@ -54,6 +60,18 @@ pub fn rank_candidates<R: rand::Rng>(
     ctx: &RankContext<'_>,
     rng: &mut R,
 ) -> RankedStation {
+    rank_candidates_with_signals(candidates, ctx, None, None, rng)
+}
+
+/// Full ranking pipeline with optional `SonicIndex` and `RecommenderEngine` for
+/// artist-graph family spacing and smooth track-to-track transitions.
+pub fn rank_candidates_with_signals<R: rand::Rng>(
+    candidates: Vec<Candidate>,
+    ctx: &RankContext<'_>,
+    sonic_index: Option<&SonicIndex>,
+    rec_engine: Option<&RecommenderEngine>,
+    rng: &mut R,
+) -> RankedStation {
     let deduped = deduplicate_candidates(candidates, ctx.scope, ctx.exclude_track_ids);
     let mut scored: Vec<Candidate> = deduped
         .into_iter()
@@ -89,7 +107,13 @@ pub fn rank_candidates<R: rand::Rng>(
         ctx.limit
     };
 
-    let selected = space_and_select(scored, target_tail, opener.as_ref().map(|(t, _)| t));
+    let selected = space_and_select(
+        scored,
+        target_tail,
+        opener.as_ref().map(|(t, _)| t),
+        sonic_index,
+        rec_engine,
+    );
 
     let mut tracks = Vec::with_capacity(selected.len() + usize::from(has_opener));
     let mut source_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -275,6 +299,8 @@ fn space_and_select(
     mut pool: Vec<Candidate>,
     limit: usize,
     seed_track: Option<&Track>,
+    sonic_index: Option<&SonicIndex>,
+    rec_engine: Option<&RecommenderEngine>,
 ) -> Vec<Candidate> {
     if limit == 0 || pool.is_empty() {
         return Vec::new();
@@ -283,31 +309,69 @@ fn space_and_select(
     let mut chosen: Vec<Candidate> = Vec::with_capacity(limit);
     let mut artist_counts: HashMap<String, usize> = HashMap::new();
     let mut recent_artists: Vec<String> = Vec::new();
+    let mut recent_raw_artists: Vec<String> = Vec::new();
 
     if let Some(seed) = seed_track {
         let key = normalize_artist_key(&seed.artist);
         if !key.is_empty() {
             *artist_counts.entry(key.clone()).or_insert(0) += 1;
             recent_artists.push(key);
+            recent_raw_artists.push(seed.artist.clone());
         }
     }
 
-    // Pass 1: strict artist window + per-artist cap
-    while chosen.len() < limit && !pool.is_empty() {
-        let next_idx = pool.iter().position(|c| {
-            let ak = normalize_artist_key(&c.track.artist);
-            if ak.is_empty() {
-                return true;
-            }
-            let count = artist_counts.get(&ak).copied().unwrap_or(0);
-            if count >= MAX_TRACKS_PER_ARTIST {
-                return false;
-            }
-            let window_start = recent_artists.len().saturating_sub(ARTIST_WINDOW - 1);
-            !recent_artists[window_start..].iter().any(|r| r == &ak)
-        });
+    let has_transition = sonic_index.is_some() || rec_engine.is_some();
 
-        let Some(idx) = next_idx else {
+    // Pass 1: strict artist window (including artist-graph family) + per-artist cap + smooth transitions
+    while chosen.len() < limit && !pool.is_empty() {
+        let prev_track = chosen.last().map(|c| &c.track).or(seed_track);
+
+        let window_start = recent_artists.len().saturating_sub(ARTIST_WINDOW - 1);
+        let window_keys = &recent_artists[window_start..];
+        let window_raw = &recent_raw_artists[window_start..];
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_eff = f32::NEG_INFINITY;
+        let mut eligible_seen = 0usize;
+
+        for (i, c) in pool.iter().enumerate() {
+            let ak = normalize_artist_key(&c.track.artist);
+            if !ak.is_empty() {
+                if artist_counts.get(&ak).copied().unwrap_or(0) >= MAX_TRACKS_PER_ARTIST {
+                    continue;
+                }
+                if window_keys.iter().any(|r| r == &ak) {
+                    continue;
+                }
+                if let Some(eng) = rec_engine
+                    && window_raw
+                        .iter()
+                        .any(|r| eng.is_same_artist_family(r, &c.track.artist))
+                {
+                    continue;
+                }
+            }
+
+            if !has_transition {
+                best_idx = Some(i);
+                break;
+            }
+
+            let trans = prev_track
+                .map(|p| transition_similarity(p, &c.track, sonic_index, rec_engine))
+                .unwrap_or(0.0);
+            let eff = c.score + TRANSITION_WEIGHT * trans.max(0.0);
+            if eff > best_eff {
+                best_eff = eff;
+                best_idx = Some(i);
+            }
+            eligible_seen += 1;
+            if eligible_seen >= TRANSITION_LOOKAHEAD {
+                break;
+            }
+        }
+
+        let Some(idx) = best_idx else {
             break;
         };
         let cand = pool.remove(idx);
@@ -315,6 +379,7 @@ fn space_and_select(
         if !ak.is_empty() {
             *artist_counts.entry(ak.clone()).or_insert(0) += 1;
             recent_artists.push(ak);
+            recent_raw_artists.push(cand.track.artist.clone());
         }
         chosen.push(cand);
     }
@@ -328,6 +393,37 @@ fn space_and_select(
     }
 
     chosen
+}
+
+/// Computes smooth cross-artist transition similarity between `prev` and `cand`.
+/// Never boosts same-artist pairs so fallback embeddings cannot cause artist clustering.
+fn transition_similarity(
+    prev: &Track,
+    cand: &Track,
+    sonic_index: Option<&SonicIndex>,
+    rec_engine: Option<&RecommenderEngine>,
+) -> f32 {
+    let pa = normalize_artist_key(&prev.artist);
+    let ca = normalize_artist_key(&cand.artist);
+    if !pa.is_empty() && pa == ca {
+        return 0.0;
+    }
+    if let Some(si) = sonic_index
+        && let Some(sim) = si.similarity_between(&prev.id, &cand.id)
+    {
+        return sim;
+    }
+    if let Some(eng) = rec_engine
+        && let (Some((_, r1, c1)), Some((_, r2, c2))) =
+            (resolve_track_row(eng, prev), resolve_track_row(eng, cand))
+        && c1 >= 0.90
+        && c2 >= 0.90
+    {
+        let v1 = eng.track_embedding(r1);
+        let v2 = eng.track_embedding(r2);
+        return v1.iter().zip(v2.iter()).map(|(&a, &b)| a * b).sum();
+    }
+    0.0
 }
 
 pub(crate) fn normalize_artist_key(artist: &str) -> String {
@@ -344,10 +440,10 @@ fn canonical_track_key(track: &Track) -> String {
 
 pub fn source_base_weight(source: CandidateSource) -> f32 {
     match source {
+        CandidateSource::Recommender => 0.96,
         CandidateSource::Sonic => 0.92,
         CandidateSource::QobuzDynamic => 0.90,
         CandidateSource::QobuzSimilar => 0.78,
-        CandidateSource::ListenBrainz => 0.80,
         CandidateSource::LocalFallback => 0.45,
     }
 }
