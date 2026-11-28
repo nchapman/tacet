@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { localPlayerModel } from "../lib/platform";
 import { TacetAPIError, tacetClient } from "../api/client";
 import type { PlayerStateReport } from "../api/types";
 import { BrowserAudioEngine, defaultBrowserPlayerName, detectBrowserCodecs } from "../player/browserPlayer";
@@ -18,15 +19,21 @@ function generateRandomPlayerId(): string {
   }
 }
 
+function playerTokenKey() {
+  const server = tacetClient.resolveUrl("/");
+  return server === "/" ? PLAYER_TOKEN_KEY : `${PLAYER_TOKEN_KEY}:${server}`;
+}
+
 export function loadPlayerToken(): string {
   try {
-    const local = window.localStorage.getItem(PLAYER_TOKEN_KEY);
+    const key = playerTokenKey();
+    const local = window.localStorage.getItem(key);
     if (local) return local;
     // One-time migration from older builds that stored the token in sessionStorage.
-    const session = window.sessionStorage.getItem(PLAYER_TOKEN_KEY);
+    const session = window.sessionStorage.getItem(key);
     if (session) {
-      window.localStorage.setItem(PLAYER_TOKEN_KEY, session);
-      window.sessionStorage.removeItem(PLAYER_TOKEN_KEY);
+      window.localStorage.setItem(key, session);
+      window.sessionStorage.removeItem(key);
       return session;
     }
     return "";
@@ -37,9 +44,10 @@ export function loadPlayerToken(): string {
 
 export function savePlayerToken(token: string): void {
   try {
-    if (token) window.localStorage.setItem(PLAYER_TOKEN_KEY, token);
-    else window.localStorage.removeItem(PLAYER_TOKEN_KEY);
-    window.sessionStorage.removeItem(PLAYER_TOKEN_KEY);
+    const key = playerTokenKey();
+    if (token) window.localStorage.setItem(key, token);
+    else window.localStorage.removeItem(key);
+    window.sessionStorage.removeItem(key);
   } catch {
     // Ignore storage failures.
   }
@@ -104,6 +112,8 @@ export interface BrowserPlayerController {
   name: string;
   needsUnlock: boolean;
   error: string | null;
+  subtitle?: string;
+  outputInfo?: { deviceName?: string; exclusive?: boolean };
   enable: (selectAfter?: boolean) => Promise<string | null>;
   disable: () => Promise<void>;
   rename: (nextName: string) => Promise<void>;
@@ -112,6 +122,8 @@ export interface BrowserPlayerController {
 }
 
 export interface UseBrowserPlayerOptions {
+  /** When true (e.g. desktop native audio active), keep the browser player unregistered. */
+  suppressed?: boolean;
   onZoneRegistered?: (zoneId: string) => void;
   onZoneRotated?: (previousZoneId: string, nextZoneId: string) => void;
 }
@@ -119,8 +131,11 @@ export interface UseBrowserPlayerOptions {
 const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 4000] as const;
 
 export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlayerController {
-  const [enabled, setEnabled] = useState<boolean>(loadEnabled);
-  const [status, setStatus] = useState<BrowserPlayerStatus>(() => (loadEnabled() ? "connecting" : "off"));
+  const suppressed = Boolean(options?.suppressed);
+  const suppressedRef = useRef(suppressed);
+  suppressedRef.current = suppressed;
+  const [enabled, setEnabled] = useState<boolean>(() => !suppressed && loadEnabled());
+  const [status, setStatus] = useState<BrowserPlayerStatus>(() => (!suppressed && loadEnabled() ? "connecting" : "off"));
   const [zoneId, setZoneId] = useState<string | null>(null);
   const [name, setName] = useState<string>(loadPlayerName);
   const [needsUnlock, setNeedsUnlock] = useState(false);
@@ -197,7 +212,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           {
             playerId: pid,
             name: playerName,
-            model: "Web Browser",
+            model: localPlayerModel,
             codecs,
             preferRelativeMedia: true,
             qobuzDelivery: "force",
@@ -309,12 +324,27 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     [stopSession],
   );
 
-  // Auto-attach on load unless the user explicitly turned off this browser player.
+  // Auto-attach on load unless suppressed (desktop native audio) or explicitly turned off.
   useEffect(() => {
+    if (suppressed) {
+      const zid = zoneIdRef.current;
+      const tok = tokenRef.current;
+      stopSession();
+      setEnabled(false);
+      setStatus("off");
+      setNeedsUnlock(false);
+      setZoneId(null);
+      zoneIdRef.current = null;
+      if (zid) {
+        void tacetClient.unregisterPlayer(zid, tok || undefined).catch(() => {});
+      }
+      return;
+    }
     if (!loadEnabled()) return;
+    setEnabled(true);
     void connect(loadPlayerName(), false, false);
     return () => stopSession();
-  }, [connect, stopSession]);
+  }, [connect, stopSession, suppressed]);
 
   // Synchronously unlock <audio> on the user's first pointer/keyboard gesture so
   // clicking Play on an auto-attached browser player never hits autoplay blocks.
@@ -389,7 +419,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
   }, []);
 
   const reconnectNow = useCallback(() => {
-    if (!loadEnabled() || statusRef.current === "connecting") return;
+    if (suppressedRef.current || !loadEnabled() || statusRef.current === "connecting") return;
     if (Date.now() - lastRegisteredAtRef.current < 1000) return;
     reconnectAttemptRef.current = 0;
     void connect(loadPlayerName(), false, false);

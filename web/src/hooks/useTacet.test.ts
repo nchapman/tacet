@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ZoneSnapshot } from "../api/types";
+import { selectTacetClient, TacetClient } from "../api/client";
 import { loadPlayerToken, savePlayerToken, shouldEnableBrowserPlayer } from "./useBrowserPlayer";
 import { resolveActiveZone } from "./useTacet";
 
@@ -90,7 +91,19 @@ describe("player token persistence", () => {
   };
 
   afterEach(() => {
+    selectTacetClient(new TacetClient());
     delete (globalThis as { window?: unknown }).window;
+  });
+
+  it("never reuses a player token from another selected server", () => {
+    (globalThis as { window?: unknown }).window = { localStorage: makeStorage(), sessionStorage: makeStorage() };
+    const first = new TacetClient({ baseUrl: "http://first.local:4320" });
+    selectTacetClient(first);
+    savePlayerToken("first-token");
+    selectTacetClient(new TacetClient({ baseUrl: "http://second.local:4320" }));
+    expect(loadPlayerToken()).toBe("");
+    selectTacetClient(first);
+    expect(loadPlayerToken()).toBe("first-token");
   });
 
   it("stores the player token in localStorage and migrates any legacy sessionStorage token", () => {

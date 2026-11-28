@@ -1,0 +1,70 @@
+{
+  "$schema": "../../web/node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Tacet",
+  "identifier": "com.nchapman.tacet.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../web run dev:desktop -- --host 127.0.0.1 --port 1420 --strictPort",
+    "beforeBuildCommand": "npm --prefix ../web run build:desktop",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "create": false,
+      "title": "Tacet",
+      "width": 1200,
+      "height": 800,
+      "minWidth": 560,
+      "minHeight": 480,
+      "backgroundColor": "#101013",
+      "dragDropEnabled": false
+    }],
+    "security": {
+      "capabilities": [{
+        "identifier": "titlebar-drag",
+        "windows": ["main"],
+        "permissions": ["core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
+      }, {
+        "identifier": "titlebar-buttons",
+        "windows": ["main"],
+        "platforms": ["windows", "linux"],
+        "permissions": ["core:window:allow-minimize", "core:window:allow-toggle-maximize", "core:window:allow-is-maximized", "core:window:allow-close"]
+      }, {
+        "identifier": "browser-links",
+        "description": "Let links in the bundled main window open HTTP(S) pages in the default browser.",
+        "windows": ["main"],
+        "permissions": [{
+          "identifier": "opener:allow-open-url",
+          "allow": [{ "url": "http://*" }, { "url": "https://*" }]
+        }]
+      }, {
+        "identifier": "media-controls",
+        "description": "Receive native OS media key and Now Playing transport events.",
+        "windows": ["main"],
+        "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+      }],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src 'self' blob: http: https:; connect-src 'self' ipc: http: https:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFNDE4OEUyNkFDQTA0MTQKUldRVUJNcHE0b2hCL3JyeUFsRjdYYUxBUHcraHdIRy9OOFlEdTVoTXZZVHVDYWd6cHljYkUybSsK",
+      "endpoints": [
+        "https://github.com/nchapman/tacet/releases/latest/download/latest.json"
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "category": "Music",
+    "macOS": {
+      "minimumSystemVersion": "14.4",
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    },
+    "shortDescription": "A desktop remote and player for your Tacet music server",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  }
+}

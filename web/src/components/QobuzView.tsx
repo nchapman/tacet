@@ -84,6 +84,8 @@ export function QobuzView({
   }
 
   if (!status.authenticated) {
+    const loginUrl = new URL(tacetClient.qobuzOAuthStartURL(), window.location.href);
+    const externalLogin = loginUrl.origin !== window.location.origin;
     return (
       <div data-scroll-stage="" className="flex h-full overflow-y-auto items-center justify-center p-6">
         <div className="w-full max-w-md rounded-2xl border border-white/[0.09] bg-white/[0.03] p-6 sm:p-8 shadow-2xl space-y-5">
@@ -109,14 +111,10 @@ export function QobuzView({
           )}
 
           <div className="space-y-3">
-            <Button
-              type="button"
-              className="w-full rounded-full bg-white text-black hover:bg-white/90"
-              onClick={() => {
-                window.location.href = tacetClient.resolveUrl("/api/v1/qobuz/oauth/start");
-              }}
-            >
-              Sign in with Qobuz
+            <Button asChild className="w-full rounded-full bg-white text-black hover:bg-white/90">
+              <a href={loginUrl.href} target={externalLogin ? "_blank" : "_self"} rel="noopener noreferrer">
+                Sign in with Qobuz
+              </a>
             </Button>
 
             <button

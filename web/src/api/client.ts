@@ -1,3 +1,4 @@
+import { EventSource as FetchEventSource } from "eventsource";
 import type {
   APIErrorBody,
   Album,
@@ -517,12 +518,16 @@ export class TacetClient {
     token?: string,
   ): () => void {
     const Ctor = this.eventSourceImpl ?? globalThis.EventSource;
-    const base = this.url(`/api/v1/players/${encodeURIComponent(zoneId)}/commands`);
-    // Same-origin browsers authenticate via the HttpOnly player cookie; cross-origin
-    // clients (e.g. Tauri / --cors-origin) pass the token in query since EventSource
-    // cannot send Authorization headers.
-    const url = this.baseUrl && token ? `${base}?token=${encodeURIComponent(token)}` : base;
-    const es = new Ctor(url, { withCredentials: true });
+    const url = this.url(`/api/v1/players/${encodeURIComponent(zoneId)}/commands`);
+    // A separately hosted client cannot rely on the player's SameSite cookie.
+    const es = this.baseUrl && token
+      ? new FetchEventSource(url, {
+          fetch: (input, init) => this.fetchImpl(input, {
+            ...init, headers: { ...init.headers, Authorization: `Bearer ${token}` },
+            credentials: "omit", redirect: "error",
+          }),
+        })
+      : new Ctor(url, { withCredentials: true });
     const parse = <T,>(ev: Event): T | null => {
       try {
         return JSON.parse((ev as MessageEvent<string>).data) as T;
@@ -838,4 +843,9 @@ function parseAPIError(status: number, payload: unknown, rawText: string): Tacet
   });
 }
 
-export const tacetClient = new TacetClient();
+// Selected once at startup, before the playback hooks or queries mount.
+export let tacetClient = new TacetClient();
+
+export function selectTacetClient(client: TacetClient) {
+  tacetClient = client;
+}

@@ -187,6 +187,20 @@ describe("TacetClient v1", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("authenticates remote player command streams without cookies or a token in the URL", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+    const client = new TacetClient({ baseUrl: "http://nas.local:4320", fetchImpl: fetchMock });
+    const close = client.subscribePlayerCommands("player:test", {}, "player-token");
+    try {
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(String(url)).toBe("http://nas.local:4320/api/v1/players/player%3Atest/commands");
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer player-token");
+    } finally {
+      close();
+    }
+  });
+
   it("encodes unified library filters, version controls, and remote sync calls", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
       new Response(JSON.stringify({ items: [], total: 0 }), {

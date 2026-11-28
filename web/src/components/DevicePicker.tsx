@@ -5,6 +5,7 @@ import type { AudioQuality, ZoneSnapshot } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
+import { localPlayerLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 interface DeviceListProps {
@@ -221,7 +222,7 @@ export function DeviceList({
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
-                <span className="truncate text-sm font-medium">This Browser</span>
+                <span className="truncate text-sm font-medium">{localPlayerLabel}</span>
                 {browserNonOriginal && browserQualityStop && (
                   <span className="shrink-0 rounded bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground">
                     {browserQualityStop.shortLabel}
@@ -231,9 +232,11 @@ export function DeviceList({
               <div className="truncate text-xs text-muted-foreground">
                 {browserPlayer.status === "connecting"
                   ? "Connecting audio…"
-                  : browserPlayer.enabled
-                    ? "Active web audio endpoint"
-                    : "Listen directly on this device"}
+                  : browserPlayer.subtitle
+                    ? browserPlayer.subtitle
+                    : browserPlayer.enabled
+                      ? "Ready to play on this device"
+                      : "Listen directly on this device"}
               </div>
             </div>
           </button>
@@ -250,7 +253,7 @@ export function DeviceList({
                     : "text-muted-foreground hover:bg-white/10 hover:text-foreground",
                 )}
                 title="Audio quality"
-                aria-label="Configure audio quality for This Browser"
+                aria-label={`Configure audio quality for ${localPlayerLabel}`}
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
               </button>
@@ -370,7 +373,7 @@ export function DeviceList({
 
       {zones.length === 0 && !browserPlayer.enabled && (
         <p className="px-2.5 py-3 text-xs text-muted-foreground">
-          No UPnP renderers discovered yet. Tap Scan, connect by URL, or listen in this browser.
+          No UPnP renderers discovered yet. Tap Scan, connect by URL, or listen on this device.
         </p>
       )}
 

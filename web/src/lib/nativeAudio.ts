@@ -1,0 +1,97 @@
+import { invoke } from "@tauri-apps/api/core";
+import { desktop } from "./platform";
+
+export interface NativeAudioDevice {
+  id: string;
+  description: string;
+  supportsExclusive: boolean;
+}
+
+export interface NativeAudioConfig {
+  device: string;
+  exclusive: boolean;
+}
+
+export interface EndpointStartRequest {
+  serverUrl: string;
+  device: string;
+  exclusive: boolean;
+  name: string;
+  uuid: string;
+}
+
+export interface EndpointStartResult {
+  descriptionUrl: string;
+  upnpUrl?: string | null;
+  localIp: string;
+  controllerIp: string;
+}
+
+const DEVICE_KEY = "tacet.nativeAudioDevice";
+const EXCLUSIVE_KEY = "tacet.nativeAudioExclusive";
+const UUID_KEY = "tacet.nativeAudioUuid";
+
+export function loadNativeAudioConfig(): NativeAudioConfig {
+  try {
+    const device = window.localStorage.getItem(DEVICE_KEY) ?? "";
+    const exclusive = Boolean(device) && window.localStorage.getItem(EXCLUSIVE_KEY) === "1";
+    return { device, exclusive };
+  } catch {
+    return { device: "", exclusive: false };
+  }
+}
+
+export function saveNativeAudioConfig(config: NativeAudioConfig): void {
+  try {
+    if (config.device) window.localStorage.setItem(DEVICE_KEY, config.device);
+    else window.localStorage.removeItem(DEVICE_KEY);
+    window.localStorage.setItem(EXCLUSIVE_KEY, config.device && config.exclusive ? "1" : "0");
+  } catch {
+    // Ignore storage errors; config still applies for this session.
+  }
+}
+
+function generateUuid(): string {
+  try {
+    if (typeof window.crypto?.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  } catch {
+    return "00000000-0000-4000-8000-" + Math.random().toString(16).slice(2, 14).padEnd(12, "0");
+  }
+}
+
+export function loadOrCreateNativeAudioUuid(): string {
+  try {
+    const saved = window.localStorage.getItem(UUID_KEY);
+    if (saved && saved.trim().length > 0) return saved.trim();
+    const id = generateUuid();
+    window.localStorage.setItem(UUID_KEY, id);
+    return id;
+  } catch {
+    return generateUuid();
+  }
+}
+
+export async function listNativeAudioDevices(): Promise<NativeAudioDevice[]> {
+  if (!desktop) return [];
+  return invoke<NativeAudioDevice[]>("endpoint_list_devices");
+}
+
+export async function startNativeAudio(req: EndpointStartRequest): Promise<EndpointStartResult> {
+  if (!desktop) {
+    throw new Error("Native audio is only available in Tacet Desktop.");
+  }
+  return invoke<EndpointStartResult>("endpoint_start", { req });
+}
+
+export async function stopNativeAudio(): Promise<void> {
+  if (!desktop) return;
+  await invoke("endpoint_stop");
+}

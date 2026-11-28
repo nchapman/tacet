@@ -3,6 +3,7 @@ import { memo } from "react";
 import { Link } from "react-router";
 import { fmtCount } from "@/api/format";
 import type { LibraryStatus } from "@/api/types";
+import { windowChrome } from "@/lib/windowChrome";
 import { cn } from "@/lib/utils";
 import { SECTION_PATHS } from "@/routes";
 
@@ -22,39 +23,42 @@ const LIBRARY_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }>
 
 export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onNavigate }: SidebarProps) {
   return (
-    <aside className="hidden lg:flex w-60 shrink-0 flex-col border-r border-white/[0.07] bg-black/30 select-none">
-      {/* Brand header — optical centers aligned with nav icons (30px) and text labels (52px) */}
-      <div className="flex items-center justify-between pl-[18px] pr-3 pt-4 pb-3 shrink-0">
-        <Link
-          to={SECTION_PATHS.home}
-          onClick={() => onNavigate?.("home")}
-          className="flex items-center gap-2.5 text-left cursor-pointer group"
-        >
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-white/15 to-white/[0.04] border border-white/10 text-white">
-            <Disc3 className="h-3.5 w-3.5 transition-transform duration-500 group-hover:rotate-45" />
-          </span>
-          <span className="text-[15px] font-semibold tracking-tight text-foreground">tacet</span>
-        </Link>
+    <aside className="[grid-area:sidebar] hidden lg:flex w-60 min-h-0 flex-col border-r border-white/[0.07] bg-black/30 select-none">
+      {windowChrome && <div data-tauri-drag-region="deep" className="h-[var(--titlebar-height,0px)] shrink-0" />}
+      {/* Brand header — hidden on desktop where the window itself is Tacet and Settings lives in the titlebar */}
+      {!windowChrome && (
+        <div className="flex items-center justify-between pl-[18px] pr-3 pt-4 pb-3 shrink-0">
+          <Link
+            to={SECTION_PATHS.home}
+            onClick={() => onNavigate?.("home")}
+            className="flex items-center gap-2.5 text-left cursor-pointer group"
+          >
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-gradient-to-br from-white/15 to-white/[0.04] border border-white/10 text-white">
+              <Disc3 className="h-3.5 w-3.5 transition-transform duration-500 group-hover:rotate-45" />
+            </span>
+            <span className="text-[15px] font-semibold tracking-tight text-foreground">tacet</span>
+          </Link>
 
-        <Link
-          to={SECTION_PATHS.settings}
-          onClick={() => onNavigate?.("settings")}
-          aria-label="Settings"
-          aria-current={activeSection === "settings" ? "page" : undefined}
-          title="Settings"
-          className={cn(
-            "flex h-7 w-7 items-center justify-center rounded-lg transition-colors cursor-pointer",
-            activeSection === "settings"
-              ? "bg-white/[0.12] text-foreground"
-              : "text-muted-foreground hover:bg-white/[0.06] hover:text-foreground",
-          )}
-        >
-          <Settings className="h-4 w-4" />
-        </Link>
-      </div>
+          <Link
+            to={SECTION_PATHS.settings}
+            onClick={() => onNavigate?.("settings")}
+            aria-label="Settings"
+            aria-current={activeSection === "settings" ? "page" : undefined}
+            title="Settings"
+            className={cn(
+              "flex h-7 w-7 items-center justify-center rounded-lg transition-colors cursor-pointer",
+              activeSection === "settings"
+                ? "bg-white/[0.12] text-foreground"
+                : "text-muted-foreground hover:bg-white/[0.06] hover:text-foreground",
+            )}
+          >
+            <Settings className="h-4 w-4" />
+          </Link>
+        </div>
+      )}
 
       {/* Scrollable nav groups */}
-      <nav aria-label="Main navigation" className="flex-1 overflow-y-auto px-3 pt-1 space-y-5">
+      <nav aria-label="Main navigation" className={cn("flex-1 overflow-y-auto px-3 space-y-5", windowChrome ? "pt-2" : "pt-1")}>
         <div className="space-y-0.5">
           <NavItem
             to={SECTION_PATHS.home}

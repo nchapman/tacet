@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Compass, Plus, Radio, RefreshCw, Speaker } from "lucide-react";
+import { Check, Compass, Download, Laptop, Plus, Radio, RefreshCw, Server, Speaker } from "lucide-react";
 import { useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
@@ -7,10 +7,17 @@ import type { LibraryStatus, QobuzStatus, StreamMode, ZoneSnapshot } from "@/api
 import { LibrarySettingsSection } from "@/components/LibrarySettingsSection";
 import { Button } from "@/components/ui/button";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import type { NativePlayerController } from "@/hooks/useNativePlayer";
 import { invalidateQobuzLogout, QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryKeys } from "@/lib/query";
+import { desktop } from "@/lib/platform";
+import { checkForDesktopUpdate, installDesktopUpdate, type UpdateCheckResult } from "@/lib/updater";
 import { cn } from "@/lib/utils";
 
 interface SettingsViewProps {
+  onChangeServer?: () => void;
+  nativePlayer?: NativePlayerController;
   libraryStatus: LibraryStatus | null;
   qobuzStatus: QobuzStatus | null;
   streamMode: StreamMode;
@@ -33,6 +40,8 @@ interface SettingsViewProps {
 }
 
 export function SettingsView({
+  onChangeServer,
+  nativePlayer,
   libraryStatus,
   qobuzStatus,
   streamMode,
@@ -56,6 +65,55 @@ export function SettingsView({
   const queryClient = useQueryClient();
   const [syncingQobuz, setSyncingQobuz] = useState(false);
   const [errMsg, setErrMsg] = useState("");
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(null);
+  const [updateNote, setUpdateNote] = useState<string | null>(null);
+
+  const formatRejection = (e: unknown, fallback: string) =>
+    typeof e === "string" && e.trim()
+      ? e
+      : e instanceof Error && e.message
+        ? e.message
+        : fallback;
+
+  const handleCheckUpdate = async () => {
+    setUpdateChecking(true);
+    setUpdateNote(null);
+    setErrMsg("");
+    try {
+      const res = await checkForDesktopUpdate();
+      setUpdateState(res);
+      if (!res) return;
+      if (!res.configured) {
+        setUpdateNote(`v${res.currentVersion} · Development build (auto-updates enabled in signed releases)`);
+      } else if (!res.update) {
+        setUpdateNote(`v${res.currentVersion} · Up to date`);
+      }
+    } catch (e) {
+      setErrMsg(formatRejection(e, "Could not check for updates"));
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setUpdateInstalling(true);
+    setUpdateProgressPct(0);
+    setErrMsg("");
+    try {
+      await installDesktopUpdate(({ downloaded, total }) => {
+        if (total && total > 0) {
+          setUpdateProgressPct(Math.min(100, Math.round((downloaded / total) * 100)));
+        }
+      });
+    } catch (e) {
+      setErrMsg(formatRejection(e, "Could not install update"));
+      setUpdateInstalling(false);
+      setUpdateProgressPct(null);
+    }
+  };
 
   const discoverQuery = useQuery({
     queryKey: queryKeys.discover.feed([]),
@@ -112,6 +170,73 @@ export function SettingsView({
           <div role="alert" className="rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-2.5 text-sm text-red-200">
             {errMsg}
           </div>
+        )}
+
+        {(onChangeServer || desktop) && (
+          <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
+            {onChangeServer && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] text-white/80 border border-white/[0.12]">
+                    <Server className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-white">Tacet Server</h2>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {tacetClient.resolveUrl("/").replace(/\/+$/, "")}
+                    </p>
+                  </div>
+                </div>
+                <Button type="button" variant="secondary" size="sm" onClick={onChangeServer}>
+                  Change Server
+                </Button>
+              </div>
+            )}
+
+            {desktop && (
+              <div
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3",
+                  onChangeServer && "border-t border-white/[0.06] pt-4",
+                )}
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-white">Desktop Updates</div>
+                  <p className="text-xs text-muted-foreground">
+                    {updateState?.update
+                      ? `Version ${updateState.update.version} is ready to install.`
+                      : updateNote || "Check GitHub Releases for newer versions of Tacet Desktop."}
+                  </p>
+                </div>
+                {updateState?.update ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={updateInstalling}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {updateInstalling
+                      ? updateProgressPct !== null
+                        ? `Installing ${updateProgressPct}%…`
+                        : "Installing…"
+                      : `Install v${updateState.update.version}`}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={updateChecking}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    <RefreshCw className={cn("h-3.5 w-3.5", updateChecking && "animate-spin")} />
+                    {updateChecking ? "Checking…" : "Check for Updates"}
+                  </Button>
+                )}
+              </div>
+            )}
+          </section>
         )}
 
         {/* Unified Library (Scan, Enrichment, Sonic Analysis, and Settings) */}
@@ -285,6 +410,118 @@ export function SettingsView({
             </div>
           </section>
         )}
+
+        {nativePlayer?.supported && (() => {
+          const SYSTEM_DEFAULT_VALUE = "__system_default__";
+          const isFallback = nativePlayer.status === "fallback";
+          const selectedDevice = nativePlayer.devices.find((d) => d.id === nativePlayer.config.device);
+          const hasDisconnectedSaved = Boolean(nativePlayer.config.device && !selectedDevice);
+          const canExclusive =
+            !isFallback &&
+            Boolean(nativePlayer.config.device && (selectedDevice ? selectedDevice.supportsExclusive : true));
+          const statusLabel = isFallback
+            ? "System Default"
+            : nativePlayer.status === "connected"
+              ? nativePlayer.config.exclusive && nativePlayer.config.device
+                ? `${nativePlayer.activeDeviceLabel} · Exclusive`
+                : nativePlayer.activeDeviceLabel
+              : "Connecting audio…";
+
+          return (
+            <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-400/10 text-emerald-300 border border-emerald-400/20">
+                    <Laptop className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-semibold text-white">Local Audio Output</h2>
+                    <p className="text-xs text-muted-foreground">{statusLabel}</p>
+                  </div>
+                </div>
+                {isFallback ? (
+                  <Button type="button" variant="secondary" size="sm" onClick={nativePlayer.retryNative}>
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Retry
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={nativePlayer.devicesLoading}
+                    onClick={() => void nativePlayer.refreshDevices()}
+                  >
+                    <RefreshCw className={cn("h-3.5 w-3.5", nativePlayer.devicesLoading && "animate-spin")} />
+                    Refresh
+                  </Button>
+                )}
+              </div>
+
+              <div className="space-y-4 border-t border-white/[0.06] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-white">Output Device</div>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      {isFallback
+                        ? nativePlayer.fallbackReason || "Device selection is unavailable on this connection."
+                        : "Choose which audio output on this computer plays music."}
+                    </p>
+                  </div>
+                  <Select
+                    disabled={isFallback}
+                    value={isFallback || !nativePlayer.config.device ? SYSTEM_DEFAULT_VALUE : nativePlayer.config.device}
+                    onValueChange={(value) =>
+                      nativePlayer.setDevice(value === SYSTEM_DEFAULT_VALUE ? "" : value)
+                    }
+                  >
+                    <SelectTrigger aria-label="Local audio output device" className="w-full sm:w-64">
+                      <SelectValue placeholder="System Default" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={SYSTEM_DEFAULT_VALUE}>System Default</SelectItem>
+                      {nativePlayer.devices.map((d) => (
+                        <SelectItem key={d.id} value={d.id}>
+                          {d.description}
+                        </SelectItem>
+                      ))}
+                      {hasDisconnectedSaved && (
+                        <SelectItem value={nativePlayer.config.device}>
+                          {nativePlayer.config.device} (disconnected)
+                        </SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {!isFallback && nativePlayer.devicesError && (
+                  <p className="text-xs text-amber-300/90">{nativePlayer.devicesError}</p>
+                )}
+
+                <div className="flex items-center justify-between gap-4 border-t border-white/[0.06] pt-4">
+                  <div className="min-w-0">
+                    <label htmlFor="native-exclusive-switch" className="text-sm font-medium text-white cursor-pointer">
+                      Exclusive Mode
+                    </label>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      {isFallback
+                        ? "Unavailable while using system default audio."
+                        : canExclusive
+                          ? "Lock the selected DAC and match each track's native sample rate."
+                          : "Select a specific audio device above to enable exclusive mode."}
+                    </p>
+                  </div>
+                  <Switch
+                    id="native-exclusive-switch"
+                    disabled={!canExclusive}
+                    checked={canExclusive && nativePlayer.config.exclusive}
+                    onCheckedChange={nativePlayer.setExclusive}
+                  />
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Playback Devices */}
         <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
