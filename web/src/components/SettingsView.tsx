@@ -71,6 +71,13 @@ export function SettingsView({
   const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(null);
   const [updateNote, setUpdateNote] = useState<string | null>(null);
 
+  const formatRejection = (e: unknown, fallback: string) =>
+    typeof e === "string" && e.trim()
+      ? e
+      : e instanceof Error && e.message
+        ? e.message
+        : fallback;
+
   const handleCheckUpdate = async () => {
     setUpdateChecking(true);
     setUpdateNote(null);
@@ -85,7 +92,7 @@ export function SettingsView({
         setUpdateNote(`v${res.currentVersion} · Up to date`);
       }
     } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : "Could not check for updates");
+      setErrMsg(formatRejection(e, "Could not check for updates"));
     } finally {
       setUpdateChecking(false);
     }
@@ -102,7 +109,7 @@ export function SettingsView({
         }
       });
     } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : "Could not install update");
+      setErrMsg(formatRejection(e, "Could not install update"));
       setUpdateInstalling(false);
       setUpdateProgressPct(null);
     }
@@ -165,27 +172,34 @@ export function SettingsView({
           </div>
         )}
 
-        {onChangeServer && (
+        {(onChangeServer || desktop) && (
           <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-3">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] text-white/80 border border-white/[0.12]">
-                  <Server className="h-5 w-5" />
+            {onChangeServer && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] text-white/80 border border-white/[0.12]">
+                    <Server className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-white">Tacet Server</h2>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {tacetClient.resolveUrl("/").replace(/\/+$/, "")}
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <h2 className="text-base font-semibold text-white">Tacet Server</h2>
-                  <p className="truncate text-xs text-muted-foreground">
-                    {tacetClient.resolveUrl("/").replace(/\/+$/, "")}
-                  </p>
-                </div>
+                <Button type="button" variant="secondary" size="sm" onClick={onChangeServer}>
+                  Change Server
+                </Button>
               </div>
-              <Button type="button" variant="secondary" size="sm" onClick={onChangeServer}>
-                Change Server
-              </Button>
-            </div>
+            )}
 
             {desktop && (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-4">
+              <div
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3",
+                  onChangeServer && "border-t border-white/[0.06] pt-4",
+                )}
+              >
                 <div className="min-w-0">
                   <div className="text-sm font-medium text-white">Desktop Updates</div>
                   <p className="text-xs text-muted-foreground">

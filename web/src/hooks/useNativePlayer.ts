@@ -59,6 +59,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
   const zoneIdRef = useRef<string | null>(null);
   const descriptionUrlRef = useRef<string | null>(null);
   const genRef = useRef(0);
+  const transitionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastReconnectRef = useRef(0);
   const onZoneRotatedRef = useRef(options?.onZoneRotated);
   onZoneRotatedRef.current = options?.onZoneRotated;
@@ -92,7 +93,10 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     const serverUrl = tacetClient.resolveUrl("/");
     const effectiveExclusive = Boolean(config.device) && config.exclusive;
 
-    void (async () => {
+    // Serialize start + connectZone transitions so an older registration can
+    // never finish after a newer device switch and replace the active controller.
+    const run = async () => {
+      if (gen !== genRef.current) return;
       try {
         const started = await startNativeAudio({
           serverUrl,
@@ -101,12 +105,14 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
           name: "Tacet Desktop",
           uuid: uuidRef.current,
         });
+        if (gen !== genRef.current) return;
         let connectedUrl = started.descriptionUrl;
         let connected;
         try {
           connected = await tacetClient.connectZone(started.descriptionUrl);
         } catch (openHomeErr) {
           if (!started.upnpUrl) throw openHomeErr;
+          if (gen !== genRef.current) return;
           connectedUrl = started.upnpUrl;
           connected = await tacetClient.connectZone(started.upnpUrl);
         }
@@ -129,9 +135,11 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         setZoneId(null);
         setStatus("fallback");
         setFallbackReason(errorMessage(err));
-        void stopNativeAudio().catch(() => {});
+        await stopNativeAudio().catch(() => {});
       }
-    })();
+    };
+
+    transitionQueueRef.current = transitionQueueRef.current.then(run, run);
   }, [config.device, config.exclusive, retryNonce]);
 
   // Stop the embedded renderer if the React root unmounts (e.g. server switch).
@@ -139,7 +147,8 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     if (!desktop) return;
     return () => {
       genRef.current++;
-      void stopNativeAudio().catch(() => {});
+      const stop = () => stopNativeAudio().catch(() => {});
+      transitionQueueRef.current = transitionQueueRef.current.then(stop, stop);
     };
   }, []);
 

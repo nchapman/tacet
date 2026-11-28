@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex as StdMutex};
 use std::thread;
 use std::time::Duration;
@@ -59,6 +60,8 @@ pub struct EndpointManager {
     lifecycle: AsyncMutex<Option<ActiveEndpoint>>,
     /// Mirrors the active shutdown channel for synchronous teardown on app exit.
     exit_handle: StdMutex<Option<ExitHandle>>,
+    /// Monotonic generation counter invalidating in-flight starts superseded by a newer start/stop.
+    generation: AtomicU64,
 }
 
 impl EndpointManager {
@@ -84,8 +87,11 @@ impl EndpointManager {
             return Err("Endpoint UUID cannot be empty.".into());
         }
 
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
         // Resolve network route before taking the lifecycle lock so slow DNS
-        // never blocks stop() or concurrent requests.
+        // never blocks stop() or concurrent requests; re-check generation under
+        // the lock so superseded starts never replace a newer or stopped state.
         let server_url = req.server_url.clone();
         let (local_ip, controller_ip) =
             tauri::async_runtime::spawn_blocking(move || resolve_network_for_server(&server_url))
@@ -93,6 +99,9 @@ impl EndpointManager {
                 .map_err(|err| format!("Network route lookup failed: {err}"))??;
 
         let mut guard = self.lifecycle.lock().await;
+        if self.generation.load(Ordering::SeqCst) != gen {
+            return Err("Endpoint start was superseded by a newer request.".into());
+        }
         if let Some(prev) = guard.take() {
             self.clear_exit_handle();
             stop_endpoint(prev).await;
@@ -170,6 +179,7 @@ impl EndpointManager {
     }
 
     pub async fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.lifecycle.lock().await;
         if let Some(prev) = guard.take() {
             self.clear_exit_handle();
@@ -180,6 +190,7 @@ impl EndpointManager {
     /// Synchronous teardown for `RunEvent::Exit` / `Drop` so exclusive audio
     /// devices (e.g. CoreAudio hog mode) are released before process exit.
     pub fn stop_blocking(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let exit = self
             .exit_handle
             .lock()

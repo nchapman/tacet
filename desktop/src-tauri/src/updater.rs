@@ -1,13 +1,6 @@
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Url};
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
-
-const DEFAULT_UPDATE_ENDPOINT: &str =
-    "https://github.com/nchapman/tacet/releases/latest/download/latest.json";
-
-/// Compile-time updater minisign public key, injected by CI from `TAURI_UPDATER_PUBKEY`
-/// (or configured via `plugins.updater.pubkey` in `tauri.conf.json`).
-const BUILD_UPDATER_PUBKEY: Option<&str> = option_env!("TAURI_UPDATER_PUBKEY");
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,37 +26,11 @@ struct UpdateProgressEvent {
     total: Option<u64>,
 }
 
-fn configured_pubkey() -> Option<&'static str> {
-    BUILD_UPDATER_PUBKEY
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn build_updater(app: &AppHandle) -> Result<Option<tauri_plugin_updater::Updater>, String> {
-    let Some(pubkey) = configured_pubkey() else {
-        return Ok(None);
-    };
-    let endpoint = Url::parse(DEFAULT_UPDATE_ENDPOINT)
-        .map_err(|err| format!("Invalid update endpoint URL: {err}"))?;
-    let updater = app
-        .updater_builder()
-        .pubkey(pubkey)
-        .endpoints(vec![endpoint])
-        .map_err(|err| format!("Failed to configure updater endpoint: {err}"))?
-        .build()
-        .map_err(|err| format!("Failed to initialize updater: {err}"))?;
-    Ok(Some(updater))
-}
-
 pub async fn check(app: &AppHandle) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
-    let Some(updater) = build_updater(app)? else {
-        return Ok(UpdateCheckResult {
-            configured: false,
-            current_version,
-            update: None,
-        });
-    };
+    let updater = app
+        .updater()
+        .map_err(|err| format!("Failed to initialize updater: {err}"))?;
 
     let found = updater
         .check()
@@ -85,9 +52,9 @@ pub async fn check(app: &AppHandle) -> Result<UpdateCheckResult, String> {
 }
 
 pub async fn download_and_install(app: &AppHandle) -> Result<(), String> {
-    let Some(updater) = build_updater(app)? else {
-        return Err("Auto-updates are not enabled in this build.".into());
-    };
+    let updater = app
+        .updater()
+        .map_err(|err| format!("Failed to initialize updater: {err}"))?;
 
     let Some(update) = updater
         .check()

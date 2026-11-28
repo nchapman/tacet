@@ -13,6 +13,7 @@ import { desktop } from "@/lib/platform";
 
 export interface UseDesktopMediaControlsOptions {
   activeZone: ZoneSnapshot | null | undefined;
+  getClockOffsetMs?: () => number;
   onTransport: (action: TransportAction) => void;
   onSeek: (sec: number) => void;
   onVolume: (vol: number) => void;
@@ -85,6 +86,7 @@ export function resolveMediaSeekTarget(
 
 export function useDesktopMediaControls({
   activeZone,
+  getClockOffsetMs,
   onTransport,
   onSeek,
   onVolume,
@@ -92,6 +94,7 @@ export function useDesktopMediaControls({
 }: UseDesktopMediaControlsOptions): void {
   const latestRef = useRef({
     activeZone,
+    getClockOffsetMs,
     onTransport,
     onSeek,
     onVolume,
@@ -99,6 +102,7 @@ export function useDesktopMediaControls({
   });
   latestRef.current = {
     activeZone,
+    getClockOffsetMs,
     onTransport,
     onSeek,
     onVolume,
@@ -144,9 +148,11 @@ export function useDesktopMediaControls({
           transport("stop");
           break;
         case "seek":
-        case "seekBy":
-          seek(resolveMediaSeekTarget(zone, cmd));
+        case "seekBy": {
+          const offset = latestRef.current.getClockOffsetMs?.() ?? 0;
+          seek(resolveMediaSeekTarget(zone, cmd, Date.now() + offset));
           break;
+        }
         case "setVolume":
           if (Number.isFinite(cmd.volume)) {
             setVolume(Math.round(Math.max(0, Math.min(1, cmd.volume)) * 100));
@@ -199,7 +205,11 @@ export function useDesktopMediaControls({
 
   useEffect(() => {
     if (!desktop) return;
-    const update = buildMediaStateUpdate(latestRef.current.activeZone);
+    const offset = latestRef.current.getClockOffsetMs?.() ?? 0;
+    const update = buildMediaStateUpdate(
+      latestRef.current.activeZone,
+      Date.now() + offset,
+    );
     void updateDesktopMediaState(update).catch((err) => {
       console.warn("Failed to update desktop media state:", err);
     });

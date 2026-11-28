@@ -405,6 +405,7 @@ export function App({ onChangeServer }: { onChangeServer?: () => void }) {
   );
   useDesktopMediaControls({
     activeZone: tacet.activeZone,
+    getClockOffsetMs: tacet.getClockOffsetMs,
     onTransport: handleTransport,
     onSeek: handleSeek,
     onVolume: handleVolume,

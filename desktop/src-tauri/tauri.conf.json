@@ -47,6 +47,14 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src 'self' blob: http: https:; connect-src 'self' ipc: http: https:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFNDE4OEUyNkFDQTA0MTQKUldRVUJNcHE0b2hCL3JyeUFsRjdYYUxBUHcraHdIRy9OOFlEdTVoTXZZVHVDYWd6cHljYkUybSsK",
+      "endpoints": [
+        "https://github.com/nchapman/tacet/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,

@@ -21,6 +21,15 @@ export default defineConfig(({ mode }) => {
       ? [react(), tailwindcss()]
       : [react(), tailwindcss(), preserveGitkeep(outDir)],
     resolve: { alias: { "@": path.resolve(import.meta.dirname, "src") } },
+    server: standalone
+      ? undefined
+      : {
+          proxy: {
+            "/api": { target: "http://127.0.0.1:4320", changeOrigin: true },
+            "/media": { target: "http://127.0.0.1:4320", changeOrigin: true },
+            "/upnp": { target: "http://127.0.0.1:4320", changeOrigin: true },
+          },
+        },
     build: { outDir, emptyOutDir: true },
   };
 });
