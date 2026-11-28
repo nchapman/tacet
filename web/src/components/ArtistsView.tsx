@@ -29,6 +29,7 @@ import {
 import { QOBUZ_ARTIST_GC_TIME_MS, QOBUZ_ARTIST_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
 import { useScrollRestoration } from "@/lib/scroll";
 import { cn } from "@/lib/utils";
+import { windowChrome } from "@/lib/windowChrome";
 import { useVirtualWindow } from "@/lib/virtualWindow";
 
 const ARTIST_PAGE_SIZE = 100;
@@ -350,7 +351,7 @@ export function ArtistsView({
           mobileDetailOpen ? "hidden md:flex" : "flex w-full",
         )}
       >
-        <div className="flex h-16 items-center border-b border-white/[0.06] px-4 shrink-0">
+        <div data-tauri-drag-region={windowChrome ? "deep" : undefined} className="flex h-16 items-center border-b border-white/[0.06] px-4 shrink-0">
           <div className="flex w-full items-baseline justify-between">
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">Artists</h1>
             <span className="text-xs font-mono text-muted-foreground">{fmtCount(totalArtists)}</span>

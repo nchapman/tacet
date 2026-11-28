@@ -1,0 +1,234 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { tacetClient } from "@/api/client";
+import {
+  listNativeAudioDevices,
+  loadNativeAudioConfig,
+  loadOrCreateNativeAudioUuid,
+  saveNativeAudioConfig,
+  startNativeAudio,
+  stopNativeAudio,
+  type NativeAudioConfig,
+  type NativeAudioDevice,
+} from "@/lib/nativeAudio";
+import { desktop } from "@/lib/platform";
+
+export type NativePlayerStatus = "off" | "starting" | "connected" | "fallback";
+
+export interface NativePlayerController {
+  supported: boolean;
+  config: NativeAudioConfig;
+  devices: NativeAudioDevice[];
+  devicesLoading: boolean;
+  devicesError: string | null;
+  status: NativePlayerStatus;
+  zoneId: string | null;
+  fallbackReason: string | null;
+  activeDeviceLabel: string;
+  /** True while direct audio is starting or connected, so the default HTTP player stays unregistered. */
+  suppressBrowser: boolean;
+  refreshDevices: () => Promise<void>;
+  setDevice: (device: string) => void;
+  setExclusive: (exclusive: boolean) => void;
+  retryNative: () => void;
+  reconnectNow: () => void;
+}
+
+export interface UseNativePlayerOptions {
+  onZoneRotated?: (previousZoneId: string, nextZoneId: string) => void;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err.trim();
+  return "Native audio renderer could not connect.";
+}
+
+export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerController {
+  const [config, setConfig] = useState<NativeAudioConfig>(() =>
+    desktop ? loadNativeAudioConfig() : { device: "", exclusive: false },
+  );
+  const [devices, setDevices] = useState<NativeAudioDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [status, setStatus] = useState<NativePlayerStatus>(() => (desktop ? "starting" : "off"));
+  const [zoneId, setZoneId] = useState<string | null>(null);
+  const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  const uuidRef = useRef<string>(desktop ? loadOrCreateNativeAudioUuid() : "");
+  const zoneIdRef = useRef<string | null>(null);
+  const descriptionUrlRef = useRef<string | null>(null);
+  const genRef = useRef(0);
+  const lastReconnectRef = useRef(0);
+  const onZoneRotatedRef = useRef(options?.onZoneRotated);
+  onZoneRotatedRef.current = options?.onZoneRotated;
+
+  const refreshDevices = useCallback(async () => {
+    if (!desktop) return;
+    setDevicesLoading(true);
+    setDevicesError(null);
+    try {
+      const list = await listNativeAudioDevices();
+      setDevices(list);
+    } catch (err) {
+      setDevicesError(errorMessage(err));
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!desktop) return;
+    void refreshDevices();
+  }, [refreshDevices]);
+
+  useEffect(() => {
+    if (!desktop) return;
+    const gen = ++genRef.current;
+
+    setStatus("starting");
+    setFallbackReason(null);
+
+    const serverUrl = tacetClient.resolveUrl("/");
+    const effectiveExclusive = Boolean(config.device) && config.exclusive;
+
+    void (async () => {
+      try {
+        const started = await startNativeAudio({
+          serverUrl,
+          device: config.device,
+          exclusive: effectiveExclusive,
+          name: "Tacet Desktop",
+          uuid: uuidRef.current,
+        });
+        let connectedUrl = started.descriptionUrl;
+        let connected;
+        try {
+          connected = await tacetClient.connectZone(started.descriptionUrl);
+        } catch (openHomeErr) {
+          if (!started.upnpUrl) throw openHomeErr;
+          connectedUrl = started.upnpUrl;
+          connected = await tacetClient.connectZone(started.upnpUrl);
+        }
+        if (gen !== genRef.current) return;
+        descriptionUrlRef.current = connectedUrl;
+
+        const prevZid = zoneIdRef.current;
+        const nextZid = connected.zone.zoneId;
+        zoneIdRef.current = nextZid;
+        lastReconnectRef.current = Date.now();
+        setZoneId(nextZid);
+        setStatus("connected");
+        if (prevZid && prevZid !== nextZid) {
+          onZoneRotatedRef.current?.(prevZid, nextZid);
+        }
+      } catch (err) {
+        if (gen !== genRef.current) return;
+        descriptionUrlRef.current = null;
+        zoneIdRef.current = null;
+        setZoneId(null);
+        setStatus("fallback");
+        setFallbackReason(errorMessage(err));
+        void stopNativeAudio().catch(() => {});
+      }
+    })();
+  }, [config.device, config.exclusive, retryNonce]);
+
+  // Stop the embedded renderer if the React root unmounts (e.g. server switch).
+  useEffect(() => {
+    if (!desktop) return;
+    return () => {
+      genRef.current++;
+      void stopNativeAudio().catch(() => {});
+    };
+  }, []);
+
+  const updateConfig = useCallback((updater: (prev: NativeAudioConfig) => NativeAudioConfig) => {
+    setConfig((prev) => {
+      const next = updater(prev);
+      const normalized: NativeAudioConfig = {
+        device: next.device,
+        exclusive: Boolean(next.device) && next.exclusive,
+      };
+      saveNativeAudioConfig(normalized);
+      return normalized;
+    });
+  }, []);
+
+  const setDevice = useCallback(
+    (device: string) => {
+      updateConfig((prev) => ({
+        ...prev,
+        device,
+        exclusive: device ? prev.exclusive : false,
+      }));
+    },
+    [updateConfig],
+  );
+
+  const setExclusive = useCallback(
+    (exclusive: boolean) => {
+      updateConfig((prev) => ({
+        ...prev,
+        exclusive: Boolean(prev.device) && exclusive,
+      }));
+    },
+    [updateConfig],
+  );
+
+  const retryNative = useCallback(() => {
+    setRetryNonce((n) => n + 1);
+  }, []);
+
+  const reconnectNow = useCallback(() => {
+    if (!desktop) return;
+    const descUrl = descriptionUrlRef.current;
+    if (!descUrl) return;
+    if (Date.now() - lastReconnectRef.current < 1500) return;
+    lastReconnectRef.current = Date.now();
+    const gen = genRef.current;
+    void tacetClient
+      .connectZone(descUrl)
+      .then((connected) => {
+        if (gen !== genRef.current) return;
+        const prevZid = zoneIdRef.current;
+        const nextZid = connected.zone.zoneId;
+        zoneIdRef.current = nextZid;
+        setZoneId(nextZid);
+        setStatus("connected");
+        if (prevZid && prevZid !== nextZid) {
+          onZoneRotatedRef.current?.(prevZid, nextZid);
+        }
+      })
+      .catch(() => {
+        if (gen !== genRef.current) return;
+        setRetryNonce((n) => n + 1);
+      });
+  }, []);
+
+  const activeDeviceLabel = useMemo(() => {
+    if (!config.device) return "System Default";
+    const match = devices.find((d) => d.id === config.device);
+    return match ? match.description : config.device;
+  }, [config.device, devices]);
+
+  const suppressBrowser = desktop && (status === "starting" || status === "connected");
+
+  return {
+    supported: desktop,
+    config,
+    devices,
+    devicesLoading,
+    devicesError,
+    status,
+    zoneId,
+    fallbackReason,
+    activeDeviceLabel,
+    suppressBrowser,
+    refreshDevices,
+    setDevice,
+    setExclusive,
+    retryNative,
+    reconnectNow,
+  };
+}

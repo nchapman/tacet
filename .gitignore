@@ -12,6 +12,10 @@ web/node_modules/
 web/dist/*
 !web/dist/.gitkeep
 
+# Desktop app build artifacts
+desktop/dist/
+desktop/src-tauri/target/
+
 # Local tooling / OS files
 .pi/
 .playwright-mcp/

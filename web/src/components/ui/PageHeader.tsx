@@ -1,6 +1,7 @@
 import { useRef, type ReactNode, type RefObject } from "react";
 import { useScrollRestoration } from "@/lib/scroll";
 import { cn } from "@/lib/utils";
+import { windowChrome } from "@/lib/windowChrome";
 
 interface PageHeaderProps {
   children: ReactNode;
@@ -20,6 +21,7 @@ interface PageHeaderProps {
 export function PageHeader({ children, className, variant = "fixed" }: PageHeaderProps) {
   return (
     <div
+      data-tauri-drag-region={windowChrome ? "deep" : undefined}
       className={cn(
         "flex min-h-16 shrink-0 items-center px-4 sm:px-8",
         variant === "fixed" && "border-b border-white/[0.06]",

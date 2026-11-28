@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Volume2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Navigate,
   Route,
@@ -18,6 +18,8 @@ import { ConnectModal } from "@/components/ConnectModal";
 import { DiscoverShelfView } from "@/components/DiscoverShelfView";
 import { HeavyRotationView } from "@/components/HeavyRotationView";
 import { HomeView } from "@/components/HomeView";
+import { AppTitlebar } from "@/components/AppTitlebar";
+import { windowChrome } from "@/lib/windowChrome";
 import { PlayerBar } from "@/components/PlayerBar";
 import { QobuzView } from "@/components/QobuzView";
 import { DesktopQueueDrawer, MobileQueueSheet } from "@/components/QueueDrawer";
@@ -28,7 +30,9 @@ import { SongsView } from "@/components/SongsView";
 import { Toaster } from "@/components/Toaster";
 import { AmbientBackdrop } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
-import { useBrowserPlayer } from "@/hooks/useBrowserPlayer";
+import { type BrowserPlayerController, useBrowserPlayer } from "@/hooks/useBrowserPlayer";
+import { useDesktopMediaControls } from "@/hooks/useDesktopMediaControls";
+import { useNativePlayer } from "@/hooks/useNativePlayer";
 import { useTacet } from "@/hooks/useTacet";
 import { useToast } from "@/hooks/useToast";
 import { albumDetailQueryOptions, setPrefetchQobuzConnected } from "@/lib/prefetch";
@@ -48,11 +52,62 @@ interface AlbumLocationState {
   fromApp?: boolean;
 }
 
-export function App() {
+export function App({ onChangeServer }: { onChangeServer?: () => void }) {
   const replaceSelectedZoneRef = useRef<((prevId: string, nextId: string) => void) | null>(null);
-  const browserPlayer = useBrowserPlayer({
+  const nativePlayer = useNativePlayer({
     onZoneRotated: (prevId, nextId) => replaceSelectedZoneRef.current?.(prevId, nextId),
   });
+  const rawBrowserPlayer = useBrowserPlayer({
+    suppressed: nativePlayer.suppressBrowser,
+    onZoneRotated: (prevId, nextId) => replaceSelectedZoneRef.current?.(prevId, nextId),
+  });
+  const browserPlayer = useMemo<BrowserPlayerController>(() => {
+    if (nativePlayer.suppressBrowser) {
+      const exclusive = Boolean(nativePlayer.config.exclusive && nativePlayer.config.device);
+      const subtitle = exclusive
+        ? `${nativePlayer.activeDeviceLabel} · Exclusive`
+        : nativePlayer.activeDeviceLabel;
+      return {
+        enabled: true,
+        status: nativePlayer.status === "connected" ? "connected" : "connecting",
+        zoneId: nativePlayer.zoneId,
+        expectedZoneId: nativePlayer.zoneId ?? "",
+        name: "Tacet Desktop",
+        needsUnlock: false,
+        error: nativePlayer.fallbackReason,
+        subtitle,
+        outputInfo: {
+          deviceName: nativePlayer.config.device ? nativePlayer.activeDeviceLabel : undefined,
+          exclusive,
+        },
+        enable: async () => nativePlayer.zoneId,
+        disable: async () => {},
+        rename: async () => {},
+        unlockAudio: async () => {},
+        reconnectNow: nativePlayer.reconnectNow,
+      };
+    }
+    if (nativePlayer.supported && nativePlayer.status === "fallback") {
+      return {
+        ...rawBrowserPlayer,
+        subtitle: "System Default",
+        outputInfo: { exclusive: false },
+      };
+    }
+    return rawBrowserPlayer;
+  }, [nativePlayer, rawBrowserPlayer]);
+
+  // Keep "This Computer" selected when switching between native DMR and browser audio.
+  const prevLocalZoneIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevLocalZoneIdRef.current;
+    const next = browserPlayer.zoneId;
+    if (prev && next && prev !== next) {
+      replaceSelectedZoneRef.current?.(prev, next);
+    }
+    if (next) prevLocalZoneIdRef.current = next;
+  }, [browserPlayer.zoneId]);
+
   const browserZoneIdRef = useRef(browserPlayer.zoneId);
   browserZoneIdRef.current = browserPlayer.zoneId;
   const browserEnabledRef = useRef(browserPlayer.enabled);
@@ -184,13 +239,13 @@ export function App() {
         setSearchFocusNonce((n) => n + 1);
       }
       const target = SECTION_PATHS[next];
-      if (location.pathname !== target) {
+      if (location.pathname !== target || (next === "search" && new URLSearchParams(location.search).has("player"))) {
         void routerNavigate(target);
       } else {
         scrollStageToTop();
       }
     },
-    [location.pathname, routerNavigate, scrollStageToTop],
+    [location.pathname, location.search, routerNavigate, scrollStageToTop],
   );
 
   // Global keyboard shortcuts: Space toggles play/pause, Cmd/Ctrl+K or '/' opens Search.
@@ -348,6 +403,13 @@ export function App() {
     },
     [tacet.setShuffle],
   );
+  useDesktopMediaControls({
+    activeZone: tacet.activeZone,
+    onTransport: handleTransport,
+    onSeek: handleSeek,
+    onVolume: handleVolume,
+    onShuffle: handleShuffle,
+  });
   const handleRepeat = useCallback(
     (mode: Parameters<typeof tacet.setRepeat>[0]) => {
       void tacet.setRepeat(mode);
@@ -396,31 +458,31 @@ export function App() {
       {/* Unified full-viewport ambient artwork wash behind sidebar, stage, queue & player bar */}
       <AmbientBackdrop artworkUrl={ambientArtwork} intensity={ambientIntensity} />
 
-      {/* Autoplay unlock banner when browser blocks unmuted Web Audio */}
-      {browserPlayer.needsUnlock && (
-        <div
-          role="alert"
-          className="relative z-10 flex shrink-0 items-center justify-between gap-3 border-b border-amber-400/25 bg-amber-400/10 px-4 py-2 text-xs text-amber-200 backdrop-blur-xl"
-        >
-          <span className="inline-flex items-center gap-2">
-            <Volume2 className="h-3.5 w-3.5 text-amber-300" />
-            Browser paused audio until you interact with this tab.
-          </span>
-          <Button type="button" size="sm" onClick={() => void browserPlayer.unlockAudio()}>
-            Unlock Audio
-          </Button>
-        </div>
-      )}
+      {windowChrome && <AppTitlebar chrome={windowChrome} />}
 
-      {/* Middle 100dvh Workspace: Sidebar | Independently Scrollable Main Stage | Queue Drawer */}
-      <div className="relative z-10 flex flex-1 min-h-0 overflow-hidden">
+      <div className="app-workspace relative z-10 flex-1 min-h-0 overflow-hidden">
+        {windowChrome && <div data-tauri-drag-region="deep" className="[grid-area:titlebar]" />}
         <Sidebar
           activeSection={section}
           libraryStatus={tacet.libraryStatus}
           onNavigate={handleSidebarNavigate}
         />
+        {browserPlayer.needsUnlock && (
+          <div
+            role="alert"
+            className="[grid-area:banner] flex items-center justify-between gap-3 border-b border-amber-400/25 bg-amber-400/10 px-4 py-2 text-xs text-amber-200 backdrop-blur-xl"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Volume2 className="h-3.5 w-3.5 text-amber-300" />
+              Browser paused audio until you interact with this tab.
+            </span>
+            <Button type="button" size="sm" onClick={() => void browserPlayer.unlockAudio()}>
+              Unlock Audio
+            </Button>
+          </div>
+        )}
 
-        <main ref={stageRef} className="flex-1 min-w-0 min-h-0 overflow-hidden">
+        <main ref={stageRef} className="[grid-area:stage] min-w-0 min-h-0 overflow-hidden">
           <Routes>
             <Route
               path="/"
@@ -577,6 +639,8 @@ export function App() {
               path="/settings"
               element={
                 <SettingsView
+                  onChangeServer={onChangeServer}
+                  nativePlayer={nativePlayer}
                   libraryStatus={tacet.libraryStatus}
                   qobuzStatus={tacet.qobuzStatus}
                   streamMode={tacet.settings.streamMode}

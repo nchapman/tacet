@@ -1,9 +1,10 @@
-import { Cloud, Cpu, Disc3, HardDrive, Radio, Speaker, Waves } from "lucide-react";
+import { Cloud, Cpu, Disc3, HardDrive, Radio, SlidersHorizontal, Speaker, Waves } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { fmtQuality, isHiResOutput, rendererLossyCodec } from "@/api/format";
 import type { AudioQuality, StreamMode, Track, ZoneSnapshot } from "@/api/types";
 import { SignalBadge } from "@/components/ui/SignalBadge";
+import { desktop, localPlayerLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
 interface SignalPathPopoverProps {
@@ -11,6 +12,7 @@ interface SignalPathPopoverProps {
   zone: ZoneSnapshot | null;
   qualLabel: string;
   isBrowserActive: boolean;
+  localOutput?: { deviceName?: string; exclusive?: boolean };
   streamMode?: StreamMode;
   variant?: "pill" | "led";
 }
@@ -76,6 +78,7 @@ export function SignalPathPopover({
   zone,
   qualLabel,
   isBrowserActive,
+  localOutput,
   streamMode,
   variant = "pill",
 }: SignalPathPopoverProps) {
@@ -230,7 +233,7 @@ export function SignalPathPopover({
   }
 
   if (zone) {
-    const isPlayerKind = isBrowserActive || zone.renderer.kind === "player";
+    const isPlayerKind = zone.renderer.kind === "player";
     if (isPlayerKind) {
       stages.push({
         icon: Radio,
@@ -272,24 +275,47 @@ export function SignalPathPopover({
       });
     }
 
+    if (isBrowserActive && localOutput && !localOutput.exclusive) {
+      stages.push({
+        icon: SlidersHorizontal,
+        title: "OS Mixer",
+        detail: "Shared system audio",
+        meta: "Shared",
+        accent: "neutral",
+      });
+    }
+
     const rendererFallback =
       zone.renderer.kind === "openhome"
         ? "OpenHome Renderer"
         : zone.renderer.kind === "cast"
           ? "Google Cast Renderer"
           : "UPnP Renderer";
-    const rendererName = isBrowserActive ? "This Browser" : zone.renderer.name;
-    const rendererSub = isBrowserActive
-      ? "Browser audio output"
-      : [zone.renderer.manufacturer, zone.renderer.model].filter(Boolean).join(" ") ||
-        zone.renderer.host ||
-        rendererFallback;
+    const rendererName = isBrowserActive
+      ? localOutput?.deviceName || localPlayerLabel
+      : zone.renderer.name;
+    const rendererSub = isBrowserActive && localOutput
+      ? localOutput.exclusive
+        ? "Direct hardware output"
+        : localOutput.deviceName
+          ? localPlayerLabel
+          : "System Default"
+      : isPlayerKind
+        ? desktop
+          ? "System default audio"
+          : "Browser audio output"
+        : isBrowserActive
+          ? "Direct audio output"
+          : [zone.renderer.manufacturer, zone.renderer.model].filter(Boolean).join(" ") ||
+            zone.renderer.host ||
+            rendererFallback;
 
     stages.push({
       icon: Speaker,
       title: rendererName,
       detail: rendererSub,
-      accent: "neutral",
+      meta: isBrowserActive && localOutput?.exclusive ? "Exclusive" : undefined,
+      accent: isBrowserActive && localOutput?.exclusive ? "emerald" : "neutral",
     });
   }
 

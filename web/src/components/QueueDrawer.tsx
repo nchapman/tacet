@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
+import { windowChrome } from "@/lib/windowChrome";
 
 interface QueueContentProps {
   items: QueueItem[];
@@ -41,7 +42,7 @@ export function QueueContent({
   return (
     <div className="flex h-full flex-col">
       <div className="border-b border-white/[0.06] shrink-0">
-        <div className="flex items-center justify-between px-4 pt-3 pb-2">
+        <div data-tauri-drag-region={windowChrome ? "deep" : undefined} className="flex items-center justify-between px-4 pt-3 pb-2">
           <div className="flex items-center gap-2">
             <ListMusic className="h-4 w-4 text-muted-foreground" />
             <h2 className="text-sm font-semibold tracking-tight">Queue</h2>
@@ -240,7 +241,7 @@ export const DesktopQueueDrawer = memo(function DesktopQueueDrawer({ open, onOpe
   return (
     <aside
       aria-label="Playback Queue"
-      className="hidden lg:flex w-80 xl:w-[340px] shrink-0 flex-col border-l border-white/[0.07] bg-black/30"
+      className="[grid-area:queue] hidden lg:flex w-80 xl:w-[340px] shrink-0 flex-col border-l border-white/[0.07] bg-black/30"
     >
       <QueueContent {...props} onClose={() => onOpenChange(false)} />
     </aside>

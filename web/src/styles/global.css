@@ -62,6 +62,54 @@ body,
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* Narrow windows reserve top space for window controls; macOS shows them over the sidebar. */
+.app-workspace {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: var(--titlebar-height, 0px) auto minmax(0, 1fr);
+  grid-template-areas: "sidebar titlebar titlebar" "sidebar banner banner" "sidebar stage queue";
+}
+@media (min-width: 1024px) {
+  :root:not(:has(.window-buttons)) .app-workspace {
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas: "sidebar banner banner" "sidebar stage queue";
+  }
+}
+
+/* Overlay the workspace without blocking interactive controls underneath. */
+.app-workspace-frame { position: absolute; inset: 0 0 auto; z-index: 60; pointer-events: none; }
+.app-workspace-frame .titlebar-action,
+.app-workspace-frame .window-buttons { pointer-events: auto; }
+
+:root:has(.window-titlebar) { --titlebar-height: 48px; }
+.window-titlebar {
+  position: relative;
+  z-index: 60;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  height: var(--titlebar-height);
+  flex-shrink: 0;
+  user-select: none;
+}
+.titlebar-action {
+  display: grid;
+  place-items: center;
+  height: 32px;
+  width: 32px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  color: var(--muted-foreground);
+}
+.titlebar-action:disabled { opacity: .3; }
+.titlebar-action:not(:disabled):hover, .titlebar-action[aria-current] { color: white; background: var(--accent); }
+.titlebar-action svg { width: 17px; }
+.window-buttons { pointer-events: auto; }
+.window-buttons button { display: grid; width: 44px; place-items: center; }
+.window-buttons svg { width: 14px; height: 14px; }
+.window-buttons button:hover { background: var(--accent); }
+.window-buttons .close-window:hover { background: #c42b37; color: white; }
+
 /* Subtle desktop-grade scrollbars for independently scrolled panes */
 * {
   scrollbar-width: thin;

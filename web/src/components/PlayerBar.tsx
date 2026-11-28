@@ -28,6 +28,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
+import { localPlayerLabel } from "@/lib/platform";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 
@@ -178,7 +179,7 @@ export const PlayerBar = memo(function PlayerBar({
   const isBrowserActive = Boolean(browserPlayer.enabled && activeZone?.zoneId === browserPlayer.zoneId);
   const activeDeviceName = activeZone
     ? isBrowserActive
-      ? "This Browser"
+      ? localPlayerLabel
       : activeZone.renderer.name
     : browserPlayer.enabled && (browserPlayer.status === "connecting" || browserPlayer.status === "reconnecting")
       ? "Connecting…"
@@ -241,6 +242,7 @@ export const PlayerBar = memo(function PlayerBar({
                       zone={activeZone}
                       qualLabel={qualLabel}
                       isBrowserActive={isBrowserActive}
+                      localOutput={browserPlayer.outputInfo}
                       streamMode={streamMode}
                       variant="led"
                     />

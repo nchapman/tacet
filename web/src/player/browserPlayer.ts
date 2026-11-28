@@ -1,3 +1,4 @@
+import { desktop, localPlayerModel } from "../lib/platform";
 import type { PlayerCommand, PlayerMediaPayload, PlayerStateReport } from "../api/types";
 
 // Minimal 44-byte silent 8kHz mono PCM WAV used to unlock HTMLMediaElement
@@ -57,6 +58,7 @@ export function detectBrowserCodecs(audio?: Pick<AudioLike, "canPlayType">): str
 }
 
 export function defaultBrowserPlayerName(): string {
+  if (desktop) return localPlayerModel;
   if (typeof navigator === "undefined") return "Browser Player";
   const ua = navigator.userAgent;
   let browser = "Browser";
@@ -515,6 +517,7 @@ export class BrowserAudioEngine {
   }
 
   private setupMediaSession(): void {
+    if (desktop) return;
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
     const ms = navigator.mediaSession;
     const actions: Array<"play" | "pause" | "previoustrack" | "nexttrack"> = [
@@ -542,6 +545,7 @@ export class BrowserAudioEngine {
   }
 
   private updateMediaSessionMetadata(media: PlayerMediaPayload): void {
+    if (desktop) return;
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
     if (typeof MediaMetadata === "undefined") return;
     const artwork = media.artworkUrl
@@ -560,6 +564,7 @@ export class BrowserAudioEngine {
   }
 
   private setMediaSessionPlaybackState(state: MediaSessionPlaybackState): void {
+    if (desktop) return;
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
     try {
       navigator.mediaSession.playbackState = state;
@@ -569,6 +574,7 @@ export class BrowserAudioEngine {
   }
 
   private clearMediaSession(): void {
+    if (desktop) return;
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
     const ms = navigator.mediaSession;
     for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as const) {

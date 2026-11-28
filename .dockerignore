@@ -6,6 +6,7 @@
 .env
 .env.*
 dist/
+desktop/
 coverage.out
 tacet
 web/node_modules/
