@@ -25,12 +25,12 @@ pub struct FusionWeights {
 }
 
 impl FusionWeights {
-    /// Album and artist similarity: catalog taste (`tacet-rec`) leads, sonic texture
-    /// and Qobuz co-listening reinforce equally.
+    /// Album and artist similarity: catalog taste (`tacet-rec`) leads, Qobuz co-listening
+    /// reinforces strongly, and averaged album/artist sonic centroids act as a lighter texture nudge.
     pub const ENTITY: Self = Self {
         rec: 0.55,
-        sonic: 0.25,
-        qobuz: 0.20,
+        sonic: 0.15,
+        qobuz: 0.30,
     };
 
     /// Track similarity and Radio: balanced taste + acoustic cohesion + Qobuz radio prior.

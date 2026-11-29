@@ -351,7 +351,7 @@ pub async fn similar_albums(
         }
     }
 
-    let items = rank_and_cap_albums(cands, limit);
+    let items = rank_and_cap_albums(cands, &seed.artist, limit);
     UnifiedAlbumsResponse {
         items,
         signals: signals_used,
@@ -432,6 +432,25 @@ fn collect_local_rec_albums(
     }
 }
 
+/// Computes `(mean, std)` over centroid-to-centroid cosine similarities with a conservative
+/// `std` floor so small libraries never inflate tiny centroid differences into extreme z-scores.
+fn group_centroid_stats(matches: &[(String, f32)]) -> (f32, f32) {
+    if matches.len() < 3 {
+        return (0.75, 0.15);
+    }
+    let n = matches.len() as f32;
+    let mean = matches.iter().map(|(_, s)| *s).sum::<f32>() / n;
+    let var = matches
+        .iter()
+        .map(|(_, s)| {
+            let d = *s - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / n;
+    (mean, var.sqrt().max(0.10))
+}
+
 fn collect_sonic_albums(
     catalog: &Catalog,
     sonic: &SonicIndex,
@@ -452,19 +471,19 @@ fn collect_sonic_albums(
             by_album.entry(alb_id).or_default().push(track_id);
         }
     }
-    let seed_tracks = match by_album.get(seed_id) {
-        Some(v) if !v.is_empty() => v.clone(),
-        _ => return false,
-    };
-    let Some(seed_centroid) = sonic.centroid_for_tracks(&seed_tracks) else {
-        return false;
-    };
-    let (bg_mean, bg_std) = sonic.background_stats(&seed_centroid);
-    let matches = sonic.similar_groups(&seed_id.to_string(), by_album, top_k.max(24));
-    if matches.is_empty() {
+    let group_count = by_album.len();
+    if !by_album.contains_key(seed_id) {
         return false;
     }
-    for (alb_id, sim) in matches {
+    // Score against all local album centroids so background stats match centroid-vs-centroid scale
+    let all_matches = sonic.similar_groups(&seed_id.to_string(), by_album, group_count.max(1));
+    if all_matches.is_empty() {
+        return false;
+    }
+    let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
+    let sonic_conf = (all_matches.len() as f32 / 25.0).clamp(0.25, 0.80);
+
+    for (alb_id, sim) in all_matches.into_iter().take(top_k.max(24)) {
         if alb_id == seed_id {
             continue;
         }
@@ -479,7 +498,7 @@ fn collect_sonic_albums(
         cands
             .entry(key)
             .and_modify(|e| {
-                e.signal.sonic = Some((z, 1.0));
+                e.signal.sonic = Some((z, sonic_conf));
                 if e.album.source != SOURCE_LOCAL && alb.source == SOURCE_LOCAL {
                     e.album = alb.clone();
                 }
@@ -487,7 +506,7 @@ fn collect_sonic_albums(
             .or_insert_with(|| AlbumCand {
                 album: alb,
                 signal: SignalInput {
-                    sonic: Some((z, 1.0)),
+                    sonic: Some((z, sonic_conf)),
                     ..Default::default()
                 },
             });
@@ -519,29 +538,49 @@ fn merge_qobuz_albums(
     seed_key: &str,
     cands: &mut HashMap<String, AlbumCand>,
 ) {
-    // Batch-score all resolvable Qobuz candidates via score_table_rows in one call
+    // Batch-score all resolvable Qobuz candidates via score_table_rows:
+    // direct album match (MBID/UPC) first, then shared-space artist match fallback.
     let mut rec_z_by_idx: HashMap<usize, (f32, f32)> = HashMap::new();
     if let (Some(eng), Some(rq)) = (engine, rec_seed) {
-        let mut resolved_pos = Vec::new();
-        let mut resolved_rows = Vec::new();
-        let mut resolved_conf = Vec::new();
+        let mut alb_pos = Vec::new();
+        let mut alb_rows = Vec::new();
+        let mut alb_conf = Vec::new();
+        let mut art_pos = Vec::new();
+        let mut art_rows = Vec::new();
+        let mut art_conf = Vec::new();
         for (i, alb) in items.iter().enumerate() {
             if let Some((_, row, conf)) = resolve_album_row(eng, alb) {
-                resolved_pos.push(i);
-                resolved_rows.push(row);
-                resolved_conf.push(conf);
+                alb_pos.push(i);
+                alb_rows.push(row);
+                alb_conf.push(conf);
+            } else if let Some((_, row, conf)) = resolve_artist_row(eng, &alb.artist, "") {
+                art_pos.push(i);
+                art_rows.push(row);
+                art_conf.push(conf * 0.70);
             }
         }
-        if !resolved_rows.is_empty() {
+        if !alb_rows.is_empty() {
             let batch = eng.score_table_rows(
                 EntityTable::ReleaseGroup,
-                &resolved_rows,
+                &alb_rows,
                 &rq.query,
                 &RerankOptions::default(),
             );
-            for (k, &pos) in resolved_pos.iter().enumerate() {
+            for (k, &pos) in alb_pos.iter().enumerate() {
                 let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(pos, (z, rq.conf * resolved_conf[k]));
+                rec_z_by_idx.insert(pos, (z, rq.conf * alb_conf[k]));
+            }
+        }
+        if !art_rows.is_empty() {
+            let batch = eng.score_table_rows(
+                EntityTable::Artist,
+                &art_rows,
+                &rq.query,
+                &RerankOptions::default(),
+            );
+            for (k, &pos) in art_pos.iter().enumerate() {
+                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
+                rec_z_by_idx.insert(pos, (z, rq.conf * art_conf[k]));
             }
         }
     }
@@ -577,7 +616,12 @@ fn merge_qobuz_albums(
     }
 }
 
-fn rank_and_cap_albums(cands: HashMap<String, AlbumCand>, limit: usize) -> Vec<Album> {
+fn rank_and_cap_albums(
+    cands: HashMap<String, AlbumCand>,
+    seed_artist: &str,
+    limit: usize,
+) -> Vec<Album> {
+    let seed_ak = norm_key(seed_artist);
     let mut scored: Vec<(Album, f32)> = cands
         .into_values()
         .map(|c| {
@@ -587,20 +631,29 @@ fn rank_and_cap_albums(cands: HashMap<String, AlbumCand>, limit: usize) -> Vec<A
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    // Cap at max 2 albums per artist so one artist doesn't flood the shelf
+    // Exclude the seed artist and cap at 1 album per artist so the shelf surfaces distinct artists
     let mut out = Vec::with_capacity(limit);
-    let mut per_artist: HashMap<String, usize> = HashMap::new();
+    let mut seen_artists: HashSet<String> = HashSet::new();
+    let mut deferred_same_artist: Vec<Album> = Vec::new();
     for (alb, _) in scored {
         if out.len() >= limit {
             break;
         }
         let ak = norm_key(&alb.artist);
-        let count = per_artist.entry(ak).or_insert(0);
-        if *count >= 2 {
+        if !seed_ak.is_empty() && ak == seed_ak {
+            deferred_same_artist.push(alb);
             continue;
         }
-        *count += 1;
+        if !ak.is_empty() && !seen_artists.insert(ak) {
+            continue;
+        }
         out.push(alb);
+    }
+    // Only backfill with same-artist albums if the shelf would otherwise be sparse
+    if out.len() < limit {
+        for alb in deferred_same_artist.into_iter().take(limit - out.len()) {
+            out.push(alb);
+        }
     }
     out
 }
@@ -849,19 +902,18 @@ fn collect_sonic_artists(
         }
     }
     let seed_key = norm_key(seed_name);
-    let seed_tracks = match by_artist.get(&seed_key) {
-        Some(v) if !v.is_empty() => v.clone(),
-        _ => return false,
-    };
-    let Some(seed_centroid) = sonic.centroid_for_tracks(&seed_tracks) else {
-        return false;
-    };
-    let (bg_mean, bg_std) = sonic.background_stats(&seed_centroid);
-    let matches = sonic.similar_groups(&seed_key, by_artist, top_k.max(24));
-    if matches.is_empty() {
+    let group_count = by_artist.len();
+    if !by_artist.contains_key(&seed_key) {
         return false;
     }
-    for (key, sim) in matches {
+    let all_matches = sonic.similar_groups(&seed_key, by_artist, group_count.max(1));
+    if all_matches.is_empty() {
+        return false;
+    }
+    let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
+    let sonic_conf = (all_matches.len() as f32 / 25.0).clamp(0.25, 0.80);
+
+    for (key, sim) in all_matches.into_iter().take(top_k.max(24)) {
         let name = display_names.get(&key).cloned().unwrap_or_default();
         if key == seed_key || is_self_artist(engine, seed_name, &name) {
             continue;
@@ -870,7 +922,7 @@ fn collect_sonic_artists(
         let z = z_score(sim, bg_mean, bg_std);
         cands
             .entry(key)
-            .and_modify(|e| e.signal.sonic = Some((z, 1.0)))
+            .and_modify(|e| e.signal.sonic = Some((z, sonic_conf)))
             .or_insert_with(|| ArtistCand {
                 name: meta.map_or(name, |m| m.display_name.clone()),
                 qobuz_id: None,
@@ -879,7 +931,7 @@ fn collect_sonic_artists(
                 album_count: meta.map_or(0, |m| m.album_count),
                 track_count: meta.map_or(0, |m| m.track_count),
                 signal: SignalInput {
-                    sonic: Some((z, 1.0)),
+                    sonic: Some((z, sonic_conf)),
                     ..Default::default()
                 },
             });
@@ -1199,26 +1251,45 @@ fn merge_qobuz_tracks(
 ) {
     let mut rec_z_by_idx: HashMap<usize, (f32, f32)> = HashMap::new();
     if let (Some(eng), Some(rq)) = (engine, rec_seed) {
-        let mut pos = Vec::new();
-        let mut rows = Vec::new();
-        let mut confs = Vec::new();
+        let mut trk_pos = Vec::new();
+        let mut trk_rows = Vec::new();
+        let mut trk_confs = Vec::new();
+        let mut art_pos = Vec::new();
+        let mut art_rows = Vec::new();
+        let mut art_confs = Vec::new();
         for (i, tr) in items.iter().enumerate() {
             if let Some((_, row, conf)) = resolve_track_row(eng, tr) {
-                pos.push(i);
-                rows.push(row);
-                confs.push(conf);
+                trk_pos.push(i);
+                trk_rows.push(row);
+                trk_confs.push(conf);
+            } else if let Some((_, row, conf)) = resolve_artist_row(eng, &tr.artist, "") {
+                art_pos.push(i);
+                art_rows.push(row);
+                art_confs.push(conf * 0.65);
             }
         }
-        if !rows.is_empty() {
+        if !trk_rows.is_empty() {
             let batch = eng.score_table_rows(
                 EntityTable::Recording,
-                &rows,
+                &trk_rows,
                 &rq.query,
                 &RerankOptions::default(),
             );
-            for (k, &p) in pos.iter().enumerate() {
+            for (k, &p) in trk_pos.iter().enumerate() {
                 let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(p, (z, rq.conf * confs[k]));
+                rec_z_by_idx.insert(p, (z, rq.conf * trk_confs[k]));
+            }
+        }
+        if !art_rows.is_empty() {
+            let batch = eng.score_table_rows(
+                EntityTable::Artist,
+                &art_rows,
+                &rq.query,
+                &RerankOptions::default(),
+            );
+            for (k, &p) in art_pos.iter().enumerate() {
+                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
+                rec_z_by_idx.insert(p, (z, rq.conf * art_confs[k]));
             }
         }
     }
