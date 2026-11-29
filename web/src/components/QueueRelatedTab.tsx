@@ -117,18 +117,19 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
 
   const loading = similarQuery.isPending || (needsFallback && fallbackQuery.isPending);
 
+  const showModeSelect = debugMode && (availableSimilarModes?.length ?? 0) > 1;
+
   return (
     <section aria-label="Similar tracks" className="space-y-1">
-      <div className="flex items-center justify-between gap-2 px-2 pb-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-          Similar Tracks
-        </span>
-        <SimilarModeSelect
-          mode={effectiveSimilarMode}
-          availableModes={availableSimilarModes}
-          onChange={setSimilarMode}
-        />
-      </div>
+      {showModeSelect && (
+        <div className="flex items-center justify-end px-2 pb-2">
+          <SimilarModeSelect
+            mode={effectiveSimilarMode}
+            availableModes={availableSimilarModes}
+            onChange={setSimilarMode}
+          />
+        </div>
+      )}
       {tracks.length === 0 && loading ? (
         <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
