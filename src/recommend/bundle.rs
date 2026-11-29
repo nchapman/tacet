@@ -60,12 +60,9 @@ impl BundleVariant {
         }
     }
 
-    pub const fn approx_size_mb(self) -> u64 {
-        match self {
-            Self::Mini => 474,
-            Self::Lite => 860,
-            Self::Full => 3300,
-        }
+    pub fn approx_size_mb(self) -> u64 {
+        let total_bytes: u64 = self.manifest().iter().map(|f| f.size).sum();
+        total_bytes.div_ceil(1024 * 1024)
     }
 
     pub const fn manifest(self) -> &'static [BundleFileSpec] {
@@ -129,6 +126,9 @@ pub fn bundle_ready(dir: &Path) -> bool {
         model_dir
             .join(format!("{prefix}_embeddings_nf4.npy"))
             .is_file()
+            || model_dir
+                .join(format!("{prefix}_embeddings_i8.npy"))
+                .is_file()
             || model_dir
                 .join(format!("{prefix}_embeddings_int8.npy"))
                 .is_file()
@@ -387,8 +387,18 @@ where
         .await
         .map_err(|_| format!("request {url} timed out"))?
         .map_err(|e| format!("download {url}: {e}"))?;
+    if expected_size == 0 {
+        return Err(format!("invalid expected_size 0 for {url}"));
+    }
     if !resp.status().is_success() {
         return Err(format!("download {url} failed: HTTP {}", resp.status()));
+    }
+    if let Some(cl) = resp.content_length()
+        && cl > expected_size
+    {
+        return Err(format!(
+            "size mismatch for {url}: server advertised {cl} bytes, expected {expected_size}"
+        ));
     }
 
     let tmp = dst.with_extension("part");
@@ -421,12 +431,20 @@ where
                 return Err(format!("read stream {url}: {e}"));
             }
         };
+        let next_written = written.saturating_add(bytes.len() as u64);
+        if next_written > expected_size {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!(
+                "size limit exceeded for {url}: received more than {expected_size} bytes"
+            ));
+        }
         if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(format!("write {}: {e}", tmp.display()));
         }
         hasher.update(&bytes);
-        written = written.saturating_add(bytes.len() as u64);
+        written = next_written;
         on_bytes(written);
     }
 
@@ -621,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_manifests_are_well_formed() {
+    fn pinned_manifests_are_well_formed_and_pass_bundle_ready() {
         assert_eq!(HF_REVISION.len(), 40);
         assert!(HF_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));
         for variant in [
@@ -631,12 +649,25 @@ mod tests {
         ] {
             let files = variant.manifest();
             assert!(!files.is_empty());
+            let tmp = tempfile::tempdir().unwrap();
             for spec in files {
                 assert!(validate_rel_path(spec.rel_path).is_ok());
                 assert!(spec.size > 0);
                 assert_eq!(spec.sha256.len(), 64, "bad sha256 for {}", spec.rel_path);
                 assert!(spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+                let dst = tmp.path().join(spec.rel_path);
+                if let Some(p) = dst.parent() {
+                    std::fs::create_dir_all(p).unwrap();
+                }
+                std::fs::write(&dst, b"ok").unwrap();
             }
+            assert!(
+                bundle_ready(tmp.path()),
+                "manifest for {:?} failed bundle_ready",
+                variant
+            );
+            assert!(variant.approx_size_mb() > 0);
         }
+        assert!(BundleVariant::Lite.approx_size_mb() > 1000);
     }
 }

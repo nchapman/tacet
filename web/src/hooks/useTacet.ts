@@ -181,6 +181,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         if (snap.enrichment) queryClient.setQueryData(queryKeys.enrichment.status, snap.enrichment);
         if (snap.recommendations) {
           queryClient.setQueryData(queryKeys.recommendations.status, snap.recommendations);
+          const hasProfile = (snap.recommendations.tasteProfile?.clusters.length ?? 0) > 0;
+          recEngineKeyRef.current = `${snap.recommendations.loaded}:${snap.recommendations.modelVersion ?? ""}:${hasProfile}`;
         }
       },
       onZonesUpdated: (ev) => {
@@ -264,7 +266,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
       onRecommendationsStatus: (st) => {
         queryClient.setQueryData(queryKeys.recommendations.status, st);
-        const key = `${st.loaded}:${st.variant}`;
+        const hasProfile = (st.tasteProfile?.clusters.length ?? 0) > 0;
+        const key = `${st.loaded}:${st.modelVersion ?? ""}:${hasProfile}`;
         if (recEngineKeyRef.current !== null && recEngineKeyRef.current !== key) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
           void queryClient.invalidateQueries({

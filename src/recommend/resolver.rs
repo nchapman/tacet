@@ -38,23 +38,32 @@ fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
     now.saturating_sub(updated_at) < ttl
 }
 
+enum LookupOutcome<T> {
+    Found(T),
+    NotFound,
+    Failed,
+}
+
 /// Single-HTTP-call Qobuz album lookup via `/catalog/search`, matching normalized artist & title.
-pub async fn search_qobuz_album_fast(
+/// Distinguishes a confirmed unmatched search (`NotFound`) from transient timeout/HTTP/auth
+/// failures (`Failed`) so callers never negative-cache transient errors.
+async fn search_qobuz_album_fast(
     qobuz: &QobuzClient,
     artist: &str,
     title: &str,
-) -> Option<Album> {
+) -> LookupOutcome<Album> {
     let target_artist = norm_key(artist);
     let target_title = norm_key(title);
     if target_artist.is_empty() || target_title.is_empty() {
-        return None;
+        return LookupOutcome::NotFound;
     }
     let query = format!("{} {}", artist.trim(), title.trim());
-    let sr = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 6, 0))
-        .await
-        .ok()
-        .and_then(Result::ok)?;
-    sr.albums
+    let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 6, 0)).await
+    else {
+        return LookupOutcome::Failed;
+    };
+    match sr
+        .albums
         .iter()
         .find(|a| norm_key(&a.artist) == target_artist && norm_key(&a.title) == target_title)
         .or_else(|| {
@@ -72,6 +81,10 @@ pub async fn search_qobuz_album_fast(
             })
         })
         .cloned()
+    {
+        Some(alb) => LookupOutcome::Found(alb),
+        None => LookupOutcome::NotFound,
+    }
 }
 
 /// Resolves a local album to its Qobuz album ID using `rec_qobuz_map` first (0 HTTP calls warm),
@@ -103,7 +116,7 @@ pub async fn resolve_cached_qobuz_album_id(
         return String::new();
     }
     match search_qobuz_album_fast(qobuz, &alb.artist, &alb.title).await {
-        Some(m) => {
+        LookupOutcome::Found(m) => {
             let qid =
                 m.id.trim()
                     .strip_prefix("qobuz:")
@@ -112,10 +125,11 @@ pub async fn resolve_cached_qobuz_album_id(
             let _ = catalog.put_rec_qobuz_map("seed_album", &alb.id, &qid, "", !qid.is_empty());
             qid
         }
-        None => {
+        LookupOutcome::NotFound => {
             let _ = catalog.put_rec_qobuz_map("seed_album", &alb.id, "", "", false);
             String::new()
         }
+        LookupOutcome::Failed => String::new(),
     }
 }
 
@@ -148,11 +162,13 @@ pub async fn resolve_cached_qobuz_artist_id(
     if qobuz.is_rate_limited() {
         return None;
     }
-    let found = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(name, 5, 0))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|sr| sr.artists.into_iter().find(|a| norm_key(&a.name) == target))
+    let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(name, 5, 0)).await else {
+        return None;
+    };
+    let found = sr
+        .artists
+        .into_iter()
+        .find(|a| norm_key(&a.name) == target)
         .map(|a| a.id);
     match found {
         Some(id) => {
@@ -231,24 +247,23 @@ pub async fn resolve_cached_qobuz_track(
         return None;
     };
 
-    let matched = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|sr| {
-            sr.tracks
-                .into_iter()
-                .find(|t| {
-                    t.qobuz_track_id > 0
-                        && ((!isrc.is_empty() && normalize_isrc(&t.isrc) == isrc)
-                            || (norm_key(&t.artist) == ta && norm_key(&t.title) == tt))
-                })
-                .map(|t| DynamicSuggestSeed {
-                    track_id: t.qobuz_track_id,
-                    artist_id: t.qobuz_artist_id,
-                    genre_id: t.qobuz_genre_id,
-                    label_id: t.qobuz_label_id,
-                })
+    let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0)).await
+    else {
+        return None;
+    };
+    let matched = sr
+        .tracks
+        .into_iter()
+        .find(|t| {
+            t.qobuz_track_id > 0
+                && ((!isrc.is_empty() && normalize_isrc(&t.isrc) == isrc)
+                    || (norm_key(&t.artist) == ta && norm_key(&t.title) == tt))
+        })
+        .map(|t| DynamicSuggestSeed {
+            track_id: t.qobuz_track_id,
+            artist_id: t.qobuz_artist_id,
+            genre_id: t.qobuz_genre_id,
+            label_id: t.qobuz_label_id,
         });
 
     match matched {
@@ -309,55 +324,54 @@ pub async fn hydrate_tracks(
         return hits;
     }
 
-    let fetched: Vec<(String, Option<Track>)> = stream::iter(misses)
+    let fetched: Vec<(String, Result<Option<Track>, ()>)> = stream::iter(misses)
         .map(|req| {
             let sem = Arc::clone(sem);
             async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
-                    return (req.mbid, None);
+                    return (req.mbid, Err(()));
                 };
                 let q = format!("{} {}", req.artist, req.title);
                 let target_artist = norm_key(&req.artist);
                 let target_title = norm_key(&req.title);
                 let target_isrc = req.isrc.trim().to_ascii_uppercase();
-                let found = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&q, 8, 0))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|sr| {
-                        sr.tracks.into_iter().find(|t| {
-                            if !target_isrc.is_empty()
-                                && t.isrc.trim().eq_ignore_ascii_case(&target_isrc)
-                            {
-                                return true;
-                            }
-                            let ta = norm_key(&t.artist);
-                            let tt = norm_key(&t.title);
-                            !ta.is_empty()
-                                && !tt.is_empty()
-                                && (ta == target_artist || ta.contains(&target_artist))
-                                && (tt == target_title
-                                    || tt.starts_with(&target_title)
-                                    || target_title.starts_with(&tt))
-                        })
-                    });
-                (req.mbid, found)
+                let res = match tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&q, 8, 0)).await
+                {
+                    Ok(Ok(sr)) => Ok(sr.tracks.into_iter().find(|t| {
+                        if !target_isrc.is_empty()
+                            && t.isrc.trim().eq_ignore_ascii_case(&target_isrc)
+                        {
+                            return true;
+                        }
+                        let ta = norm_key(&t.artist);
+                        let tt = norm_key(&t.title);
+                        !ta.is_empty()
+                            && !tt.is_empty()
+                            && (ta == target_artist || ta.contains(&target_artist))
+                            && (tt == target_title
+                                || tt.starts_with(&target_title)
+                                || target_title.starts_with(&tt))
+                    })),
+                    _ => Err(()),
+                };
+                (req.mbid, res)
             }
         })
         .buffer_unordered(HYDRATE_CONCURRENCY)
         .collect()
         .await;
 
-    for (mbid, opt) in fetched {
-        match opt {
-            Some(tr) => {
+    for (mbid, res) in fetched {
+        match res {
+            Ok(Some(tr)) => {
                 let json = serde_json::to_string(&tr).unwrap_or_default();
                 let _ = catalog.put_rec_qobuz_map("track", &mbid, &tr.external_id, &json, true);
                 hits.push((mbid, tr));
             }
-            None => {
+            Ok(None) => {
                 let _ = catalog.put_rec_qobuz_map("track", &mbid, "", "", false);
             }
+            Err(()) => {}
         }
     }
     hits

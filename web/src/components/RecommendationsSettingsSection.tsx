@@ -16,8 +16,8 @@ const REC_VARIANT_OPTIONS: ReadonlyArray<{
   size: string;
 }> = [
   { value: "mini", label: "Mini", size: "474 MB" },
-  { value: "lite", label: "Lite", size: "860 MB" },
-  { value: "full", label: "Full", size: "3.3 GB" },
+  { value: "lite", label: "Lite", size: "1.0 GB" },
+  { value: "full", label: "Full", size: "3.2 GB" },
 ];
 
 function variantLabel(variant: RecommendBundleVariant): string {

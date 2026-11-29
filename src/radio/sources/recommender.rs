@@ -41,12 +41,18 @@ fn build_seed_query(
     {
         return Some(rq);
     }
-    if seed.kind == "album"
-        && let Some(first) = seed.seed_tracks.first()
-        && let Some(alb) = catalog.album(&first.album_id)
-        && let Some(rq) = build_album_rec_query(engine, &alb)
-    {
-        return Some(rq);
+    if seed.kind == "album" {
+        if let Some(ref alb) = seed.seed_album
+            && let Some(rq) = build_album_rec_query(engine, alb)
+        {
+            return Some(rq);
+        }
+        if let Some(first) = seed.seed_tracks.first()
+            && let Some(alb) = catalog.album(&first.album_id)
+            && let Some(rq) = build_album_rec_query(engine, &alb)
+        {
+            return Some(rq);
+        }
     }
     build_artist_rec_query(engine, &seed.artist_name, &seed.mb_artist_id, &seed.genre)
 }
@@ -79,7 +85,9 @@ pub(crate) fn rescore_candidates_with_recommender(
         if let Some((_, row, _)) = resolve_track_row(&engine, &c.track) {
             trk_pos.push(i);
             trk_rows.push(row);
-        } else if let Some((_, row, _)) = resolve_artist_row(&engine, &c.track.artist, "") {
+        } else if let Some((_, row, _)) =
+            resolve_artist_row(&engine, &c.track.artist, &c.track.mb_artist_id)
+        {
             art_pos.push(i);
             art_rows.push(row);
         } else {

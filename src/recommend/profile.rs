@@ -66,6 +66,7 @@ pub fn build_library_taste_profile(
     let generation = catalog.catalog_generation();
     let albums = catalog
         .query_albums(&AlbumFilter {
+            group_versions: true,
             limit: 100_000,
             ..Default::default()
         })
