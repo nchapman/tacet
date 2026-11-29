@@ -172,14 +172,40 @@ describe("useSimilarQuery", () => {
     expect(latest!.isDefaultMode).toBe(true);
     expect(latest!.isBlendedMode).toBe(false);
 
-    // Turning off Developer mode resets any user override back to default immediately.
+    // Turning off Developer mode resets any user override back to default immediately,
+    // while still clamping to server-reported availableModes (["sonic"]) when smart isn't offered.
     await act(async () => {
       latest!.setMode("qobuz");
     });
     await act(async () => {
       setDebugMode(false);
     });
-    expect(latest!.mode).toBe("smart");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(latest!.mode).toBe("sonic");
+    expect(latest!.effectiveMode).toBe("sonic");
     expect(latest!.debugMode).toBe(false);
+  });
+
+  it("treats smart as default while availableModes is still pending and model is off", async () => {
+    seedRecStatus(false, 0);
+    let latest: ReturnType<typeof useSimilarQuery<MockResp>> | null = null;
+
+    function Harness() {
+      latest = useSimilarQuery<MockResp>({
+        seedKey: "album-pending",
+        queryKeyForMode: (mode) => ["test-similar", "album-pending", mode],
+        queryFn: () => new Promise<MockResp>(() => {}),
+        enabled: true,
+        staleTime: 60_000,
+        matchesPlaceholderSeed: (k) => k[1] === "album-pending",
+      });
+      return null;
+    }
+
+    await renderWithQuery(<Harness />);
+    expect(latest!.effectiveMode).toBe("smart");
+    expect(latest!.isDefaultMode).toBe(true);
   });
 });

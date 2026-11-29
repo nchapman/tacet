@@ -194,4 +194,34 @@ describe("useUnifiedSearch", () => {
     expect(result!.qobuzLoading).toBe(false);
     expect(result!.dedupedQobuz).toBeNull();
   });
+
+  it("preserves distinct non-Latin (CJK) Qobuz results instead of collapsing them to empty keys", async () => {
+    vi.spyOn(tacetClient, "searchLibrary").mockResolvedValue({
+      query: "坂本",
+      artists: [{ name: "坂本龍一", albumCount: 2, trackCount: 15, providers: ["local"] }],
+      albums: [],
+      tracks: [],
+    });
+    vi.spyOn(tacetClient, "qobuzSearch").mockResolvedValue({
+      artists: [
+        { id: 10, name: "坂本龍一" }, // exact CJK duplicate
+        { id: 11, name: "久石譲" }, // distinct CJK artist
+        { id: 12, name: "!!!" }, // punctuation-only edge case
+      ],
+      albums: [],
+      tracks: [],
+    });
+
+    let result: ReturnType<typeof useUnifiedSearch> | null = null;
+    function Harness() {
+      result = useUnifiedSearch("坂本", true);
+      return null;
+    }
+
+    await render(<Harness />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result!.dedupedQobuz?.artists.map((a) => a.name)).toEqual(["久石譲", "!!!"]);
+  });
 });

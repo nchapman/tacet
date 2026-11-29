@@ -49,16 +49,26 @@ export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }
   const queryClient = useQueryClient();
   const [debugMode] = useDebugMode();
   const defaultSimilarMode = useDefaultSimilarMode();
-  const [selection, setSelection] = useState<{ seedKey: string; mode: SimilarMode } | null>(null);
+  const [userSelection, setUserSelection] = useState<{ seedKey: string; mode: SimilarMode } | null>(null);
+  const [clampedSelection, setClampedSelection] = useState<{
+    seedKey: string;
+    baseMode: SimilarMode;
+    mode: SimilarMode;
+  } | null>(null);
 
   // Derive the active mode synchronously so switching seeds or turning off Developer mode
-  // never fires a wasted request under the previous seed's override.
-  const selectedMode: SimilarMode =
-    debugMode && selection?.seedKey === seedKey ? selection.mode : defaultSimilarMode;
+  // never fires a wasted request under the previous seed's override, while still allowing
+  // server-reported `availableModes` clamping even when Developer mode is off.
+  const hasUserOverride = debugMode && userSelection?.seedKey === seedKey;
+  const selectedMode: SimilarMode = hasUserOverride
+    ? userSelection.mode
+    : clampedSelection?.seedKey === seedKey && clampedSelection.baseMode === defaultSimilarMode
+      ? clampedSelection.mode
+      : defaultSimilarMode;
 
   const setMode = useCallback(
     (mode: SimilarMode) => {
-      setSelection({ seedKey, mode });
+      setUserSelection({ seedKey, mode });
     },
     [seedKey],
   );
@@ -84,12 +94,15 @@ export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }
       : selectedMode;
 
   useEffect(() => {
-    if (debugMode && selection?.seedKey === seedKey && effectiveMode !== selectedMode) {
-      setSelection({ seedKey, mode: effectiveMode });
+    if (effectiveMode === selectedMode) return;
+    if (hasUserOverride) {
+      setUserSelection({ seedKey, mode: effectiveMode });
+    } else {
+      setClampedSelection({ seedKey, baseMode: defaultSimilarMode, mode: effectiveMode });
     }
-  }, [debugMode, effectiveMode, seedKey, selectedMode, selection?.seedKey]);
+  }, [defaultSimilarMode, effectiveMode, hasUserOverride, seedKey, selectedMode]);
 
-  const isDefaultMode = effectiveMode === (availableModes?.[0] ?? "personalized");
+  const isDefaultMode = effectiveMode === (availableModes?.[0] ?? defaultSimilarMode);
   const isBlendedMode = effectiveMode === "personalized" || effectiveMode === "smart";
 
   return {

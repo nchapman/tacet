@@ -12,9 +12,17 @@ import {
 
 function normKey(s: string): string {
   return s
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
+}
+
+function normPair(a: string, b: string): string {
+  const na = normKey(a);
+  const nb = normKey(b);
+  return na && nb ? `${na}::${nb}` : "";
 }
 
 /**
@@ -56,19 +64,32 @@ export function useUnifiedSearch(trimmed: string, qobuzConnected: boolean) {
 
   const dedupedQobuz = useMemo(() => {
     if (!qobuzRes) return null;
-    const libArtistNames = new Set((libRes?.artists ?? []).map((a) => normKey(a.name)));
+    const libArtistNames = new Set(
+      (libRes?.artists ?? []).map((a) => normKey(a.name)).filter(Boolean),
+    );
     const libAlbumIds = new Set((libRes?.albums ?? []).map((a) => a.id));
-    const libAlbumKeys = new Set((libRes?.albums ?? []).map((a) => `${normKey(a.artist)}::${normKey(a.title)}`));
+    const libAlbumKeys = new Set(
+      (libRes?.albums ?? []).map((a) => normPair(a.artist, a.title)).filter(Boolean),
+    );
     const libTrackIds = new Set((libRes?.tracks ?? []).map((t) => t.id));
-    const libTrackKeys = new Set((libRes?.tracks ?? []).map((t) => `${normKey(t.artist)}::${normKey(t.title)}`));
+    const libTrackKeys = new Set(
+      (libRes?.tracks ?? []).map((t) => normPair(t.artist, t.title)).filter(Boolean),
+    );
 
-    const artists = (qobuzRes.artists ?? []).filter((a) => !libArtistNames.has(normKey(a.name)));
-    const albums = (qobuzRes.albums ?? []).filter(
-      (a) => !libAlbumIds.has(a.id) && !libAlbumKeys.has(`${normKey(a.artist)}::${normKey(a.title)}`),
-    );
-    const tracks = (qobuzRes.tracks ?? []).filter(
-      (t) => !libTrackIds.has(t.id) && !libTrackKeys.has(`${normKey(t.artist)}::${normKey(t.title)}`),
-    );
+    const artists = (qobuzRes.artists ?? []).filter((a) => {
+      const k = normKey(a.name);
+      return !k || !libArtistNames.has(k);
+    });
+    const albums = (qobuzRes.albums ?? []).filter((a) => {
+      if (libAlbumIds.has(a.id)) return false;
+      const k = normPair(a.artist, a.title);
+      return !k || !libAlbumKeys.has(k);
+    });
+    const tracks = (qobuzRes.tracks ?? []).filter((t) => {
+      if (libTrackIds.has(t.id)) return false;
+      const k = normPair(t.artist, t.title);
+      return !k || !libTrackKeys.has(k);
+    });
     return { artists, albums, tracks };
   }, [qobuzRes, libRes]);
 

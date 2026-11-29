@@ -85,6 +85,7 @@ export function ArtistsView({
   const [selectedArtist, setSelectedArtist] = useState(initialArtist ?? "");
   const [selectedQobuzId, setSelectedQobuzId] = useState<number | undefined>(initialQobuzArtistId);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(Boolean(initialArtist));
+  const [railPageError, setRailPageError] = useState<unknown>(null);
   const detailRef = useRef<HTMLDivElement | null>(null);
 
   useScrollRestoration(detailRef, { namespace: "artists-detail" });
@@ -133,7 +134,7 @@ export function ArtistsView({
   });
 
   const loadingAlbums = albumsQuery.isLoading;
-  const errMsg = queryErrorMessage(artistsPage0Query.error ?? albumsQuery.error);
+  const errMsg = queryErrorMessage(artistsPage0Query.error ?? railPageError ?? albumsQuery.error);
   const remoteDetail = remoteQuery.data ?? null;
   const loadingRemote = remoteQuery.isLoading;
   const remoteErr = queryErrorMessage(remoteQuery.error);
@@ -262,6 +263,7 @@ export function ArtistsView({
         committedHeroArt={view?.heroArt}
         mobileDetailOpen={mobileDetailOpen}
         onSelectArtist={handleSelectArtist}
+        onPageError={setRailPageError}
       />
 
       {/* Right Unified Discography Showcase (Library on top -> subtle divider -> More on Qobuz below) */}

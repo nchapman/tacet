@@ -48,6 +48,7 @@ interface ArtistRailProps {
   committedHeroArt?: string;
   mobileDetailOpen: boolean;
   onSelectArtist: (name: string) => void;
+  onPageError?: (error: unknown) => void;
 }
 
 export function ArtistRail({
@@ -56,6 +57,7 @@ export function ArtistRail({
   committedHeroArt,
   mobileDetailOpen,
   onSelectArtist,
+  onPageError,
 }: ArtistRailProps) {
   const queryClient = useQueryClient();
   const railRef = useRef<HTMLDivElement | null>(null);
@@ -91,6 +93,11 @@ export function ArtistRail({
       enabled: railWin.settled,
     })),
   });
+
+  const extraPageError = artistPageQueries.find((q) => q.error)?.error ?? null;
+  useEffect(() => {
+    onPageError?.(extraPageError);
+  }, [extraPageError, onPageError]);
 
   useEffect(() => {
     if (!railWin.settled) return;
