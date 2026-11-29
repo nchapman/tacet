@@ -49,8 +49,6 @@ pub struct CachedTasteProfile {
     pub model_version: String,
     pub profile: Arc<TasteProfile>,
     pub summary: TasteProfileSummary,
-    /// Canonical MusicBrainz release-group IDs of albums already in the user's library.
-    pub library_rgids: Vec<String>,
 }
 
 /// Builds `RerankOptions` carrying the optional cached `TasteProfile` at default strength.
@@ -78,13 +76,11 @@ pub fn build_library_taste_profile(
         .unwrap_or_default();
 
     let mut seeds: Vec<SeedSpec> = Vec::with_capacity(albums.len());
-    let mut library_rgids: Vec<String> = Vec::new();
     for alb in &albums {
         if !alb.available {
             continue;
         }
         if let Some((rgid, _, _)) = resolve_album_row(engine, alb) {
-            library_rgids.push(rgid.clone());
             seeds.push(SeedSpec {
                 entity_type: SeedType::ReleaseGroup,
                 value: rgid,
@@ -155,7 +151,6 @@ pub fn build_library_taste_profile(
         model_version: engine.model_version.clone(),
         profile: Arc::new(built.profile),
         summary,
-        library_rgids,
     })
 }
 

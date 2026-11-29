@@ -1582,24 +1582,6 @@ pub async fn recommendations_vibe(
     Ok(Json(serde_json::to_value(resp).unwrap_or_default()))
 }
 
-pub async fn recommendations_for_you(
-    State(st): State<Arc<AppState>>,
-    Query(qv): Query<HashMap<String, String>>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let source = crate::recommend::ForYouSource::parse(qv.get("source").map(String::as_str))
-        .map_err(ApiError::bad_request)?;
-    let (limit, _) = parse_page(&qv, 12, 30);
-    let Some(rec) = st.recommend() else {
-        return Ok(Json(serde_json::json!({
-            "items": [],
-            "source": source.as_str(),
-            "availableSources": [],
-        })));
-    };
-    let resp = rec.for_you_albums(source, limit as usize).await;
-    Ok(Json(serde_json::to_value(resp).unwrap_or_default()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

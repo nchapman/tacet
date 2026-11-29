@@ -7,26 +7,17 @@ import {
   Disc3,
   Flame,
   Gem,
-  Heart,
   LibraryBig,
   Sparkles,
   TrendingUp,
   Trophy,
 } from "lucide-react";
-import { memo, useState } from "react";
+import { memo } from "react";
 import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
-import type {
-  Album,
-  DiscoverShelf,
-  ForYouSource,
-  HeavyRotationAlbum,
-  LibraryStatus,
-  QueueSource,
-} from "@/api/types";
+import type { Album, DiscoverShelf, HeavyRotationAlbum, LibraryStatus, QueueSource } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
 import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
@@ -76,8 +67,6 @@ export const HomeView = memo(function HomeView({
   onNavigate,
   onPlay,
 }: HomeViewProps) {
-  const [forYouSource, setForYouSource] = useState<ForYouSource>("catalog");
-
   const rotationQuery = useQuery({
     queryKey: queryKeys.library.heavyRotation(90, HOME_ROW_LIMIT + 1),
     queryFn: ({ signal }) => tacetClient.getHeavyRotation(90, HOME_ROW_LIMIT + 1, { signal }),
@@ -86,13 +75,6 @@ export const HomeView = memo(function HomeView({
     queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: HOME_ROW_LIMIT }),
     queryFn: ({ signal }) =>
       tacetClient.listLibraryAlbums({ sort: "added", groupVersions: true, limit: HOME_ROW_LIMIT }, { signal }),
-  });
-  const forYouQuery = useQuery({
-    queryKey: queryKeys.recommendations.forYou(forYouSource, HOME_ROW_LIMIT),
-    queryFn: ({ signal }) => tacetClient.getForYouAlbums(forYouSource, HOME_ROW_LIMIT, { signal }),
-    staleTime: QOBUZ_SEARCH_STALE_TIME_MS,
-    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
-    placeholderData: keepPreviousData,
   });
   const discoverQuery = useQuery({
     queryKey: queryKeys.discover.feed(discoverGenreIds),
@@ -109,9 +91,6 @@ export const HomeView = memo(function HomeView({
 
   const recent: Album[] = recentQuery.data?.items ?? [];
   const showRecentlyAdded = recent.length > 0 && isWithinRecentWindow(recent[0]?.addedAt);
-
-  const forYouAlbums: Album[] = forYouQuery.data?.items ?? [];
-  const forYouSources = forYouQuery.data?.availableSources ?? [];
 
   const discover = discoverQuery.data;
   const discoverShelves: DiscoverShelf[] = discover?.shelves ?? [];
@@ -216,49 +195,6 @@ export const HomeView = memo(function HomeView({
               Open Settings
             </Button>
           </div>
-        )}
-
-        {/* Personalized "For You" Shelf — driven by whole-library TasteProfile */}
-        {forYouAlbums.length > 0 && (
-          <section aria-label="For You" className="space-y-4">
-            <div className="flex items-end justify-between gap-4">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <Heart className="h-4 w-4 text-pink-400" />
-                  <h2 className="text-lg font-semibold tracking-tight text-white">For You</h2>
-                </div>
-                <p className="mt-0.5 text-xs text-muted-foreground truncate">
-                  Albums tailored to your library
-                </p>
-              </div>
-              {forYouSources.length > 1 && (
-                <Select value={forYouSource} onValueChange={(v) => setForYouSource(v as ForYouSource)}>
-                  <SelectTrigger
-                    aria-label="For You source"
-                    className="h-7 pl-3 pr-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent align="end" onCloseAutoFocus={(e) => e.preventDefault()}>
-                    <SelectItem value="catalog">Deep Catalog</SelectItem>
-                    <SelectItem value="qobuz">Qobuz</SelectItem>
-                  </SelectContent>
-                </Select>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-              {forYouAlbums.slice(0, HOME_ROW_LIMIT).map((alb) => (
-                <AlbumCard
-                  key={alb.id}
-                  album={alb}
-                  showInLibraryBadge
-                  onOpen={onOpenAlbum}
-                  onPlay={onPlay}
-                />
-              ))}
-            </div>
-          </section>
         )}
 
         {/* Unified Editorial Discovery Shelves — ordered by update cadence */}
