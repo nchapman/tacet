@@ -498,6 +498,19 @@ export function LibrarySettingsSection({
             {rec?.loaded && (
               <p className="text-xs text-emerald-300/80 mt-1">
                 Ready ({rec.variant})
+                {rec.tasteProfile && rec.tasteProfile.clusters.length > 0 && (
+                  <span className="text-muted-foreground">
+                    {" "}
+                    · {rec.tasteProfile.clusters.length} taste{" "}
+                    {rec.tasteProfile.clusters.length === 1 ? "cluster" : "clusters"} (
+                    {rec.tasteProfile.clusters
+                      .map((c) => c.topGenres[0])
+                      .filter(Boolean)
+                      .slice(0, 4)
+                      .join(", ")}
+                    )
+                  </span>
+                )}
               </p>
             )}
           </div>

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tacet_rec::{
-    ColdRecordingSeed, EntityTable, RecommenderEngine, RecordingRecommendOptions, RerankOptions,
-    ResolvedQuery, SeedSpec, SeedType,
+    ColdRecordingSeed, EntityTable, RecommenderEngine, RecordingRecommendOptions, ResolvedQuery,
+    SeedSpec, SeedType, TasteProfile,
 };
 
 use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
@@ -23,6 +23,7 @@ use super::local_index::{
     CONF_GENRE_FALLBACK, CONF_TIER0_MBID, CONF_TIER3_ACAREC, LocalRecIndex, resolve_album_row,
     resolve_artist_row, resolve_genre_fallback, resolve_track_row,
 };
+use super::profile::rerank_options_with_profile;
 use super::resolver::{
     TrackLookupReq, hydrate_tracks, resolve_cached_qobuz_album_id, resolve_cached_qobuz_artist_id,
 };
@@ -389,10 +390,14 @@ pub async fn similar_albums(
         }
     }
 
+    let profile = (mode == SimilarMode::Smart)
+        .then(|| svc.taste_profile())
+        .flatten();
     let items = rerank_and_cap_albums(
         cands,
         engine.as_deref(),
         rec_seed.as_ref(),
+        profile.as_deref(),
         &seed.artist,
         limit,
     );
@@ -587,6 +592,7 @@ fn rerank_and_cap_albums(
     cands: HashMap<String, AlbumCand>,
     engine: Option<&RecommenderEngine>,
     rec_seed: Option<&RecQuerySeed>,
+    profile: Option<&TasteProfile>,
     seed_artist: &str,
     limit: usize,
 ) -> Vec<Album> {
@@ -594,6 +600,7 @@ fn rerank_and_cap_albums(
 
     // Score every candidate missing a tacet-rec score uniformly (exact album first, else artist)
     if let (Some(eng), Some(rq)) = (engine, rec_seed) {
+        let rerank_opts = rerank_options_with_profile(profile);
         let mut alb_pos = Vec::new();
         let mut alb_rows = Vec::new();
         let mut art_pos = Vec::new();
@@ -615,7 +622,7 @@ fn rerank_and_cap_albums(
                 EntityTable::ReleaseGroup,
                 &alb_rows,
                 &rq.query,
-                &RerankOptions::default(),
+                &rerank_opts,
             );
             for (k, &pos) in alb_pos.iter().enumerate() {
                 pool[pos].signal.rec_z =
@@ -623,12 +630,8 @@ fn rerank_and_cap_albums(
             }
         }
         if !art_rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Artist,
-                &art_rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
+            let batch =
+                eng.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
             for (k, &pos) in art_pos.iter().enumerate() {
                 pool[pos].signal.rec_z =
                     Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
@@ -763,7 +766,16 @@ pub async fn similar_artists(
     let rerank_eng = (mode == SimilarMode::Smart)
         .then_some(engine.as_deref())
         .flatten();
-    let ranked = rerank_artists(cands, rerank_eng, rec_seed.as_ref(), limit);
+    let profile = (mode == SimilarMode::Smart)
+        .then(|| svc.taste_profile())
+        .flatten();
+    let ranked = rerank_artists(
+        cands,
+        rerank_eng,
+        rec_seed.as_ref(),
+        profile.as_deref(),
+        limit,
+    );
 
     UnifiedArtistsResponse {
         items: ranked,
@@ -939,11 +951,13 @@ fn rerank_artists(
     cands: HashMap<String, ArtistCand>,
     engine: Option<&RecommenderEngine>,
     rec_seed: Option<&RecQuerySeed>,
+    profile: Option<&TasteProfile>,
     limit: usize,
 ) -> Vec<UnifiedArtistItem> {
     let mut pool: Vec<ArtistCand> = cands.into_values().collect();
 
     if let (Some(eng), Some(rq)) = (engine, rec_seed) {
+        let rerank_opts = rerank_options_with_profile(profile);
         let mut pos = Vec::new();
         let mut rows = Vec::new();
         for (i, c) in pool.iter().enumerate() {
@@ -956,12 +970,7 @@ fn rerank_artists(
             }
         }
         if !rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Artist,
-                &rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
+            let batch = eng.score_table_rows(EntityTable::Artist, &rows, &rq.query, &rerank_opts);
             for (k, &p) in pos.iter().enumerate() {
                 pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
             }
@@ -1055,10 +1064,14 @@ pub async fn similar_tracks(
         merge_qobuz_tracks(preferred, &seed.id, &seed_key, &mut cands);
     }
 
+    let profile = (mode == SimilarMode::Smart)
+        .then(|| svc.taste_profile())
+        .flatten();
     let items = rerank_and_cap_tracks(
         cands,
         engine.as_deref(),
         rec_seed.as_ref(),
+        profile.as_deref(),
         &seed.artist,
         limit,
     );
@@ -1131,7 +1144,7 @@ fn collect_local_rec_tracks(
         EntityTable::Recording,
         &rows,
         &rq.query,
-        &RerankOptions::default(),
+        &rerank_options_with_profile(None),
     );
     let mut scored: Vec<(usize, f32)> = batch
         .scores
@@ -1280,7 +1293,7 @@ async fn fetch_pattern2_tracks(
             EntityTable::Recording,
             &rows,
             &rq.query,
-            &RerankOptions::default(),
+            &rerank_options_with_profile(svc.taste_profile().as_deref()),
         );
         for ((pos, row), &score) in resolved_rows.into_iter().zip(batch.scores.iter()) {
             z_by_pos.insert(pos, z_score(score, batch.bg_mean, batch.bg_std));
@@ -1358,6 +1371,7 @@ fn rerank_and_cap_tracks(
     cands: HashMap<String, TrackCand>,
     engine: Option<&RecommenderEngine>,
     rec_seed: Option<&RecQuerySeed>,
+    profile: Option<&TasteProfile>,
     seed_artist: &str,
     limit: usize,
 ) -> Vec<UnifiedTrackItem> {
@@ -1365,6 +1379,7 @@ fn rerank_and_cap_tracks(
 
     // Score every candidate missing a tacet-rec score uniformly (exact recording first, else artist)
     if let (Some(eng), Some(rq)) = (engine, rec_seed) {
+        let rerank_opts = rerank_options_with_profile(profile);
         let mut trk_pos = Vec::new();
         let mut trk_rows = Vec::new();
         let mut art_pos = Vec::new();
@@ -1382,23 +1397,15 @@ fn rerank_and_cap_tracks(
             }
         }
         if !trk_rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Recording,
-                &trk_rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
+            let batch =
+                eng.score_table_rows(EntityTable::Recording, &trk_rows, &rq.query, &rerank_opts);
             for (k, &p) in trk_pos.iter().enumerate() {
                 pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
             }
         }
         if !art_rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Artist,
-                &art_rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
+            let batch =
+                eng.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
             for (k, &p) in art_pos.iter().enumerate() {
                 pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
             }
@@ -1491,7 +1498,15 @@ pub async fn vibe_tracks(
         merge_pattern2_tracks(p2, "", &mut cands);
     }
 
-    let items = rerank_and_cap_tracks(cands, Some(&engine), Some(&rq), "", limit);
+    let profile = svc.taste_profile();
+    let items = rerank_and_cap_tracks(
+        cands,
+        Some(&engine),
+        Some(&rq),
+        profile.as_deref(),
+        "",
+        limit,
+    );
     Ok(UnifiedTracksResponse {
         items,
         signals: vec!["recommender"],

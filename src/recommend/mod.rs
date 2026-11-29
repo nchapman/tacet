@@ -7,6 +7,7 @@
 pub mod bundle;
 pub mod fusion;
 pub mod local_index;
+pub mod profile;
 pub mod resolver;
 pub mod unified;
 
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::Serialize;
-use tacet_rec::{LoadOptions, RecommenderEngine};
+use tacet_rec::{LoadOptions, RecommenderEngine, TasteProfile};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +27,7 @@ use crate::sonic::SonicIndex;
 
 pub use bundle::{BundleVariant, DownloadProgress};
 pub use local_index::{LocalIndexStats, LocalRecIndex};
+pub use profile::{CachedTasteProfile, TasteClusterSummary, TasteProfileSummary};
 pub use unified::{
     SimilarMode, UnifiedAlbumsResponse, UnifiedArtistItem, UnifiedArtistsResponse,
     UnifiedTrackItem, UnifiedTracksResponse,
@@ -55,6 +57,8 @@ pub struct RecommendStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_index: Option<LocalIndexStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taste_profile: Option<TasteProfileSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
@@ -73,6 +77,7 @@ pub struct RecommendService {
     models_dir: PathBuf,
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     local_index: RwLock<Option<Arc<LocalRecIndex>>>,
+    taste_profile: RwLock<Option<CachedTasteProfile>>,
     enabled: AtomicBool,
     loading: AtomicBool,
     downloading: AtomicBool,
@@ -111,6 +116,7 @@ impl RecommendService {
             models_dir,
             engine: RwLock::new(None),
             local_index: RwLock::new(None),
+            taste_profile: RwLock::new(None),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
@@ -191,6 +197,30 @@ impl RecommendService {
         Some(rebuilt)
     }
 
+    /// Returns the cached whole-library `TasteProfile`, rebuilding lazily if the library
+    /// generation or loaded bundle version changed.
+    pub fn taste_profile(&self) -> Option<Arc<TasteProfile>> {
+        let eng = self.engine()?;
+        let cur_gen = self.catalog.catalog_generation();
+        if let Some(existing) = self
+            .taste_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && existing.generation == cur_gen
+            && existing.model_version == eng.model_version
+        {
+            return Some(Arc::clone(&existing.profile));
+        }
+        let rebuilt = profile::build_library_taste_profile(&self.catalog, &eng);
+        let out = rebuilt.as_ref().map(|c| Arc::clone(&c.profile));
+        *self
+            .taste_profile
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        out
+    }
+
     pub(crate) fn connected_qobuz(&self) -> Option<&QobuzClient> {
         self.qobuz.as_deref().filter(|q| q.is_connected())
     }
@@ -206,6 +236,12 @@ impl RecommendService {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|l| l.stats.clone());
+        let taste_summary = self
+            .taste_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|t| t.summary.clone());
 
         RecommendStatus {
             enabled: self.enabled.load(Ordering::Relaxed),
@@ -220,6 +256,7 @@ impl RecommendService {
             model_version: eng.as_deref().map(|e| e.model_version.clone()),
             download_progress: meta.download_progress.clone(),
             local_index: lidx_stats,
+            taste_profile: taste_summary,
             last_error: meta.last_error.clone(),
         }
     }
@@ -260,6 +297,10 @@ impl RecommendService {
         if !enabled {
             *self.engine.write().unwrap_or_else(|e| e.into_inner()) = None;
             *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .taste_profile
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             self.emit_status();
             return self.status();
         }
@@ -331,11 +372,14 @@ impl RecommendService {
         }
         self.emit_status();
 
+        let catalog = Arc::clone(&self.catalog);
         let res = tokio::task::spawn_blocking(move || {
             let opts = LoadOptions::embedded(bundle::default_onnx_lifecycle());
             let eng = RecommenderEngine::load_with_options(&dir, &opts)
                 .map_err(|e| format!("load recommender bundle: {e}"))?;
-            Ok::<_, String>(Arc::new(eng))
+            let eng = Arc::new(eng);
+            let taste = profile::build_library_taste_profile(&catalog, &eng);
+            Ok::<_, String>((eng, taste))
         })
         .await
         .map_err(|e| format!("recommender loader panicked: {e}"))
@@ -343,10 +387,19 @@ impl RecommendService {
 
         self.loading.store(false, Ordering::SeqCst);
         match res {
-            Ok(eng) => {
-                tracing::info!(model = %eng.model_version, "recommendation engine ready");
+            Ok((eng, taste)) => {
+                tracing::info!(
+                    model = %eng.model_version,
+                    taste_clusters = taste.as_ref().map_or(0, |t| t.summary.clusters.len()),
+                    taste_items = taste.as_ref().map_or(0, |t| t.summary.item_count),
+                    "recommendation engine ready"
+                );
                 *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Some(eng);
                 *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .taste_profile
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = taste;
                 self.meta
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

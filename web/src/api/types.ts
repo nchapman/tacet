@@ -523,6 +523,17 @@ export interface RecommendLocalIndexStats {
   totalArtists: number;
 }
 
+export interface TasteClusterSummary {
+  weight: number;
+  itemCount: number;
+  topGenres: string[];
+}
+
+export interface TasteProfileSummary {
+  itemCount: number;
+  clusters: TasteClusterSummary[];
+}
+
 export interface RecommendStatus {
   enabled: boolean;
   variant: RecommendBundleVariant;
@@ -536,6 +547,7 @@ export interface RecommendStatus {
   modelVersion?: string;
   downloadProgress?: RecommendDownloadProgress;
   localIndex?: RecommendLocalIndexStats;
+  tasteProfile?: TasteProfileSummary;
   lastError?: string;
 }
 

@@ -110,10 +110,10 @@ impl RadioEngine {
             cand.track = upgraded;
         }
 
-        // Unified consensus rescoring: score Qobuz/Sonic/fallback candidates with tacet-rec
+        // Unified consensus rescoring: score Sonic/Qobuz/fallback candidates with tacet-rec + TasteProfile
         let rec_engine = self.recommend.as_deref().and_then(RecommendService::engine);
-        if let (Some(eng), Some(rq)) = (rec_engine.as_deref(), rec_query.as_ref()) {
-            rescore_candidates_with_recommender(&mut all_candidates, eng, rq);
+        if let (Some(svc), Some(rq)) = (self.recommend.as_deref(), rec_query.as_ref()) {
+            rescore_candidates_with_recommender(&mut all_candidates, svc, rq);
         }
 
         let opener_rule = match &req.seed {
