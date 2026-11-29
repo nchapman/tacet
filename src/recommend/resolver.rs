@@ -1,20 +1,17 @@
-//! Pattern 2 lazy Qobuz resolution + SQLite `rec_qobuz_map` cache.
+//! Lazy Qobuz resolution + SQLite `rec_qobuz_map` cache for seed IDs, Radio, and Vibe prompts.
 //!
-//! When `tacet-rec` surfaces a high-scoring catalog recommendation that is not in the user's
-//! local library and Qobuz is connected, this resolver checks `rec_qobuz_map` first and falls
-//! back to a bounded (`Semaphore(3)`, max 8 uncached lookups per request, 2s timeout each)
-//! Qobuz search, caching both hits (30d TTL) and misses (7d TTL).
+//! Caches both hits (30d TTL) and misses (7d TTL) in `rec_qobuz_map` so local seeds and
+//! hydrated tracks never repeat Qobuz lookups across page visits.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::library::{Album, Catalog, Track};
-use crate::qobuz::{Artist as QobuzArtist, Client as QobuzClient};
+use crate::qobuz::Client as QobuzClient;
 
 use super::fusion::norm_key;
 
@@ -25,34 +22,11 @@ pub const MAX_UNCACHED_PER_REQUEST: usize = 6;
 const HYDRATE_CONCURRENCY: usize = 6;
 
 #[derive(Debug, Clone)]
-pub struct AlbumLookupReq {
-    pub mbid: String,
-    pub artist: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ArtistLookupReq {
-    pub mbid: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct TrackLookupReq {
     pub mbid: String,
     pub artist: String,
     pub title: String,
     pub isrc: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedArtistPayload {
-    id: i64,
-    name: String,
-    #[serde(default)]
-    artwork_url: String,
-    #[serde(default)]
-    albums_count: i32,
 }
 
 fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
@@ -80,7 +54,6 @@ pub async fn search_qobuz_album_fast(
         .await
         .ok()
         .and_then(Result::ok)?;
-    // Prefer exact normalized artist + title match, then prefix/contains match on title
     sr.albums
         .iter()
         .find(|a| norm_key(&a.artist) == target_artist && norm_key(&a.title) == target_title)
@@ -101,168 +74,96 @@ pub async fn search_qobuz_album_fast(
         .cloned()
 }
 
-/// Resolves a batch of `tacet-rec` album candidates into playable Qobuz `Album`s using
-/// SQLite cache first, then at most `MAX_UNCACHED_PER_REQUEST` concurrent 1-call Qobuz lookups.
-pub async fn hydrate_albums(
+/// Resolves a local album to its Qobuz album ID using `rec_qobuz_map` first (0 HTTP calls warm),
+/// falling back to a single Qobuz search on cache miss.
+pub async fn resolve_cached_qobuz_album_id(
     catalog: &Catalog,
     qobuz: &QobuzClient,
-    sem: &Arc<Semaphore>,
-    reqs: Vec<AlbumLookupReq>,
-    target_count: usize,
-) -> Vec<(String, Album)> {
-    if reqs.is_empty() || !qobuz.is_connected() {
-        return Vec::new();
+    alb: &Album,
+) -> String {
+    if let Some(raw) = alb.id.strip_prefix("qobuz:") {
+        return raw.trim().to_string();
+    }
+    for v in &alb.versions {
+        if let Some(raw) = v.id.strip_prefix("qobuz:") {
+            return raw.trim().to_string();
+        }
     }
     let now = Utc::now().timestamp();
-    let cap = target_count.max(1);
-    let mut hits = Vec::new();
-    let mut misses = Vec::new();
-
-    for req in reqs {
-        if hits.len() + misses.len() >= cap {
-            break;
+    if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("seed_album", &alb.id)
+        && cache_valid(entry.found, entry.updated_at, now)
+    {
+        return if entry.found {
+            entry.qobuz_id
+        } else {
+            String::new()
+        };
+    }
+    if qobuz.is_rate_limited() {
+        return String::new();
+    }
+    match search_qobuz_album_fast(qobuz, &alb.artist, &alb.title).await {
+        Some(m) => {
+            let qid =
+                m.id.trim()
+                    .strip_prefix("qobuz:")
+                    .unwrap_or(m.id.trim())
+                    .to_string();
+            let _ = catalog.put_rec_qobuz_map("seed_album", &alb.id, &qid, "", !qid.is_empty());
+            qid
         }
-        if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("album", &req.mbid)
-            && cache_valid(entry.found, entry.updated_at, now)
-        {
-            if entry.found
-                && let Ok(alb) = serde_json::from_str::<Album>(&entry.payload_json)
-            {
-                hits.push((req.mbid, alb));
-            }
-            continue;
-        }
-        if misses.len() < MAX_UNCACHED_PER_REQUEST {
-            misses.push(req);
+        None => {
+            let _ = catalog.put_rec_qobuz_map("seed_album", &alb.id, "", "", false);
+            String::new()
         }
     }
-
-    if misses.is_empty() || qobuz.is_rate_limited() {
-        return hits;
-    }
-
-    let fetched: Vec<(String, Option<Album>)> = stream::iter(misses)
-        .map(|req| {
-            let sem = Arc::clone(sem);
-            async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (req.mbid, None);
-                };
-                let found = search_qobuz_album_fast(qobuz, &req.artist, &req.title).await;
-                (req.mbid, found)
-            }
-        })
-        .buffer_unordered(HYDRATE_CONCURRENCY)
-        .collect()
-        .await;
-
-    for (mbid, opt) in fetched {
-        match opt {
-            Some(alb) => {
-                let json = serde_json::to_string(&alb).unwrap_or_default();
-                let _ = catalog.put_rec_qobuz_map("album", &mbid, &alb.external_id, &json, true);
-                hits.push((mbid, alb));
-            }
-            None => {
-                let _ = catalog.put_rec_qobuz_map("album", &mbid, "", "", false);
-            }
-        }
-    }
-    hits
 }
 
-/// Resolves a batch of `tacet-rec` artist candidates into Qobuz `Artist`s using cache + bounded search.
-pub async fn hydrate_artists(
+/// Resolves an artist name to its Qobuz artist ID using `rec_qobuz_map` first (0 HTTP calls warm).
+pub async fn resolve_cached_qobuz_artist_id(
     catalog: &Catalog,
     qobuz: &QobuzClient,
-    sem: &Arc<Semaphore>,
-    reqs: Vec<ArtistLookupReq>,
-    target_count: usize,
-) -> Vec<(String, QobuzArtist)> {
-    if reqs.is_empty() || !qobuz.is_connected() {
-        return Vec::new();
+    name: &str,
+    hint: Option<i64>,
+) -> Option<i64> {
+    if let Some(id) = hint
+        && id > 0
+    {
+        return Some(id);
+    }
+    let target = norm_key(name);
+    if target.is_empty() {
+        return None;
     }
     let now = Utc::now().timestamp();
-    let cap = target_count.max(1);
-    let mut hits = Vec::new();
-    let mut misses = Vec::new();
-
-    for req in reqs {
-        if hits.len() + misses.len() >= cap {
-            break;
+    if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("seed_artist", &target)
+        && cache_valid(entry.found, entry.updated_at, now)
+    {
+        return if entry.found {
+            entry.qobuz_id.parse::<i64>().ok().filter(|&n| n > 0)
+        } else {
+            None
+        };
+    }
+    if qobuz.is_rate_limited() {
+        return None;
+    }
+    let found = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(name, 5, 0))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|sr| sr.artists.into_iter().find(|a| norm_key(&a.name) == target))
+        .map(|a| a.id);
+    match found {
+        Some(id) => {
+            let _ = catalog.put_rec_qobuz_map("seed_artist", &target, &id.to_string(), "", true);
+            Some(id)
         }
-        if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("artist", &req.mbid)
-            && cache_valid(entry.found, entry.updated_at, now)
-        {
-            if entry.found
-                && let Ok(cached) = serde_json::from_str::<CachedArtistPayload>(&entry.payload_json)
-            {
-                hits.push((
-                    req.mbid,
-                    QobuzArtist {
-                        id: cached.id,
-                        name: cached.name,
-                        artwork_url: cached.artwork_url,
-                        albums_count: cached.albums_count,
-                        biography: String::new(),
-                    },
-                ));
-            }
-            continue;
-        }
-        if misses.len() < MAX_UNCACHED_PER_REQUEST {
-            misses.push(req);
+        None => {
+            let _ = catalog.put_rec_qobuz_map("seed_artist", &target, "", "", false);
+            None
         }
     }
-
-    if misses.is_empty() || qobuz.is_rate_limited() {
-        return hits;
-    }
-
-    let fetched: Vec<(String, Option<QobuzArtist>)> = stream::iter(misses)
-        .map(|req| {
-            let sem = Arc::clone(sem);
-            async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (req.mbid, None);
-                };
-                let target_norm = norm_key(&req.name);
-                let found = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&req.name, 5, 0))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|sr| {
-                        sr.artists
-                            .into_iter()
-                            .find(|a| norm_key(&a.name) == target_norm)
-                    });
-                (req.mbid, found)
-            }
-        })
-        .buffer_unordered(HYDRATE_CONCURRENCY)
-        .collect()
-        .await;
-
-    for (mbid, opt) in fetched {
-        match opt {
-            Some(art) => {
-                let payload = CachedArtistPayload {
-                    id: art.id,
-                    name: art.name.clone(),
-                    artwork_url: art.artwork_url.clone(),
-                    albums_count: art.albums_count,
-                };
-                let json = serde_json::to_string(&payload).unwrap_or_default();
-                let _ =
-                    catalog.put_rec_qobuz_map("artist", &mbid, &art.id.to_string(), &json, true);
-                hits.push((mbid, art));
-            }
-            None => {
-                let _ = catalog.put_rec_qobuz_map("artist", &mbid, "", "", false);
-            }
-        }
-    }
-    hits
 }
 
 /// Resolves a batch of `tacet-rec` track candidates into playable Qobuz `Track`s.

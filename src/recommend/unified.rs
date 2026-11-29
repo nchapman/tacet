@@ -9,9 +9,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tacet_rec::{
-    ArtistRecommendOptions, ColdRecordingSeed, EntityTable, RecommenderEngine,
-    RecordingRecommendOptions, ReleaseGroupRecommendOptions, RerankOptions, ResolvedQuery,
-    SeedSpec, SeedType,
+    ColdRecordingSeed, EntityTable, RecommenderEngine, RecordingRecommendOptions, RerankOptions,
+    ResolvedQuery, SeedSpec, SeedType,
 };
 
 use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
@@ -24,8 +23,7 @@ use super::local_index::{
     resolve_artist_row, resolve_genre_fallback, resolve_track_row,
 };
 use super::resolver::{
-    AlbumLookupReq, ArtistLookupReq, TrackLookupReq, hydrate_albums, hydrate_artists,
-    hydrate_tracks, search_qobuz_album_fast,
+    TrackLookupReq, hydrate_tracks, resolve_cached_qobuz_album_id, resolve_cached_qobuz_artist_id,
 };
 
 const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -337,18 +335,9 @@ pub async fn similar_albums(
         signals_used.push("sonic");
     }
 
-    // 4 & 5. Run Qobuz Pattern 1 hot path and Pattern 2 catalog discovery in parallel
+    // 4. Pattern 1 only: Qobuz /album/suggest (0-2 Qobuz calls cold, 0 warm) reranked by tacet-rec + Sonic
     if let Some(qb) = svc.connected_qobuz() {
-        let p1_fut = fetch_qobuz_similar_albums(&svc.catalog, qb, &seed, limit * 2);
-        let p2_fut = async {
-            if let (Some(eng), Some(rq)) = (engine.as_deref(), rec_seed.as_ref()) {
-                fetch_pattern2_albums(svc, eng, local_idx.as_deref(), rq, &seed_key, limit).await
-            } else {
-                Vec::new()
-            }
-        };
-        let (qobuz_items, p2_items) = tokio::join!(p1_fut, p2_fut);
-
+        let qobuz_items = fetch_qobuz_similar_albums(&svc.catalog, qb, &seed, limit * 2).await;
         if !qobuz_items.is_empty() {
             signals_used.push("qobuz");
             merge_qobuz_albums(
@@ -360,7 +349,6 @@ pub async fn similar_albums(
                 &mut cands,
             );
         }
-        merge_pattern2_albums(p2_items, &seed_key, &mut cands);
     }
 
     let items = rank_and_cap_albums(cands, limit);
@@ -513,36 +501,13 @@ async fn fetch_qobuz_similar_albums(
     seed: &Album,
     limit: usize,
 ) -> Vec<Album> {
-    let qid = resolve_qobuz_album_id(qobuz, seed).await;
+    let qid = resolve_cached_qobuz_album_id(catalog, qobuz, seed).await;
     if qid.is_empty() {
         return Vec::new();
     }
     match tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qobuz.similar_albums(&qid, limit as i32)).await {
         Ok(Ok(items)) => catalog.prefer_local_albums(items),
         _ => Vec::new(),
-    }
-}
-
-async fn resolve_qobuz_album_id(qobuz: &crate::qobuz::Client, alb: &Album) -> String {
-    if let Some(raw) = alb.id.strip_prefix("qobuz:") {
-        return raw.trim().to_string();
-    }
-    for v in &alb.versions {
-        if let Some(raw) = v.id.strip_prefix("qobuz:") {
-            return raw.trim().to_string();
-        }
-    }
-    if qobuz.is_rate_limited() {
-        return String::new();
-    }
-    match search_qobuz_album_fast(qobuz, &alb.artist, &alb.title).await {
-        Some(m) => {
-            m.id.trim()
-                .strip_prefix("qobuz:")
-                .unwrap_or(m.id.trim())
-                .to_string()
-        }
-        None => String::new(),
     }
 }
 
@@ -606,121 +571,6 @@ fn merge_qobuz_albums(
                 signal: SignalInput {
                     rec: rec_opt,
                     qobuz_rank: Some(rank),
-                    ..Default::default()
-                },
-            });
-    }
-}
-
-async fn fetch_pattern2_albums(
-    svc: &RecommendService,
-    engine: &RecommenderEngine,
-    lidx: Option<&LocalRecIndex>,
-    rq: &RecQuerySeed,
-    seed_key: &str,
-    limit: usize,
-) -> Vec<(Album, f32, f32)> {
-    let Some(qobuz) = svc.connected_qobuz() else {
-        return Vec::new();
-    };
-    let opts = ReleaseGroupRecommendOptions {
-        limit: (limit * 2).clamp(16, 24),
-        diversity: 0.25,
-        ..Default::default()
-    };
-    let Ok(resp) = engine.recommend_release_groups(&rq.seeds, &rq.cold, &opts) else {
-        return Vec::new();
-    };
-    if resp.release_groups.is_empty() {
-        return Vec::new();
-    }
-
-    // Score the ANN results on the exact same fixed-background scale, preserving per-item alignment
-    let resolved_rows: Vec<(usize, usize)> = resp
-        .release_groups
-        .iter()
-        .enumerate()
-        .filter_map(|(i, rg)| {
-            engine
-                .resolve_album_index(&rg.release_group_mbid)
-                .map(|(_, r)| (i, r))
-        })
-        .collect();
-    let mut z_by_pos: HashMap<usize, f32> = HashMap::with_capacity(resolved_rows.len());
-    let mut row_by_pos: HashMap<usize, usize> = HashMap::with_capacity(resolved_rows.len());
-    if !resolved_rows.is_empty() {
-        let rows: Vec<usize> = resolved_rows.iter().map(|&(_, r)| r).collect();
-        let batch = engine.score_table_rows(
-            EntityTable::ReleaseGroup,
-            &rows,
-            &rq.query,
-            &RerankOptions::default(),
-        );
-        for ((pos, row), &score) in resolved_rows.into_iter().zip(batch.scores.iter()) {
-            z_by_pos.insert(pos, z_score(score, batch.bg_mean, batch.bg_std));
-            row_by_pos.insert(pos, row);
-        }
-    }
-
-    let mut reqs = Vec::new();
-    let mut z_by_mbid: HashMap<String, f32> = HashMap::new();
-    for (idx, rg) in resp.release_groups.iter().enumerate() {
-        let key = format!("{}|{}", norm_key(&rg.artist), norm_key(&rg.title));
-        if key == seed_key {
-            continue;
-        }
-        // Skip if already in local index (Pattern 1 local scan already scored it)
-        if let Some(li) = lidx
-            && let Some(row) = row_by_pos.get(&idx)
-            && li.row_to_album.contains_key(row)
-        {
-            continue;
-        }
-        let z = z_by_pos.get(&idx).copied().unwrap_or(1.5);
-        z_by_mbid.insert(rg.release_group_mbid.clone(), z);
-        reqs.push(AlbumLookupReq {
-            mbid: rg.release_group_mbid.clone(),
-            artist: rg.artist.clone(),
-            title: rg.title.clone(),
-        });
-    }
-
-    let target = limit.clamp(6, 10);
-    let hydrated = hydrate_albums(&svc.catalog, qobuz, &svc.qobuz_resolve_sem, reqs, target).await;
-    let preferred = svc
-        .catalog
-        .prefer_local_albums(hydrated.iter().map(|(_, a)| a.clone()).collect());
-    hydrated
-        .into_iter()
-        .zip(preferred)
-        .map(|((mbid, _), alb)| {
-            let z = z_by_mbid.get(&mbid).copied().unwrap_or(1.5);
-            (alb, z, rq.conf * CONF_TIER0_MBID)
-        })
-        .collect()
-}
-
-fn merge_pattern2_albums(
-    items: Vec<(Album, f32, f32)>,
-    seed_key: &str,
-    cands: &mut HashMap<String, AlbumCand>,
-) {
-    for (alb, z, conf) in items {
-        let key = album_dedupe_key(&alb);
-        if key == seed_key || key == "|" {
-            continue;
-        }
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                if e.signal.rec.is_none() {
-                    e.signal.rec = Some((z, conf));
-                }
-            })
-            .or_insert_with(|| AlbumCand {
-                album: alb,
-                signal: SignalInput {
-                    rec: Some((z, conf)),
                     ..Default::default()
                 },
             });
@@ -816,43 +666,22 @@ pub async fn similar_artists(
         signals_used.push("sonic");
     }
 
-    // 3. Qobuz Pattern 1 + Pattern 2 in parallel
-    if let Some(qb) = svc.connected_qobuz() {
-        let p1_fut = async {
-            let qid = resolve_qobuz_artist_id(qb, &seed_name, qobuz_artist_id).await?;
-            tokio::time::timeout(
-                QOBUZ_HOT_TIMEOUT,
-                qb.similar_artists(qid, (limit * 2) as i32),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-        };
-        let p2_fut = async {
-            if let (Some(eng), Some(rq)) = (engine.as_deref(), rec_seed.as_ref()) {
-                fetch_pattern2_artists(svc, eng, local_idx.as_deref(), rq, &seed_name, limit).await
-            } else {
-                Vec::new()
-            }
-        };
-        let (p1_items, p2_items) = tokio::join!(p1_fut, p2_fut);
-
-        if let Some(items) = p1_items
-            && !items.is_empty()
-        {
-            signals_used.push("qobuz");
-            merge_qobuz_artists(
-                items,
-                engine.as_deref(),
-                rec_seed.as_ref(),
-                &seed_name,
-                &local_artists,
-                &mut cands,
-            );
-        }
-        merge_pattern2_artists(
-            p2_items,
+    // 3. Pattern 1 only: Qobuz /artist/getSimilarArtists (0-1 Qobuz calls cold, 0 warm) reranked by tacet-rec + Sonic
+    if let Some(qb) = svc.connected_qobuz()
+        && let Some(qid) =
+            resolve_cached_qobuz_artist_id(&svc.catalog, qb, &seed_name, qobuz_artist_id).await
+        && let Ok(Ok(items)) = tokio::time::timeout(
+            QOBUZ_HOT_TIMEOUT,
+            qb.similar_artists(qid, (limit * 2) as i32),
+        )
+        .await
+        && !items.is_empty()
+    {
+        signals_used.push("qobuz");
+        merge_qobuz_artists(
+            items,
             engine.as_deref(),
+            rec_seed.as_ref(),
             &seed_name,
             &local_artists,
             &mut cands,
@@ -1058,28 +887,6 @@ fn collect_sonic_artists(
     true
 }
 
-async fn resolve_qobuz_artist_id(
-    qobuz: &crate::qobuz::Client,
-    name: &str,
-    hint: Option<i64>,
-) -> Option<i64> {
-    if let Some(id) = hint
-        && id > 0
-    {
-        return Some(id);
-    }
-    if name.trim().is_empty() || qobuz.is_rate_limited() {
-        return None;
-    }
-    let target = norm_key(name);
-    tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qobuz.search(name, 5, 0))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|sr| sr.artists.into_iter().find(|a| norm_key(&a.name) == target))
-        .map(|a| a.id)
-}
-
 fn merge_qobuz_artists(
     items: Vec<crate::qobuz::Artist>,
     engine: Option<&RecommenderEngine>,
@@ -1158,124 +965,6 @@ fn merge_qobuz_artists(
     }
 }
 
-async fn fetch_pattern2_artists(
-    svc: &RecommendService,
-    engine: &RecommenderEngine,
-    lidx: Option<&LocalRecIndex>,
-    rq: &RecQuerySeed,
-    seed_name: &str,
-    limit: usize,
-) -> Vec<(crate::qobuz::Artist, f32, f32)> {
-    let Some(qobuz) = svc.connected_qobuz() else {
-        return Vec::new();
-    };
-    let opts = ArtistRecommendOptions {
-        limit: (limit * 2).clamp(14, 24),
-        ..Default::default()
-    };
-    let Ok(resp) = engine.recommend_artists(&rq.seeds, &rq.cold, &opts) else {
-        return Vec::new();
-    };
-    if resp.artists.is_empty() {
-        return Vec::new();
-    }
-
-    let resolved_rows: Vec<(usize, usize)> = resp
-        .artists
-        .iter()
-        .enumerate()
-        .filter_map(|(i, a)| {
-            engine
-                .resolve_artist_index(&a.artist_mbid)
-                .map(|(_, r)| (i, r))
-        })
-        .collect();
-    let mut z_by_pos: HashMap<usize, f32> = HashMap::with_capacity(resolved_rows.len());
-    let mut row_by_pos: HashMap<usize, usize> = HashMap::with_capacity(resolved_rows.len());
-    if !resolved_rows.is_empty() {
-        let rows: Vec<usize> = resolved_rows.iter().map(|&(_, r)| r).collect();
-        let batch = engine.score_table_rows(
-            EntityTable::Artist,
-            &rows,
-            &rq.query,
-            &RerankOptions::default(),
-        );
-        for ((pos, row), &score) in resolved_rows.into_iter().zip(batch.scores.iter()) {
-            z_by_pos.insert(pos, z_score(score, batch.bg_mean, batch.bg_std));
-            row_by_pos.insert(pos, row);
-        }
-    }
-
-    let mut reqs = Vec::new();
-    let mut z_by_mbid: HashMap<String, f32> = HashMap::new();
-    for (idx, art) in resp.artists.iter().enumerate() {
-        if is_self_artist(Some(engine), seed_name, &art.name) {
-            continue;
-        }
-        let key = norm_key(&art.name);
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(li) = lidx
-            && let Some(row) = row_by_pos.get(&idx)
-            && li.row_to_artist.contains_key(row)
-        {
-            continue;
-        }
-        let z = z_by_pos.get(&idx).copied().unwrap_or(1.5);
-        z_by_mbid.insert(art.artist_mbid.clone(), z);
-        reqs.push(ArtistLookupReq {
-            mbid: art.artist_mbid.clone(),
-            name: art.name.clone(),
-        });
-    }
-
-    let target = limit.clamp(6, 10);
-    let hydrated = hydrate_artists(&svc.catalog, qobuz, &svc.qobuz_resolve_sem, reqs, target).await;
-    hydrated
-        .into_iter()
-        .map(|(mbid, art)| {
-            let z = z_by_mbid.get(&mbid).copied().unwrap_or(1.5);
-            (art, z, rq.conf * CONF_TIER0_MBID)
-        })
-        .collect()
-}
-
-fn merge_pattern2_artists(
-    items: Vec<(crate::qobuz::Artist, f32, f32)>,
-    engine: Option<&RecommenderEngine>,
-    seed_name: &str,
-    local_artists: &HashMap<String, LocalArtistMeta>,
-    cands: &mut HashMap<String, ArtistCand>,
-) {
-    for (art, z, conf) in items {
-        let key = norm_key(&art.name);
-        if key.is_empty() || is_self_artist(engine, seed_name, &art.name) {
-            continue;
-        }
-        let meta = local_artists.get(&key);
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                if e.signal.rec.is_none() {
-                    e.signal.rec = Some((z, conf));
-                }
-            })
-            .or_insert_with(|| ArtistCand {
-                name: meta.map_or_else(|| art.name.clone(), |m| m.display_name.clone()),
-                qobuz_id: Some(art.id),
-                artwork_url: art.artwork_url,
-                in_library: meta.is_some(),
-                album_count: meta.map_or(art.albums_count, |m| m.album_count),
-                track_count: meta.map_or(0, |m| m.track_count),
-                signal: SignalInput {
-                    rec: Some((z, conf)),
-                    ..Default::default()
-                },
-            });
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Unified Similar Tracks (Queue Related Tab)
 // ---------------------------------------------------------------------------
@@ -1333,39 +1022,22 @@ pub async fn similar_tracks(
         signals_used.push("sonic");
     }
 
-    // 3. Qobuz Track Radio (Pattern 1) + Pattern 2 catalog discovery in parallel
-    if let Some(qb) = svc.connected_qobuz() {
-        let p1_fut = async {
-            let qtid = resolve_qobuz_track_id(qb, &seed).await?;
-            tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qtid))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        };
-        let p2_fut = async {
-            if let (Some(eng), Some(rq)) = (engine.as_deref(), rec_seed.as_ref()) {
-                fetch_pattern2_tracks(svc, eng, local_idx.as_deref(), rq, &seed_key, limit).await
-            } else {
-                Vec::new()
-            }
-        };
-        let (p1_tracks, p2_tracks) = tokio::join!(p1_fut, p2_fut);
-
-        if let Some(tracks) = p1_tracks
-            && !tracks.is_empty()
-        {
-            signals_used.push("qobuz");
-            let preferred = svc.catalog.prefer_local_tracks(tracks);
-            merge_qobuz_tracks(
-                preferred,
-                engine.as_deref(),
-                rec_seed.as_ref(),
-                &seed.id,
-                &seed_key,
-                &mut cands,
-            );
-        }
-        merge_pattern2_tracks(p2_tracks, &seed_key, &mut cands);
+    // 3. Pattern 1 only: Qobuz Track Radio (0-2 Qobuz calls) reranked by tacet-rec + Sonic
+    if let Some(qb) = svc.connected_qobuz()
+        && let Some(qtid) = resolve_qobuz_track_id(qb, &seed).await
+        && let Ok(Ok(tracks)) = tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qtid)).await
+        && !tracks.is_empty()
+    {
+        signals_used.push("qobuz");
+        let preferred = svc.catalog.prefer_local_tracks(tracks);
+        merge_qobuz_tracks(
+            preferred,
+            engine.as_deref(),
+            rec_seed.as_ref(),
+            &seed.id,
+            &seed_key,
+            &mut cands,
+        );
     }
 
     let items = rank_and_cap_tracks(cands, &seed.artist, limit);
