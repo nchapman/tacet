@@ -74,27 +74,20 @@ impl RadioEngine {
             candidates_from_sonic(&resolved, &self.catalog, &self.sonic_index, fetch_limit);
         let fallback_cands =
             candidates_from_fallback(&resolved, &self.catalog, req.scope, fetch_limit);
-
-        // Concurrent Qobuz Pattern 1 + Embedded tacet-rec (local + Pattern 2)
-        let qobuz_fut = async {
-            if req.scope == RadioScope::All
-                && let Some(q) = &self.qobuz
-                && q.is_connected()
-            {
-                candidates_from_qobuz(&resolved, q, &listened_qobuz_ids, fetch_limit).await
-            } else {
-                Vec::new()
-            }
-        };
-        let rec_fut = async {
-            if let Some(ref svc) = self.recommend {
-                candidates_from_recommender(&resolved, svc, req.scope, fetch_limit).await
-            } else {
-                (Vec::new(), None)
-            }
+        let (rec_cands, rec_query) = match &self.recommend {
+            Some(svc) => candidates_from_recommender(&resolved, svc, fetch_limit),
+            None => (Vec::new(), None),
         };
 
-        let (qobuz_cands, (rec_cands, rec_query)) = tokio::join!(qobuz_fut, rec_fut);
+        // Qobuz Pattern 1 radio candidates (0-2 calls, no per-track search hydration)
+        let qobuz_cands = if req.scope == RadioScope::All
+            && let Some(q) = &self.qobuz
+            && q.is_connected()
+        {
+            candidates_from_qobuz(&resolved, q, &listened_qobuz_ids, fetch_limit).await
+        } else {
+            Vec::new()
+        };
 
         let mut all_candidates = Vec::with_capacity(
             rec_cands.len() + sonic_cands.len() + qobuz_cands.len() + fallback_cands.len(),
