@@ -1,8 +1,9 @@
 //! Unified recommendation pipelines for Albums, Artists, Tracks, and Vibe prompts.
 //!
-//! Each pipeline runs the same 3-stage `Recall → Score → Sequence` flow over whichever
-//! signals are currently active (`tacet-rec`, `SonicIndex`, Qobuz), returning a single
-//! deduplicated, local-preferred list.
+//! Each pipeline gathers a reasonable candidate pool from the local library (`tacet-rec`
+//! local index + `SonicIndex`) and Qobuz Pattern 1 endpoints, then lets `tacet-rec`
+//! rerank the entire pool uniformly (with optional additive boosts and graceful Sonic /
+//! Qobuz rank fallback for items `tacet-rec` cannot score).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCA
 use crate::sonic::{MODEL_VERSION, SonicIndex};
 
 use super::RecommendService;
-use super::fusion::{FusionWeights, SignalInput, fuse_signals, norm_key, z_score};
+use super::fusion::{RankSignal, norm_key, rank_score, z_score};
 use super::local_index::{
     CONF_GENRE_FALLBACK, CONF_TIER0_MBID, CONF_TIER3_ACAREC, LocalRecIndex, resolve_album_row,
     resolve_artist_row, resolve_genre_fallback, resolve_track_row,
@@ -283,7 +284,7 @@ fn is_self_artist(
 
 struct AlbumCand {
     album: Album,
-    signal: SignalInput,
+    signal: RankSignal,
 }
 
 pub async fn similar_albums(
@@ -316,14 +317,13 @@ pub async fn similar_albums(
         signals_used.push("recommender");
     }
 
-    // 2. Local tacet-rec scoring via score_table_rows
+    // 2. Gather local candidates (tacet-rec local index + Sonic neighbors)
     if let (Some(eng), Some(lidx), Some(rq)) =
         (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
     {
         collect_local_rec_albums(&svc.catalog, eng, lidx, rq, &seed.id, &seed_key, &mut cands);
     }
 
-    // 3. Local Sonic album centroids
     if collect_sonic_albums(
         &svc.catalog,
         &svc.sonic,
@@ -335,23 +335,23 @@ pub async fn similar_albums(
         signals_used.push("sonic");
     }
 
-    // 4. Pattern 1 only: Qobuz /album/suggest (0-2 Qobuz calls cold, 0 warm) reranked by tacet-rec + Sonic
+    // 3. Gather Qobuz Pattern 1 candidates (/album/suggest, 0-2 calls cold, 0 warm)
     if let Some(qb) = svc.connected_qobuz() {
         let qobuz_items = fetch_qobuz_similar_albums(&svc.catalog, qb, &seed, limit * 2).await;
         if !qobuz_items.is_empty() {
             signals_used.push("qobuz");
-            merge_qobuz_albums(
-                qobuz_items,
-                engine.as_deref(),
-                rec_seed.as_ref(),
-                &seed.id,
-                &seed_key,
-                &mut cands,
-            );
+            merge_qobuz_albums(qobuz_items, &seed.id, &seed_key, &mut cands);
         }
     }
 
-    let items = rank_and_cap_albums(cands, &seed.artist, limit);
+    // 4. Rerank the unified candidate pool with tacet-rec (Sonic / Qobuz fallback only)
+    let items = rerank_and_cap_albums(
+        cands,
+        engine.as_deref(),
+        rec_seed.as_ref(),
+        &seed.artist,
+        limit,
+    );
     UnifiedAlbumsResponse {
         items,
         signals: signals_used,
@@ -402,7 +402,7 @@ fn collect_local_rec_albums(
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     for (i, z) in scored.into_iter().take(60) {
-        let (ref alb_id, _, cand_conf) = lidx.album_row_list[i];
+        let (ref alb_id, _, _) = lidx.album_row_list[i];
         if alb_id == seed_id {
             continue;
         }
@@ -413,19 +413,18 @@ fn collect_local_rec_albums(
         if key == seed_key || key == "|" {
             continue;
         }
-        let conf = rq.conf * cand_conf;
         cands
             .entry(key)
             .and_modify(|e| {
-                e.signal.rec = Some((z, conf));
+                e.signal.rec_z = Some(z);
                 if e.album.source != SOURCE_LOCAL && alb.source == SOURCE_LOCAL {
                     e.album = alb.clone();
                 }
             })
             .or_insert_with(|| AlbumCand {
                 album: alb,
-                signal: SignalInput {
-                    rec: Some((z, conf)),
+                signal: RankSignal {
+                    rec_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -481,7 +480,6 @@ fn collect_sonic_albums(
         return false;
     }
     let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
-    let sonic_conf = (all_matches.len() as f32 / 25.0).clamp(0.25, 0.80);
 
     for (alb_id, sim) in all_matches.into_iter().take(top_k.max(24)) {
         if alb_id == seed_id {
@@ -498,15 +496,15 @@ fn collect_sonic_albums(
         cands
             .entry(key)
             .and_modify(|e| {
-                e.signal.sonic = Some((z, sonic_conf));
+                e.signal.sonic_z = Some(z);
                 if e.album.source != SOURCE_LOCAL && alb.source == SOURCE_LOCAL {
                     e.album = alb.clone();
                 }
             })
             .or_insert_with(|| AlbumCand {
                 album: alb,
-                signal: SignalInput {
-                    sonic: Some((z, sonic_conf)),
+                signal: RankSignal {
+                    sonic_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -532,31 +530,61 @@ async fn fetch_qobuz_similar_albums(
 
 fn merge_qobuz_albums(
     items: Vec<Album>,
-    engine: Option<&RecommenderEngine>,
-    rec_seed: Option<&RecQuerySeed>,
     seed_id: &str,
     seed_key: &str,
     cands: &mut HashMap<String, AlbumCand>,
 ) {
-    // Batch-score all resolvable Qobuz candidates via score_table_rows:
-    // direct album match (MBID/UPC) first, then shared-space artist match fallback.
-    let mut rec_z_by_idx: HashMap<usize, (f32, f32)> = HashMap::new();
+    for (rank, alb) in items.into_iter().enumerate() {
+        if alb.id == seed_id {
+            continue;
+        }
+        let key = album_dedupe_key(&alb);
+        if key == seed_key || key == "|" {
+            continue;
+        }
+        cands
+            .entry(key)
+            .and_modify(|e| {
+                e.signal.qobuz_rank = Some(e.signal.qobuz_rank.map_or(rank, |prev| prev.min(rank)));
+                if e.album.artwork_url.is_empty() && !alb.artwork_url.is_empty() {
+                    e.album.artwork_url = alb.artwork_url.clone();
+                }
+            })
+            .or_insert_with(|| AlbumCand {
+                album: alb,
+                signal: RankSignal {
+                    qobuz_rank: Some(rank),
+                    ..Default::default()
+                },
+            });
+    }
+}
+
+fn rerank_and_cap_albums(
+    cands: HashMap<String, AlbumCand>,
+    engine: Option<&RecommenderEngine>,
+    rec_seed: Option<&RecQuerySeed>,
+    seed_artist: &str,
+    limit: usize,
+) -> Vec<Album> {
+    let mut pool: Vec<AlbumCand> = cands.into_values().collect();
+
+    // Score every candidate missing a tacet-rec score uniformly (exact album first, else artist)
     if let (Some(eng), Some(rq)) = (engine, rec_seed) {
         let mut alb_pos = Vec::new();
         let mut alb_rows = Vec::new();
-        let mut alb_conf = Vec::new();
         let mut art_pos = Vec::new();
         let mut art_rows = Vec::new();
-        let mut art_conf = Vec::new();
-        for (i, alb) in items.iter().enumerate() {
-            if let Some((_, row, conf)) = resolve_album_row(eng, alb) {
+        for (i, c) in pool.iter().enumerate() {
+            if c.signal.rec_z.is_some() {
+                continue;
+            }
+            if let Some((_, row, _)) = resolve_album_row(eng, &c.album) {
                 alb_pos.push(i);
                 alb_rows.push(row);
-                alb_conf.push(conf);
-            } else if let Some((_, row, conf)) = resolve_artist_row(eng, &alb.artist, "") {
+            } else if let Some((_, row, _)) = resolve_artist_row(eng, &c.album.artist, "") {
                 art_pos.push(i);
                 art_rows.push(row);
-                art_conf.push(conf * 0.70);
             }
         }
         if !alb_rows.is_empty() {
@@ -567,8 +595,8 @@ fn merge_qobuz_albums(
                 &RerankOptions::default(),
             );
             for (k, &pos) in alb_pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(pos, (z, rq.conf * alb_conf[k]));
+                pool[pos].signal.rec_z =
+                    Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
             }
         }
         if !art_rows.is_empty() {
@@ -579,54 +607,19 @@ fn merge_qobuz_albums(
                 &RerankOptions::default(),
             );
             for (k, &pos) in art_pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(pos, (z, rq.conf * art_conf[k]));
+                pool[pos].signal.rec_z =
+                    Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
             }
         }
     }
 
-    for (rank, alb) in items.into_iter().enumerate() {
-        if alb.id == seed_id {
-            continue;
-        }
-        let key = album_dedupe_key(&alb);
-        if key == seed_key || key == "|" {
-            continue;
-        }
-        let rec_opt = rec_z_by_idx.get(&rank).copied();
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                e.signal.qobuz_rank = Some(e.signal.qobuz_rank.map_or(rank, |prev| prev.min(rank)));
-                if e.signal.rec.is_none() {
-                    e.signal.rec = rec_opt;
-                }
-                if e.album.artwork_url.is_empty() && !alb.artwork_url.is_empty() {
-                    e.album.artwork_url = alb.artwork_url.clone();
-                }
-            })
-            .or_insert_with(|| AlbumCand {
-                album: alb,
-                signal: SignalInput {
-                    rec: rec_opt,
-                    qobuz_rank: Some(rank),
-                    ..Default::default()
-                },
-            });
-    }
-}
-
-fn rank_and_cap_albums(
-    cands: HashMap<String, AlbumCand>,
-    seed_artist: &str,
-    limit: usize,
-) -> Vec<Album> {
+    let rec_active = rec_seed.is_some();
     let seed_ak = norm_key(seed_artist);
-    let mut scored: Vec<(Album, f32)> = cands
-        .into_values()
+    let mut scored: Vec<(Album, f32)> = pool
+        .into_iter()
         .map(|c| {
-            let f = fuse_signals(&c.signal, FusionWeights::ENTITY);
-            (c.album, f.score)
+            let r = rank_score(&c.signal, rec_active);
+            (c.album, r.score)
         })
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -649,7 +642,6 @@ fn rank_and_cap_albums(
         }
         out.push(alb);
     }
-    // Only backfill with same-artist albums if the shelf would otherwise be sparse
     if out.len() < limit {
         for alb in deferred_same_artist.into_iter().take(limit - out.len()) {
             out.push(alb);
@@ -669,7 +661,7 @@ struct ArtistCand {
     in_library: bool,
     album_count: i32,
     track_count: i32,
-    signal: SignalInput,
+    signal: RankSignal,
 }
 
 pub async fn similar_artists(
@@ -699,14 +691,13 @@ pub async fn similar_artists(
         signals_used.push("recommender");
     }
 
-    // 1. Local tacet-rec scoring
+    // 1. Gather local candidates (tacet-rec local index + Sonic neighbors)
     if let (Some(eng), Some(lidx), Some(rq)) =
         (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
     {
         collect_local_rec_artists(eng, lidx, rq, &seed_name, &local_artists, &mut cands);
     }
 
-    // 2. Local Sonic artist centroids
     if collect_sonic_artists(
         &svc.catalog,
         &svc.sonic,
@@ -719,7 +710,7 @@ pub async fn similar_artists(
         signals_used.push("sonic");
     }
 
-    // 3. Pattern 1 only: Qobuz /artist/getSimilarArtists (0-1 Qobuz calls cold, 0 warm) reranked by tacet-rec + Sonic
+    // 2. Gather Qobuz Pattern 1 candidates (/artist/getSimilarArtists, 0-1 calls cold, 0 warm)
     if let Some(qb) = svc.connected_qobuz()
         && let Some(qid) =
             resolve_cached_qobuz_artist_id(&svc.catalog, qb, &seed_name, qobuz_artist_id).await
@@ -734,31 +725,14 @@ pub async fn similar_artists(
         merge_qobuz_artists(
             items,
             engine.as_deref(),
-            rec_seed.as_ref(),
             &seed_name,
             &local_artists,
             &mut cands,
         );
     }
 
-    let mut ranked: Vec<UnifiedArtistItem> = cands
-        .into_values()
-        .map(|c| {
-            let f = fuse_signals(&c.signal, FusionWeights::ENTITY);
-            UnifiedArtistItem {
-                name: c.name,
-                qobuz_id: c.qobuz_id,
-                artwork_url: c.artwork_url,
-                in_library: c.in_library,
-                album_count: c.album_count,
-                track_count: c.track_count,
-                score: f.score,
-                sources: f.sources,
-            }
-        })
-        .collect();
-    ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
-    ranked.truncate(limit);
+    // 3. Rerank the unified candidate pool with tacet-rec (Sonic / Qobuz fallback only)
+    let ranked = rerank_artists(cands, engine.as_deref(), rec_seed.as_ref(), limit);
 
     UnifiedArtistsResponse {
         items: ranked,
@@ -847,7 +821,7 @@ fn collect_local_rec_artists(
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     for (i, z) in scored.into_iter().take(60) {
-        let (ref name, _, cand_conf) = lidx.artist_row_list[i];
+        let (ref name, _, _) = lidx.artist_row_list[i];
         if is_self_artist(Some(engine), seed_name, name) {
             continue;
         }
@@ -856,10 +830,9 @@ fn collect_local_rec_artists(
             continue;
         }
         let meta = local_artists.get(&key);
-        let conf = rq.conf * cand_conf;
         cands
             .entry(key)
-            .and_modify(|e| e.signal.rec = Some((z, conf)))
+            .and_modify(|e| e.signal.rec_z = Some(z))
             .or_insert_with(|| ArtistCand {
                 name: meta.map_or_else(|| name.clone(), |m| m.display_name.clone()),
                 qobuz_id: None,
@@ -867,8 +840,8 @@ fn collect_local_rec_artists(
                 in_library: true,
                 album_count: meta.map_or(0, |m| m.album_count),
                 track_count: meta.map_or(0, |m| m.track_count),
-                signal: SignalInput {
-                    rec: Some((z, conf)),
+                signal: RankSignal {
+                    rec_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -911,7 +884,6 @@ fn collect_sonic_artists(
         return false;
     }
     let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
-    let sonic_conf = (all_matches.len() as f32 / 25.0).clamp(0.25, 0.80);
 
     for (key, sim) in all_matches.into_iter().take(top_k.max(24)) {
         let name = display_names.get(&key).cloned().unwrap_or_default();
@@ -922,7 +894,7 @@ fn collect_sonic_artists(
         let z = z_score(sim, bg_mean, bg_std);
         cands
             .entry(key)
-            .and_modify(|e| e.signal.sonic = Some((z, sonic_conf)))
+            .and_modify(|e| e.signal.sonic_z = Some(z))
             .or_insert_with(|| ArtistCand {
                 name: meta.map_or(name, |m| m.display_name.clone()),
                 qobuz_id: None,
@@ -930,8 +902,8 @@ fn collect_sonic_artists(
                 in_library: true,
                 album_count: meta.map_or(0, |m| m.album_count),
                 track_count: meta.map_or(0, |m| m.track_count),
-                signal: SignalInput {
-                    sonic: Some((z, sonic_conf)),
+                signal: RankSignal {
+                    sonic_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -942,37 +914,10 @@ fn collect_sonic_artists(
 fn merge_qobuz_artists(
     items: Vec<crate::qobuz::Artist>,
     engine: Option<&RecommenderEngine>,
-    rec_seed: Option<&RecQuerySeed>,
     seed_name: &str,
     local_artists: &HashMap<String, LocalArtistMeta>,
     cands: &mut HashMap<String, ArtistCand>,
 ) {
-    let mut rec_z_by_idx: HashMap<usize, (f32, f32)> = HashMap::new();
-    if let (Some(eng), Some(rq)) = (engine, rec_seed) {
-        let mut pos = Vec::new();
-        let mut rows = Vec::new();
-        let mut confs = Vec::new();
-        for (i, art) in items.iter().enumerate() {
-            if let Some((_, row, conf)) = resolve_artist_row(eng, &art.name, "") {
-                pos.push(i);
-                rows.push(row);
-                confs.push(conf);
-            }
-        }
-        if !rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Artist,
-                &rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
-            for (k, &p) in pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(p, (z, rq.conf * confs[k]));
-            }
-        }
-    }
-
     for (rank, art) in items.into_iter().enumerate() {
         if is_self_artist(engine, seed_name, &art.name) {
             continue;
@@ -982,7 +927,6 @@ fn merge_qobuz_artists(
             continue;
         }
         let meta = local_artists.get(&key);
-        let rec_opt = rec_z_by_idx.get(&rank).copied();
         cands
             .entry(key)
             .and_modify(|e| {
@@ -992,9 +936,6 @@ fn merge_qobuz_artists(
                 }
                 if !art.artwork_url.is_empty() {
                     e.artwork_url = art.artwork_url.clone();
-                }
-                if e.signal.rec.is_none() {
-                    e.signal.rec = rec_opt;
                 }
             })
             .or_insert_with(|| ArtistCand {
@@ -1008,13 +949,67 @@ fn merge_qobuz_artists(
                 in_library: meta.is_some(),
                 album_count: meta.map_or(art.albums_count, |m| m.album_count),
                 track_count: meta.map_or(0, |m| m.track_count),
-                signal: SignalInput {
-                    rec: rec_opt,
+                signal: RankSignal {
                     qobuz_rank: Some(rank),
                     ..Default::default()
                 },
             });
     }
+}
+
+fn rerank_artists(
+    cands: HashMap<String, ArtistCand>,
+    engine: Option<&RecommenderEngine>,
+    rec_seed: Option<&RecQuerySeed>,
+    limit: usize,
+) -> Vec<UnifiedArtistItem> {
+    let mut pool: Vec<ArtistCand> = cands.into_values().collect();
+
+    if let (Some(eng), Some(rq)) = (engine, rec_seed) {
+        let mut pos = Vec::new();
+        let mut rows = Vec::new();
+        for (i, c) in pool.iter().enumerate() {
+            if c.signal.rec_z.is_some() {
+                continue;
+            }
+            if let Some((_, row, _)) = resolve_artist_row(eng, &c.name, "") {
+                pos.push(i);
+                rows.push(row);
+            }
+        }
+        if !rows.is_empty() {
+            let batch = eng.score_table_rows(
+                EntityTable::Artist,
+                &rows,
+                &rq.query,
+                &RerankOptions::default(),
+            );
+            for (k, &p) in pos.iter().enumerate() {
+                pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
+            }
+        }
+    }
+
+    let rec_active = rec_seed.is_some();
+    let mut ranked: Vec<UnifiedArtistItem> = pool
+        .into_iter()
+        .map(|c| {
+            let r = rank_score(&c.signal, rec_active);
+            UnifiedArtistItem {
+                name: c.name,
+                qobuz_id: c.qobuz_id,
+                artwork_url: c.artwork_url,
+                in_library: c.in_library,
+                album_count: c.album_count,
+                track_count: c.track_count,
+                score: r.score,
+                sources: r.sources,
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    ranked.truncate(limit);
+    ranked
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,7 +1018,7 @@ fn merge_qobuz_artists(
 
 struct TrackCand {
     track: Track,
-    signal: SignalInput,
+    signal: RankSignal,
 }
 
 pub async fn similar_tracks(
@@ -1055,14 +1050,13 @@ pub async fn similar_tracks(
         signals_used.push("recommender");
     }
 
-    // 1. Local tacet-rec tracks
+    // 1. Gather local candidates (tacet-rec local index + Sonic neighbors)
     if let (Some(eng), Some(lidx), Some(rq)) =
         (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
     {
         collect_local_rec_tracks(&svc.catalog, eng, lidx, rq, &seed.id, &seed_key, &mut cands);
     }
 
-    // 2. Local Sonic tracks
     if collect_sonic_tracks(
         &svc.catalog,
         &svc.sonic,
@@ -1074,7 +1068,7 @@ pub async fn similar_tracks(
         signals_used.push("sonic");
     }
 
-    // 3. Pattern 1 only: Qobuz Track Radio (0-2 Qobuz calls) reranked by tacet-rec + Sonic
+    // 2. Gather Qobuz Pattern 1 candidates (/radio/track, 0-2 calls)
     if let Some(qb) = svc.connected_qobuz()
         && let Some(qtid) = resolve_qobuz_track_id(qb, &seed).await
         && let Ok(Ok(tracks)) = tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qtid)).await
@@ -1082,17 +1076,17 @@ pub async fn similar_tracks(
     {
         signals_used.push("qobuz");
         let preferred = svc.catalog.prefer_local_tracks(tracks);
-        merge_qobuz_tracks(
-            preferred,
-            engine.as_deref(),
-            rec_seed.as_ref(),
-            &seed.id,
-            &seed_key,
-            &mut cands,
-        );
+        merge_qobuz_tracks(preferred, &seed.id, &seed_key, &mut cands);
     }
 
-    let items = rank_and_cap_tracks(cands, &seed.artist, limit);
+    // 3. Rerank the unified candidate pool with tacet-rec (Sonic / Qobuz fallback only)
+    let items = rerank_and_cap_tracks(
+        cands,
+        engine.as_deref(),
+        rec_seed.as_ref(),
+        &seed.artist,
+        limit,
+    );
     UnifiedTracksResponse {
         items,
         signals: signals_used,
@@ -1172,7 +1166,7 @@ fn collect_local_rec_tracks(
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     for (i, z) in scored.into_iter().take(80) {
-        let (ref tid, _, cand_conf) = lidx.track_row_list[i];
+        let (ref tid, _, _) = lidx.track_row_list[i];
         if tid == seed_id {
             continue;
         }
@@ -1183,14 +1177,13 @@ fn collect_local_rec_tracks(
         if key == seed_key || key == "|" {
             continue;
         }
-        let conf = rq.conf * cand_conf;
         cands
             .entry(key)
-            .and_modify(|e| e.signal.rec = Some((z, conf)))
+            .and_modify(|e| e.signal.rec_z = Some(z))
             .or_insert_with(|| TrackCand {
                 track: tr,
-                signal: SignalInput {
-                    rec: Some((z, conf)),
+                signal: RankSignal {
+                    rec_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -1225,15 +1218,15 @@ fn collect_sonic_tracks(
         cands
             .entry(key)
             .and_modify(|e| {
-                e.signal.sonic = Some((z, 1.0));
+                e.signal.sonic_z = Some(z);
                 if e.track.source != SOURCE_LOCAL && tr.source == SOURCE_LOCAL {
                     e.track = tr.clone();
                 }
             })
             .or_insert_with(|| TrackCand {
                 track: tr,
-                signal: SignalInput {
-                    sonic: Some((z, 1.0)),
+                signal: RankSignal {
+                    sonic_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -1243,57 +1236,10 @@ fn collect_sonic_tracks(
 
 fn merge_qobuz_tracks(
     items: Vec<Track>,
-    engine: Option<&RecommenderEngine>,
-    rec_seed: Option<&RecQuerySeed>,
     seed_id: &str,
     seed_key: &str,
     cands: &mut HashMap<String, TrackCand>,
 ) {
-    let mut rec_z_by_idx: HashMap<usize, (f32, f32)> = HashMap::new();
-    if let (Some(eng), Some(rq)) = (engine, rec_seed) {
-        let mut trk_pos = Vec::new();
-        let mut trk_rows = Vec::new();
-        let mut trk_confs = Vec::new();
-        let mut art_pos = Vec::new();
-        let mut art_rows = Vec::new();
-        let mut art_confs = Vec::new();
-        for (i, tr) in items.iter().enumerate() {
-            if let Some((_, row, conf)) = resolve_track_row(eng, tr) {
-                trk_pos.push(i);
-                trk_rows.push(row);
-                trk_confs.push(conf);
-            } else if let Some((_, row, conf)) = resolve_artist_row(eng, &tr.artist, "") {
-                art_pos.push(i);
-                art_rows.push(row);
-                art_confs.push(conf * 0.65);
-            }
-        }
-        if !trk_rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Recording,
-                &trk_rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
-            for (k, &p) in trk_pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(p, (z, rq.conf * trk_confs[k]));
-            }
-        }
-        if !art_rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::Artist,
-                &art_rows,
-                &rq.query,
-                &RerankOptions::default(),
-            );
-            for (k, &p) in art_pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                rec_z_by_idx.insert(p, (z, rq.conf * art_confs[k]));
-            }
-        }
-    }
-
     for (rank, tr) in items.into_iter().enumerate() {
         if tr.id == seed_id {
             continue;
@@ -1302,19 +1248,14 @@ fn merge_qobuz_tracks(
         if key == seed_key || key == "|" {
             continue;
         }
-        let rec_opt = rec_z_by_idx.get(&rank).copied();
         cands
             .entry(key)
             .and_modify(|e| {
                 e.signal.qobuz_rank = Some(e.signal.qobuz_rank.map_or(rank, |p| p.min(rank)));
-                if e.signal.rec.is_none() {
-                    e.signal.rec = rec_opt;
-                }
             })
             .or_insert_with(|| TrackCand {
                 track: tr,
-                signal: SignalInput {
-                    rec: rec_opt,
+                signal: RankSignal {
                     qobuz_rank: Some(rank),
                     ..Default::default()
                 },
@@ -1415,7 +1356,7 @@ fn merge_pattern2_tracks(
     seed_key: &str,
     cands: &mut HashMap<String, TrackCand>,
 ) {
-    for (tr, z, conf) in items {
+    for (tr, z, _) in items {
         let key = track_dedupe_key(&tr);
         if key == seed_key || key == "|" {
             continue;
@@ -1423,31 +1364,78 @@ fn merge_pattern2_tracks(
         cands
             .entry(key)
             .and_modify(|e| {
-                if e.signal.rec.is_none() {
-                    e.signal.rec = Some((z, conf));
+                if e.signal.rec_z.is_none() {
+                    e.signal.rec_z = Some(z);
                 }
             })
             .or_insert_with(|| TrackCand {
                 track: tr,
-                signal: SignalInput {
-                    rec: Some((z, conf)),
+                signal: RankSignal {
+                    rec_z: Some(z),
                     ..Default::default()
                 },
             });
     }
 }
 
-fn rank_and_cap_tracks(
+fn rerank_and_cap_tracks(
     cands: HashMap<String, TrackCand>,
+    engine: Option<&RecommenderEngine>,
+    rec_seed: Option<&RecQuerySeed>,
     seed_artist: &str,
     limit: usize,
 ) -> Vec<UnifiedTrackItem> {
+    let mut pool: Vec<TrackCand> = cands.into_values().collect();
+
+    // Score every candidate missing a tacet-rec score uniformly (exact recording first, else artist)
+    if let (Some(eng), Some(rq)) = (engine, rec_seed) {
+        let mut trk_pos = Vec::new();
+        let mut trk_rows = Vec::new();
+        let mut art_pos = Vec::new();
+        let mut art_rows = Vec::new();
+        for (i, c) in pool.iter().enumerate() {
+            if c.signal.rec_z.is_some() {
+                continue;
+            }
+            if let Some((_, row, _)) = resolve_track_row(eng, &c.track) {
+                trk_pos.push(i);
+                trk_rows.push(row);
+            } else if let Some((_, row, _)) = resolve_artist_row(eng, &c.track.artist, "") {
+                art_pos.push(i);
+                art_rows.push(row);
+            }
+        }
+        if !trk_rows.is_empty() {
+            let batch = eng.score_table_rows(
+                EntityTable::Recording,
+                &trk_rows,
+                &rq.query,
+                &RerankOptions::default(),
+            );
+            for (k, &p) in trk_pos.iter().enumerate() {
+                pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
+            }
+        }
+        if !art_rows.is_empty() {
+            let batch = eng.score_table_rows(
+                EntityTable::Artist,
+                &art_rows,
+                &rq.query,
+                &RerankOptions::default(),
+            );
+            for (k, &p) in art_pos.iter().enumerate() {
+                pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
+            }
+        }
+    }
+
+    let rec_active = rec_seed.is_some();
     let seed_artist_key = norm_key(seed_artist);
-    let mut scored: Vec<(Track, f32, Vec<&'static str>)> = cands
-        .into_values()
+    let mut scored: Vec<(Track, f32, Vec<&'static str>)> = pool
+        .into_iter()
         .map(|c| {
-            let f = fuse_signals(&c.signal, FusionWeights::TRACK);
-            (c.track, f.score, f.sources)
+            let r = rank_score(&c.signal, rec_active);
+            (c.track, r.score, r.sources)
         })
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1527,7 +1515,7 @@ pub async fn vibe_tracks(
         merge_pattern2_tracks(p2, "", &mut cands);
     }
 
-    let items = rank_and_cap_tracks(cands, "", limit);
+    let items = rerank_and_cap_tracks(cands, Some(&engine), Some(&rq), "", limit);
     Ok(UnifiedTracksResponse {
         items,
         signals: vec!["recommender"],

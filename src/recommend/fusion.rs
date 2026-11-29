@@ -1,61 +1,29 @@
-//! Fixed-background z-score fusion and Bayesian shrinkage across recommendation signals.
-//!
-//! All signal families (`tacet-rec`, `SonicIndex`, Qobuz rank priors) are mapped onto a
-//! common fixed-background z-score scale so adding/removing Qobuz or scaling the local
-//! library never shifts thresholds or biases toward local-only candidates.
+//! Candidate ranking on top of `tacet-rec` fixed-background z-scores with graceful
+//! fallback (Sonic / Qobuz rank) and optional per-candidate additive boosts.
 
-/// Z-score clamp bounds to prevent a single noisy/outlier signal from dominating fusion.
+/// Z-score clamp bounds to prevent extreme outliers from skewing ordering.
 const Z_MIN: f32 = -4.0;
 const Z_MAX: f32 = 5.0;
 
-/// Bayesian shrinkage constant in the denominator (`sum(w*c*z) / (sum(w*c) + SHRINK_K)`).
-/// Pulls low-confidence matches gently toward 0 instead of amplifying noisy z-scores.
-const SHRINK_K: f32 = 0.15;
+/// Damping applied to unmapped fallback items (Sonic / Qobuz rank) when `tacet-rec`
+/// is actively scoring the rest of the candidate pool.
+const FALLBACK_DAMPING_WHEN_REC_ACTIVE: f32 = 0.5;
 
-/// Symmetric consensus bonus applied when two independent signals agree positively.
-const CONSENSUS_SCALE: f32 = 0.18;
-const CONSENSUS_CAP: f32 = 0.30;
-
-/// Relative weights for the active signal families.
-#[derive(Debug, Clone, Copy)]
-pub struct FusionWeights {
-    pub rec: f32,
-    pub sonic: f32,
-    pub qobuz: f32,
-}
-
-impl FusionWeights {
-    /// Album and artist similarity: catalog taste (`tacet-rec`) leads, Qobuz co-listening
-    /// reinforces strongly, and averaged album/artist sonic centroids act as a lighter texture nudge.
-    pub const ENTITY: Self = Self {
-        rec: 0.55,
-        sonic: 0.15,
-        qobuz: 0.30,
-    };
-
-    /// Track similarity and Radio: balanced taste + acoustic cohesion + Qobuz radio prior.
-    pub const TRACK: Self = Self {
-        rec: 0.45,
-        sonic: 0.35,
-        qobuz: 0.20,
-    };
-}
-
-/// Signals available for one candidate item.
+/// Signals for ranking a single candidate item.
 #[derive(Debug, Clone, Default)]
-pub struct SignalInput {
-    /// `(z_rec, conf_rec)` where `conf_rec = conf_seed * conf_cand`.
-    pub rec: Option<(f32, f32)>,
-    /// `(z_sonic, conf_sonic)` from fixed-background `SonicIndex` similarity.
-    pub sonic: Option<(f32, f32)>,
-    /// Zero-based rank from a Qobuz endpoint (`0` = top Qobuz recommendation).
+pub struct RankSignal {
+    /// Primary oracle score from `tacet-rec` (fixed-background z-score).
+    pub rec_z: Option<f32>,
+    /// Fallback score from `SonicIndex` when `tacet-rec` has no score for this item.
+    pub sonic_z: Option<f32>,
+    /// Fallback zero-based rank from Qobuz (`0` = top) when `tacet-rec` has no score.
     pub qobuz_rank: Option<usize>,
-    /// Optional `[0, 1]` genre/metadata overlap used as a gentle fallback tie-breaker.
-    pub genre_overlap: f32,
+    /// Optional additive boost (positive or negative) applied on top of the base score.
+    pub boost: f32,
 }
 
 #[derive(Debug, Clone)]
-pub struct FusedScore {
+pub struct RankedScore {
     pub score: f32,
     pub sources: Vec<&'static str>,
 }
@@ -79,72 +47,56 @@ pub fn qobuz_rank_z(rank: usize) -> f32 {
     2.0 * (-0.08 * rank as f32).exp()
 }
 
-/// Fuses any subset of present signals with confidence-weighted Bayesian shrinkage
-/// and a symmetric consensus bonus when >= 2 independent signals agree positively.
-pub fn fuse_signals(input: &SignalInput, weights: FusionWeights) -> FusedScore {
-    let mut num = 0.0f32;
-    let mut den = 0.0f32;
-    let mut active_z: Vec<f32> = Vec::with_capacity(3);
-    let mut sources: Vec<&'static str> = Vec::with_capacity(3);
+/// Ranks a candidate using `tacet-rec` as the primary oracle whenever present,
+/// falling back to Sonic / Qobuz rank only for items `tacet-rec` cannot score.
+/// `input.boost` (positive or negative) is always applied on top.
+pub fn rank_score(input: &RankSignal, rec_active: bool) -> RankedScore {
+    let boost = if input.boost.is_finite() {
+        input.boost
+    } else {
+        0.0
+    };
 
-    if let Some((z, conf)) = input.rec {
-        let c = conf.clamp(0.0, 1.0);
-        if c > 0.0 && z.is_finite() {
-            let zc = z.clamp(Z_MIN, Z_MAX);
-            let w = weights.rec * c;
-            num += w * zc;
-            den += w;
-            active_z.push(zc);
-            sources.push("recommender");
-        }
+    if let Some(z) = input.rec_z
+        && z.is_finite()
+    {
+        return RankedScore {
+            score: z.clamp(Z_MIN, Z_MAX) + boost,
+            sources: vec!["recommender"],
+        };
     }
 
-    if let Some((z, conf)) = input.sonic {
-        let c = conf.clamp(0.0, 1.0);
-        if c > 0.0 && z.is_finite() {
-            let zc = z.clamp(Z_MIN, Z_MAX);
-            let w = weights.sonic * c;
-            num += w * zc;
-            den += w;
-            active_z.push(zc);
-            sources.push("sonic");
-        }
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut sources = Vec::with_capacity(2);
+
+    if let Some(z) = input.sonic_z
+        && z.is_finite()
+    {
+        sum += z.clamp(Z_MIN, Z_MAX);
+        count += 1;
+        sources.push("sonic");
     }
 
     if let Some(rank) = input.qobuz_rank {
-        let zc = qobuz_rank_z(rank);
-        let w = weights.qobuz;
-        num += w * zc;
-        den += w;
-        active_z.push(zc);
+        sum += qobuz_rank_z(rank);
+        count += 1;
         sources.push("qobuz");
     }
 
-    let base = if den > 0.0 {
-        num / (den + SHRINK_K)
-    } else {
-        0.4 * input.genre_overlap.clamp(0.0, 1.0)
-    };
-
-    // Symmetric consensus bonus: rewards agreement between ANY two independent signals
-    // (Rec+Sonic, Rec+Qobuz, Sonic+Qobuz) equally so neither local nor Qobuz items get
-    // an asymmetric advantage.
-    let consensus = if active_z.len() >= 2 {
-        active_z.sort_by(|a, b| b.total_cmp(a));
-        let second_best = active_z[1].max(0.0);
-        (CONSENSUS_SCALE * second_best).min(CONSENSUS_CAP)
+    let fallback = if count > 0 {
+        let avg = sum / count as f32;
+        if rec_active {
+            avg * FALLBACK_DAMPING_WHEN_REC_ACTIVE
+        } else {
+            avg
+        }
     } else {
         0.0
     };
 
-    let genre_nudge = if den > 0.0 {
-        0.05 * input.genre_overlap.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    FusedScore {
-        score: base + consensus + genre_nudge,
+    RankedScore {
+        score: fallback + boost,
         sources,
     }
 }
@@ -163,78 +115,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bayesian_shrinkage_dampens_low_confidence_rec_signal() {
-        let high = fuse_signals(
-            &SignalInput {
-                rec: Some((2.5, 1.0)),
-                ..Default::default()
+    fn rec_score_leads_regardless_of_sonic_or_qobuz_fallback() {
+        let a = rank_score(
+            &RankSignal {
+                rec_z: Some(2.5),
+                sonic_z: Some(-2.0),
+                qobuz_rank: None,
+                boost: 0.0,
             },
-            FusionWeights::ENTITY,
+            true,
         );
-        let low = fuse_signals(
-            &SignalInput {
-                rec: Some((2.5, 0.20)),
-                ..Default::default()
+        let b = rank_score(
+            &RankSignal {
+                rec_z: Some(2.0),
+                sonic_z: Some(5.0),
+                qobuz_rank: Some(0),
+                boost: 0.0,
             },
-            FusionWeights::ENTITY,
+            true,
         );
-        assert!(high.score > low.score * 1.5);
+        assert!(a.score > b.score);
+        assert_eq!(a.sources, vec!["recommender"]);
     }
 
     #[test]
-    fn consensus_bonus_is_symmetric_across_signal_pairs() {
-        let w = FusionWeights {
-            rec: 0.40,
-            sonic: 0.40,
-            qobuz: 0.40,
-        };
-        let rec_sonic = fuse_signals(
-            &SignalInput {
-                rec: Some((2.0, 1.0)),
-                sonic: Some((2.0, 1.0)),
+    fn positive_and_negative_boosts_shift_rank() {
+        let base = rank_score(
+            &RankSignal {
+                rec_z: Some(2.0),
+                boost: 0.0,
                 ..Default::default()
             },
-            w,
+            true,
         );
-        let rec_qobuz = fuse_signals(
-            &SignalInput {
-                rec: Some((2.0, 1.0)),
-                qobuz_rank: Some(0), // qobuz_rank_z(0) == 2.0
+        let boosted = rank_score(
+            &RankSignal {
+                rec_z: Some(2.0),
+                boost: 0.5,
                 ..Default::default()
             },
-            w,
+            true,
         );
-        assert!((rec_sonic.score - rec_qobuz.score).abs() < 1e-5);
-        assert_eq!(rec_sonic.sources, vec!["recommender", "sonic"]);
-        assert_eq!(rec_qobuz.sources, vec!["recommender", "qobuz"]);
+        let penalized = rank_score(
+            &RankSignal {
+                rec_z: Some(2.0),
+                boost: -0.75,
+                ..Default::default()
+            },
+            true,
+        );
+        assert!((boosted.score - (base.score + 0.5)).abs() < 1e-6);
+        assert!((penalized.score - (base.score - 0.75)).abs() < 1e-6);
     }
 
     #[test]
-    fn cold_genre_seed_lets_strong_qobuz_or_sonic_lead() {
-        // Seed resolved only via coarse genre fallback (conf_seed = 0.20)
-        let weak_rec_only = fuse_signals(
-            &SignalInput {
-                rec: Some((2.0, 0.20)),
-                ..Default::default()
-            },
-            FusionWeights::ENTITY,
-        );
-        let strong_qobuz = fuse_signals(
-            &SignalInput {
+    fn fallback_works_when_rec_missing_and_dampens_when_rec_active() {
+        let offline = rank_score(
+            &RankSignal {
                 qobuz_rank: Some(0),
                 ..Default::default()
             },
-            FusionWeights::ENTITY,
+            false,
         );
-        let strong_sonic = fuse_signals(
-            &SignalInput {
-                sonic: Some((2.0, 1.0)),
+        let active = rank_score(
+            &RankSignal {
+                qobuz_rank: Some(0),
                 ..Default::default()
             },
-            FusionWeights::ENTITY,
+            true,
         );
-        assert!(strong_qobuz.score > weak_rec_only.score);
-        assert!(strong_sonic.score > weak_rec_only.score);
+        assert!((offline.score - 2.0).abs() < 1e-5);
+        assert!((active.score - 1.0).abs() < 1e-5);
+        assert_eq!(active.sources, vec!["qobuz"]);
     }
 
     #[test]
