@@ -39,12 +39,28 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
   const availableSimilarModes =
     similarQuery.data?.availableModes ??
     queryClient.getQueryData<UnifiedTracksResponse>(
+      queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, "personalized"),
+    )?.availableModes ??
+    queryClient.getQueryData<UnifiedTracksResponse>(
       queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, "smart"),
     )?.availableModes;
 
-  // Fallback to radio preview only when Smart similar tracks returns empty (e.g. cold track with no signals)
+  const effectiveSimilarMode: SimilarMode =
+    availableSimilarModes && availableSimilarModes.length > 0 && !availableSimilarModes.includes(similarMode)
+      ? availableSimilarModes[0]
+      : similarMode;
+  useEffect(() => {
+    if (effectiveSimilarMode !== similarMode) {
+      setSimilarMode(effectiveSimilarMode);
+    }
+  }, [effectiveSimilarMode, similarMode]);
+
+  const isDefaultSimilarMode =
+    effectiveSimilarMode === "personalized" || effectiveSimilarMode === "smart";
+
+  // Fallback to radio preview only when default similar tracks returns empty (e.g. cold track with no signals)
   const needsFallback =
-    similarMode === "smart" &&
+    isDefaultSimilarMode &&
     Boolean(trackId) &&
     similarQuery.isFetched &&
     (similarQuery.data?.items?.length ?? 0) === 0;
@@ -60,11 +76,11 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
     const unified = (similarQuery.data?.items ?? [])
       .map((it) => it.track)
       .filter((tr) => tr.id && tr.id !== trackId);
-    if (unified.length > 0 || similarMode !== "smart") return unified.slice(0, RELATED_LIMIT);
+    if (unified.length > 0 || !isDefaultSimilarMode) return unified.slice(0, RELATED_LIMIT);
     return (fallbackQuery.data?.tracks ?? [])
       .filter((tr) => tr.id && tr.id !== trackId)
       .slice(0, RELATED_LIMIT);
-  }, [trackId, similarQuery.data, fallbackQuery.data, similarMode]);
+  }, [trackId, similarQuery.data, fallbackQuery.data, isDefaultSimilarMode]);
 
   const handleQueue = useCallback(
     (id: string, position: QueuePosition) => {
@@ -103,7 +119,7 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
           Similar Tracks
         </span>
         <SimilarModeSelect
-          mode={similarMode}
+          mode={effectiveSimilarMode}
           availableModes={availableSimilarModes}
           onChange={setSimilarMode}
         />

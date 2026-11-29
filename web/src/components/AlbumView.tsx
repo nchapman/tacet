@@ -111,7 +111,21 @@ export function AlbumView({
     .slice(0, 6);
   const availableSimilarModes =
     similarQuery.data?.availableModes ??
-    queryClient.getQueryData<UnifiedAlbumsResponse>(queryKeys.discover.similarAlbums(album.id, "smart"))?.availableModes;
+    queryClient.getQueryData<UnifiedAlbumsResponse>(queryKeys.discover.similarAlbums(album.id, "personalized"))
+      ?.availableModes ??
+    queryClient.getQueryData<UnifiedAlbumsResponse>(queryKeys.discover.similarAlbums(album.id, "smart"))
+      ?.availableModes;
+  const effectiveSimilarMode: SimilarMode =
+    availableSimilarModes && availableSimilarModes.length > 0 && !availableSimilarModes.includes(similarMode)
+      ? availableSimilarModes[0]
+      : similarMode;
+  useEffect(() => {
+    if (effectiveSimilarMode !== similarMode) {
+      setSimilarMode(effectiveSimilarMode);
+    }
+  }, [effectiveSimilarMode, similarMode]);
+  const isDefaultSimilarMode =
+    effectiveSimilarMode === (availableSimilarModes?.[0] ?? "personalized");
   const [busyLibrary, setBusyLibrary] = useState(false);
   const [busyPrimary, setBusyPrimary] = useState(false);
   const [creditsOpen, setCreditsOpen] = useState(false);
@@ -604,12 +618,12 @@ export function AlbumView({
         </div>
 
         {/* Unified Similar Albums (Recommendation Engine + Sonic + Qobuz) */}
-        {(similarAlbums.length > 0 || similarQuery.isPending || similarMode !== "smart") && (
+        {(similarAlbums.length > 0 || similarQuery.isPending || !isDefaultSimilarMode) && (
           <section aria-label="Similar Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
               <SimilarModeSelect
-                mode={similarMode}
+                mode={effectiveSimilarMode}
                 availableModes={availableSimilarModes}
                 onChange={setSimilarMode}
               />

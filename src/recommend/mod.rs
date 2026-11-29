@@ -5,6 +5,7 @@
 //! - Qobuz-connected library (Pattern 1 hot path + Pattern 2 lazy Qobuz hydration)
 
 pub mod bundle;
+mod bundle_manifest;
 pub mod fusion;
 pub mod local_index;
 pub mod profile;
@@ -136,18 +137,25 @@ impl RecommendService {
         *self.on_status.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
     }
 
-    /// Starts background initialization (loads already-downloaded bundle if enabled) and
-    /// spawns a periodic idle-ONNX eviction timer.
+    /// Starts background initialization (loads already-verified bundle if enabled, or
+    /// verifies/completes an existing downloaded bundle) and spawns a periodic idle-ONNX timer.
     pub fn start(self: &Arc<Self>) {
         if self.enabled.load(Ordering::Relaxed) {
             let variant = self.variant();
             let dir = bundle::variant_dir(&self.models_dir, variant);
-            if bundle::bundle_ready(&dir) {
+            if bundle::bundle_verified(&dir, variant) {
                 let svc = Arc::clone(self);
                 tokio::spawn(async move {
                     if let Err(e) = svc.load_bundle_dir(variant, dir).await {
                         tracing::warn!(error = %e, "failed to load recommendation bundle on startup");
                     }
+                });
+            } else if bundle::bundle_ready(&dir) {
+                // Pre-existing bundle without a verified revision stamp: verify SHA-256 hashes
+                // (re-downloading only mismatched/missing files) before loading.
+                let svc = Arc::clone(self);
+                tokio::spawn(async move {
+                    svc.ensure_downloaded_and_loaded(variant).await;
                 });
             }
         }
@@ -229,7 +237,7 @@ impl RecommendService {
     pub fn status(&self) -> RecommendStatus {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let dir = bundle::variant_dir(&self.models_dir, meta.variant);
-        let ready = bundle::bundle_ready(&dir);
+        let ready = bundle::bundle_verified(&dir, meta.variant);
         let eng = self.engine();
         let lidx_stats = self
             .local_index
@@ -318,7 +326,7 @@ impl RecommendService {
 
     async fn ensure_downloaded_and_loaded(self: Arc<Self>, variant: BundleVariant) {
         let dir = bundle::variant_dir(&self.models_dir, variant);
-        if !bundle::bundle_ready(&dir) {
+        if !bundle::bundle_verified(&dir, variant) {
             if self
                 .downloading
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

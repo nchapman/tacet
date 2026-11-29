@@ -1,22 +1,27 @@
 //! Bundle management for embedded `tacet-rec` model artifacts hosted on Hugging Face.
 //!
 //! Bundles are opt-in downloads stored under `<TACET_DATA_DIR>/models/recommender/<variant>`.
-//! Files are verified by size and written atomically via `.part` temp files so interrupted
-//! downloads resume cleanly.
+//! Downloads are pinned to an immutable commit revision and verified file-by-file via SHA-256
+//! before atomic rename from `.part` temp files so interrupted or tampered downloads fail closed.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tacet_rec::OnnxLifecycle;
 use tokio_util::sync::CancellationToken;
 
-const HF_REPO: &str = "nchapman/tacet-recommender-v8.2";
-const HF_TREE_BASE: &str = "https://huggingface.co/api/models";
+use super::bundle_manifest::{
+    BundleFileSpec, FULL_FILES, HF_REPO, HF_REVISION, LITE_FILES, MINI_FILES,
+};
+
 const HF_RESOLVE_BASE: &str = "https://huggingface.co";
+const VERIFIED_STAMP_FILE: &str = ".verified-rev";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
-const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Available pre-packaged `tacet-rec` bundle sizes.
@@ -62,6 +67,14 @@ impl BundleVariant {
             Self::Full => 3300,
         }
     }
+
+    pub const fn manifest(self) -> &'static [BundleFileSpec] {
+        match self {
+            Self::Mini => MINI_FILES,
+            Self::Lite => LITE_FILES,
+            Self::Full => FULL_FILES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -72,15 +85,6 @@ pub struct DownloadProgress {
     pub total_files: usize,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct HfTreeEntry {
-    #[serde(rename = "type")]
-    entry_type: String,
-    path: String,
-    #[serde(default)]
-    size: u64,
 }
 
 /// Resolves the directory containing a specific bundle variant.
@@ -133,6 +137,23 @@ pub fn bundle_ready(dir: &Path) -> bool {
     has_emb("track") && has_emb("album") && has_emb("artist")
 }
 
+/// Returns `true` when `dir` has a verified revision stamp matching `HF_REVISION` and every
+/// file in `variant`'s pinned manifest is present on disk with its expected byte size.
+pub fn bundle_verified(dir: &Path, variant: BundleVariant) -> bool {
+    let stamp = match std::fs::read_to_string(dir.join(VERIFIED_STAMP_FILE)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if stamp.trim() != HF_REVISION || !bundle_ready(dir) {
+        return false;
+    }
+    variant.manifest().iter().all(|spec| {
+        std::fs::metadata(dir.join(spec.rel_path))
+            .map(|m| m.is_file() && m.len() == spec.size)
+            .unwrap_or(false)
+    })
+}
+
 /// Chooses an appropriate ONNX lifecycle based on host RAM (env override `TACET_REC_ONNX_MODE`).
 /// Hosts with `< 2 GiB` total RAM use `Ephemeral` so Vibe/ACARec sessions never linger.
 pub fn default_onnx_lifecycle() -> OnnxLifecycle {
@@ -178,8 +199,9 @@ fn detect_total_memory_bytes() -> Option<u64> {
     }
 }
 
-/// Downloads all files for `variant` from Hugging Face into `variant_dir(base_dir, variant)`.
-/// Skips files already present with matching byte size.
+/// Downloads all files for `variant` from the pinned Hugging Face revision into
+/// `variant_dir(base_dir, variant)`. Existing files are skipped only when both byte size and
+/// SHA-256 digest match the pinned manifest.
 pub async fn download_bundle<F>(
     base_dir: &Path,
     variant: BundleVariant,
@@ -194,37 +216,31 @@ where
         .await
         .map_err(|e| format!("create bundle dir: {e}"))?;
 
+    // Clear any stale verification stamp until every manifest file is verified.
+    let _ = tokio::fs::remove_file(target_dir.join(VERIFIED_STAMP_FILE)).await;
+
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| format!("build download client: {e}"))?;
 
-    let prefix = format!("{}/", variant.hf_subdir());
-    let files = fetch_hf_file_list(&client, variant.hf_subdir()).await?;
-    if files.is_empty() {
-        return Err(format!(
-            "no files found in {HF_REPO}/{}",
-            variant.hf_subdir()
-        ));
-    }
-
+    let files = variant.manifest();
     let total_files = files.len();
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let mut completed_bytes: u64 = 0;
     let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
 
-    for (idx, entry) in files.iter().enumerate() {
+    for (idx, spec) in files.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err("download cancelled".into());
         }
-        let rel = entry.path.strip_prefix(&prefix).unwrap_or(&entry.path);
-        validate_rel_path(rel)?;
-        let dst = target_dir.join(rel);
+        validate_rel_path(spec.rel_path)?;
+        let dst = target_dir.join(spec.rel_path);
 
-        if is_file_complete(&dst, entry.size).await {
-            completed_bytes = completed_bytes.saturating_add(entry.size);
+        if is_file_verified(&dst, spec.size, spec.sha256).await {
+            completed_bytes = completed_bytes.saturating_add(spec.size);
             on_progress(DownloadProgress {
-                current_file: rel.to_string(),
+                current_file: spec.rel_path.to_string(),
                 completed_files: idx + 1,
                 total_files,
                 downloaded_bytes: completed_bytes,
@@ -236,27 +252,39 @@ where
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
-                .map_err(|e| format!("create parent dir for {rel}: {e}"))?;
+                .map_err(|e| format!("create parent dir for {}: {e}", spec.rel_path))?;
         }
 
-        let url = format!("{HF_RESOLVE_BASE}/{HF_REPO}/resolve/main/{}", entry.path);
-        download_single_file(&client, &url, &dst, entry.size, cancel, |file_bytes| {
-            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                last_emit = Instant::now();
-                on_progress(DownloadProgress {
-                    current_file: rel.to_string(),
-                    completed_files: idx,
-                    total_files,
-                    downloaded_bytes: completed_bytes.saturating_add(file_bytes),
-                    total_bytes,
-                });
-            }
-        })
+        let url = format!(
+            "{HF_RESOLVE_BASE}/{HF_REPO}/resolve/{HF_REVISION}/{}/{}",
+            variant.hf_subdir(),
+            spec.rel_path
+        );
+        download_single_file(
+            &client,
+            &url,
+            &dst,
+            spec.size,
+            spec.sha256,
+            cancel,
+            |file_bytes| {
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    on_progress(DownloadProgress {
+                        current_file: spec.rel_path.to_string(),
+                        completed_files: idx,
+                        total_files,
+                        downloaded_bytes: completed_bytes.saturating_add(file_bytes),
+                        total_bytes,
+                    });
+                }
+            },
+        )
         .await?;
 
-        completed_bytes = completed_bytes.saturating_add(entry.size);
+        completed_bytes = completed_bytes.saturating_add(spec.size);
         on_progress(DownloadProgress {
-            current_file: rel.to_string(),
+            current_file: spec.rel_path.to_string(),
             completed_files: idx + 1,
             total_files,
             downloaded_bytes: completed_bytes,
@@ -267,32 +295,10 @@ where
     if !bundle_ready(&target_dir) {
         return Err("downloaded bundle is missing required index or metadata files".into());
     }
+    tokio::fs::write(target_dir.join(VERIFIED_STAMP_FILE), HF_REVISION)
+        .await
+        .map_err(|e| format!("write verification stamp: {e}"))?;
     Ok(target_dir)
-}
-
-async fn fetch_hf_file_list(
-    client: &reqwest::Client,
-    subdir: &str,
-) -> Result<Vec<HfTreeEntry>, String> {
-    let url = format!("{HF_TREE_BASE}/{HF_REPO}/tree/main/{subdir}?recursive=true");
-    let resp = tokio::time::timeout(MANIFEST_TIMEOUT, client.get(&url).send())
-        .await
-        .map_err(|_| "fetch bundle manifest timed out".to_string())?
-        .map_err(|e| format!("fetch bundle manifest: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Hugging Face tree API returned HTTP {}",
-            resp.status()
-        ));
-    }
-    let entries: Vec<HfTreeEntry> = tokio::time::timeout(MANIFEST_TIMEOUT, resp.json())
-        .await
-        .map_err(|_| "decode bundle manifest timed out".to_string())?
-        .map_err(|e| format!("decode bundle manifest: {e}"))?;
-    Ok(entries
-        .into_iter()
-        .filter(|e| e.entry_type == "file" && e.size > 0)
-        .collect())
 }
 
 fn validate_rel_path(rel: &str) -> Result<(), String> {
@@ -306,11 +312,41 @@ fn validate_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn is_file_complete(path: &Path, expected_size: u64) -> bool {
-    tokio::fs::metadata(path)
+async fn is_file_verified(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !meta.is_file() || expected_size == 0 || meta.len() != expected_size {
+        return false;
+    }
+    let path = path.to_path_buf();
+    let expected = expected_sha256.to_string();
+    tokio::task::spawn_blocking(move || verify_file_sha256_sync(&path, expected_size, &expected))
         .await
-        .map(|m| m.is_file() && m.len() == expected_size && expected_size > 0)
         .unwrap_or(false)
+}
+
+fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(_) => return false,
+        }
+    }
+    if total != expected_size {
+        return false;
+    }
+    hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected_sha256)
 }
 
 async fn download_single_file<F>(
@@ -318,13 +354,14 @@ async fn download_single_file<F>(
     url: &str,
     dst: &Path,
     expected_size: u64,
+    expected_sha256: &str,
     cancel: &CancellationToken,
     mut on_bytes: F,
 ) -> Result<(), String>
 where
     F: FnMut(u64),
 {
-    let resp = tokio::time::timeout(MANIFEST_TIMEOUT, client.get(url).send())
+    let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url).send())
         .await
         .map_err(|_| format!("request {url} timed out"))?
         .map_err(|e| format!("download {url}: {e}"))?;
@@ -338,6 +375,7 @@ where
         .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
 
     let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
     let mut written = 0u64;
     loop {
         if cancel.is_cancelled() {
@@ -365,6 +403,7 @@ where
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(format!("write {}: {e}", tmp.display()));
         }
+        hasher.update(&bytes);
         written = written.saturating_add(bytes.len() as u64);
         on_bytes(written);
     }
@@ -374,10 +413,18 @@ where
         .map_err(|e| format!("flush {}: {e}", tmp.display()))?;
     drop(file);
 
-    if expected_size > 0 && written != expected_size {
+    if expected_size == 0 || written != expected_size {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!(
             "size mismatch for {url}: got {written} bytes, expected {expected_size}"
+        ));
+    }
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!(
+            "sha256 mismatch for {url}: got {actual_sha256}, expected {expected_sha256}"
         ));
     }
 
@@ -511,5 +558,50 @@ mod tests {
         assert!(!old_version.exists());
         assert!(unrelated_dir.is_dir());
         assert!(unrelated_file.is_file());
+    }
+
+    #[test]
+    fn verify_file_sha256_accepts_valid_and_rejects_same_size_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("artifact.bin");
+        let payload = b"authentic model bytes";
+        let expected = hex::encode(Sha256::digest(payload));
+        std::fs::write(&file, payload).unwrap();
+
+        assert!(verify_file_sha256_sync(
+            &file,
+            payload.len() as u64,
+            &expected
+        ));
+
+        // Same byte length, tampered content — must fail closed.
+        let tampered = b"tampered! model bytes";
+        assert_eq!(tampered.len(), payload.len());
+        std::fs::write(&file, tampered).unwrap();
+        assert!(!verify_file_sha256_sync(
+            &file,
+            payload.len() as u64,
+            &expected
+        ));
+    }
+
+    #[test]
+    fn pinned_manifests_are_well_formed() {
+        assert_eq!(HF_REVISION.len(), 40);
+        assert!(HF_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));
+        for variant in [
+            BundleVariant::Mini,
+            BundleVariant::Lite,
+            BundleVariant::Full,
+        ] {
+            let files = variant.manifest();
+            assert!(!files.is_empty());
+            for spec in files {
+                assert!(validate_rel_path(spec.rel_path).is_ok());
+                assert!(spec.size > 0);
+                assert_eq!(spec.sha256.len(), 64, "bad sha256 for {}", spec.rel_path);
+                assert!(spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
     }
 }

@@ -239,13 +239,27 @@ export function ArtistsView({
   const availableSimilarModes =
     unifiedSimilarArtistsQuery.data?.availableModes ??
     queryClient.getQueryData<UnifiedArtistsResponse>(
+      queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, "personalized"),
+    )?.availableModes ??
+    queryClient.getQueryData<UnifiedArtistsResponse>(
       queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, "smart"),
     )?.availableModes;
+  const effectiveSimilarMode: SimilarMode =
+    availableSimilarModes && availableSimilarModes.length > 0 && !availableSimilarModes.includes(similarMode)
+      ? availableSimilarModes[0]
+      : similarMode;
+  useEffect(() => {
+    if (effectiveSimilarMode !== similarMode) {
+      setSimilarMode(effectiveSimilarMode);
+    }
+  }, [effectiveSimilarMode, similarMode]);
+  const isDefaultSimilarMode =
+    effectiveSimilarMode === "personalized" || effectiveSimilarMode === "smart";
   const similarArtists = useMemo<UnifiedArtistItem[]>(() => {
     const unified = unifiedSimilarArtistsQuery.data?.items ?? [];
     if (unified.length > 0) return unified.slice(0, 10);
-    if (similarMode !== "smart") return [];
-    // Immediate fallback to Qobuz inline similar artists while unified Smart query warms up
+    if (!isDefaultSimilarMode) return [];
+    // Immediate fallback to Qobuz inline similar artists while unified query warms up
     return (remoteDetail?.similarArtists ?? [])
       .filter((a) => a.id !== similarArtistId)
       .slice(0, 10)
@@ -259,7 +273,7 @@ export function ArtistsView({
         score: 0,
         sources: ["qobuz"],
       }));
-  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, similarMode]);
+  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, isDefaultSimilarMode]);
 
   // Deduplicate Qobuz albums already present in the library section above.
   const remoteOnlyAlbums = useMemo(() => {
@@ -615,14 +629,14 @@ export function ArtistsView({
               )}
 
               {/* Unified Similar Artists (Recommendation Engine + Sonic + Qobuz) */}
-              {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar) || similarMode !== "smart") && (
+              {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar) || !isDefaultSimilarMode) && (
                 <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
                   <div className="flex items-center justify-between gap-3">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Similar Artists
                     </h3>
                     <SimilarModeSelect
-                      mode={similarMode}
+                      mode={effectiveSimilarMode}
                       availableModes={availableSimilarModes}
                       onChange={setSimilarMode}
                     />
