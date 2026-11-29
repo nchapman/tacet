@@ -2,7 +2,7 @@ import { ListMusic, Play, Trash2, X } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
 import type { QueueItem, QueuePosition, QueueSource } from "@/api/types";
-import { QueueRelatedTab } from "@/components/QueueRelatedTab";
+import { QueueRelatedTab } from "@/components/player/QueueRelatedTab";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
