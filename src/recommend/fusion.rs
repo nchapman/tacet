@@ -1,9 +1,9 @@
 //! Candidate ranking on top of `tacet-rec` fixed-background z-scores with graceful
 //! fallback (Sonic / Qobuz rank) and optional per-candidate additive boosts.
 
-/// Z-score clamp bounds to prevent extreme outliers from skewing ordering.
-const Z_MIN: f32 = -4.0;
-const Z_MAX: f32 = 5.0;
+/// Soft bounds for fallback signals (Sonic / Qobuz) so noisy fallbacks stay well-behaved.
+const FALLBACK_Z_MIN: f32 = -4.0;
+const FALLBACK_Z_MAX: f32 = 5.0;
 
 /// Damping applied to unmapped fallback items (Sonic / Qobuz rank) when `tacet-rec`
 /// is actively scoring the rest of the candidate pool.
@@ -28,7 +28,7 @@ pub struct RankedScore {
     pub sources: Vec<&'static str>,
 }
 
-/// Computes a clamped fixed-background z-score.
+/// Computes a fixed-background z-score without clamping high-sigma true matches.
 pub fn z_score(raw: f32, bg_mean: f32, bg_std: f32) -> f32 {
     if !raw.is_finite() {
         return 0.0;
@@ -38,7 +38,7 @@ pub fn z_score(raw: f32, bg_mean: f32, bg_std: f32) -> f32 {
     } else {
         1.0
     };
-    ((raw - bg_mean) / std).clamp(Z_MIN, Z_MAX)
+    (raw - bg_mean) / std
 }
 
 /// Converts a zero-based Qobuz rank into the shared z-score scale:
@@ -61,7 +61,7 @@ pub fn rank_score(input: &RankSignal, rec_active: bool) -> RankedScore {
         && z.is_finite()
     {
         return RankedScore {
-            score: z.clamp(Z_MIN, Z_MAX) + boost,
+            score: z + boost,
             sources: vec!["recommender"],
         };
     }
@@ -73,7 +73,7 @@ pub fn rank_score(input: &RankSignal, rec_active: bool) -> RankedScore {
     if let Some(z) = input.sonic_z
         && z.is_finite()
     {
-        sum += z.clamp(Z_MIN, Z_MAX);
+        sum += z.clamp(FALLBACK_Z_MIN, FALLBACK_Z_MAX);
         count += 1;
         sources.push("sonic");
     }
@@ -190,9 +190,8 @@ mod tests {
     }
 
     #[test]
-    fn z_score_clamps_extremes_and_handles_zero_std() {
-        assert!((z_score(100.0, 0.0, 1.0) - Z_MAX).abs() < 1e-6);
-        assert!((z_score(-100.0, 0.0, 1.0) - Z_MIN).abs() < 1e-6);
+    fn z_score_preserves_high_sigma_order_and_handles_zero_std() {
+        assert!(z_score(0.95, 0.0, 0.05) > z_score(0.80, 0.0, 0.05));
         assert!((z_score(0.5, 0.5, 0.0)).abs() < 1e-6);
     }
 }
