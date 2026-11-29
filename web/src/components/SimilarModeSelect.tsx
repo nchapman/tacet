@@ -39,7 +39,7 @@ export function SimilarModeSelect({
       >
         <SelectValue />
       </SelectTrigger>
-      <SelectContent align="start">
+      <SelectContent align="end" onCloseAutoFocus={(e) => e.preventDefault()}>
         {modes.map((m) => (
           <SelectItem key={m} value={m}>
             {MODE_LABELS[m]}

@@ -102,6 +102,9 @@ export function AlbumView({
     enabled: Boolean(album.id),
     staleTime: QOBUZ_ALBUM_STALE_TIME_MS,
     gcTime: QOBUZ_ALBUM_GC_TIME_MS,
+    // Keep the current shelf visible while switching modes on the same album to prevent layout/scroll jumps.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === album.id ? prev : undefined,
   });
   const similarAlbums = (similarQuery.data?.items ?? [])
     .filter((a) => a.id !== album.id)
@@ -603,7 +606,7 @@ export function AlbumView({
         {/* Unified Similar Albums (Recommendation Engine + Sonic + Qobuz) */}
         {(similarAlbums.length > 0 || similarQuery.isPending || similarMode !== "smart") && (
           <section aria-label="Similar Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center justify-between gap-3">
               <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
               <SimilarModeSelect
                 mode={similarMode}
@@ -612,7 +615,12 @@ export function AlbumView({
               />
             </div>
             {similarAlbums.length > 0 ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
+              <div
+                className={cn(
+                  "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6 transition-opacity duration-150",
+                  similarQuery.isPlaceholderData && "opacity-60",
+                )}
+              >
                 {similarAlbums.map((sim) => (
                   <AlbumCard
                     key={sim.id}

@@ -233,6 +233,8 @@ export function ArtistsView({
     enabled: readyForUnifiedSimilar,
     staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
     gcTime: QOBUZ_ARTIST_GC_TIME_MS,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === effectiveArtist.toLowerCase() ? prev : undefined,
   });
   const availableSimilarModes =
     unifiedSimilarArtistsQuery.data?.availableModes ??
@@ -615,7 +617,7 @@ export function ArtistsView({
               {/* Unified Similar Artists (Recommendation Engine + Sonic + Qobuz) */}
               {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar) || similarMode !== "smart") && (
                 <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center justify-between gap-3">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Similar Artists
                     </h3>
@@ -626,7 +628,12 @@ export function ArtistsView({
                     />
                   </div>
                   {view.similarArtists.length > 0 ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                    <div
+                      className={cn(
+                        "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3 transition-opacity duration-150",
+                        unifiedSimilarArtistsQuery.isPlaceholderData && "opacity-60",
+                      )}
+                    >
                       {view.similarArtists.map((sim) => (
                         <SimilarArtistCard
                           key={sim.qobuzId ? `q:${sim.qobuzId}` : sim.name}

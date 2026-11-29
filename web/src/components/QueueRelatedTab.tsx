@@ -32,6 +32,8 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
       tacetClient.getUnifiedSimilarTracks(trackId, RELATED_LIMIT, { signal }, similarMode),
     enabled: Boolean(trackId),
     staleTime: RELATED_STALE_MS,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === trackId ? prev : undefined,
   });
 
   const availableSimilarModes =
