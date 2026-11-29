@@ -1,17 +1,9 @@
-//! In-memory mapping between local `Catalog` entities and `tacet-rec` row indices.
-//!
-//! Built lazily when `RecommenderEngine` loads or `catalog_generation` changes, enabling
-//! sub-millisecond bulk scoring via `RecommenderEngine::score_table_rows` without per-request
-//! SQLite lookups or JSON metadata deserialization.
+//! Entity resolution helpers mapping `Catalog` tracks, albums, and artists onto `tacet-rec`
+//! embedding row indices (tier 0 MBID → tier 1 ISRC/UPC → tier 2 exact/normalized name).
 
-use std::collections::HashMap;
-
-use serde::Serialize;
 use tacet_rec::RecommenderEngine;
 
-use crate::library::{
-    Album, AlbumFilter, Catalog, SOURCE_TYPE_LOCAL, Track, TrackFilter, normalize_isrc,
-};
+use crate::library::{Album, Track, normalize_isrc};
 
 use super::fusion::norm_key;
 
@@ -19,145 +11,6 @@ use super::fusion::norm_key;
 pub const CONF_TIER0_MBID: f32 = 1.00;
 pub const CONF_TIER1_CODE: f32 = 0.95; // ISRC / UPC
 pub const CONF_TIER2_FUZZY: f32 = 0.80; // artist+title / exact artist name
-pub const CONF_TIER3_ACAREC: f32 = 0.55; // cold-start ACARec projection
-pub const CONF_GENRE_FALLBACK: f32 = 0.20; // coarse genre-only seed fallback
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalIndexStats {
-    pub matched_tracks: usize,
-    pub total_tracks: usize,
-    pub matched_albums: usize,
-    pub total_albums: usize,
-    pub matched_artists: usize,
-    pub total_artists: usize,
-}
-
-/// RAM-resident mapping between local library items and `tacet-rec` embedding rows.
-pub struct LocalRecIndex {
-    pub generation: u64,
-    pub stats: LocalIndexStats,
-
-    // Tracks
-    pub track_rows: HashMap<String, (usize, f32)>,
-    pub row_to_tracks: HashMap<usize, Vec<String>>,
-    pub track_row_list: Vec<(String, usize, f32)>,
-
-    // Albums
-    pub album_rows: HashMap<String, (usize, f32)>,
-    pub row_to_album: HashMap<usize, String>,
-    pub album_row_list: Vec<(String, usize, f32)>,
-
-    // Artists (keyed by lowercase trimmed artist name)
-    pub artist_rows: HashMap<String, (usize, f32)>,
-    pub row_to_artist: HashMap<usize, String>,
-    pub artist_row_list: Vec<(String, usize, f32)>,
-}
-
-impl LocalRecIndex {
-    pub fn build(catalog: &Catalog, engine: &RecommenderEngine) -> Self {
-        let generation = catalog.catalog_generation();
-
-        let local_tracks = catalog
-            .query_tracks(&TrackFilter {
-                source_type: SOURCE_TYPE_LOCAL.into(),
-                limit: 100_000,
-                ..Default::default()
-            })
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-
-        let local_albums = catalog
-            .query_albums(&AlbumFilter {
-                source_type: SOURCE_TYPE_LOCAL.into(),
-                limit: 100_000,
-                ..Default::default()
-            })
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-
-        let mut track_rows = HashMap::with_capacity(local_tracks.len());
-        let mut row_to_tracks: HashMap<usize, Vec<String>> = HashMap::new();
-        let mut track_row_list = Vec::with_capacity(local_tracks.len());
-
-        for t in &local_tracks {
-            if !t.available {
-                continue;
-            }
-            if let Some((_, row, conf)) = resolve_track_row(engine, t) {
-                track_rows.insert(t.id.clone(), (row, conf));
-                row_to_tracks.entry(row).or_default().push(t.id.clone());
-                track_row_list.push((t.id.clone(), row, conf));
-            }
-        }
-
-        let mut album_rows = HashMap::with_capacity(local_albums.len());
-        let mut row_to_album: HashMap<usize, String> = HashMap::new();
-        let mut album_row_list = Vec::with_capacity(local_albums.len());
-
-        // Also build artist set while iterating local albums (plus track artists)
-        let mut artist_names: HashMap<String, (String, String)> = HashMap::new();
-        for a in &local_albums {
-            if !a.available {
-                continue;
-            }
-            if let Some((_, row, conf)) = resolve_album_row(engine, a) {
-                album_rows.insert(a.id.clone(), (row, conf));
-                row_to_album.entry(row).or_insert_with(|| a.id.clone());
-                album_row_list.push((a.id.clone(), row, conf));
-            }
-            let artist = a.artist.trim();
-            if !artist.is_empty() {
-                let key = artist.to_lowercase();
-                artist_names
-                    .entry(key)
-                    .and_modify(|e| {
-                        if e.1.is_empty() && !a.mb_artist_id.is_empty() {
-                            e.1 = a.mb_artist_id.clone();
-                        }
-                    })
-                    .or_insert_with(|| (artist.to_string(), a.mb_artist_id.clone()));
-            }
-        }
-
-        let mut artist_rows = HashMap::with_capacity(artist_names.len());
-        let mut row_to_artist: HashMap<usize, String> = HashMap::new();
-        let mut artist_row_list = Vec::with_capacity(artist_names.len());
-
-        for (key, (display_name, mbid)) in &artist_names {
-            if let Some((_, row, conf)) = resolve_artist_row(engine, display_name, mbid) {
-                artist_rows.insert(key.clone(), (row, conf));
-                row_to_artist
-                    .entry(row)
-                    .or_insert_with(|| display_name.clone());
-                artist_row_list.push((display_name.clone(), row, conf));
-            }
-        }
-
-        let stats = LocalIndexStats {
-            matched_tracks: track_rows.len(),
-            total_tracks: local_tracks.len(),
-            matched_albums: album_rows.len(),
-            total_albums: local_albums.len(),
-            matched_artists: artist_rows.len(),
-            total_artists: artist_names.len(),
-        };
-
-        Self {
-            generation,
-            stats,
-            track_rows,
-            row_to_tracks,
-            track_row_list,
-            album_rows,
-            row_to_album,
-            album_row_list,
-            artist_rows,
-            row_to_artist,
-            artist_row_list,
-        }
-    }
-}
 
 /// Resolves any track (local or Qobuz) to `(canonical_mbid, row_idx, confidence)`.
 pub fn resolve_track_row(engine: &RecommenderEngine, t: &Track) -> Option<(String, usize, f32)> {

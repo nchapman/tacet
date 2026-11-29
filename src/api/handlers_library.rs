@@ -1554,34 +1554,6 @@ pub async fn recommendations_set_config(
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }
 
-pub async fn recommendations_vibe(
-    State(st): State<Arc<AppState>>,
-    Query(qv): Query<HashMap<String, String>>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let prompt = qv.get("q").map(|s| s.trim()).unwrap_or("");
-    if prompt.is_empty() {
-        return Err(ApiError::bad_request("query parameter q is required"));
-    }
-    let (limit, _) = parse_page(&qv, 20, 50);
-    let Some(rec) = st.recommend() else {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "recommendations_unavailable",
-            "recommendation service is not initialized",
-            true,
-        ));
-    };
-    let resp = rec.vibe_tracks(prompt, limit as usize).await.map_err(|e| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "recommendations_unavailable",
-            e,
-            false,
-        )
-    })?;
-    Ok(Json(serde_json::to_value(resp).unwrap_or_default()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

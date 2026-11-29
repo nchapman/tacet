@@ -845,10 +845,6 @@ export class TacetClient {
     );
   }
 
-  getVibeTracks(prompt: string, limit = 20, opts?: RequestOptions): Promise<UnifiedTracksResponse> {
-    return this.request("/api/v1/recommendations/vibe", {}, { q: prompt, limit }, opts);
-  }
-
   getSonicSimilarTracks(
     trackId: string,
     limit = 5,

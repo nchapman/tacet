@@ -514,15 +514,6 @@ export interface RecommendDownloadProgress {
   totalBytes: number;
 }
 
-export interface RecommendLocalIndexStats {
-  matchedTracks: number;
-  totalTracks: number;
-  matchedAlbums: number;
-  totalAlbums: number;
-  matchedArtists: number;
-  totalArtists: number;
-}
-
 export interface TasteClusterSummary {
   weight: number;
   itemCount: number;
@@ -546,7 +537,6 @@ export interface RecommendStatus {
   hasAcarec: boolean;
   modelVersion?: string;
   downloadProgress?: RecommendDownloadProgress;
-  localIndex?: RecommendLocalIndexStats;
   tasteProfile?: TasteProfileSummary;
   lastError?: string;
 }

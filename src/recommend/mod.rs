@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tacet_rec::{LoadOptions, RecommenderEngine, TasteProfile};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::library::{Catalog, PREF_REC_ENABLED, PREF_REC_VARIANT};
@@ -27,7 +27,6 @@ use crate::qobuz::Client as QobuzClient;
 use crate::sonic::SonicIndex;
 
 pub use bundle::{BundleVariant, DownloadProgress};
-pub use local_index::{LocalIndexStats, LocalRecIndex};
 pub use profile::{CachedTasteProfile, TasteClusterSummary, TasteProfileSummary};
 pub use unified::{
     SimilarMode, UnifiedAlbumsResponse, UnifiedArtistItem, UnifiedArtistsResponse,
@@ -35,7 +34,6 @@ pub use unified::{
 };
 
 const IDLE_EVICT_TICK: Duration = Duration::from_secs(5 * 60);
-const MAX_CONCURRENT_QOBUZ_RESOLVES: usize = 6;
 
 type StatusCallback = Arc<dyn Fn(RecommendStatus) + Send + Sync>;
 
@@ -55,8 +53,6 @@ pub struct RecommendStatus {
     pub model_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_progress: Option<DownloadProgress>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_index: Option<LocalIndexStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taste_profile: Option<TasteProfileSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,10 +78,8 @@ pub struct RecommendService {
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) qobuz: Option<Arc<QobuzClient>>,
     pub(crate) sonic: Arc<SonicIndex>,
-    pub(crate) qobuz_resolve_sem: Arc<Semaphore>,
     models_dir: PathBuf,
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
-    local_index: RwLock<Option<Arc<LocalRecIndex>>>,
     taste_profile: RwLock<Option<CachedProfileState>>,
     enabled: AtomicBool,
     loading: AtomicBool,
@@ -125,10 +119,8 @@ impl RecommendService {
             catalog,
             qobuz,
             sonic,
-            qobuz_resolve_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QOBUZ_RESOLVES)),
             models_dir,
             engine: RwLock::new(None),
-            local_index: RwLock::new(None),
             taste_profile: RwLock::new(None),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
@@ -224,24 +216,6 @@ impl RecommendService {
             .clone()
     }
 
-    /// Returns the cached `LocalRecIndex`, rebuilding lazily if the library changed.
-    pub fn local_index(&self) -> Option<Arc<LocalRecIndex>> {
-        let eng = self.engine()?;
-        let cur_gen = self.catalog.catalog_generation();
-        if let Some(existing) = self
-            .local_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            && existing.generation == cur_gen
-        {
-            return Some(existing);
-        }
-        let rebuilt = Arc::new(LocalRecIndex::build(&self.catalog, &eng));
-        *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&rebuilt));
-        Some(rebuilt)
-    }
-
     /// Returns the cached whole-library `TasteProfile`, rebuilding lazily if the library
     /// generation or loaded bundle version changed (caching empty results too so unmapped
     /// libraries don't re-scan SQLite on every request).
@@ -294,12 +268,6 @@ impl RecommendService {
         let dir = bundle::variant_dir(&self.models_dir, meta.variant);
         let ready = bundle::bundle_verified(&dir, meta.variant);
         let eng = self.engine();
-        let lidx_stats = self
-            .local_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|l| l.stats.clone());
         let taste_summary = self
             .taste_profile
             .read()
@@ -320,7 +288,6 @@ impl RecommendService {
             has_acarec: eng.as_deref().is_some_and(RecommenderEngine::has_acarec),
             model_version: eng.as_deref().map(|e| e.model_version.clone()),
             download_progress: meta.download_progress.clone(),
-            local_index: lidx_stats,
             taste_profile: taste_summary,
             last_error: meta.last_error.clone(),
         }
@@ -362,7 +329,6 @@ impl RecommendService {
 
         if !enabled {
             *self.engine.write().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = None;
             *self
                 .taste_profile
                 .write()
@@ -495,7 +461,6 @@ impl RecommendService {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .replace(eng);
-                *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = None;
                 *self
                     .taste_profile
                     .write()
@@ -556,14 +521,6 @@ impl RecommendService {
         mode: SimilarMode,
     ) -> UnifiedTracksResponse {
         unified::similar_tracks(self, track_id, limit, mode).await
-    }
-
-    pub async fn vibe_tracks(
-        &self,
-        prompt: &str,
-        limit: usize,
-    ) -> Result<UnifiedTracksResponse, String> {
-        unified::vibe_tracks(self, prompt, limit).await
     }
 
     /// Reranks a discover shelf's albums in place against the cached `TasteProfile`, if ready.

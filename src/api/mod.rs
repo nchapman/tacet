@@ -584,10 +584,6 @@ fn qobuz_and_discover_routes() -> Router<Arc<AppState>> {
             "/api/v1/recommendations/config",
             put(handlers_library::recommendations_set_config),
         )
-        .route(
-            "/api/v1/recommendations/vibe",
-            get(handlers_library::recommendations_vibe),
-        )
 }
 
 async fn health() -> Json<serde_json::Value> {

@@ -1,14 +1,12 @@
-//! Lazy Qobuz resolution + SQLite `rec_qobuz_map` cache for seed IDs, Radio, and Vibe prompts.
+//! Lazy Qobuz seed resolution + SQLite `rec_qobuz_map` cache for Similar views and Radio.
 //!
-//! Caches both hits (30d TTL) and misses (7d TTL) in `rec_qobuz_map` so local seeds and
-//! hydrated tracks never repeat Qobuz lookups across page visits.
+//! Caches confirmed hits (30d TTL) and confirmed misses (7d TTL) in `rec_qobuz_map` so local
+//! album/artist/track seeds never repeat Qobuz lookups across page visits; transient errors
+//! are never negative-cached.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures_util::stream::{self, StreamExt};
-use tokio::sync::Semaphore;
 
 use crate::library::{Album, Catalog, Track, normalize_isrc};
 use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
@@ -18,16 +16,6 @@ use super::fusion::norm_key;
 const POSITIVE_TTL_SECS: i64 = 30 * 24 * 3600;
 const NEGATIVE_TTL_SECS: i64 = 7 * 24 * 3600;
 const PER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
-pub const MAX_UNCACHED_PER_REQUEST: usize = 6;
-const HYDRATE_CONCURRENCY: usize = 6;
-
-#[derive(Debug, Clone)]
-pub struct TrackLookupReq {
-    pub mbid: String,
-    pub artist: String,
-    pub title: String,
-    pub isrc: String,
-}
 
 fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
     let ttl = if found {
@@ -283,96 +271,4 @@ pub async fn resolve_cached_qobuz_track(
             None
         }
     }
-}
-
-/// Resolves a batch of `tacet-rec` track candidates into playable Qobuz `Track`s.
-pub async fn hydrate_tracks(
-    catalog: &Catalog,
-    qobuz: &QobuzClient,
-    sem: &Arc<Semaphore>,
-    reqs: Vec<TrackLookupReq>,
-    target_count: usize,
-) -> Vec<(String, Track)> {
-    if reqs.is_empty() || !qobuz.is_connected() {
-        return Vec::new();
-    }
-    let now = Utc::now().timestamp();
-    let cap = target_count.max(1);
-    let mut hits = Vec::new();
-    let mut misses = Vec::new();
-
-    for req in reqs {
-        if hits.len() + misses.len() >= cap {
-            break;
-        }
-        if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("track", &req.mbid)
-            && cache_valid(entry.found, entry.updated_at, now)
-        {
-            if entry.found
-                && let Ok(tr) = serde_json::from_str::<Track>(&entry.payload_json)
-            {
-                hits.push((req.mbid, tr));
-            }
-            continue;
-        }
-        if misses.len() < MAX_UNCACHED_PER_REQUEST {
-            misses.push(req);
-        }
-    }
-
-    if misses.is_empty() || qobuz.is_rate_limited() {
-        return hits;
-    }
-
-    let fetched: Vec<(String, Result<Option<Track>, ()>)> = stream::iter(misses)
-        .map(|req| {
-            let sem = Arc::clone(sem);
-            async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (req.mbid, Err(()));
-                };
-                let q = format!("{} {}", req.artist, req.title);
-                let target_artist = norm_key(&req.artist);
-                let target_title = norm_key(&req.title);
-                let target_isrc = req.isrc.trim().to_ascii_uppercase();
-                let res = match tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&q, 8, 0)).await
-                {
-                    Ok(Ok(sr)) => Ok(sr.tracks.into_iter().find(|t| {
-                        if !target_isrc.is_empty()
-                            && t.isrc.trim().eq_ignore_ascii_case(&target_isrc)
-                        {
-                            return true;
-                        }
-                        let ta = norm_key(&t.artist);
-                        let tt = norm_key(&t.title);
-                        !ta.is_empty()
-                            && !tt.is_empty()
-                            && (ta == target_artist || ta.contains(&target_artist))
-                            && (tt == target_title
-                                || tt.starts_with(&target_title)
-                                || target_title.starts_with(&tt))
-                    })),
-                    _ => Err(()),
-                };
-                (req.mbid, res)
-            }
-        })
-        .buffer_unordered(HYDRATE_CONCURRENCY)
-        .collect()
-        .await;
-
-    for (mbid, res) in fetched {
-        match res {
-            Ok(Some(tr)) => {
-                let json = serde_json::to_string(&tr).unwrap_or_default();
-                let _ = catalog.put_rec_qobuz_map("track", &mbid, &tr.external_id, &json, true);
-                hits.push((mbid, tr));
-            }
-            Ok(None) => {
-                let _ = catalog.put_rec_qobuz_map("track", &mbid, "", "", false);
-            }
-            Err(()) => {}
-        }
-    }
-    hits
 }

@@ -1,4 +1,4 @@
-//! Unified recommendation pipelines for Albums, Artists, Tracks, and Vibe prompts.
+//! Unified recommendation pipelines for Similar Albums, Similar Artists, and Similar Tracks.
 //!
 //! Each pipeline gathers candidates from `SonicIndex` (local) and Qobuz Pattern 1 (remote),
 //! then lets `tacet-rec` rerank the entire pool uniformly (with optional additive boosts and
@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tacet_rec::{
-    ColdRecordingSeed, EntityTable, RecommenderEngine, RecordingRecommendOptions, ResolvedQuery,
-    SeedSpec, SeedType, TasteProfile,
+    ColdRecordingSeed, EntityTable, RecommenderEngine, ResolvedQuery, SeedSpec, SeedType,
+    TasteProfile,
 };
 
 use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
@@ -20,13 +20,11 @@ use crate::sonic::{MODEL_VERSION, SonicIndex};
 use super::RecommendService;
 use super::fusion::{RankSignal, discount_artist_fallback_z, norm_key, rank_score, z_score};
 use super::local_index::{
-    CONF_GENRE_FALLBACK, CONF_TIER0_MBID, CONF_TIER3_ACAREC, LocalRecIndex, resolve_album_row,
-    resolve_artist_row, resolve_genre_fallback, resolve_track_row,
+    resolve_album_row, resolve_artist_row, resolve_genre_fallback, resolve_track_row,
 };
 use super::profile::rerank_options_with_profile;
 use super::resolver::{
-    TrackLookupReq, hydrate_tracks, resolve_cached_qobuz_album_id, resolve_cached_qobuz_artist_id,
-    resolve_cached_qobuz_track,
+    resolve_cached_qobuz_album_id, resolve_cached_qobuz_artist_id, resolve_cached_qobuz_track,
 };
 
 const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -130,61 +128,43 @@ pub struct UnifiedTracksResponse {
     pub available_modes: Vec<&'static str>,
 }
 
-/// Resolved `tacet-rec` query + seed confidence + original seed specs for ANN calls.
+/// Resolved `tacet-rec` query vector for uniform candidate reranking.
 pub(crate) struct RecQuerySeed {
     pub query: ResolvedQuery,
-    pub conf: f32,
-    pub seeds: Vec<SeedSpec>,
-    pub cold: Vec<ColdRecordingSeed>,
 }
 
 pub(crate) fn build_album_rec_query(
     engine: &RecommenderEngine,
     alb: &Album,
 ) -> Option<RecQuerySeed> {
-    if let Some((mbid, _, conf)) = resolve_album_row(engine, alb) {
-        let seeds = vec![SeedSpec {
+    if let Some((mbid, _, _)) = resolve_album_row(engine, alb) {
+        let seeds = [SeedSpec {
             entity_type: SeedType::ReleaseGroup,
             value: mbid,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
-    if let Some((mbid, _, conf)) = resolve_artist_row(engine, &alb.artist, &alb.mb_artist_id) {
-        let seeds = vec![SeedSpec {
+    if let Some((mbid, _, _)) = resolve_artist_row(engine, &alb.artist, &alb.mb_artist_id) {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Artist,
             value: mbid,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf: conf * 0.70,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     if let Some(genre) = resolve_genre_fallback(engine, &alb.genre) {
-        let seeds = vec![SeedSpec {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Genre,
             value: genre,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf: CONF_GENRE_FALLBACK,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     None
@@ -196,34 +176,24 @@ pub(crate) fn build_artist_rec_query(
     mb_artist_id: &str,
     genre_hint: &str,
 ) -> Option<RecQuerySeed> {
-    if let Some((mbid, _, conf)) = resolve_artist_row(engine, name, mb_artist_id) {
-        let seeds = vec![SeedSpec {
+    if let Some((mbid, _, _)) = resolve_artist_row(engine, name, mb_artist_id) {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Artist,
             value: mbid,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     if let Some(genre) = resolve_genre_fallback(engine, genre_hint) {
-        let seeds = vec![SeedSpec {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Genre,
             value: genre,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf: CONF_GENRE_FALLBACK,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     None
@@ -233,19 +203,14 @@ pub(crate) fn build_track_rec_query(
     engine: &RecommenderEngine,
     track: &Track,
 ) -> Option<RecQuerySeed> {
-    if let Some((mbid, _, conf)) = resolve_track_row(engine, track) {
-        let seeds = vec![SeedSpec {
+    if let Some((mbid, _, _)) = resolve_track_row(engine, track) {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Recording,
             value: mbid,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     // Tier 3 cold start: project via ACARec metadata ONLY (audio_features = None).
@@ -257,7 +222,7 @@ pub(crate) fn build_track_rec_query(
             .filter(|s| s.len() >= 2)
             .map(String::from)
             .collect();
-        let cold = vec![ColdRecordingSeed {
+        let cold = [ColdRecordingSeed {
             artist_mbid: (!track.mb_artist_id.trim().is_empty())
                 .then(|| track.mb_artist_id.trim().to_string()),
             artist_name: Some(track.artist.trim().to_string()),
@@ -270,42 +235,27 @@ pub(crate) fn build_track_rec_query(
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&[], &cold) {
-            return Some(RecQuerySeed {
-                query,
-                conf: CONF_TIER3_ACAREC,
-                seeds: Vec::new(),
-                cold,
-            });
+            return Some(RecQuerySeed { query });
         }
     }
-    if let Some((mbid, _, conf)) = resolve_artist_row(engine, &track.artist, &track.mb_artist_id) {
-        let seeds = vec![SeedSpec {
+    if let Some((mbid, _, _)) = resolve_artist_row(engine, &track.artist, &track.mb_artist_id) {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Artist,
             value: mbid,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf: conf * 0.65,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     if let Some(genre) = resolve_genre_fallback(engine, &track.genre) {
-        let seeds = vec![SeedSpec {
+        let seeds = [SeedSpec {
             entity_type: SeedType::Genre,
             value: genre,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&seeds, &[]) {
-            return Some(RecQuerySeed {
-                query,
-                conf: CONF_GENRE_FALLBACK,
-                seeds,
-                cold: Vec::new(),
-            });
+            return Some(RecQuerySeed { query });
         }
     }
     None
@@ -1122,58 +1072,6 @@ async fn resolve_seed_track(svc: &RecommendService, track_id: &str) -> Option<Tr
     None
 }
 
-fn collect_local_rec_tracks(
-    catalog: &Catalog,
-    engine: &RecommenderEngine,
-    lidx: &LocalRecIndex,
-    rq: &RecQuerySeed,
-    seed_id: &str,
-    seed_key: &str,
-    cands: &mut HashMap<String, TrackCand>,
-) {
-    if lidx.track_row_list.is_empty() {
-        return;
-    }
-    let rows: Vec<usize> = lidx.track_row_list.iter().map(|(_, r, _)| *r).collect();
-    let batch = engine.score_table_rows(
-        EntityTable::Recording,
-        &rows,
-        &rq.query,
-        &rerank_options_with_profile(None),
-    );
-    let mut scored: Vec<(usize, f32)> = batch
-        .scores
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (i, z_score(s, batch.bg_mean, batch.bg_std)))
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    for (i, z) in scored.into_iter().take(80) {
-        let (ref tid, _, _) = lidx.track_row_list[i];
-        if tid == seed_id {
-            continue;
-        }
-        let Some(tr) = catalog.track(tid) else {
-            continue;
-        };
-        let key = track_dedupe_key(&tr);
-        if key == seed_key || key == "|" {
-            continue;
-        }
-        cands
-            .entry(key)
-            .and_modify(|e| e.signal.rec_z = Some(z))
-            .or_insert_with(|| TrackCand {
-                track: tr,
-                signal: RankSignal {
-                    rec_z: Some(z),
-                    ..Default::default()
-                },
-            });
-    }
-}
-
 fn collect_sonic_tracks(
     catalog: &Catalog,
     sonic: &SonicIndex,
@@ -1241,121 +1139,6 @@ fn merge_qobuz_tracks(
                 track: tr,
                 signal: RankSignal {
                     qobuz_rank: Some(rank),
-                    ..Default::default()
-                },
-            });
-    }
-}
-
-async fn fetch_pattern2_tracks(
-    svc: &RecommendService,
-    engine: &RecommenderEngine,
-    lidx: Option<&LocalRecIndex>,
-    rq: &RecQuerySeed,
-    seed_key: &str,
-    limit: usize,
-) -> Vec<(Track, f32, f32)> {
-    let Some(qobuz) = svc.connected_qobuz() else {
-        return Vec::new();
-    };
-    let opts = RecordingRecommendOptions {
-        limit: (limit * 2).clamp(16, 28),
-        diversity: 0.25,
-        ..Default::default()
-    };
-    let Ok(resp) = engine.recommend_recordings(&rq.seeds, &rq.cold, &opts) else {
-        return Vec::new();
-    };
-    if resp.recordings.is_empty() {
-        return Vec::new();
-    }
-
-    let resolved_rows: Vec<(usize, usize)> = resp
-        .recordings
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
-            engine
-                .resolve_track_index(&r.recording_mbid)
-                .map(|(_, row)| (i, row))
-        })
-        .collect();
-    let mut z_by_pos: HashMap<usize, f32> = HashMap::with_capacity(resolved_rows.len());
-    let mut row_by_pos: HashMap<usize, usize> = HashMap::with_capacity(resolved_rows.len());
-    if !resolved_rows.is_empty() {
-        let rows: Vec<usize> = resolved_rows.iter().map(|&(_, r)| r).collect();
-        let batch = engine.score_table_rows(
-            EntityTable::Recording,
-            &rows,
-            &rq.query,
-            &rerank_options_with_profile(svc.taste_profile().as_deref()),
-        );
-        for ((pos, row), &score) in resolved_rows.into_iter().zip(batch.scores.iter()) {
-            z_by_pos.insert(pos, z_score(score, batch.bg_mean, batch.bg_std));
-            row_by_pos.insert(pos, row);
-        }
-    }
-
-    let mut reqs = Vec::new();
-    let mut z_by_mbid: HashMap<String, f32> = HashMap::new();
-    for (idx, r) in resp.recordings.iter().enumerate() {
-        let artist = r.artists.first().map(|a| a.name.as_str()).unwrap_or("");
-        let key = format!("{}|{}", norm_key(artist), norm_key(&r.title));
-        if key == seed_key {
-            continue;
-        }
-        if let Some(li) = lidx
-            && let Some(row) = row_by_pos.get(&idx)
-            && li.row_to_tracks.contains_key(row)
-        {
-            continue;
-        }
-        let z = z_by_pos.get(&idx).copied().unwrap_or(1.5);
-        z_by_mbid.insert(r.recording_mbid.clone(), z);
-        reqs.push(TrackLookupReq {
-            mbid: r.recording_mbid.clone(),
-            artist: artist.to_string(),
-            title: r.title.clone(),
-            isrc: r.isrc.clone().unwrap_or_default(),
-        });
-    }
-
-    let target = limit.clamp(8, 14);
-    let hydrated = hydrate_tracks(&svc.catalog, qobuz, &svc.qobuz_resolve_sem, reqs, target).await;
-    let preferred = svc
-        .catalog
-        .prefer_local_tracks(hydrated.iter().map(|(_, t)| t.clone()).collect());
-    hydrated
-        .into_iter()
-        .zip(preferred)
-        .map(|((mbid, _), tr)| {
-            let z = z_by_mbid.get(&mbid).copied().unwrap_or(1.5);
-            (tr, z, rq.conf * CONF_TIER0_MBID)
-        })
-        .collect()
-}
-
-fn merge_pattern2_tracks(
-    items: Vec<(Track, f32, f32)>,
-    seed_key: &str,
-    cands: &mut HashMap<String, TrackCand>,
-) {
-    for (tr, z, _) in items {
-        let key = track_dedupe_key(&tr);
-        if key == seed_key || key == "|" {
-            continue;
-        }
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                if e.signal.rec_z.is_none() {
-                    e.signal.rec_z = Some(z);
-                }
-            })
-            .or_insert_with(|| TrackCand {
-                track: tr,
-                signal: RankSignal {
-                    rec_z: Some(z),
                     ..Default::default()
                 },
             });
@@ -1448,64 +1231,4 @@ fn rerank_and_cap_tracks(
         });
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// Vibe Prompt Search (natural-language text → unified tracks)
-// ---------------------------------------------------------------------------
-
-pub async fn vibe_tracks(
-    svc: &RecommendService,
-    prompt: &str,
-    limit: usize,
-) -> Result<UnifiedTracksResponse, String> {
-    let prompt = prompt.trim();
-    if prompt.is_empty() {
-        return Err("prompt is required".into());
-    }
-    let Some(engine) = svc.engine() else {
-        return Err("recommendation engine is not enabled or not loaded".into());
-    };
-    if !engine.has_vibe() {
-        return Err("vibe encoder is not available in this bundle".into());
-    }
-    let seeds = vec![SeedSpec {
-        entity_type: SeedType::Mood,
-        value: prompt.to_string(),
-        weight: 1.0,
-    }];
-    let Some(query) = engine.resolve_query(&seeds, &[]) else {
-        return Err("could not encode vibe prompt".into());
-    };
-    let rq = RecQuerySeed {
-        query,
-        conf: 1.0,
-        seeds,
-        cold: Vec::new(),
-    };
-
-    let mut cands: HashMap<String, TrackCand> = HashMap::new();
-    let local_idx = svc.local_index();
-    if let Some(lidx) = local_idx.as_deref() {
-        collect_local_rec_tracks(&svc.catalog, &engine, lidx, &rq, "", "", &mut cands);
-    }
-    if svc.connected_qobuz().is_some() {
-        let p2 = fetch_pattern2_tracks(svc, &engine, local_idx.as_deref(), &rq, "", limit).await;
-        merge_pattern2_tracks(p2, "", &mut cands);
-    }
-
-    let profile = svc.taste_profile();
-    let items = rerank_and_cap_tracks(
-        cands,
-        Some(&engine),
-        Some(&rq),
-        profile.as_deref(),
-        "",
-        limit,
-    );
-    Ok(UnifiedTracksResponse {
-        items,
-        signals: vec!["recommender"],
-        available_modes: Vec::new(),
-    })
 }
