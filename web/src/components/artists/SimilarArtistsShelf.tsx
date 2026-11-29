@@ -12,7 +12,7 @@ interface SimilarArtistsShelfProps {
   ready: boolean;
   effectiveMode: SimilarMode;
   availableModes?: SimilarMode[];
-  isDefaultMode: boolean;
+  isBlendedMode: boolean;
   onModeChange: (mode: SimilarMode) => void;
   onSelectArtist?: (artistName: string, qobuzArtistId?: number) => void;
 }
@@ -24,11 +24,11 @@ export function SimilarArtistsShelf({
   ready,
   effectiveMode,
   availableModes,
-  isDefaultMode,
+  isBlendedMode,
   onModeChange,
   onSelectArtist,
 }: SimilarArtistsShelfProps) {
-  if (similarArtists.length === 0 && !(isPending && ready) && isDefaultMode) {
+  if (similarArtists.length === 0 && !(isPending && ready) && isBlendedMode) {
     return null;
   }
 

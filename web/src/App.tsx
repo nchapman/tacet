@@ -455,11 +455,11 @@ export function App({ onChangeServer }: { onChangeServer?: () => void }) {
       <MobileQueueSheet
         open={queueOpen}
         onOpenChange={setQueueOpen}
-        items={tacet.activeZone?.queue ?? []}
+        items={tacet.activeZone?.queue ?? EMPTY_QUEUE}
         currentItemId={tacet.activeZone?.currentItemId}
-        onJump={(itemId) => void tacet.jumpItem(itemId)}
-        onRemove={(itemId) => void tacet.removeItem(itemId)}
-        onClear={() => void tacet.clearQueue()}
+        onJump={handleJumpItem}
+        onRemove={handleRemoveItem}
+        onClear={handleClearQueue}
         onAdd={handleAdd}
         onOpenArtist={(artist) => {
           setQueueOpen(false);

@@ -232,6 +232,7 @@ export function RecommendationsSettingsSection({
         iconClassName="bg-indigo-400/10 text-indigo-300 border-indigo-400/20"
         title="Recommendations"
         subtitle={formatSummarySubtitle(rec, sonic, localConfigured)}
+        truncateSubtitle
       />
 
       {/* Transient Activity Strip (only visible while downloading/loading/analyzing) */}

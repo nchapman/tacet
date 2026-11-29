@@ -11,7 +11,7 @@ interface TrackRowActionsProps {
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
   radioLoadingKey?: string | null;
   /** Breakpoint at which actions hide until row hover (`group-hover:opacity-100`). */
-  hoverReveal?: "none" | "always" | "sm" | "md";
+  hoverReveal?: "none" | "sm" | "md";
   stopPropagation?: boolean;
   addToQueueTitle?: string;
   className?: string;
@@ -34,16 +34,11 @@ export function TrackRowActions({
   className,
 }: TrackRowActionsProps) {
   const revealClass =
-    hoverReveal === "always"
-      ? "opacity-0 group-hover:opacity-100"
-      : hoverReveal === "sm"
-        ? "sm:opacity-0 sm:group-hover:opacity-100"
-        : hoverReveal === "md"
-          ? "md:opacity-0 md:group-hover:opacity-100"
-          : "";
-
-  const radioReveal: "none" | "sm" | "md" =
-    hoverReveal === "sm" || hoverReveal === "md" ? hoverReveal : "none";
+    hoverReveal === "sm"
+      ? "sm:opacity-0 sm:group-hover:opacity-100"
+      : hoverReveal === "md"
+        ? "md:opacity-0 md:group-hover:opacity-100"
+        : "";
 
   return (
     <div className={cn("flex items-center justify-end gap-0.5", className)}>
@@ -54,7 +49,7 @@ export function TrackRowActions({
           label={`Start Radio from ${trackTitle}`}
           onStartRadio={onStartRadio}
           radioLoadingKey={radioLoadingKey}
-          hoverReveal={radioReveal}
+          hoverReveal={hoverReveal}
           stopPropagation={stopPropagation}
         />
       )}

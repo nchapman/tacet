@@ -1,5 +1,5 @@
 import { Play } from "lucide-react";
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import { fmtDuration } from "@/api/format";
 import type { QueuePosition, QueueSource, RadioSeedKind, Track } from "@/api/types";
 import { SmoothReveal } from "@/components/artists/ArtistHero";
@@ -32,8 +32,11 @@ export function ArtistPopularTracks({
   radioLoadingKey,
 }: ArtistPopularTracksProps) {
   const hasTracks = Boolean(visible && (tracks?.length ?? 0) > 0);
-  const visibleTracks = hasTracks ? tracks!.slice(0, POPULAR_TRACK_LIMIT) : [];
-  const popularIds = visibleTracks.map((t) => t.id);
+  const visibleTracks = useMemo(
+    () => (hasTracks && tracks ? tracks.slice(0, POPULAR_TRACK_LIMIT) : []),
+    [hasTracks, tracks],
+  );
+  const popularIds = useMemo(() => visibleTracks.map((t) => t.id), [visibleTracks]);
 
   return (
     <SmoothReveal open={hasTracks}>

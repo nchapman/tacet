@@ -15,7 +15,6 @@ import { queryKeys } from "@/lib/query";
 interface AlbumViewProps {
   album: Album;
   backLabel: string;
-  qobuzConnected?: boolean;
   loadingTracks?: boolean;
   loadError?: string;
   currentTrackId?: string;

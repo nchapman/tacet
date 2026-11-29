@@ -7,7 +7,7 @@ import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { queryKeys } from "@/lib/query";
-import { useSimilarQuery } from "@/lib/useSimilarMode";
+import { useSimilarQuery } from "@/hooks/useSimilarQuery";
 
 const RELATED_LIMIT = 20;
 const RELATED_STALE_MS = 5 * 60 * 1000;

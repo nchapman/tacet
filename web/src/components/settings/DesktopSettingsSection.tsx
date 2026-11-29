@@ -78,6 +78,7 @@ export function ServerAndUpdatesSection({ onChangeServer, onError }: ServerAndUp
           icon={<Server className="h-5 w-5" />}
           title="Tacet Server"
           subtitle={tacetClient.resolveUrl("/").replace(/\/+$/, "")}
+          truncateSubtitle
           action={
             <Button type="button" variant="secondary" size="sm" onClick={onChangeServer}>
               Change Server

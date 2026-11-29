@@ -20,6 +20,8 @@ interface SettingsSectionHeaderProps {
   iconClassName?: string;
   title: string;
   subtitle: ReactNode;
+  truncateSubtitle?: boolean;
+  wrap?: boolean;
   action?: ReactNode;
 }
 
@@ -29,17 +31,19 @@ export function SettingsSectionHeader({
   iconClassName = "bg-white/[0.06] text-white/80 border-white/[0.12]",
   title,
   subtitle,
+  truncateSubtitle = false,
+  wrap = true,
   action,
 }: SettingsSectionHeaderProps) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className={cn("flex items-center justify-between", wrap ? "flex-wrap gap-3" : "gap-4")}>
       <div className="flex min-w-0 items-center gap-3">
         <div className={cn("flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border", iconClassName)}>
           {icon}
         </div>
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-white">{title}</h2>
-          <p className="truncate text-xs text-muted-foreground">{subtitle}</p>
+          <p className={cn("text-xs text-muted-foreground", truncateSubtitle && "truncate")}>{subtitle}</p>
         </div>
       </div>
       {action}

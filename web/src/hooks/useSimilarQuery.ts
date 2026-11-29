@@ -1,11 +1,27 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { tacetClient } from "@/api/client";
 import type { SimilarMode } from "@/api/types";
-import { useDefaultSimilarMode } from "@/components/SimilarModeSelect";
 import { useDebugMode } from "@/lib/debugMode";
+import { queryKeys } from "@/lib/query";
+
+/**
+ * Returns the default similarity mode for the current server state without firing extra
+ * requests: uses `"personalized"` when the recommendation model & taste profile are loaded
+ * (hydrated via SSE), else `"smart"`, avoiding a duplicate refetch when the model is off.
+ */
+export function useDefaultSimilarMode(): SimilarMode {
+  const { data: rec } = useQuery({
+    queryKey: queryKeys.recommendations.status,
+    queryFn: ({ signal }) => tacetClient.getRecommendationsStatus({ signal }),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  if (!rec) return "personalized";
+  return rec.loaded && (rec.tasteProfile?.clusters.length ?? 0) > 0 ? "personalized" : "smart";
+}
 
 interface UseSimilarQueryOptions<TData extends { availableModes?: SimilarMode[] }> {
-  /** Resets the selected mode whenever the seed entity changes. */
+  /** Resets the selected mode synchronously whenever the seed entity changes. */
   seedKey: string;
   queryKeyForMode: (mode: SimilarMode) => readonly unknown[];
   queryFn: (mode: SimilarMode, signal: AbortSignal) => Promise<TData>;
@@ -33,19 +49,23 @@ export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }
   const queryClient = useQueryClient();
   const [debugMode] = useDebugMode();
   const defaultSimilarMode = useDefaultSimilarMode();
-  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
+  const [selection, setSelection] = useState<{ seedKey: string; mode: SimilarMode } | null>(null);
 
-  useEffect(() => {
-    setSimilarMode(defaultSimilarMode);
-  }, [seedKey, defaultSimilarMode]);
+  // Derive the active mode synchronously so switching seeds or turning off Developer mode
+  // never fires a wasted request under the previous seed's override.
+  const selectedMode: SimilarMode =
+    debugMode && selection?.seedKey === seedKey ? selection.mode : defaultSimilarMode;
 
-  useEffect(() => {
-    if (!debugMode) setSimilarMode(defaultSimilarMode);
-  }, [debugMode, defaultSimilarMode]);
+  const setMode = useCallback(
+    (mode: SimilarMode) => {
+      setSelection({ seedKey, mode });
+    },
+    [seedKey],
+  );
 
   const query = useQuery({
-    queryKey: queryKeyForMode(similarMode),
-    queryFn: ({ signal }) => queryFn(similarMode, signal),
+    queryKey: queryKeyForMode(selectedMode),
+    queryFn: ({ signal }) => queryFn(selectedMode, signal),
     enabled,
     staleTime,
     gcTime,
@@ -59,24 +79,24 @@ export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }
     queryClient.getQueryData<TData>(queryKeyForMode("smart"))?.availableModes;
 
   const effectiveMode: SimilarMode =
-    availableModes && availableModes.length > 0 && !availableModes.includes(similarMode)
+    availableModes && availableModes.length > 0 && !availableModes.includes(selectedMode)
       ? availableModes[0]
-      : similarMode;
+      : selectedMode;
 
   useEffect(() => {
-    if (effectiveMode !== similarMode) {
-      setSimilarMode(effectiveMode);
+    if (debugMode && selection?.seedKey === seedKey && effectiveMode !== selectedMode) {
+      setSelection({ seedKey, mode: effectiveMode });
     }
-  }, [effectiveMode, similarMode]);
+  }, [debugMode, effectiveMode, seedKey, selectedMode, selection?.seedKey]);
 
   const isDefaultMode = effectiveMode === (availableModes?.[0] ?? "personalized");
   const isBlendedMode = effectiveMode === "personalized" || effectiveMode === "smart";
 
   return {
     query,
-    mode: similarMode,
+    mode: selectedMode,
     effectiveMode,
-    setMode: setSimilarMode,
+    setMode,
     availableModes,
     isDefaultMode,
     isBlendedMode,

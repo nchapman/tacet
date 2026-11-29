@@ -242,7 +242,6 @@ export function AlbumRoute({
       key={album.id}
       album={album}
       backLabel={state?.backLabel ?? "Albums"}
-      qobuzConnected={qobuzConnected}
       loadingTracks={albumQuery.isFetching && (album.tracks?.length ?? 0) === 0}
       loadError={errMsg}
       currentTrackId={currentTrackId}

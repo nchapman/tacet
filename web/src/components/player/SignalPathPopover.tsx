@@ -126,11 +126,9 @@ export function SignalPathPopover({
       <button
         type="button"
         onClick={() => {
-          setPinned((prev) => {
-            const next = !prev;
-            setOpen(next);
-            return next;
-          });
+          const next = !pinned;
+          setPinned(next);
+          setOpen(next);
         }}
         aria-expanded={open}
         aria-label={`Show audio signal path (${pathStatus.label})`}

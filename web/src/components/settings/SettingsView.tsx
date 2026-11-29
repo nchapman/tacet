@@ -126,6 +126,7 @@ export function SettingsView({
               iconClassName="bg-white/[0.06] text-white/75 border-white/[0.12]"
               title="Developer mode"
               subtitle="Show diagnostic and debugging controls across the app."
+              wrap={false}
               action={
                 <Switch
                   aria-label="Developer mode"

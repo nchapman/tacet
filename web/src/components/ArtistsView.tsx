@@ -22,7 +22,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { artistAlbumsQueryOptions, qobuzArtistQueryOptions } from "@/lib/prefetch";
 import { QOBUZ_ARTIST_GC_TIME_MS, QOBUZ_ARTIST_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
 import { useScrollRestoration } from "@/lib/scroll";
-import { useSimilarQuery } from "@/lib/useSimilarMode";
+import { useSimilarQuery } from "@/hooks/useSimilarQuery";
 import { cn } from "@/lib/utils";
 
 /** Hold switching the detail pane briefly so SQLite-cached Qobuz artist data paints atomically with zero flash. */
@@ -148,7 +148,7 @@ export function ArtistsView({
     effectiveMode: effectiveSimilarMode,
     setMode: setSimilarMode,
     availableModes: availableSimilarModes,
-    isBlendedMode: isDefaultSimilarMode,
+    isBlendedMode: isBlendedSimilarMode,
   } = useSimilarQuery({
     seedKey: effectiveArtist,
     queryKeyForMode: (mode) =>
@@ -164,7 +164,7 @@ export function ArtistsView({
   const similarArtists = useMemo<UnifiedArtistItem[]>(() => {
     const unified = unifiedSimilarArtistsQuery.data?.items ?? [];
     if (unified.length > 0) return unified.slice(0, 10);
-    if (!isDefaultSimilarMode) return [];
+    if (!isBlendedSimilarMode) return [];
     // Immediate fallback to Qobuz inline similar artists while unified query warms up
     return (remoteDetail?.similarArtists ?? [])
       .filter((a) => a.id !== similarArtistId)
@@ -179,7 +179,7 @@ export function ArtistsView({
         score: 0,
         sources: ["qobuz"],
       }));
-  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, isDefaultSimilarMode]);
+  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, isBlendedSimilarMode]);
 
   // Deduplicate Qobuz albums already present in the library section above.
   const remoteOnlyAlbums = useMemo(() => {
@@ -408,7 +408,7 @@ export function ArtistsView({
                 ready={readyForUnifiedSimilar}
                 effectiveMode={effectiveSimilarMode}
                 availableModes={availableSimilarModes}
-                isDefaultMode={isDefaultSimilarMode}
+                isBlendedMode={isBlendedSimilarMode}
                 onModeChange={setSimilarMode}
                 onSelectArtist={onSelectArtist}
               />

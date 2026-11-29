@@ -3,7 +3,7 @@ import type { QueueSource } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
 import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { QOBUZ_ALBUM_GC_TIME_MS, QOBUZ_ALBUM_STALE_TIME_MS, queryKeys } from "@/lib/query";
-import { useSimilarQuery } from "@/lib/useSimilarMode";
+import { useSimilarQuery } from "@/hooks/useSimilarQuery";
 import { cn } from "@/lib/utils";
 
 interface SimilarAlbumsShelfProps {

@@ -1,0 +1,192 @@
+import { describe, expect, it } from "vitest";
+import type { Track, ZoneSnapshot } from "@/api/types";
+import { buildSignalPath } from "@/lib/signalPath";
+
+const flacHiResTrack: Track = {
+  id: "tr-1",
+  albumId: "al-1",
+  title: "So What",
+  artist: "Miles Davis",
+  album: "Kind of Blue",
+  durationSec: 562,
+  mime: "audio/flac",
+  ext: ".flac",
+  sampleRate: 96_000,
+  bitDepth: 24,
+  channels: 2,
+  source: "local",
+  provider: "local",
+};
+
+const dsdTrack: Track = {
+  ...flacHiResTrack,
+  id: "tr-dsd",
+  mime: "audio/dsf",
+  ext: ".dsf",
+  sampleRate: 2_822_400,
+  bitDepth: 1,
+};
+
+function makeZone(overrides: Partial<ZoneSnapshot> = {}): ZoneSnapshot {
+  return {
+    zoneId: "zone-1",
+    revision: 1,
+    renderer: {
+      id: "zone-1",
+      name: "WiiM Pro",
+      manufacturer: "Linkplay",
+      model: "WiiM Pro",
+      host: "192.168.1.50",
+      location: "http://192.168.1.50:49152/description.xml",
+      kind: "openhome",
+      hasVolume: true,
+      supportsSetNext: true,
+      supportsSeek: true,
+      supportsEvents: true,
+    },
+    state: "playing",
+    positionSec: 12,
+    positionUpdatedAt: "2026-11-29T00:00:00Z",
+    durationSec: 562,
+    volume: 65,
+    muted: false,
+    shuffle: false,
+    repeat: "off",
+    activeQuality: "original",
+    queue: [],
+    currentIndex: -1,
+    gaplessArmed: false,
+    eventsActive: true,
+    ...overrides,
+  };
+}
+
+describe("buildSignalPath", () => {
+  it("builds a lossless hi-res path for local FLAC over OpenHome", () => {
+    const { pathStatus, stages } = buildSignalPath({
+      track: flacHiResTrack,
+      zone: makeZone(),
+      isBrowserActive: false,
+    });
+
+    expect(pathStatus.label).toBe("Lossless · Hi-Res");
+    expect(stages.map((s) => s.title)).toEqual([
+      "Local File",
+      "Bit-Perfect Pass-Through",
+      "OpenHome Media",
+      "WiiM Pro",
+    ]);
+  });
+
+  it("reports Qobuz Handoff vs Relay for UPnP and forces Relay on OpenHome", () => {
+    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
+    const upnpZone = makeZone({
+      renderer: { ...makeZone().renderer, kind: "upnp" },
+    });
+
+    const handoff = buildSignalPath({
+      track: qobuzTrack,
+      zone: upnpZone,
+      isBrowserActive: false,
+      streamMode: "direct",
+    });
+    expect(handoff.stages[0].title).toBe("Qobuz Stream");
+    expect(handoff.stages[2]).toMatchObject({
+      title: "UPnP / DLNA AVTransport",
+      meta: "Handoff",
+    });
+
+    const relay = buildSignalPath({
+      track: qobuzTrack,
+      zone: upnpZone,
+      isBrowserActive: false,
+      streamMode: "relay",
+    });
+    expect(relay.stages[2].meta).toBe("Relay");
+
+    const openHome = buildSignalPath({
+      track: qobuzTrack,
+      zone: makeZone(),
+      isBrowserActive: false,
+      streamMode: "direct",
+    });
+    expect(openHome.stages[2]).toMatchObject({
+      title: "OpenHome Media",
+      meta: "Relay",
+    });
+  });
+
+  it("includes DSD-to-PCM WAV stage when activeQuality is wav", () => {
+    const { pathStatus, stages } = buildSignalPath({
+      track: dsdTrack,
+      zone: makeZone({ activeQuality: "wav" }),
+      isBrowserActive: false,
+    });
+
+    expect(pathStatus.label).toBe("Lossless · Hi-Res");
+    expect(stages[1]).toMatchObject({
+      title: "DSD → PCM Decode",
+      detail: "24-bit / 88.2 kHz PCM",
+      meta: "WAV",
+    });
+  });
+
+  it("marks Opus transcoding as Transcoded with bitrate metadata", () => {
+    const { pathStatus, stages } = buildSignalPath({
+      track: flacHiResTrack,
+      zone: makeZone({ activeQuality: "opus_160" }),
+      isBrowserActive: true,
+    });
+
+    expect(pathStatus.label).toBe("Transcoded");
+    expect(stages[1]).toMatchObject({
+      title: "Opus Transcode",
+      meta: "160 kbps",
+      accent: "amber",
+    });
+  });
+
+  it("describes Exclusive DAC vs OS Mixer on local playback and hides OpenHome", () => {
+    const exclusive = buildSignalPath({
+      track: flacHiResTrack,
+      zone: makeZone(),
+      isBrowserActive: true,
+      localOutput: { deviceName: "Schiit Modi", exclusive: true },
+    });
+    expect(exclusive.stages.map((s) => s.title)).toEqual([
+      "Local File",
+      "Bit-Perfect Pass-Through",
+      "HTTP Audio Stream",
+      "Schiit Modi",
+    ]);
+    expect(exclusive.stages.at(-1)).toMatchObject({
+      detail: "Direct hardware output",
+      meta: "Exclusive",
+      accent: "emerald",
+    });
+
+    const shared = buildSignalPath({
+      track: flacHiResTrack,
+      zone: makeZone(),
+      isBrowserActive: true,
+      localOutput: { deviceName: "MacBook Speakers", exclusive: false },
+    });
+    expect(shared.stages.some((s) => s.title === "OS Mixer")).toBe(true);
+    expect(shared.stages.at(-1)?.meta).toBeUndefined();
+  });
+
+  it("identifies Google Cast transport", () => {
+    const { stages } = buildSignalPath({
+      track: flacHiResTrack,
+      zone: makeZone({
+        renderer: { ...makeZone().renderer, kind: "cast", name: "Living Room Speaker" },
+      }),
+      isBrowserActive: false,
+    });
+
+    expect(stages[2]).toMatchObject({
+      title: "Google Cast",
+      detail: "Cast media session",
+    });
+  });
+});

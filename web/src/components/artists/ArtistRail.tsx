@@ -33,7 +33,7 @@ export function findCachedArtistSummary(
   if (!artistName) return undefined;
   const target = artistName.toLowerCase();
   const entries = queryClient.getQueriesData<PagedResponse<ArtistSummary>>({
-    queryKey: ["library", "artists"],
+    queryKey: queryKeys.library.artistsAll,
   });
   for (const [, page] of entries) {
     const found = page?.items?.find((a) => a.name.toLowerCase() === target);
