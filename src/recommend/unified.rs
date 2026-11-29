@@ -29,6 +29,40 @@ use super::resolver::{
 
 const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Ranking mode for Similar Albums / Artists / Tracks views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SimilarMode {
+    /// Unified pool (local + Qobuz) reranked by `tacet-rec`.
+    #[default]
+    Smart,
+    /// Pure local `SonicIndex` acoustic similarity.
+    Sonic,
+    /// Raw Qobuz similar/radio results in Qobuz's native order.
+    Qobuz,
+}
+
+impl SimilarMode {
+    pub fn parse(raw: Option<&str>) -> Result<Self, &'static str> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("smart") => Ok(Self::Smart),
+            Some("sonic") => Ok(Self::Sonic),
+            Some("qobuz") => Ok(Self::Qobuz),
+            _ => Err("mode must be one of: smart, sonic, qobuz"),
+        }
+    }
+}
+
+fn build_available_modes(has_sonic: bool, has_qobuz: bool) -> Vec<&'static str> {
+    let mut modes = vec!["smart"];
+    if has_sonic {
+        modes.push("sonic");
+    }
+    if has_qobuz {
+        modes.push("qobuz");
+    }
+    modes
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedArtistItem {
@@ -57,6 +91,8 @@ pub struct UnifiedTrackItem {
 pub struct UnifiedAlbumsResponse {
     pub items: Vec<Album>,
     pub signals: Vec<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_modes: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +100,8 @@ pub struct UnifiedAlbumsResponse {
 pub struct UnifiedArtistsResponse {
     pub items: Vec<UnifiedArtistItem>,
     pub signals: Vec<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_modes: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +109,8 @@ pub struct UnifiedArtistsResponse {
 pub struct UnifiedTracksResponse {
     pub items: Vec<UnifiedTrackItem>,
     pub signals: Vec<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_modes: Vec<&'static str>,
 }
 
 /// Resolved `tacet-rec` query + seed confidence + original seed specs for ANN calls.
@@ -291,6 +331,7 @@ pub async fn similar_albums(
     svc: &RecommendService,
     album_id: &str,
     limit: usize,
+    mode: SimilarMode,
 ) -> UnifiedAlbumsResponse {
     let seed = match resolve_seed_album(svc, album_id).await {
         Some(a) => a,
@@ -298,18 +339,32 @@ pub async fn similar_albums(
             return UnifiedAlbumsResponse {
                 items: Vec::new(),
                 signals: Vec::new(),
+                available_modes: Vec::new(),
             };
         }
     };
 
     let seed_key = album_dedupe_key(&seed);
+    let has_qobuz = svc.connected_qobuz().is_some();
+    let has_sonic = !svc.sonic.is_empty()
+        && seed.source == SOURCE_LOCAL
+        && svc
+            .catalog
+            .sonic_track_groups(MODEL_VERSION)
+            .map(|rows| rows.iter().any(|(_, alb_id, _)| alb_id == &seed.id))
+            .unwrap_or(false);
+    let available_modes = build_available_modes(has_sonic, has_qobuz);
+
+    if mode == SimilarMode::Qobuz {
+        return similar_albums_qobuz(svc, &seed, &seed_key, limit, available_modes).await;
+    }
+
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, AlbumCand> = HashMap::new();
-
-    let engine = svc.engine();
-    let local_idx = svc.local_index();
-
-    // 1. Resolve tacet-rec query if engine is loaded
+    let engine = (mode == SimilarMode::Smart).then(|| svc.engine()).flatten();
+    let local_idx = (mode == SimilarMode::Smart)
+        .then(|| svc.local_index())
+        .flatten();
     let rec_seed = engine
         .as_deref()
         .and_then(|eng| build_album_rec_query(eng, &seed));
@@ -317,13 +372,11 @@ pub async fn similar_albums(
         signals_used.push("recommender");
     }
 
-    // 2. Gather local candidates (tacet-rec local index + Sonic neighbors)
     if let (Some(eng), Some(lidx), Some(rq)) =
         (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
     {
         collect_local_rec_albums(&svc.catalog, eng, lidx, rq, &seed.id, &seed_key, &mut cands);
     }
-
     if collect_sonic_albums(
         &svc.catalog,
         &svc.sonic,
@@ -334,9 +387,9 @@ pub async fn similar_albums(
     ) {
         signals_used.push("sonic");
     }
-
-    // 3. Gather Qobuz Pattern 1 candidates (/album/suggest, 0-2 calls cold, 0 warm)
-    if let Some(qb) = svc.connected_qobuz() {
+    if mode == SimilarMode::Smart
+        && let Some(qb) = svc.connected_qobuz()
+    {
         let qobuz_items = fetch_qobuz_similar_albums(&svc.catalog, qb, &seed, limit * 2).await;
         if !qobuz_items.is_empty() {
             signals_used.push("qobuz");
@@ -344,7 +397,6 @@ pub async fn similar_albums(
         }
     }
 
-    // 4. Rerank the unified candidate pool with tacet-rec (Sonic / Qobuz fallback only)
     let items = rerank_and_cap_albums(
         cands,
         engine.as_deref(),
@@ -355,6 +407,43 @@ pub async fn similar_albums(
     UnifiedAlbumsResponse {
         items,
         signals: signals_used,
+        available_modes,
+    }
+}
+
+async fn similar_albums_qobuz(
+    svc: &RecommendService,
+    seed: &Album,
+    seed_key: &str,
+    limit: usize,
+    available_modes: Vec<&'static str>,
+) -> UnifiedAlbumsResponse {
+    let mut items = Vec::new();
+    let mut signals = Vec::new();
+    if let Some(qb) = svc.connected_qobuz() {
+        let qobuz_items = fetch_qobuz_similar_albums(&svc.catalog, qb, seed, limit * 2).await;
+        if !qobuz_items.is_empty() {
+            signals.push("qobuz");
+            let mut seen = HashSet::new();
+            for alb in qobuz_items {
+                if alb.id == seed.id {
+                    continue;
+                }
+                let key = album_dedupe_key(&alb);
+                if key == seed_key || key == "|" || !seen.insert(key) {
+                    continue;
+                }
+                items.push(alb);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    UnifiedAlbumsResponse {
+        items,
+        signals,
+        available_modes,
     }
 }
 
@@ -669,49 +758,65 @@ pub async fn similar_artists(
     artist_name: &str,
     qobuz_artist_id: Option<i64>,
     limit: usize,
+    mode: SimilarMode,
 ) -> UnifiedArtistsResponse {
     let seed_name = artist_name.trim().to_string();
-    let mut signals_used: Vec<&'static str> = Vec::new();
-    let mut cands: HashMap<String, ArtistCand> = HashMap::new();
-
-    // Local artist metadata map for enriching in_library / album_count / artwork_url
     let local_artists = build_local_artist_meta(&svc.catalog);
     let seed_norm = norm_key(&seed_name);
     let seed_meta = local_artists.get(&seed_norm);
     let seed_mbid = seed_meta.map(|m| m.mb_artist_id.as_str()).unwrap_or("");
     let seed_genre = seed_meta.map(|m| m.genre.as_str()).unwrap_or("");
 
-    let engine = svc.engine();
-    let local_idx = svc.local_index();
+    let has_qobuz = svc.connected_qobuz().is_some();
+    let has_sonic = !svc.sonic.is_empty()
+        && !seed_norm.is_empty()
+        && svc
+            .catalog
+            .sonic_track_groups(MODEL_VERSION)
+            .map(|rows| rows.iter().any(|(_, _, a)| norm_key(a) == seed_norm))
+            .unwrap_or(false);
+    let available_modes = build_available_modes(has_sonic, has_qobuz);
 
-    let rec_seed = engine
-        .as_deref()
-        .and_then(|eng| build_artist_rec_query(eng, &seed_name, seed_mbid, seed_genre));
+    let mut signals_used: Vec<&'static str> = Vec::new();
+    let mut cands: HashMap<String, ArtistCand> = HashMap::new();
+    let engine = svc.engine();
+    let rec_seed = if mode == SimilarMode::Smart {
+        engine
+            .as_deref()
+            .and_then(|eng| build_artist_rec_query(eng, &seed_name, seed_mbid, seed_genre))
+    } else {
+        None
+    };
     if rec_seed.is_some() {
         signals_used.push("recommender");
     }
 
-    // 1. Gather local candidates (tacet-rec local index + Sonic neighbors)
-    if let (Some(eng), Some(lidx), Some(rq)) =
-        (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
+    if mode == SimilarMode::Smart
+        && let (Some(eng), Some(lidx), Some(rq)) = (
+            engine.as_deref(),
+            svc.local_index().as_deref(),
+            rec_seed.as_ref(),
+        )
     {
         collect_local_rec_artists(eng, lidx, rq, &seed_name, &local_artists, &mut cands);
     }
 
-    if collect_sonic_artists(
-        &svc.catalog,
-        &svc.sonic,
-        engine.as_deref(),
-        &seed_name,
-        &local_artists,
-        limit * 3,
-        &mut cands,
-    ) {
+    if mode != SimilarMode::Qobuz
+        && collect_sonic_artists(
+            &svc.catalog,
+            &svc.sonic,
+            engine.as_deref(),
+            &seed_name,
+            &local_artists,
+            limit * 3,
+            &mut cands,
+        )
+    {
         signals_used.push("sonic");
     }
 
-    // 2. Gather Qobuz Pattern 1 candidates (/artist/getSimilarArtists, 0-1 calls cold, 0 warm)
-    if let Some(qb) = svc.connected_qobuz()
+    if mode != SimilarMode::Sonic
+        && let Some(qb) = svc.connected_qobuz()
         && let Some(qid) =
             resolve_cached_qobuz_artist_id(&svc.catalog, qb, &seed_name, qobuz_artist_id).await
         && let Ok(Ok(items)) = tokio::time::timeout(
@@ -731,12 +836,15 @@ pub async fn similar_artists(
         );
     }
 
-    // 3. Rerank the unified candidate pool with tacet-rec (Sonic / Qobuz fallback only)
-    let ranked = rerank_artists(cands, engine.as_deref(), rec_seed.as_ref(), limit);
+    let rerank_eng = (mode == SimilarMode::Smart)
+        .then_some(engine.as_deref())
+        .flatten();
+    let ranked = rerank_artists(cands, rerank_eng, rec_seed.as_ref(), limit);
 
     UnifiedArtistsResponse {
         items: ranked,
         signals: signals_used,
+        available_modes,
     }
 }
 
@@ -1025,6 +1133,7 @@ pub async fn similar_tracks(
     svc: &RecommendService,
     track_id: &str,
     limit: usize,
+    mode: SimilarMode,
 ) -> UnifiedTracksResponse {
     let seed = match resolve_seed_track(svc, track_id).await {
         Some(t) => t,
@@ -1032,17 +1141,19 @@ pub async fn similar_tracks(
             return UnifiedTracksResponse {
                 items: Vec::new(),
                 signals: Vec::new(),
+                available_modes: Vec::new(),
             };
         }
     };
 
     let seed_key = track_dedupe_key(&seed);
+    let has_qobuz = svc.connected_qobuz().is_some();
+    let has_sonic = svc.sonic.track_vector(&seed.id).is_some();
+    let available_modes = build_available_modes(has_sonic, has_qobuz);
+
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, TrackCand> = HashMap::new();
-
-    let engine = svc.engine();
-    let local_idx = svc.local_index();
-
+    let engine = (mode == SimilarMode::Smart).then(|| svc.engine()).flatten();
     let rec_seed = engine
         .as_deref()
         .and_then(|eng| build_track_rec_query(eng, &seed));
@@ -1050,26 +1161,29 @@ pub async fn similar_tracks(
         signals_used.push("recommender");
     }
 
-    // 1. Gather local candidates (tacet-rec local index + Sonic neighbors)
-    if let (Some(eng), Some(lidx), Some(rq)) =
-        (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
-    {
+    if let (Some(eng), Some(lidx), Some(rq)) = (
+        engine.as_deref(),
+        svc.local_index().as_deref(),
+        rec_seed.as_ref(),
+    ) {
         collect_local_rec_tracks(&svc.catalog, eng, lidx, rq, &seed.id, &seed_key, &mut cands);
     }
 
-    if collect_sonic_tracks(
-        &svc.catalog,
-        &svc.sonic,
-        &seed.id,
-        &seed_key,
-        limit * 4,
-        &mut cands,
-    ) {
+    if mode != SimilarMode::Qobuz
+        && collect_sonic_tracks(
+            &svc.catalog,
+            &svc.sonic,
+            &seed.id,
+            &seed_key,
+            limit * 4,
+            &mut cands,
+        )
+    {
         signals_used.push("sonic");
     }
 
-    // 2. Gather Qobuz Pattern 1 candidates (/radio/track, 0-2 calls)
-    if let Some(qb) = svc.connected_qobuz()
+    if mode != SimilarMode::Sonic
+        && let Some(qb) = svc.connected_qobuz()
         && let Some(qtid) = resolve_qobuz_track_id(qb, &seed).await
         && let Ok(Ok(tracks)) = tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qtid)).await
         && !tracks.is_empty()
@@ -1079,7 +1193,6 @@ pub async fn similar_tracks(
         merge_qobuz_tracks(preferred, &seed.id, &seed_key, &mut cands);
     }
 
-    // 3. Rerank the unified candidate pool with tacet-rec (Sonic / Qobuz fallback only)
     let items = rerank_and_cap_tracks(
         cands,
         engine.as_deref(),
@@ -1090,6 +1203,7 @@ pub async fn similar_tracks(
     UnifiedTracksResponse {
         items,
         signals: signals_used,
+        available_modes,
     }
 }
 
@@ -1519,5 +1633,6 @@ pub async fn vibe_tracks(
     Ok(UnifiedTracksResponse {
         items,
         signals: vec!["recommender"],
+        available_modes: Vec::new(),
     })
 }

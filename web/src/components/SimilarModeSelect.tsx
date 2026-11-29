@@ -1,0 +1,51 @@
+import type { SimilarMode } from "@/api/types";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { cn } from "@/lib/utils";
+
+const MODE_LABELS: Record<SimilarMode, string> = {
+  smart: "Smart",
+  sonic: "Sonically Similar",
+  qobuz: "Qobuz",
+};
+
+interface SimilarModeSelectProps {
+  mode: SimilarMode;
+  availableModes?: SimilarMode[];
+  onChange: (mode: SimilarMode) => void;
+  className?: string;
+}
+
+/**
+ * Compact inline selector for switching a similar-items shelf between Smart (default),
+ * Sonically Similar, and Qobuz. Renders nothing when only a single mode is available.
+ */
+export function SimilarModeSelect({
+  mode,
+  availableModes,
+  onChange,
+  className,
+}: SimilarModeSelectProps) {
+  const modes: SimilarMode[] =
+    availableModes && availableModes.length > 0 ? availableModes : ["smart"];
+  if (modes.length <= 1) {
+    return null;
+  }
+
+  return (
+    <Select value={mode} onValueChange={(v) => onChange(v as SimilarMode)}>
+      <SelectTrigger
+        aria-label="Similarity source"
+        className={cn("h-7 pl-3 pr-2 text-[11px] font-medium text-muted-foreground hover:text-foreground", className)}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent align="start">
+        {modes.map((m) => (
+          <SelectItem key={m} value={m}>
+            {MODE_LABELS[m]}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}

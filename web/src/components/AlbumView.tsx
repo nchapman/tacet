@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Award, Check, Clock3, FileText, Layers, ListPlus, Pause, Play, Plus, SkipForward, Sparkles, Users } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtAlbumQuality, fmtCount, fmtDuration, fmtQuality } from "@/api/format";
-import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind, SimilarMode, UnifiedAlbumsResponse } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
 import { RadioButton, RadioIconButton } from "@/components/RadioButton";
+import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -91,9 +92,13 @@ export function AlbumView({
 }: AlbumViewProps) {
   const queryClient = useQueryClient();
   const artistHoverPrefetch = useArtistHoverPrefetch(album.artist);
+  const [similarMode, setSimilarMode] = useState<SimilarMode>("smart");
+  useEffect(() => {
+    setSimilarMode("smart");
+  }, [album.id]);
   const similarQuery = useQuery({
-    queryKey: queryKeys.discover.similarAlbums(album.id),
-    queryFn: ({ signal }) => tacetClient.getSimilarAlbums(album.id, 12, { signal }),
+    queryKey: queryKeys.discover.similarAlbums(album.id, similarMode),
+    queryFn: ({ signal }) => tacetClient.getSimilarAlbums(album.id, 12, { signal }, similarMode),
     enabled: Boolean(album.id),
     staleTime: QOBUZ_ALBUM_STALE_TIME_MS,
     gcTime: QOBUZ_ALBUM_GC_TIME_MS,
@@ -101,6 +106,9 @@ export function AlbumView({
   const similarAlbums = (similarQuery.data?.items ?? [])
     .filter((a) => a.id !== album.id)
     .slice(0, 6);
+  const availableSimilarModes =
+    similarQuery.data?.availableModes ??
+    queryClient.getQueryData<UnifiedAlbumsResponse>(queryKeys.discover.similarAlbums(album.id, "smart"))?.availableModes;
   const [busyLibrary, setBusyLibrary] = useState(false);
   const [busyPrimary, setBusyPrimary] = useState(false);
   const [creditsOpen, setCreditsOpen] = useState(false);
@@ -593,9 +601,16 @@ export function AlbumView({
         </div>
 
         {/* Unified Similar Albums (Recommendation Engine + Sonic + Qobuz) */}
-        {(similarAlbums.length > 0 || similarQuery.isPending) && (
+        {(similarAlbums.length > 0 || similarQuery.isPending || similarMode !== "smart") && (
           <section aria-label="Similar Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
-            <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
+            <div className="flex items-center gap-3">
+              <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
+              <SimilarModeSelect
+                mode={similarMode}
+                availableModes={availableSimilarModes}
+                onChange={setSimilarMode}
+              />
+            </div>
             {similarAlbums.length > 0 ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
                 {similarAlbums.map((sim) => (
@@ -608,7 +623,7 @@ export function AlbumView({
                   />
                 ))}
               </div>
-            ) : (
+            ) : similarQuery.isPending ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <div key={i} className="space-y-2 animate-pulse">
@@ -618,6 +633,8 @@ export function AlbumView({
                   </div>
                 ))}
               </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">No similar albums found for this source.</p>
             )}
           </section>
         )}

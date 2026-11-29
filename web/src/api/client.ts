@@ -34,6 +34,7 @@ import type {
   RadioPreviewResponse,
   RecommendBundleVariant,
   RecommendStatus,
+  SimilarMode,
   RegisterPlayerRequest,
   ServerInfo,
   Settings,
@@ -772,8 +773,18 @@ export class TacetClient {
     );
   }
 
-  getSimilarAlbums(albumId: string, limit = 12, opts?: RequestOptions): Promise<UnifiedAlbumsResponse> {
-    return this.request(`/api/v1/albums/${encodeURIComponent(albumId)}/similar`, {}, { limit }, opts);
+  getSimilarAlbums(
+    albumId: string,
+    limit = 12,
+    opts?: RequestOptions,
+    mode?: SimilarMode,
+  ): Promise<UnifiedAlbumsResponse> {
+    return this.request(
+      `/api/v1/albums/${encodeURIComponent(albumId)}/similar`,
+      {},
+      { limit, mode: mode && mode !== "smart" ? mode : undefined },
+      opts,
+    );
   }
 
   getSimilarArtists(artistId: number, limit = 12, opts?: RequestOptions): Promise<{ items: QobuzArtist[] }> {
@@ -785,11 +796,17 @@ export class TacetClient {
     qobuzId?: number,
     limit = 12,
     opts?: RequestOptions,
+    mode?: SimilarMode,
   ): Promise<UnifiedArtistsResponse> {
     return this.request(
       "/api/v1/artists/similar",
       {},
-      { name, qobuzId: qobuzId && qobuzId > 0 ? qobuzId : undefined, limit },
+      {
+        name,
+        qobuzId: qobuzId && qobuzId > 0 ? qobuzId : undefined,
+        limit,
+        mode: mode && mode !== "smart" ? mode : undefined,
+      },
       opts,
     );
   }
@@ -798,8 +815,14 @@ export class TacetClient {
     trackId: string,
     limit = 20,
     opts?: RequestOptions,
+    mode?: SimilarMode,
   ): Promise<UnifiedTracksResponse> {
-    return this.request(`/api/v1/tracks/${encodeURIComponent(trackId)}/similar`, {}, { limit }, opts);
+    return this.request(
+      `/api/v1/tracks/${encodeURIComponent(trackId)}/similar`,
+      {},
+      { limit, mode: mode && mode !== "smart" ? mode : undefined },
+      opts,
+    );
   }
 
   getRecommendationsStatus(opts?: RequestOptions): Promise<RecommendStatus> {

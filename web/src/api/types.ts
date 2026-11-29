@@ -556,19 +556,24 @@ export interface UnifiedTrackItem {
   sources: string[];
 }
 
+export type SimilarMode = "smart" | "sonic" | "qobuz";
+
 export interface UnifiedAlbumsResponse {
   items: Album[];
   signals?: string[];
+  availableModes?: SimilarMode[];
 }
 
 export interface UnifiedArtistsResponse {
   items: UnifiedArtistItem[];
   signals?: string[];
+  availableModes?: SimilarMode[];
 }
 
 export interface UnifiedTracksResponse {
   items: UnifiedTrackItem[];
   signals?: string[];
+  availableModes?: SimilarMode[];
 }
 
 export interface StartRadioResponse {

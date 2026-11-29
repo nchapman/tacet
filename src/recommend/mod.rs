@@ -27,8 +27,8 @@ use crate::sonic::SonicIndex;
 pub use bundle::{BundleVariant, DownloadProgress};
 pub use local_index::{LocalIndexStats, LocalRecIndex};
 pub use unified::{
-    UnifiedAlbumsResponse, UnifiedArtistItem, UnifiedArtistsResponse, UnifiedTrackItem,
-    UnifiedTracksResponse,
+    SimilarMode, UnifiedAlbumsResponse, UnifiedArtistItem, UnifiedArtistsResponse,
+    UnifiedTrackItem, UnifiedTracksResponse,
 };
 
 const IDLE_EVICT_TICK: Duration = Duration::from_secs(5 * 60);
@@ -378,8 +378,13 @@ impl RecommendService {
     // Unified Recommendation APIs
     // -----------------------------------------------------------------------
 
-    pub async fn similar_albums(&self, album_id: &str, limit: usize) -> UnifiedAlbumsResponse {
-        unified::similar_albums(self, album_id, limit).await
+    pub async fn similar_albums(
+        &self,
+        album_id: &str,
+        limit: usize,
+        mode: SimilarMode,
+    ) -> UnifiedAlbumsResponse {
+        unified::similar_albums(self, album_id, limit, mode).await
     }
 
     pub async fn similar_artists(
@@ -387,12 +392,18 @@ impl RecommendService {
         artist_name: &str,
         qobuz_artist_id: Option<i64>,
         limit: usize,
+        mode: SimilarMode,
     ) -> UnifiedArtistsResponse {
-        unified::similar_artists(self, artist_name, qobuz_artist_id, limit).await
+        unified::similar_artists(self, artist_name, qobuz_artist_id, limit, mode).await
     }
 
-    pub async fn similar_tracks(&self, track_id: &str, limit: usize) -> UnifiedTracksResponse {
-        unified::similar_tracks(self, track_id, limit).await
+    pub async fn similar_tracks(
+        &self,
+        track_id: &str,
+        limit: usize,
+        mode: SimilarMode,
+    ) -> UnifiedTracksResponse {
+        unified::similar_tracks(self, track_id, limit, mode).await
     }
 
     pub async fn vibe_tracks(

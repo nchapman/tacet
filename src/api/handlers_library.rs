@@ -1347,9 +1347,11 @@ pub async fn similar_albums(
         return Err(ApiError::bad_request("album id is required"));
     }
     let (limit, _) = parse_page(&qv, 12, 50);
+    let mode = crate::recommend::SimilarMode::parse(qv.get("mode").map(String::as_str))
+        .map_err(ApiError::bad_request)?;
 
     if let Some(rec) = st.recommend() {
-        let resp = rec.similar_albums(&id, limit as usize).await;
+        let resp = rec.similar_albums(&id, limit as usize, mode).await;
         let val = serde_json::to_value(resp)
             .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?;
         return Ok(Json(val));
@@ -1457,10 +1459,14 @@ pub async fn similar_artists_unified(
         return Err(ApiError::bad_request("artist name or qobuzId is required"));
     }
     let (limit, _) = parse_page(&qv, 12, 50);
+    let mode = crate::recommend::SimilarMode::parse(qv.get("mode").map(String::as_str))
+        .map_err(ApiError::bad_request)?;
     let Some(rec) = st.recommend() else {
         return Ok(Json(serde_json::json!({ "items": [], "signals": [] })));
     };
-    let resp = rec.similar_artists(name, qobuz_id, limit as usize).await;
+    let resp = rec
+        .similar_artists(name, qobuz_id, limit as usize, mode)
+        .await;
     let val = serde_json::to_value(resp)
         .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?;
     Ok(Json(val))
@@ -1476,10 +1482,12 @@ pub async fn similar_tracks_unified(
         return Err(ApiError::bad_request("track id is required"));
     }
     let (limit, _) = parse_page(&qv, 16, 50);
+    let mode = crate::recommend::SimilarMode::parse(qv.get("mode").map(String::as_str))
+        .map_err(ApiError::bad_request)?;
     let Some(rec) = st.recommend() else {
         return Ok(Json(serde_json::json!({ "items": [], "signals": [] })));
     };
-    let resp = rec.similar_tracks(&id, limit as usize).await;
+    let resp = rec.similar_tracks(&id, limit as usize, mode).await;
     let val = serde_json::to_value(resp)
         .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?;
     Ok(Json(val))

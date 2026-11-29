@@ -1,8 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Plus, Radio, SkipForward } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
-import type { QueuePosition, QueueSource, Track } from "@/api/types";
+import type { QueuePosition, QueueSource, SimilarMode, Track, UnifiedTracksResponse } from "@/api/types";
+import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { queryKeys } from "@/lib/query";
@@ -17,18 +18,34 @@ interface QueueRelatedTabProps {
 }
 
 export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRelatedTabProps) {
+  const queryClient = useQueryClient();
   const trackId = currentTrack?.id ?? "";
   const [recentlyAdded, setRecentlyAdded] = useState<Set<string>>(() => new Set());
+  const [similarMode, setSimilarMode] = useState<SimilarMode>("smart");
+  useEffect(() => {
+    setSimilarMode("smart");
+  }, [trackId]);
 
   const similarQuery = useQuery({
-    queryKey: queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT),
-    queryFn: ({ signal }) => tacetClient.getUnifiedSimilarTracks(trackId, RELATED_LIMIT, { signal }),
+    queryKey: queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, similarMode),
+    queryFn: ({ signal }) =>
+      tacetClient.getUnifiedSimilarTracks(trackId, RELATED_LIMIT, { signal }, similarMode),
     enabled: Boolean(trackId),
     staleTime: RELATED_STALE_MS,
   });
 
-  // Fallback to radio preview only when unified similar tracks returns empty (e.g. cold track with no signals)
-  const needsFallback = Boolean(trackId) && similarQuery.isFetched && (similarQuery.data?.items?.length ?? 0) === 0;
+  const availableSimilarModes =
+    similarQuery.data?.availableModes ??
+    queryClient.getQueryData<UnifiedTracksResponse>(
+      queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, "smart"),
+    )?.availableModes;
+
+  // Fallback to radio preview only when Smart similar tracks returns empty (e.g. cold track with no signals)
+  const needsFallback =
+    similarMode === "smart" &&
+    Boolean(trackId) &&
+    similarQuery.isFetched &&
+    (similarQuery.data?.items?.length ?? 0) === 0;
   const fallbackQuery = useQuery({
     queryKey: queryKeys.radio.preview("track", trackId, 25),
     queryFn: ({ signal }) =>
@@ -41,11 +58,11 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
     const unified = (similarQuery.data?.items ?? [])
       .map((it) => it.track)
       .filter((tr) => tr.id && tr.id !== trackId);
-    if (unified.length > 0) return unified.slice(0, RELATED_LIMIT);
+    if (unified.length > 0 || similarMode !== "smart") return unified.slice(0, RELATED_LIMIT);
     return (fallbackQuery.data?.tracks ?? [])
       .filter((tr) => tr.id && tr.id !== trackId)
       .slice(0, RELATED_LIMIT);
-  }, [trackId, similarQuery.data, fallbackQuery.data]);
+  }, [trackId, similarQuery.data, fallbackQuery.data, similarMode]);
 
   const handleQueue = useCallback(
     (id: string, position: QueuePosition) => {
@@ -77,43 +94,46 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
 
   const loading = similarQuery.isPending || (needsFallback && fallbackQuery.isPending);
 
-  if (tracks.length === 0 && loading) {
-    return (
-      <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        Finding similar tracks…
-      </div>
-    );
-  }
-
-  if (tracks.length === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-16 text-center">
-        <Radio className="h-8 w-8 text-white/20 mb-3" />
-        <p className="text-sm font-medium text-foreground/80">No similar tracks found</p>
-        <p className="mt-1 text-xs text-muted-foreground max-w-[210px]">
-          Enable the Recommendation Engine or Sonic Analysis in Settings for deeper local matches.
-        </p>
-      </div>
-    );
-  }
-
   return (
     <section aria-label="Similar tracks" className="space-y-1">
-      <div className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-        Similar Tracks
+      <div className="flex items-center justify-between gap-2 px-2 pb-2">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Similar Tracks
+        </span>
+        <SimilarModeSelect
+          mode={similarMode}
+          availableModes={availableSimilarModes}
+          onChange={setSimilarMode}
+        />
       </div>
-      <div className="space-y-0.5">
-        {tracks.map((track) => (
-          <RelatedTrackRow
-            key={track.id}
-            track={track}
-            added={recentlyAdded.has(track.id)}
-            onQueue={onAdd ? handleQueue : undefined}
-            onOpenArtist={onOpenArtist}
-          />
-        ))}
-      </div>
+      {tracks.length === 0 && loading ? (
+        <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Finding similar tracks…
+        </div>
+      ) : tracks.length === 0 ? (
+        <div className="flex flex-col items-center justify-center py-12 text-center">
+          <Radio className="h-8 w-8 text-white/20 mb-3" />
+          <p className="text-sm font-medium text-foreground/80">No similar tracks found</p>
+          <p className="mt-1 text-xs text-muted-foreground max-w-[210px]">
+            {similarMode === "smart"
+              ? "Enable the Recommendation Engine or Sonic Analysis in Settings for deeper local matches."
+              : "No similar tracks found for this source."}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-0.5">
+          {tracks.map((track) => (
+            <RelatedTrackRow
+              key={track.id}
+              track={track}
+              added={recentlyAdded.has(track.id)}
+              onQueue={onAdd ? handleQueue : undefined}
+              onOpenArtist={onOpenArtist}
+            />
+          ))}
+        </div>
+      )}
     </section>
   );
 }

@@ -11,9 +11,12 @@ import type {
   QueuePosition,
   QueueSource,
   RadioSeedKind,
+  SimilarMode,
   Track,
   UnifiedArtistItem,
+  UnifiedArtistsResponse,
 } from "@/api/types";
+import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt, isArtworkLoaded, markArtworkLoaded, resolveArtworkSrc } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -215,21 +218,32 @@ export function ArtistsView({
   const loadingRemote = remoteQuery.isLoading;
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
+  const [similarMode, setSimilarMode] = useState<SimilarMode>("smart");
+  useEffect(() => {
+    setSimilarMode("smart");
+  }, [effectiveArtist]);
+
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;
   // Wait for Qobuz artist lookup to settle when connected so we don't fire and immediately abort a duplicate request
   const readyForUnifiedSimilar = Boolean(effectiveArtist) && (!qobuzConnected || Boolean(similarArtistId) || !remoteQuery.isLoading);
   const unifiedSimilarArtistsQuery = useQuery({
-    queryKey: queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10),
+    queryKey: queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, similarMode),
     queryFn: ({ signal }) =>
-      tacetClient.getUnifiedSimilarArtists(effectiveArtist, similarArtistId, 10, { signal }),
+      tacetClient.getUnifiedSimilarArtists(effectiveArtist, similarArtistId, 10, { signal }, similarMode),
     enabled: readyForUnifiedSimilar,
     staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
     gcTime: QOBUZ_ARTIST_GC_TIME_MS,
   });
+  const availableSimilarModes =
+    unifiedSimilarArtistsQuery.data?.availableModes ??
+    queryClient.getQueryData<UnifiedArtistsResponse>(
+      queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, "smart"),
+    )?.availableModes;
   const similarArtists = useMemo<UnifiedArtistItem[]>(() => {
     const unified = unifiedSimilarArtistsQuery.data?.items ?? [];
     if (unified.length > 0) return unified.slice(0, 10);
-    // Immediate fallback to Qobuz inline similar artists while unified query warms up
+    if (similarMode !== "smart") return [];
+    // Immediate fallback to Qobuz inline similar artists while unified Smart query warms up
     return (remoteDetail?.similarArtists ?? [])
       .filter((a) => a.id !== similarArtistId)
       .slice(0, 10)
@@ -243,7 +257,7 @@ export function ArtistsView({
         score: 0,
         sources: ["qobuz"],
       }));
-  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId]);
+  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, similarMode]);
 
   // Deduplicate Qobuz albums already present in the library section above.
   const remoteOnlyAlbums = useMemo(() => {
@@ -599,11 +613,18 @@ export function ArtistsView({
               )}
 
               {/* Unified Similar Artists (Recommendation Engine + Sonic + Qobuz) */}
-              {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar)) && (
+              {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar) || similarMode !== "smart") && (
                 <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Similar Artists
-                  </h3>
+                  <div className="flex items-center gap-3">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Similar Artists
+                    </h3>
+                    <SimilarModeSelect
+                      mode={similarMode}
+                      availableModes={availableSimilarModes}
+                      onChange={setSimilarMode}
+                    />
+                  </div>
                   {view.similarArtists.length > 0 ? (
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
                       {view.similarArtists.map((sim) => (
@@ -616,7 +637,7 @@ export function ArtistsView({
                         />
                       ))}
                     </div>
-                  ) : (
+                  ) : unifiedSimilarArtistsQuery.isPending ? (
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
                       {Array.from({ length: 5 }).map((_, i) => (
                         <div key={i} className="flex flex-col items-center gap-2 p-2 animate-pulse">
@@ -625,6 +646,8 @@ export function ArtistsView({
                         </div>
                       ))}
                     </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">No similar artists found for this source.</p>
                   )}
                 </section>
               )}

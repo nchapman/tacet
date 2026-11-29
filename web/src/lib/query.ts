@@ -139,7 +139,7 @@ export const queryKeys = {
       ["discover", "feed", genreIds.length > 0 ? [...genreIds].sort((a, b) => a - b).join(",") : "all"] as const,
     shelf: (slug: string, genreIds: number[] = []) =>
       ["discover", "shelf", slug, genreIds.length > 0 ? [...genreIds].sort((a, b) => a - b).join(",") : "all"] as const,
-    similarAlbums: (albumId: string) => ["discover", "similar-albums", albumId] as const,
+    similarAlbums: (albumId: string, mode = "smart") => ["discover", "similar-albums", albumId, mode] as const,
     similarArtists: (artistId: number) => ["discover", "similar-artists", artistId] as const,
   },
   sonic: {
@@ -156,10 +156,10 @@ export const queryKeys = {
   recommendations: {
     all: ["recommendations"] as const,
     status: ["recommendations", "status"] as const,
-    similarArtists: (name: string, qobuzId?: number, limit = 10) =>
-      ["recommendations", "similar-artists", name.toLowerCase(), qobuzId ?? 0, limit] as const,
-    similarTracks: (trackId: string, limit = 20) =>
-      ["recommendations", "similar-tracks", trackId, limit] as const,
+    similarArtists: (name: string, qobuzId?: number, limit = 10, mode = "smart") =>
+      ["recommendations", "similar-artists", name.toLowerCase(), qobuzId ?? 0, limit, mode] as const,
+    similarTracks: (trackId: string, limit = 20, mode = "smart") =>
+      ["recommendations", "similar-tracks", trackId, limit, mode] as const,
     vibe: (prompt: string, limit = 20) => ["recommendations", "vibe", prompt.toLowerCase(), limit] as const,
   },
   radio: {
