@@ -1,9 +1,9 @@
 //! Unified recommendation pipelines for Albums, Artists, Tracks, and Vibe prompts.
 //!
-//! Each pipeline gathers a reasonable candidate pool from the local library (`tacet-rec`
-//! local index + `SonicIndex`) and Qobuz Pattern 1 endpoints, then lets `tacet-rec`
-//! rerank the entire pool uniformly (with optional additive boosts and graceful Sonic /
-//! Qobuz rank fallback for items `tacet-rec` cannot score).
+//! Each pipeline gathers candidates from `SonicIndex` (local) and Qobuz Pattern 1 (remote),
+//! then lets `tacet-rec` rerank the entire pool uniformly (with optional additive boosts and
+//! graceful Sonic / Qobuz rank fallback for items `tacet-rec` cannot score). If neither Sonic
+//! nor Qobuz produces candidates, nothing is shown.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -362,9 +362,6 @@ pub async fn similar_albums(
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, AlbumCand> = HashMap::new();
     let engine = (mode == SimilarMode::Smart).then(|| svc.engine()).flatten();
-    let local_idx = (mode == SimilarMode::Smart)
-        .then(|| svc.local_index())
-        .flatten();
     let rec_seed = engine
         .as_deref()
         .and_then(|eng| build_album_rec_query(eng, &seed));
@@ -372,11 +369,6 @@ pub async fn similar_albums(
         signals_used.push("recommender");
     }
 
-    if let (Some(eng), Some(lidx), Some(rq)) =
-        (engine.as_deref(), local_idx.as_deref(), rec_seed.as_ref())
-    {
-        collect_local_rec_albums(&svc.catalog, eng, lidx, rq, &seed.id, &seed_key, &mut cands);
-    }
     if collect_sonic_albums(
         &svc.catalog,
         &svc.sonic,
@@ -460,64 +452,6 @@ async fn resolve_seed_album(svc: &RecommendService, album_id: &str) -> Option<Al
             .and_then(Result::ok);
     }
     None
-}
-
-fn collect_local_rec_albums(
-    catalog: &Catalog,
-    engine: &RecommenderEngine,
-    lidx: &LocalRecIndex,
-    rq: &RecQuerySeed,
-    seed_id: &str,
-    seed_key: &str,
-    cands: &mut HashMap<String, AlbumCand>,
-) {
-    if lidx.album_row_list.is_empty() {
-        return;
-    }
-    let rows: Vec<usize> = lidx.album_row_list.iter().map(|(_, r, _)| *r).collect();
-    let batch = engine.score_table_rows(
-        EntityTable::ReleaseGroup,
-        &rows,
-        &rq.query,
-        &RerankOptions::default(),
-    );
-
-    let mut scored: Vec<(usize, f32)> = batch
-        .scores
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (i, z_score(s, batch.bg_mean, batch.bg_std)))
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    for (i, z) in scored.into_iter().take(60) {
-        let (ref alb_id, _, _) = lidx.album_row_list[i];
-        if alb_id == seed_id {
-            continue;
-        }
-        let Some(alb) = catalog.album(alb_id) else {
-            continue;
-        };
-        let key = album_dedupe_key(&alb);
-        if key == seed_key || key == "|" {
-            continue;
-        }
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                e.signal.rec_z = Some(z);
-                if e.album.source != SOURCE_LOCAL && alb.source == SOURCE_LOCAL {
-                    e.album = alb.clone();
-                }
-            })
-            .or_insert_with(|| AlbumCand {
-                album: alb,
-                signal: RankSignal {
-                    rec_z: Some(z),
-                    ..Default::default()
-                },
-            });
-    }
 }
 
 /// Computes `(mean, std)` over centroid-to-centroid cosine similarities with a conservative
@@ -791,16 +725,6 @@ pub async fn similar_artists(
         signals_used.push("recommender");
     }
 
-    if mode == SimilarMode::Smart
-        && let (Some(eng), Some(lidx), Some(rq)) = (
-            engine.as_deref(),
-            svc.local_index().as_deref(),
-            rec_seed.as_ref(),
-        )
-    {
-        collect_local_rec_artists(eng, lidx, rq, &seed_name, &local_artists, &mut cands);
-    }
-
     if mode != SimilarMode::Qobuz
         && collect_sonic_artists(
             &svc.catalog,
@@ -900,60 +824,6 @@ fn build_local_artist_meta(catalog: &Catalog) -> HashMap<String, LocalArtistMeta
             });
     }
     out
-}
-
-fn collect_local_rec_artists(
-    engine: &RecommenderEngine,
-    lidx: &LocalRecIndex,
-    rq: &RecQuerySeed,
-    seed_name: &str,
-    local_artists: &HashMap<String, LocalArtistMeta>,
-    cands: &mut HashMap<String, ArtistCand>,
-) {
-    if lidx.artist_row_list.is_empty() {
-        return;
-    }
-    let rows: Vec<usize> = lidx.artist_row_list.iter().map(|(_, r, _)| *r).collect();
-    let batch = engine.score_table_rows(
-        EntityTable::Artist,
-        &rows,
-        &rq.query,
-        &RerankOptions::default(),
-    );
-    let mut scored: Vec<(usize, f32)> = batch
-        .scores
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (i, z_score(s, batch.bg_mean, batch.bg_std)))
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    for (i, z) in scored.into_iter().take(60) {
-        let (ref name, _, _) = lidx.artist_row_list[i];
-        if is_self_artist(Some(engine), seed_name, name) {
-            continue;
-        }
-        let key = norm_key(name);
-        if key.is_empty() {
-            continue;
-        }
-        let meta = local_artists.get(&key);
-        cands
-            .entry(key)
-            .and_modify(|e| e.signal.rec_z = Some(z))
-            .or_insert_with(|| ArtistCand {
-                name: meta.map_or_else(|| name.clone(), |m| m.display_name.clone()),
-                qobuz_id: None,
-                artwork_url: meta.map_or_default(|m| m.artwork_url.clone()),
-                in_library: true,
-                album_count: meta.map_or(0, |m| m.album_count),
-                track_count: meta.map_or(0, |m| m.track_count),
-                signal: RankSignal {
-                    rec_z: Some(z),
-                    ..Default::default()
-                },
-            });
-    }
 }
 
 fn collect_sonic_artists(
@@ -1159,14 +1029,6 @@ pub async fn similar_tracks(
         .and_then(|eng| build_track_rec_query(eng, &seed));
     if rec_seed.is_some() {
         signals_used.push("recommender");
-    }
-
-    if let (Some(eng), Some(lidx), Some(rq)) = (
-        engine.as_deref(),
-        svc.local_index().as_deref(),
-        rec_seed.as_ref(),
-    ) {
-        collect_local_rec_tracks(&svc.catalog, eng, lidx, rq, &seed.id, &seed_key, &mut cands);
     }
 
     if mode != SimilarMode::Qobuz

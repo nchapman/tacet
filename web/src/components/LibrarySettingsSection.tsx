@@ -495,10 +495,9 @@ export function LibrarySettingsSection({
               Offline music graph &amp; taste model for unified Similar Albums, Artists, Tracks, and Radio. Downloads an
               opt-in model bundle on first use.
             </p>
-            {rec?.loaded && rec.localIndex && (
+            {rec?.loaded && (
               <p className="text-xs text-emerald-300/80 mt-1">
-                Ready ({rec.variant}) · matched {fmtCount(rec.localIndex.matchedAlbums)} of{" "}
-                {fmtCount(rec.localIndex.totalAlbums)} local albums &amp; {fmtCount(rec.localIndex.matchedTracks)} tracks
+                Ready ({rec.variant})
               </p>
             )}
           </div>

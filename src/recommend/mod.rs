@@ -331,14 +331,11 @@ impl RecommendService {
         }
         self.emit_status();
 
-        let catalog = Arc::clone(&self.catalog);
         let res = tokio::task::spawn_blocking(move || {
             let opts = LoadOptions::embedded(bundle::default_onnx_lifecycle());
             let eng = RecommenderEngine::load_with_options(&dir, &opts)
                 .map_err(|e| format!("load recommender bundle: {e}"))?;
-            let eng = Arc::new(eng);
-            let lidx = Arc::new(LocalRecIndex::build(&catalog, &eng));
-            Ok::<_, String>((eng, lidx))
+            Ok::<_, String>(Arc::new(eng))
         })
         .await
         .map_err(|e| format!("recommender loader panicked: {e}"))
@@ -346,16 +343,10 @@ impl RecommendService {
 
         self.loading.store(false, Ordering::SeqCst);
         match res {
-            Ok((eng, lidx)) => {
-                tracing::info!(
-                    model = %eng.model_version,
-                    matched_tracks = lidx.stats.matched_tracks,
-                    matched_albums = lidx.stats.matched_albums,
-                    matched_artists = lidx.stats.matched_artists,
-                    "recommendation engine ready"
-                );
+            Ok(eng) => {
+                tracing::info!(model = %eng.model_version, "recommendation engine ready");
                 *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Some(eng);
-                *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = Some(lidx);
+                *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = None;
                 self.meta
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

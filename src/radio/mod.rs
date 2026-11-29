@@ -17,7 +17,7 @@ use rank::{OpenerRule, RankContext, rank_candidates_with_signals};
 use seed::resolve_seed;
 use sources::fallback::candidates_from_fallback;
 use sources::qobuz::candidates_from_qobuz;
-use sources::recommender::{candidates_from_recommender, rescore_candidates_with_recommender};
+use sources::recommender::{rescore_candidates_with_recommender, resolve_radio_rec_query};
 use sources::sonic::candidates_from_sonic;
 
 pub use types::{
@@ -69,17 +69,17 @@ impl RadioEngine {
         let listened_qobuz_ids: Vec<i64> = cooldowns.qobuz_track_ids.iter().copied().collect();
         let fetch_limit = (limit * 2).max(30);
 
-        // Local sources (fast, synchronous/in-memory)
+        // Local candidates come from Sonic (+ metadata fallback when Sonic is unindexed)
         let sonic_cands =
             candidates_from_sonic(&resolved, &self.catalog, &self.sonic_index, fetch_limit);
         let fallback_cands =
             candidates_from_fallback(&resolved, &self.catalog, req.scope, fetch_limit);
-        let (rec_cands, rec_query) = match &self.recommend {
-            Some(svc) => candidates_from_recommender(&resolved, svc, fetch_limit),
-            None => (Vec::new(), None),
-        };
+        let rec_query = self
+            .recommend
+            .as_deref()
+            .and_then(|svc| resolve_radio_rec_query(&resolved, svc));
 
-        // Qobuz Pattern 1 radio candidates (0-2 calls, no per-track search hydration)
+        // Remote candidates come from Qobuz Pattern 1 (0-2 calls, no per-track search hydration)
         let qobuz_cands = if req.scope == RadioScope::All
             && let Some(q) = &self.qobuz
             && q.is_connected()
@@ -96,10 +96,8 @@ impl RadioEngine {
             Vec::new()
         };
 
-        let mut all_candidates = Vec::with_capacity(
-            rec_cands.len() + sonic_cands.len() + qobuz_cands.len() + fallback_cands.len(),
-        );
-        all_candidates.extend(rec_cands);
+        let mut all_candidates =
+            Vec::with_capacity(sonic_cands.len() + qobuz_cands.len() + fallback_cands.len());
         all_candidates.extend(sonic_cands);
         all_candidates.extend(qobuz_cands);
         all_candidates.extend(fallback_cands);
