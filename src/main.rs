@@ -195,6 +195,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn start_mdns_advertiser(port: u16, state: &AppState) -> Option<tacet::advertise::MdnsAdvertiser> {
+    if let Some(ts_url) = tacet::advertise::detect_tailscale_url(port) {
+        tracing::info!(url = %ts_url, "detected Tailscale server address");
+        state.set_tailscale_url(Some(ts_url));
+    }
     match tacet::advertise::MdnsAdvertiser::start(
         port,
         &state.hostname,

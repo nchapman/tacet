@@ -72,6 +72,7 @@ pub struct AppState {
     pub cors_origin: String,
     pub hostname: String,
     pub server_id: String,
+    tailscale_url: RwLock<Option<String>>,
     pub public_url: RwLock<String>,
     pub shutdown: CancellationToken,
     pub oauth_state: Mutex<HashMap<String, Instant>>,
@@ -129,10 +130,25 @@ impl AppState {
             cors_origin: cors_origin.trim().trim_end_matches('/').to_string(),
             hostname,
             server_id,
+            tailscale_url: RwLock::new(None),
             public_url: RwLock::new(String::new()),
             shutdown: CancellationToken::new(),
             oauth_state: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn set_tailscale_url(&self, url: Option<String>) {
+        *self
+            .tailscale_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = url;
+    }
+
+    pub fn tailscale_url(&self) -> Option<String> {
+        self.tailscale_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_auto_scanner(&self, scanner: Arc<AutoScanner>) {
@@ -600,7 +616,7 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
+    let mut payload = serde_json::json!({
         "name": "tacet",
         "version": SERVER_VERSION,
         "apiVersion": 1,
@@ -611,7 +627,11 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
             "qobuz": st.qobuz.is_some(),
             "gena": st.gena.is_some(),
         },
-    }))
+    });
+    if let Some(ts_url) = st.tailscale_url() {
+        payload["tailscaleUrl"] = serde_json::Value::String(ts_url);
+    }
+    Json(payload)
 }
 
 async fn openapi_yaml() -> Response {

@@ -19,6 +19,7 @@ export interface ServerInfo {
   apiVersion: number;
   hostname?: string;
   serverId?: string;
+  tailscaleUrl?: string;
   capabilities: {
     localLibrary: boolean;
     qobuz: boolean;
