@@ -110,7 +110,6 @@ export function LibrarySettingsSection({
   }
 
   const showFailedEnrich = !enrich?.running && (enrich?.failedAlbums ?? 0) > 0;
-  const missingTracks = libraryStatus?.missingTracks ?? 0;
 
   return (
     <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
@@ -160,16 +159,6 @@ export function LibrarySettingsSection({
             </Button>
           )}
         </div>
-      )}
-
-      {missingTracks > 0 && (
-        <p className="flex items-center gap-2 text-xs text-amber-200/80">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300/80" />
-          <span>
-            {fmtCount(missingTracks)} local {missingTracks === 1 ? "track" : "tracks"} missing — they&apos;ll restore
-            automatically if their drive reconnects.
-          </span>
-        </p>
       )}
 
       {showFailedEnrich && !enrich?.lastError && (
