@@ -12,7 +12,7 @@ import { WindowTitlebar } from "./components/WindowTitlebar";
 import { windowChrome } from "./lib/windowChrome";
 import { stopNativeAudio } from "./lib/nativeAudio";
 import { queryClient, QUERY_PERSIST_STORAGE_KEY, queryPersistOptions } from "./lib/query";
-import { initialServer, rememberServer } from "./lib/serverConnection";
+import { initialServer, rememberServer, resolveReachableServer } from "./lib/serverConnection";
 import "./styles/global.css";
 
 const root = createRoot(document.getElementById("root")!);
@@ -62,6 +62,11 @@ try {
   const startup = initialServer(import.meta.env.MODE, import.meta.env.VITE_TACET_SERVER_URL);
   if (startup === null) {
     renderStartup(<ServerPicker onConnect={(client) => startApp(client, changeServer)} />);
+  } else if (startup.remembered && startup.tailscaleUrl) {
+    // Prefer local/LAN and seamlessly fall back to the server's Tailscale URL when away from home.
+    void resolveReachableServer(startup.baseUrl, startup.tailscaleUrl).then((resolvedUrl) => {
+      startApp(new TacetClient({ baseUrl: resolvedUrl }), changeServer);
+    });
   } else {
     startApp(new TacetClient({ baseUrl: startup.baseUrl }), startup.remembered ? changeServer : undefined);
   }

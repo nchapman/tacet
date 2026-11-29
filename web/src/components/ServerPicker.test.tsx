@@ -28,34 +28,35 @@ afterEach(async () => {
 const render = (node: ReactNode) => act(() => root.render(node));
 
 describe("ServerPicker", () => {
-  it("renders auto-discovered LAN and Tailscale servers and connects on click", async () => {
-    const lanServer: DiscoveredServer = {
-      url: "http://192.168.1.42:4320",
-      name: "living-room-nas",
-      host: "192.168.1.42:4320",
+  it("renders auto-discovered servers with Tailscale fallback badge and remembers both URLs on click", async () => {
+    const localServer: DiscoveredServer = {
+      url: "http://127.0.0.1:4320",
+      name: "minimax",
+      host: "127.0.0.1:4320",
       version: "0.11.0",
-      source: "lan",
+      source: "local",
       tls: false,
       localLibrary: true,
       qobuz: true,
     };
-    const tsServer: DiscoveredServer = {
-      url: "https://music-nas.tail123.ts.net",
+    const lanServer: DiscoveredServer = {
+      url: "http://192.168.1.42:4320",
       name: "music-nas",
-      host: "music-nas.tail123.ts.net",
+      host: "192.168.1.42:4320",
       version: "0.11.0",
-      source: "tailscale",
-      tls: true,
+      source: "lan",
+      tls: false,
+      tailscaleUrl: "https://music-nas.tail123.ts.net",
       localLibrary: true,
       qobuz: false,
     };
 
     const discoverServers = vi.fn(async ({ onServerFound }: { onServerFound?: (s: DiscoveredServer) => void } = {}) => {
+      onServerFound?.(localServer);
       onServerFound?.(lanServer);
-      onServerFound?.(tsServer);
       return {
         scanId: 1,
-        servers: [lanServer, tsServer],
+        servers: [localServer, lanServer],
         mdnsStatus: "ok",
       } satisfies DiscoverySummary;
     });
@@ -66,6 +67,7 @@ describe("ServerPicker", () => {
           name: "tacet",
           version: "0.11.0",
           apiVersion: 1,
+          tailscaleUrl: "https://music-nas.tail123.ts.net",
           capabilities: { localLibrary: true, qobuz: false, gena: false },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -79,22 +81,24 @@ describe("ServerPicker", () => {
     );
     await act(flush);
 
-    expect(container.textContent).toContain("living-room-nas");
-    expect(container.textContent).toContain("Local Network");
+    expect(container.textContent).toContain("minimax");
+    expect(container.textContent).toContain("This Machine");
     expect(container.textContent).toContain("music-nas");
+    expect(container.textContent).toContain("Local Network");
     expect(container.textContent).toContain("Tailscale");
 
     const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("ul button"));
-    const tsButton = buttons.find((b) => b.textContent?.includes("music-nas"));
-    expect(tsButton).toBeDefined();
+    const nasButton = buttons.find((b) => b.textContent?.includes("music-nas"));
+    expect(nasButton).toBeDefined();
 
     await act(async () => {
-      tsButton!.click();
+      nasButton!.click();
       await flush();
     });
 
     expect(onConnect).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem("tacet.serverUrl")).toBe("https://music-nas.tail123.ts.net");
+    expect(localStorage.getItem("tacet.serverUrl")).toBe("http://192.168.1.42:4320");
+    expect(localStorage.getItem("tacet.tailscaleUrl")).toBe("https://music-nas.tail123.ts.net");
   });
 
   it("shows empty discovery hint and allows rescanning", async () => {

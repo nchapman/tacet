@@ -30,7 +30,6 @@ const MAX_SERVER_ID_CHARS: usize = 64;
 pub enum DiscoverySource {
     Local,
     Lan,
-    Tailscale,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -50,6 +49,7 @@ pub struct DiscoveredServer {
     pub source: DiscoverySource,
     pub tls: bool,
     pub server_id: Option<String>,
+    pub tailscale_url: Option<String>,
     pub local_library: bool,
     pub qobuz: bool,
 }
@@ -213,7 +213,6 @@ impl DiscoveryCollector {
                             return;
                         }
                     }
-                    DiscoverySource::Tailscale => {}
                 }
             }
             state.servers.push(server.clone());
@@ -237,38 +236,6 @@ impl DiscoveryCollector {
         };
         dedupe_and_sort_servers(std::mem::take(&mut state.servers))
     }
-}
-
-fn record_server_and_tailscale(
-    collector: &DiscoveryCollector,
-    primary: DiscoveredServer,
-    tailscale_url: Option<&str>,
-) {
-    let ts_card = tailscale_url.and_then(|ts_url| build_tailscale_entry(&primary, ts_url));
-    collector.record(primary);
-    if let Some(card) = ts_card {
-        collector.record(card);
-    }
-}
-
-fn build_tailscale_entry(primary: &DiscoveredServer, ts_url: &str) -> Option<DiscoveredServer> {
-    let parsed = Url::parse(ts_url).ok()?;
-    let host = parsed.host_str()?;
-    let display_host = match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    };
-    Some(DiscoveredServer {
-        url: ts_url.to_string(),
-        name: primary.name.clone(),
-        host: display_host,
-        version: primary.version.clone(),
-        source: DiscoverySource::Tailscale,
-        tls: parsed.scheme() == "https",
-        server_id: primary.server_id.clone(),
-        local_library: primary.local_library,
-        qobuz: primary.qobuz,
-    })
 }
 
 fn dedupe_and_sort_servers(mut servers: Vec<DiscoveredServer>) -> Vec<DiscoveredServer> {
@@ -336,7 +303,7 @@ async fn discover_localhost(
             .as_deref()
             .and_then(clean_display_name)
             .unwrap_or_else(|| "This Computer".to_string());
-        let primary = DiscoveredServer {
+        collector.record(DiscoveredServer {
             url,
             name,
             host: format!("127.0.0.1:{DEFAULT_TACET_PORT}"),
@@ -344,10 +311,10 @@ async fn discover_localhost(
             source: DiscoverySource::Local,
             tls: false,
             server_id: info.server_id,
+            tailscale_url: info.tailscale_url,
             local_library: info.capabilities.local_library,
             qobuz: info.capabilities.qobuz,
-        };
-        record_server_and_tailscale(&collector, primary, info.tailscale_url.as_deref());
+        });
     }
 }
 
@@ -430,7 +397,7 @@ async fn discover_mdns(
                                     .and_then(clean_display_name)
                                     .or(fallback_name)
                                     .unwrap_or_else(|| ip.to_string());
-                                let primary = DiscoveredServer {
+                                collector.record(DiscoveredServer {
                                     url,
                                     name,
                                     host: format!("{ip}:{port}"),
@@ -438,14 +405,10 @@ async fn discover_mdns(
                                     source: DiscoverySource::Lan,
                                     tls: false,
                                     server_id: info.server_id,
+                                    tailscale_url: info.tailscale_url,
                                     local_library: info.capabilities.local_library,
                                     qobuz: info.capabilities.qobuz,
-                                };
-                                record_server_and_tailscale(
-                                    &collector,
-                                    primary,
-                                    info.tailscale_url.as_deref(),
-                                );
+                                });
                                 return;
                             }
                         }));
@@ -678,7 +641,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dedupes_same_process_lan_against_local_and_multi_homed_lan_but_keeps_tailscale() {
+    fn dedupes_same_process_lan_against_local_and_multi_homed_lan() {
         let mk =
             |url: &str, name: &str, source: DiscoverySource, sid: Option<&str>| DiscoveredServer {
                 url: url.into(),
@@ -688,17 +651,12 @@ mod tests {
                 source,
                 tls: url.starts_with("https://"),
                 server_id: sid.map(str::to_string),
+                tailscale_url: None,
                 local_library: true,
                 qobuz: false,
             };
 
         let result = dedupe_and_sort_servers(vec![
-            mk(
-                "http://nas.ts.net:4320",
-                "nas",
-                DiscoverySource::Tailscale,
-                Some("s-nas"),
-            ),
             mk(
                 "http://192.168.1.5:4320",
                 "macbook",
@@ -725,12 +683,10 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(result.len(), 3);
+        assert_eq!(result.len(), 2);
         assert_eq!(result[0].source, DiscoverySource::Local);
         assert_eq!(result[1].source, DiscoverySource::Lan);
         assert_eq!(result[1].url, "http://192.168.1.10:4320");
-        assert_eq!(result[2].source, DiscoverySource::Tailscale);
-        assert_eq!(result[2].name, "nas");
     }
 
     #[test]
@@ -804,32 +760,6 @@ mod tests {
                 .as_deref(),
             Some("http://100.88.10.5:4320")
         );
-    }
-
-    #[test]
-    fn builds_tailscale_entry_from_advertised_url() {
-        let primary = DiscoveredServer {
-            url: "http://192.168.1.42:4320".into(),
-            name: "kamek".into(),
-            host: "192.168.1.42:4320".into(),
-            version: "0.11.0".into(),
-            source: DiscoverySource::Lan,
-            tls: false,
-            server_id: Some("srv-1".into()),
-            local_library: true,
-            qobuz: true,
-        };
-
-        let https = build_tailscale_entry(&primary, "https://kamek.tail94dbe.ts.net").unwrap();
-        assert_eq!(https.source, DiscoverySource::Tailscale);
-        assert!(https.tls);
-        assert_eq!(https.host, "kamek.tail94dbe.ts.net");
-        assert_eq!(https.name, "kamek");
-
-        let http = build_tailscale_entry(&primary, "http://kamek.tail94dbe.ts.net:4320").unwrap();
-        assert_eq!(http.source, DiscoverySource::Tailscale);
-        assert!(!http.tls);
-        assert_eq!(http.host, "kamek.tail94dbe.ts.net:4320");
     }
 
     #[test]

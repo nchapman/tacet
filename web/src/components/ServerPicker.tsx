@@ -4,7 +4,13 @@ import type { TacetClient } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { desktop } from "@/lib/platform";
-import { connectToServer, normalizeServerUrl, rememberedServer, rememberServer } from "@/lib/serverConnection";
+import {
+  connectToServer,
+  normalizeServerUrl,
+  rememberedServer,
+  rememberServer,
+  rememberTailscaleServer,
+} from "@/lib/serverConnection";
 import {
   discoverDesktopServers,
   formatDiscoveryHint,
@@ -72,13 +78,6 @@ function sourcePresentation(source: DiscoverySource) {
       label: "This Machine",
       badgeClass: "border-emerald-400/20 bg-emerald-400/10 text-emerald-300",
       iconWrapClass: "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/20",
-    };
-  }
-  if (source === "tailscale") {
-    return {
-      label: "Tailscale",
-      badgeClass: "border-indigo-400/25 bg-indigo-400/12 text-indigo-200",
-      iconWrapClass: "bg-indigo-500/18 text-indigo-300 ring-1 ring-indigo-400/25",
     };
   }
   return {
@@ -155,9 +154,10 @@ export function ServerPicker({
     if (attempt === null) return;
     const controller = new AbortController();
     void connectToServer(attempt, controller.signal)
-      .then(({ baseUrl, client }) => {
+      .then(({ baseUrl, tailscaleUrl, client }) => {
         if (controller.signal.aborted) return;
         rememberServer(baseUrl);
+        rememberTailscaleServer(tailscaleUrl);
         onConnectRef.current(client);
       })
       .catch((err: unknown) => {
@@ -303,15 +303,13 @@ export function ServerPicker({
                           >
                             {srv.source === "local" ? (
                               <Laptop className="h-4 w-4" />
-                            ) : srv.source === "tailscale" ? (
-                              <TailscaleMark className="h-4 w-4" />
                             ) : (
                               <Wifi className="h-4 w-4" />
                             )}
                           </div>
 
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5">
                               <span className="truncate text-sm font-medium text-white">{srv.name}</span>
                               <span
                                 className={cn(
@@ -322,6 +320,15 @@ export function ServerPicker({
                                 {srv.tls && <Lock className="h-2.5 w-2.5" />}
                                 {style.label}
                               </span>
+                              {srv.tailscaleUrl && (
+                                <span
+                                  title={`Tailscale fallback: ${srv.tailscaleUrl}`}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-indigo-400/25 bg-indigo-400/12 px-2 py-0.5 text-[10px] font-medium text-indigo-200"
+                                >
+                                  <TailscaleMark className="h-2.5 w-2.5" />
+                                  Tailscale
+                                </span>
+                              )}
                             </div>
                             <div className="mt-0.5 flex items-center gap-1.5 text-xs text-white/50">
                               <span className="min-w-0 truncate font-mono">{srv.host}</span>

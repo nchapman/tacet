@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { desktop } from "./platform";
 
-export type DiscoverySource = "local" | "lan" | "tailscale";
+export type DiscoverySource = "local" | "lan";
 export type SourceStatus = "ok" | "unavailable";
 
 export interface DiscoveredServer {
@@ -13,6 +13,7 @@ export interface DiscoveredServer {
   source: DiscoverySource;
   tls: boolean;
   serverId?: string | null;
+  tailscaleUrl?: string | null;
   localLibrary: boolean;
   qobuz: boolean;
 }
@@ -31,7 +32,6 @@ type DiscoveryEvent =
 const SOURCE_ORDER: Record<DiscoverySource, number> = {
   local: 0,
   lan: 1,
-  tailscale: 2,
 };
 
 export function mergeDiscoveredServers(

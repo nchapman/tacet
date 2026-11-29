@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { bakedServer, connectToServer, initialServer, normalizeServerUrl, rememberServer } from "./serverConnection";
+import {
+  bakedServer,
+  connectToServer,
+  initialServer,
+  normalizeServerUrl,
+  normalizeTailscaleUrl,
+  rememberServer,
+  rememberTailscaleServer,
+  resolveReachableServer,
+} from "./serverConnection";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -39,11 +48,69 @@ describe("React server selection", () => {
     expect(initialServer("standalone")).toBeNull();
 
     rememberServer("http://nas.local:4320/");
-    expect(initialServer("standalone")).toEqual({ baseUrl: "http://nas.local:4320", remembered: true });
-    expect(initialServer("standalone", "https://music.example")).toEqual({ baseUrl: "https://music.example", remembered: false });
+    expect(initialServer("standalone")).toEqual({
+      baseUrl: "http://nas.local:4320",
+      tailscaleUrl: null,
+      remembered: true,
+    });
+    rememberTailscaleServer("https://nas.tail94dbe.ts.net/");
+    expect(initialServer("standalone")).toEqual({
+      baseUrl: "http://nas.local:4320",
+      tailscaleUrl: "https://nas.tail94dbe.ts.net",
+      remembered: true,
+    });
+    expect(initialServer("standalone", "https://music.example")).toEqual({
+      baseUrl: "https://music.example",
+      tailscaleUrl: null,
+      remembered: false,
+    });
 
     localStorage.setItem("tacet.serverUrl", "not a url");
     expect(initialServer("standalone")).toBeNull();
     expect(localStorage.getItem("tacet.serverUrl")).toBeNull();
+    expect(localStorage.getItem("tacet.tailscaleUrl")).toBeNull();
+  });
+
+  it("validates Tailscale fallback URLs and prefers local before falling back to Tailscale", async () => {
+    expect(normalizeTailscaleUrl("https://kamek.tail94dbe.ts.net/")).toBe("https://kamek.tail94dbe.ts.net");
+    expect(normalizeTailscaleUrl("http://100.88.10.5:4320/")).toBe("http://100.88.10.5:4320");
+    expect(normalizeTailscaleUrl("https://evil.example.com")).toBeNull();
+    expect(normalizeTailscaleUrl("https://kamek.tail94dbe.ts.net/extra")).toBeNull();
+
+    // Primary reachable -> stays on local/LAN
+    const fetchLocalOk = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 1 }));
+    vi.stubGlobal("fetch", fetchLocalOk);
+    expect(
+      await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toBe("http://192.168.1.42:4320");
+    expect(fetchLocalOk).toHaveBeenCalledTimes(1);
+
+    // Primary unreachable -> falls back to Tailscale
+    const fetchFallback = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1 }));
+    vi.stubGlobal("fetch", fetchFallback);
+    expect(
+      await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toBe("http://kamek.tail94dbe.ts.net:4320");
+    expect(fetchFallback).toHaveBeenCalledTimes(2);
+
+    // Primary returns an unrelated service on a different LAN -> falls back to Tailscale
+    const fetchForeignLan = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ name: "other-app", apiVersion: 1 }))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1 }));
+    vi.stubGlobal("fetch", fetchForeignLan);
+    expect(
+      await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toBe("http://kamek.tail94dbe.ts.net:4320");
+
+    // Both unreachable -> boots against primary so the app shows its reconnecting UI
+    const fetchBothFail = vi.fn().mockRejectedValue(new Error("offline"));
+    vi.stubGlobal("fetch", fetchBothFail);
+    expect(
+      await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toBe("http://192.168.1.42:4320");
   });
 });
