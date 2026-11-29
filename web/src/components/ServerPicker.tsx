@@ -379,7 +379,7 @@ export function ServerPicker({
               setAttempt(url);
             }}
           >
-            <label className="block space-y-1.5 text-xs font-medium text-white/70">
+            <label className="flex flex-col gap-2 text-xs font-medium text-white/70">
               <span>Server URL</span>
               <Input
                 type="url"
