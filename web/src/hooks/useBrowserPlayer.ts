@@ -121,6 +121,8 @@ export interface BrowserPlayerController {
   rename: (nextName: string) => Promise<void>;
   unlockAudio: () => Promise<void>;
   reconnectNow: () => void;
+  /** Re-attach when main server SSE confirms the server is live and our zone is missing. */
+  syncWithServerZones?: (zoneIds: ReadonlySet<string>) => void;
 }
 
 export interface UseBrowserPlayerOptions {
@@ -159,10 +161,14 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
   const unsubRef = useRef<(() => void) | null>(null);
   const reregisterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptRef = useRef(0);
+  const retryExhaustedRef = useRef(false);
   const connectGenRef = useRef(0);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
   const statusRef = useRef<BrowserPlayerStatus>(status);
   statusRef.current = status;
   const lastRegisteredAtRef = useRef(0);
+  const lastConnectAttemptAtRef = useRef(0);
   const onZoneRegisteredRef = useRef(options?.onZoneRegistered);
   onZoneRegisteredRef.current = options?.onZoneRegistered;
   const onZoneRotatedRef = useRef(options?.onZoneRotated);
@@ -184,6 +190,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     async (playerName: string, unlockNow: boolean, selectAfter: boolean): Promise<string | null> => {
       stopSession();
       const gen = ++connectGenRef.current;
+      lastConnectAttemptAtRef.current = Date.now();
       setStatus("connecting");
       setError(null);
 
@@ -276,6 +283,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           onConnected: () => {
             if (gen !== connectGenRef.current) return;
             reconnectAttemptRef.current = 0;
+            retryExhaustedRef.current = false;
             if (reregisterTimerRef.current !== null) {
               clearTimeout(reregisterTimerRef.current);
               reregisterTimerRef.current = null;
@@ -291,6 +299,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
             if (gen !== connectGenRef.current) return;
             // Another tab in this browser took over the player session; stop
             // locally without persisting "0" so the active tab stays enabled.
+            retryExhaustedRef.current = false;
             stopSession();
             setEnabled(false);
             setStatus("off");
@@ -324,11 +333,11 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           engine?.dispose();
           return null;
         }
-        const retryable =
-          isRetryableRegistrationError(err) && reconnectAttemptRef.current < MAX_REGISTER_RETRIES;
+        const transient = isRetryableRegistrationError(err);
+        const canRetry = transient && reconnectAttemptRef.current < MAX_REGISTER_RETRIES;
         stopSession();
         setError(err instanceof Error ? err.message : "Failed to register browser player");
-        if (retryable && !suppressedRef.current && loadEnabled()) {
+        if (canRetry && !suppressedRef.current && loadEnabled()) {
           setStatus("reconnecting");
           const retryGen = connectGenRef.current;
           const delay =
@@ -341,8 +350,13 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
             }
           }, delay);
         } else {
+          // If the retry budget ran out during a prolonged server outage, mark
+          // for automatic recovery once the main SSE stream reconnects.
+          retryExhaustedRef.current = transient && !suppressedRef.current && loadEnabled();
           setEnabled(false);
           setStatus("off");
+          setZoneId(null);
+          zoneIdRef.current = null;
         }
         return null;
       }
@@ -352,6 +366,8 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
 
   // Auto-attach on load unless suppressed (desktop native audio) or explicitly turned off.
   useEffect(() => {
+    reconnectAttemptRef.current = 0;
+    retryExhaustedRef.current = false;
     if (suppressed) {
       const zid = zoneIdRef.current;
       const tok = tokenRef.current;
@@ -390,6 +406,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
   const enable = useCallback(
     async (selectAfter = true): Promise<string | null> => {
       reconnectAttemptRef.current = 0;
+      retryExhaustedRef.current = false;
       setEnabled(true);
       try {
         window.localStorage.setItem(PLAYER_ENABLED_KEY, "1");
@@ -404,6 +421,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
   const disable = useCallback(async () => {
     const zid = zoneIdRef.current;
     const tok = tokenRef.current;
+    retryExhaustedRef.current = false;
     stopSession();
     setEnabled(false);
     setStatus("off");
@@ -459,6 +477,34 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     void connect(loadPlayerName(), false, false);
   }, [connect]);
 
+  const syncWithServerZones = useCallback(
+    (zoneIds: ReadonlySet<string>) => {
+      if (
+        suppressedRef.current ||
+        !loadEnabled() ||
+        statusRef.current === "connecting" ||
+        reregisterTimerRef.current !== null
+      ) {
+        return;
+      }
+      // Server just sent a fresh snapshot — recover from a prolonged outage
+      // where the retry budget ran out while the server was unreachable.
+      if (retryExhaustedRef.current) {
+        if (Date.now() - lastConnectAttemptAtRef.current < 5000) return;
+        retryExhaustedRef.current = false;
+        reconnectAttemptRef.current = 0;
+        setEnabled(true);
+        void connect(loadPlayerName(), false, false);
+        return;
+      }
+      const zid = zoneIdRef.current;
+      if (enabledRef.current && zid && !zoneIds.has(zid)) {
+        reconnectNow();
+      }
+    },
+    [connect, reconnectNow],
+  );
+
   return {
     enabled,
     status,
@@ -472,5 +518,6 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     rename,
     unlockAudio,
     reconnectNow,
+    syncWithServerZones,
   };
 }

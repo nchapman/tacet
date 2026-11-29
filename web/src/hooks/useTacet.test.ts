@@ -7,6 +7,7 @@ import {
   savePlayerToken,
   shouldEnableBrowserPlayer,
 } from "./useBrowserPlayer";
+import { loadKnownNativeZoneIds, rememberNativeZoneIds } from "../lib/nativeAudio";
 import { expectedNativeZoneIds } from "./useNativePlayer";
 import { readSavedZoneId, resolveActiveZone, saveZoneId } from "./useTacet";
 
@@ -86,19 +87,20 @@ describe("resolveActiveZone", () => {
   });
 });
 
-describe("player token persistence", () => {
-  const makeStorage = () => {
-    const store = new Map<string, string>();
-    return {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v);
-      },
-      removeItem: (k: string) => {
-        store.delete(k);
-      },
-    };
+const makeStorage = () => {
+  const store = new Map<string, string>();
+  return {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
   };
+};
+
+describe("player token persistence", () => {
 
   afterEach(() => {
     selectTacetClient(new TacetClient());
@@ -148,6 +150,22 @@ describe("player token persistence", () => {
     selectTacetClient(new TacetClient({ baseUrl: "http://127.0.0.1:4321" }));
     expect(readSavedZoneId()).toBe("");
   });
+
+  it("ignores stale own local zone IDs so desktop fallback never sticks to a dead native endpoint", () => {
+    const zones = [
+      makeZone("uuid:wiim", "WiiM Ultra"),
+      makeZone("openhome:abc-123", "Tacet Desktop"),
+      makeZone("player:fallback-1", "Tacet Desktop"),
+    ];
+    // Saved zone is yesterday's stale desktop OpenHome zone; live fallback is player:fallback-1.
+    expect(resolveActiveZone(zones, "openhome:abc-123", "player:fallback-1", ["openhome:abc-123"])?.zoneId).toBe(
+      "player:fallback-1",
+    );
+    // If browser fallback is also off/connecting, returns null (never dead OpenHome or WiiM).
+    expect(resolveActiveZone(zones, "openhome:abc-123", null, ["openhome:abc-123"])).toBeNull();
+    // Explicitly saved remote speaker is unaffected by local ignoredZoneIds.
+    expect(resolveActiveZone(zones, "uuid:wiim", "player:fallback-1", ["openhome:abc-123"])?.zoneId).toBe("uuid:wiim");
+  });
 });
 
 describe("shouldEnableBrowserPlayer", () => {
@@ -178,9 +196,28 @@ describe("isRetryableRegistrationError", () => {
 });
 
 describe("expectedNativeZoneIds", () => {
-  it("derives deterministic OpenHome and UPnP zone IDs for desktop local handoff", () => {
-    expect(expectedNativeZoneIds("abc-123")).toEqual(["openhome:uuid:abc-123", "uuid:abc-123"]);
-    expect(expectedNativeZoneIds("uuid:abc-123")).toEqual(["openhome:uuid:abc-123", "uuid:abc-123"]);
+  it("matches src/openhome/mod.rs normalization (openhome:<udn>)", () => {
+    expect(expectedNativeZoneIds("abc-123")).toEqual(["openhome:abc-123", "uuid:abc-123"]);
+    expect(expectedNativeZoneIds("uuid:ABC-123")).toEqual([
+      "openhome:abc-123",
+      "openhome:ABC-123",
+      "uuid:abc-123",
+      "uuid:ABC-123",
+    ]);
     expect(expectedNativeZoneIds("  ")).toEqual([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { window?: unknown }).window;
+  });
+
+  it("persists and deduplicates observed native zone IDs (including derived UPnP UDN)", () => {
+    const localStorage = makeStorage();
+    (globalThis as { window?: unknown }).window = { localStorage, sessionStorage: makeStorage() };
+
+    expect(loadKnownNativeZoneIds()).toEqual([]);
+    rememberNativeZoneIds(["openhome:abc-123", "uuid:v5-derived"]);
+    expect(rememberNativeZoneIds(["openhome:abc-123"])).toEqual(["openhome:abc-123", "uuid:v5-derived"]);
+    expect(loadKnownNativeZoneIds()).toEqual(["openhome:abc-123", "uuid:v5-derived"]);
   });
 });

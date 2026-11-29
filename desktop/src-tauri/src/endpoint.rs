@@ -38,6 +38,7 @@ pub struct EndpointStartRequest {
 pub struct EndpointStartResult {
     pub description_url: String,
     pub upnp_url: Option<String>,
+    pub upnp_udn: Option<String>,
     pub local_ip: String,
     pub controller_ip: String,
 }
@@ -140,6 +141,7 @@ impl EndpointManager {
 
         let description_url = endpoint.openhome_url().to_string();
         let upnp_url = endpoint.upnp_url().map(str::to_string);
+        let upnp_udn = endpoint.upnp_udn().map(str::to_string);
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (done_tx_async, done_rx_async) = mpsc::channel::<()>();
@@ -173,6 +175,7 @@ impl EndpointManager {
         Ok(EndpointStartResult {
             description_url,
             upnp_url,
+            upnp_udn,
             local_ip: local_ip.to_string(),
             controller_ip: controller_ip.to_string(),
         })

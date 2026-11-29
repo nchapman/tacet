@@ -3,8 +3,10 @@ import { tacetClient } from "@/api/client";
 import type { ZoneSnapshot } from "@/api/types";
 import {
   listNativeAudioDevices,
+  loadKnownNativeZoneIds,
   loadNativeAudioConfig,
   loadOrCreateNativeAudioUuid,
+  rememberNativeZoneIds,
   saveNativeAudioConfig,
   startNativeAudio,
   stopNativeAudio,
@@ -41,10 +43,16 @@ export interface UseNativePlayerOptions {
   onZoneRotated?: (previousZoneId: string, nextZoneId: string) => void;
 }
 
+/**
+ * Derives deterministic server zone IDs for this desktop's embedded endpoint:
+ * `tacet-endpoint::resolve_udn` canonicalizes UUIDs to lowercase and
+ * `src/openhome/mod.rs` strips `uuid:`/`UUID:` and formats `openhome:<udn>`.
+ */
 export function expectedNativeZoneIds(uuid: string): string[] {
-  const clean = uuid.trim().replace(/^uuid:/i, "");
-  if (!clean) return [];
-  return [`openhome:uuid:${clean}`, `uuid:${clean}`];
+  const raw = uuid.trim().replace(/^(?:uuid|UUID):/, "");
+  if (!raw) return [];
+  const lower = raw.toLowerCase();
+  return Array.from(new Set([`openhome:${lower}`, `openhome:${raw}`, `uuid:${lower}`, `uuid:${raw}`]));
 }
 
 function errorMessage(err: unknown): string {
@@ -62,6 +70,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [status, setStatus] = useState<NativePlayerStatus>(() => (desktop ? "starting" : "off"));
   const [zoneId, setZoneId] = useState<string | null>(null);
+  const [knownZoneIds, setKnownZoneIds] = useState<string[]>(() => (desktop ? loadKnownNativeZoneIds() : []));
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -118,6 +127,9 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
           uuid: uuidRef.current,
         });
         if (gen !== genRef.current) return;
+        if (started.upnpUdn) {
+          setKnownZoneIds(rememberNativeZoneIds([started.upnpUdn]));
+        }
         let connectedUrl = started.descriptionUrl;
         let connected;
         try {
@@ -135,6 +147,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         const nextZid = connected.zone.zoneId;
         zoneIdRef.current = nextZid;
         lastReconnectRef.current = Date.now();
+        setKnownZoneIds(rememberNativeZoneIds(started.upnpUdn ? [started.upnpUdn, nextZid] : [nextZid]));
         onZoneConnectedRef.current?.(connected.zone);
         setZoneId(nextZid);
         setStatus("connected");
@@ -216,6 +229,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         const prevZid = zoneIdRef.current;
         const nextZid = connected.zone.zoneId;
         zoneIdRef.current = nextZid;
+        setKnownZoneIds(rememberNativeZoneIds([nextZid]));
         onZoneConnectedRef.current?.(connected.zone);
         setZoneId(nextZid);
         setStatus("connected");
@@ -238,9 +252,10 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
   const ownZoneIds = useMemo(() => {
     if (!desktop) return [];
     const ids = new Set(expectedNativeZoneIds(uuidRef.current));
+    for (const id of knownZoneIds) ids.add(id);
     if (zoneId) ids.add(zoneId);
     return Array.from(ids);
-  }, [zoneId]);
+  }, [knownZoneIds, zoneId]);
 
   const suppressBrowser = desktop && (status === "starting" || status === "connected");
 

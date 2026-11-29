@@ -50,7 +50,8 @@ export function saveZoneId(id: string) {
 
 /**
  * Resolves the active playback zone without ever auto-selecting an arbitrary
- * network speaker: honors an explicitly saved online zone first, otherwise
+ * network speaker: honors an explicitly saved online zone first (unless listed
+ * in `ignoredZoneIds`, e.g. a stale/disconnected local endpoint), otherwise
  * defaults strictly to the local device (`defaultZoneId`), or `null` if neither
  * is present.
  */
@@ -58,13 +59,15 @@ export function resolveActiveZone(
   zones: ZoneSnapshot[],
   savedZoneId: string,
   defaultZoneId?: string | null,
+  ignoredZoneIds?: readonly string[],
 ): ZoneSnapshot | null {
   if (!zones.length) return null;
-  if (savedZoneId) {
+  const ignored = ignoredZoneIds?.length ? new Set(ignoredZoneIds) : null;
+  if (savedZoneId && !ignored?.has(savedZoneId)) {
     const exact = zones.find((z) => z.zoneId === savedZoneId);
     if (exact) return exact;
   }
-  if (defaultZoneId) {
+  if (defaultZoneId && !ignored?.has(defaultZoneId)) {
     const fallbackLocal = zones.find((z) => z.zoneId === defaultZoneId);
     if (fallbackLocal) return fallbackLocal;
   }
@@ -73,6 +76,7 @@ export function resolveActiveZone(
 
 export interface UseTacetOptions {
   defaultZoneId?: string | null;
+  ignoredZoneIds?: readonly string[];
   onSnapshotZones?: (zones: ZoneSnapshot[]) => void;
 }
 
@@ -80,7 +84,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const queryClient = useQueryClient();
   const opts: UseTacetOptions =
     typeof options === "string" || options == null ? { defaultZoneId: options } : options;
-  const { defaultZoneId, onSnapshotZones } = opts;
+  const { defaultZoneId, ignoredZoneIds, onSnapshotZones } = opts;
   const onSnapshotZonesRef = useRef(onSnapshotZones);
   onSnapshotZonesRef.current = onSnapshotZones;
   const [zones, setZones] = useState<ZoneSnapshot[]>([]);
@@ -287,8 +291,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   }, [queryClient, replaceZones, syncClockOffset]);
 
   const activeZone = useMemo<ZoneSnapshot | null>(
-    () => resolveActiveZone(zones, selectedZoneId, defaultZoneId),
-    [zones, selectedZoneId, defaultZoneId],
+    () => resolveActiveZone(zones, selectedZoneId, defaultZoneId, ignoredZoneIds),
+    [zones, selectedZoneId, defaultZoneId, ignoredZoneIds],
   );
   activeZoneIdRef.current = activeZone?.zoneId ?? "";
   activeZoneRevRef.current = activeZone?.revision ?? 0;

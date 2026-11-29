@@ -23,6 +23,7 @@ export interface EndpointStartRequest {
 export interface EndpointStartResult {
   descriptionUrl: string;
   upnpUrl?: string | null;
+  upnpUdn?: string | null;
   localIp: string;
   controllerIp: string;
 }
@@ -30,6 +31,8 @@ export interface EndpointStartResult {
 const DEVICE_KEY = "tacet.nativeAudioDevice";
 const EXCLUSIVE_KEY = "tacet.nativeAudioExclusive";
 const UUID_KEY = "tacet.nativeAudioUuid";
+const KNOWN_ZONE_IDS_KEY = "tacet.nativeAudioZoneIds";
+const MAX_KNOWN_ZONE_IDS = 8;
 
 export function loadNativeAudioConfig(): NativeAudioConfig {
   try {
@@ -77,6 +80,33 @@ export function loadOrCreateNativeAudioUuid(): string {
   } catch {
     return generateUuid();
   }
+}
+
+export function loadKnownNativeZoneIds(): string[] {
+  try {
+    const raw = window.localStorage.getItem(KNOWN_ZONE_IDS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function rememberNativeZoneIds(ids: readonly string[]): string[] {
+  const merged = new Set(loadKnownNativeZoneIds());
+  for (const id of ids) {
+    const trimmed = id.trim();
+    if (trimmed) merged.add(trimmed);
+  }
+  const list = Array.from(merged).slice(-MAX_KNOWN_ZONE_IDS);
+  try {
+    window.localStorage.setItem(KNOWN_ZONE_IDS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage errors.
+  }
+  return list;
 }
 
 export async function listNativeAudioDevices(): Promise<NativeAudioDevice[]> {

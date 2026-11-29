@@ -235,11 +235,13 @@ export function DeviceList({
               <div className="truncate text-xs text-muted-foreground">
                 {browserPlayer.status === "connecting"
                   ? "Connecting audio…"
-                  : browserPlayer.subtitle
-                    ? browserPlayer.subtitle
-                    : browserPlayer.enabled
-                      ? "Ready to play on this device"
-                      : "Listen directly on this device"}
+                  : browserPlayer.status === "reconnecting"
+                    ? "Reconnecting audio…"
+                    : browserPlayer.subtitle
+                      ? browserPlayer.subtitle
+                      : browserPlayer.enabled
+                        ? "Ready to play on this device"
+                        : "Listen directly on this device"}
               </div>
             </div>
           </button>

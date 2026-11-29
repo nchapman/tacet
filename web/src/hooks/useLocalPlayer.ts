@@ -87,20 +87,39 @@ export function useLocalPlayer() {
     prevLocalZoneIdRef.current = next;
   }, [browserPlayer.zoneId, ownLocalZoneIds]);
 
-  const browserZoneIdRef = useRef(browserPlayer.zoneId);
-  browserZoneIdRef.current = browserPlayer.zoneId;
-  const browserEnabledRef = useRef(browserPlayer.enabled);
-  browserEnabledRef.current = browserPlayer.enabled;
-  const browserReconnectRef = useRef(browserPlayer.reconnectNow);
-  browserReconnectRef.current = browserPlayer.reconnectNow;
+  // Any zone ID belonging to this machine that is not currently connected as
+  // the live local endpoint (e.g. yesterday's stale desktop OpenHome zone on
+  // the server, or a browser player still within the server's grace period
+  // before POST /api/v1/players completes) must be ignored during active-zone
+  // resolution so we never select a dead/unattached local endpoint.
+  const staleLocalZoneIds = useMemo(() => {
+    const liveLocalId =
+      browserPlayer.enabled && browserPlayer.status === "connected" ? browserPlayer.zoneId : null;
+    return ownLocalZoneIds.filter((id) => id !== liveLocalId);
+  }, [ownLocalZoneIds, browserPlayer.enabled, browserPlayer.status, browserPlayer.zoneId]);
+
+  const nativeSuppressRef = useRef(nativePlayer.suppressBrowser);
+  nativeSuppressRef.current = nativePlayer.suppressBrowser;
+  const nativeZoneIdRef = useRef(nativePlayer.zoneId);
+  nativeZoneIdRef.current = nativePlayer.zoneId;
+  const nativeReconnectRef = useRef(nativePlayer.reconnectNow);
+  nativeReconnectRef.current = nativePlayer.reconnectNow;
+  const browserSyncRef = useRef(rawBrowserPlayer.syncWithServerZones);
+  browserSyncRef.current = rawBrowserPlayer.syncWithServerZones;
 
   const tacet = useTacet({
     defaultZoneId: browserPlayer.zoneId,
+    ignoredZoneIds: staleLocalZoneIds,
     onSnapshotZones: (snapZones) => {
-      const zid = browserZoneIdRef.current;
-      if (browserEnabledRef.current && zid && !snapZones.some((z) => z.zoneId === zid)) {
-        browserReconnectRef.current();
+      const zoneIds = new Set(snapZones.map((z) => z.zoneId));
+      if (nativeSuppressRef.current) {
+        const zid = nativeZoneIdRef.current;
+        if (zid && !zoneIds.has(zid)) {
+          nativeReconnectRef.current();
+        }
+        return;
       }
+      browserSyncRef.current?.(zoneIds);
     },
   });
   replaceSelectedZoneRef.current = tacet.replaceSelectedZoneIfMatches;
