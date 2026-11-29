@@ -140,11 +140,12 @@ impl RecommendService {
     /// spawns a periodic idle-ONNX eviction timer.
     pub fn start(self: &Arc<Self>) {
         if self.enabled.load(Ordering::Relaxed) {
-            let dir = bundle::variant_dir(&self.models_dir, self.variant());
+            let variant = self.variant();
+            let dir = bundle::variant_dir(&self.models_dir, variant);
             if bundle::bundle_ready(&dir) {
                 let svc = Arc::clone(self);
                 tokio::spawn(async move {
-                    if let Err(e) = svc.load_bundle_dir(dir).await {
+                    if let Err(e) = svc.load_bundle_dir(variant, dir).await {
                         tracing::warn!(error = %e, "failed to load recommendation bundle on startup");
                     }
                 });
@@ -357,12 +358,12 @@ impl RecommendService {
             return;
         }
 
-        if let Err(e) = self.load_bundle_dir(dir).await {
+        if let Err(e) = self.load_bundle_dir(variant, dir).await {
             tracing::warn!(error = %e, "failed to load recommendation bundle");
         }
     }
 
-    async fn load_bundle_dir(&self, dir: PathBuf) -> Result<(), String> {
+    async fn load_bundle_dir(&self, variant: BundleVariant, dir: PathBuf) -> Result<(), String> {
         if self
             .loading
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -394,17 +395,29 @@ impl RecommendService {
                     taste_items = taste.as_ref().map_or(0, |t| t.summary.item_count),
                     "recommendation engine ready"
                 );
-                *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Some(eng);
+                let prev_engine = self
+                    .engine
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(eng);
                 *self.local_index.write().unwrap_or_else(|e| e.into_inner()) = None;
                 *self
                     .taste_profile
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = taste;
+                // Release old mmap/SQLite handles before pruning inactive bundle directories.
+                drop(prev_engine);
                 self.meta
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .last_error = None;
                 self.emit_status();
+                if self.variant() == variant && !self.downloading.load(Ordering::Relaxed) {
+                    let models_dir = self.models_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        bundle::cleanup_other_bundles(&models_dir, variant);
+                    });
+                }
                 Ok(())
             }
             Err(e) => {

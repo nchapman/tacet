@@ -387,6 +387,59 @@ where
     Ok(())
 }
 
+/// Removes inactive recommendation bundle directories (other variants or older model versions)
+/// under `base_dir`, keeping `keep_variant` and ignoring unrelated files/directories and symlinks.
+/// Returns the names of directories that were removed.
+pub fn cleanup_other_bundles(base_dir: &Path, keep_variant: BundleVariant) -> Vec<String> {
+    let keep_name = keep_variant.hf_subdir();
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_name || !is_managed_bundle_dir_name(name_str) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => {
+                tracing::info!(bundle = name_str, "removed inactive recommendation bundle");
+                removed.push(name_str.to_string());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    bundle = name_str,
+                    error = %e,
+                    "failed to remove inactive recommendation bundle"
+                );
+            }
+        }
+    }
+    removed
+}
+
+fn is_managed_bundle_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('v') else {
+        return false;
+    };
+    let Some((ver, suffix)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    matches!(suffix, "mini" | "lite" | "full")
+        && !ver.is_empty()
+        && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && ver.bytes().any(|b| b.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +486,30 @@ mod tests {
         let flat = tmp.path().join("flat");
         touch_bundle_files(&flat, "_int8");
         assert!(bundle_ready(&flat));
+    }
+
+    #[test]
+    fn cleanup_other_bundles_removes_inactive_variants_and_old_versions_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("v8.2-lite");
+        let old_variant = tmp.path().join("v8.2-mini");
+        let old_version = tmp.path().join("v8.1-full");
+        let unrelated_dir = tmp.path().join("custom-notes");
+        let unrelated_file = tmp.path().join("README.txt");
+
+        for dir in [&keep, &old_variant, &old_version, &unrelated_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("marker"), b"ok").unwrap();
+        }
+        std::fs::write(&unrelated_file, b"keep me").unwrap();
+
+        let mut removed = cleanup_other_bundles(tmp.path(), BundleVariant::Lite);
+        removed.sort();
+        assert_eq!(removed, vec!["v8.1-full", "v8.2-mini"]);
+        assert!(keep.is_dir());
+        assert!(!old_variant.exists());
+        assert!(!old_version.exists());
+        assert!(unrelated_dir.is_dir());
+        assert!(unrelated_file.is_file());
     }
 }
