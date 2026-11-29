@@ -237,7 +237,7 @@ where
         validate_rel_path(spec.rel_path)?;
         let dst = target_dir.join(spec.rel_path);
 
-        if is_file_verified(&dst, spec.size, spec.sha256).await {
+        if is_file_verified(&dst, spec.size, spec.sha256, cancel).await {
             completed_bytes = completed_bytes.saturating_add(spec.size);
             on_progress(DownloadProgress {
                 current_file: spec.rel_path.to_string(),
@@ -247,6 +247,9 @@ where
                 total_bytes,
             });
             continue;
+        }
+        if cancel.is_cancelled() {
+            return Err("download cancelled".into());
         }
 
         if let Some(parent) = dst.parent() {
@@ -312,7 +315,12 @@ fn validate_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn is_file_verified(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+async fn is_file_verified(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &CancellationToken,
+) -> bool {
     let Ok(meta) = tokio::fs::metadata(path).await else {
         return false;
     };
@@ -321,12 +329,20 @@ async fn is_file_verified(path: &Path, expected_size: u64, expected_sha256: &str
     }
     let path = path.to_path_buf();
     let expected = expected_sha256.to_string();
-    tokio::task::spawn_blocking(move || verify_file_sha256_sync(&path, expected_size, &expected))
-        .await
-        .unwrap_or(false)
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_file_sha256_sync(&path, expected_size, &expected, &cancel)
+    })
+    .await
+    .unwrap_or(false)
 }
 
-fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+fn verify_file_sha256_sync(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &CancellationToken,
+) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
@@ -334,11 +350,17 @@ fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_sha256: &st
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                hasher.update(&buf[..n]);
                 total = total.saturating_add(n as u64);
+                if total > expected_size {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
             }
             Err(_) => return false,
         }
@@ -568,10 +590,12 @@ mod tests {
         let expected = hex::encode(Sha256::digest(payload));
         std::fs::write(&file, payload).unwrap();
 
+        let cancel = CancellationToken::new();
         assert!(verify_file_sha256_sync(
             &file,
             payload.len() as u64,
-            &expected
+            &expected,
+            &cancel
         ));
 
         // Same byte length, tampered content — must fail closed.
@@ -581,7 +605,18 @@ mod tests {
         assert!(!verify_file_sha256_sync(
             &file,
             payload.len() as u64,
-            &expected
+            &expected,
+            &cancel
+        ));
+
+        // Cancelled verification aborts promptly even on a valid file.
+        std::fs::write(&file, payload).unwrap();
+        cancel.cancel();
+        assert!(!verify_file_sha256_sync(
+            &file,
+            payload.len() as u64,
+            &expected,
+            &cancel
         ));
     }
 
