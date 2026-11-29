@@ -1,11 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod discovery;
 mod endpoint;
 mod media;
 mod updater;
 
 use tauri::{webview::NewWindowResponse, Manager, Url, WebviewWindowBuilder};
 use tauri_plugin_window_state::StateFlags;
+
+#[tauri::command]
+async fn discover_servers(app: tauri::AppHandle) -> Result<discovery::DiscoverySummary, String> {
+    app.state::<discovery::DiscoveryManager>()
+        .discover(app.clone())
+        .await
+}
 
 #[tauri::command]
 async fn endpoint_list_devices(
@@ -62,9 +70,11 @@ fn is_local_page(url: &Url, dev_origin: Option<&Url>) -> bool {
 
 fn main() {
     tauri::Builder::default()
+        .manage(discovery::DiscoveryManager::default())
         .manage(endpoint::EndpointManager::default())
         .manage(media::MediaController::default())
         .invoke_handler(tauri::generate_handler![
+            discover_servers,
             endpoint_list_devices,
             endpoint_start,
             endpoint_stop,

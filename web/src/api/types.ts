@@ -17,6 +17,8 @@ export interface ServerInfo {
   name: string;
   version: string;
   apiVersion: number;
+  hostname?: string;
+  serverId?: string;
   capabilities: {
     localLibrary: boolean;
     qobuz: boolean;

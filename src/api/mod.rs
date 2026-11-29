@@ -70,6 +70,8 @@ pub struct AppState {
     pub media: Arc<MediaHandler>,
     pub gena: Option<Arc<GenaClient>>,
     pub cors_origin: String,
+    pub hostname: String,
+    pub server_id: String,
     pub public_url: RwLock<String>,
     pub shutdown: CancellationToken,
     pub oauth_state: Mutex<HashMap<String, Instant>>,
@@ -106,6 +108,11 @@ impl AppState {
             None,
         ));
 
+        let mut sid_bytes = [0u8; 8];
+        rand::fill(&mut sid_bytes);
+        let server_id = hex::encode(sid_bytes);
+        let hostname = crate::advertise::system_hostname();
+
         Arc::new(Self {
             catalog,
             cache: RwLock::new(None),
@@ -120,6 +127,8 @@ impl AppState {
             media,
             gena,
             cors_origin: cors_origin.trim().trim_end_matches('/').to_string(),
+            hostname,
+            server_id,
             public_url: RwLock::new(String::new()),
             shutdown: CancellationToken::new(),
             oauth_state: Mutex::new(HashMap::new()),
@@ -595,6 +604,8 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "name": "tacet",
         "version": SERVER_VERSION,
         "apiVersion": 1,
+        "hostname": st.hostname,
+        "serverId": st.server_id,
         "capabilities": {
             "localLibrary": !st.catalog.roots().is_empty(),
             "qobuz": st.qobuz.is_some(),

@@ -44,12 +44,18 @@ function startApp(client: TacetClient, onChangeServer?: () => void) {
 }
 
 function renderStartup(content: ReactNode) {
-  root.render(<StrictMode>
-    <div className="flex h-dvh flex-col">
-      {windowChrome && <WindowTitlebar chrome={windowChrome} />}
-      <div className="min-h-0 flex-1 overflow-auto">{content}</div>
-    </div>
-  </StrictMode>);
+  root.render(
+    <StrictMode>
+      <div className="relative h-dvh overflow-hidden bg-[#09090b]">
+        {windowChrome && (
+          <div className="app-workspace-frame">
+            <WindowTitlebar chrome={windowChrome} />
+          </div>
+        )}
+        <div className="h-full overflow-y-auto">{content}</div>
+      </div>
+    </StrictMode>,
+  );
 }
 
 try {

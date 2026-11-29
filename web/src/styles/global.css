@@ -149,8 +149,28 @@ body,
   animation: eq-bar 0.9s ease-in-out infinite;
 }
 
+@keyframes ultrablur-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(2.5%, -2%, 0) scale(1.06);
+  }
+}
+
+.ultrablur-drift {
+  animation: ultrablur-drift 18s ease-in-out infinite;
+}
+
+.ultrablur-drift-reverse {
+  animation: ultrablur-drift 22s ease-in-out infinite reverse;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .eq-bar {
+  .eq-bar,
+  .ultrablur-drift,
+  .ultrablur-drift-reverse {
     animation: none;
   }
 }
