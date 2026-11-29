@@ -5,6 +5,7 @@ import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
 import type { LibraryStatus, QobuzStatus, StreamMode, ZoneSnapshot } from "@/api/types";
 import { LibrarySettingsSection } from "@/components/LibrarySettingsSection";
+import { RecommendationsSettingsSection } from "@/components/RecommendationsSettingsSection";
 import { Button } from "@/components/ui/button";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -239,7 +240,7 @@ export function SettingsView({
           </section>
         )}
 
-        {/* Unified Library (Scan, Enrichment, Sonic Analysis, and Settings) */}
+        {/* Unified Library (Scan, Enrichment, and Organization Settings) */}
         <LibrarySettingsSection
           libraryStatus={libraryStatus}
           qobuzStatus={qobuzStatus}
@@ -249,6 +250,12 @@ export function SettingsView({
           onLibraryWatchChange={onLibraryWatchChange}
           onLibraryScanIntervalChange={onLibraryScanIntervalChange}
           onGroupVersionsChange={onGroupVersionsChange}
+          onError={setErrMsg}
+        />
+
+        {/* Recommendations (Model Bundle, Taste Profile, and Sonic Analysis) */}
+        <RecommendationsSettingsSection
+          libraryStatus={libraryStatus}
           onNotify={onNotify}
           onError={setErrMsg}
         />
