@@ -5,12 +5,14 @@
 //! - Qobuz-connected library (Pattern 1 hot path + Pattern 2 lazy Qobuz hydration)
 
 pub mod bundle;
+pub mod for_you;
 pub mod fusion;
 pub mod local_index;
 pub mod profile;
 pub mod resolver;
 pub mod unified;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,6 +28,7 @@ use crate::qobuz::Client as QobuzClient;
 use crate::sonic::SonicIndex;
 
 pub use bundle::{BundleVariant, DownloadProgress};
+pub use for_you::{ForYouResponse, ForYouSource};
 pub use local_index::{LocalIndexStats, LocalRecIndex};
 pub use profile::{CachedTasteProfile, TasteClusterSummary, TasteProfileSummary};
 pub use unified::{
@@ -78,6 +81,7 @@ pub struct RecommendService {
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     local_index: RwLock<Option<Arc<LocalRecIndex>>>,
     taste_profile: RwLock<Option<CachedTasteProfile>>,
+    for_you_cache: RwLock<HashMap<ForYouSource, for_you::CachedForYou>>,
     enabled: AtomicBool,
     loading: AtomicBool,
     downloading: AtomicBool,
@@ -117,6 +121,7 @@ impl RecommendService {
             engine: RwLock::new(None),
             local_index: RwLock::new(None),
             taste_profile: RwLock::new(None),
+            for_you_cache: RwLock::new(HashMap::new()),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
@@ -200,6 +205,10 @@ impl RecommendService {
     /// Returns the cached whole-library `TasteProfile`, rebuilding lazily if the library
     /// generation or loaded bundle version changed.
     pub fn taste_profile(&self) -> Option<Arc<TasteProfile>> {
+        self.taste_profile_with_rgids().map(|(p, _)| p)
+    }
+
+    pub(crate) fn taste_profile_with_rgids(&self) -> Option<(Arc<TasteProfile>, Vec<String>)> {
         let eng = self.engine()?;
         let cur_gen = self.catalog.catalog_generation();
         if let Some(existing) = self
@@ -210,15 +219,55 @@ impl RecommendService {
             && existing.generation == cur_gen
             && existing.model_version == eng.model_version
         {
-            return Some(Arc::clone(&existing.profile));
+            return Some((
+                Arc::clone(&existing.profile),
+                existing.library_rgids.clone(),
+            ));
         }
         let rebuilt = profile::build_library_taste_profile(&self.catalog, &eng);
-        let out = rebuilt.as_ref().map(|c| Arc::clone(&c.profile));
+        let out = rebuilt
+            .as_ref()
+            .map(|c| (Arc::clone(&c.profile), c.library_rgids.clone()));
         *self
             .taste_profile
             .write()
             .unwrap_or_else(|e| e.into_inner()) = rebuilt;
         out
+    }
+
+    pub(crate) fn cached_for_you(
+        &self,
+        source: ForYouSource,
+        generation: u64,
+        model_version: &str,
+    ) -> Option<Vec<crate::library::Album>> {
+        let cache = self.for_you_cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.get(&source)?;
+        if entry.generation == generation && entry.model_version == model_version {
+            Some(entry.items.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn put_cached_for_you(
+        &self,
+        source: ForYouSource,
+        generation: u64,
+        model_version: String,
+        items: Vec<crate::library::Album>,
+    ) {
+        self.for_you_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                source,
+                for_you::CachedForYou {
+                    generation,
+                    model_version,
+                    items,
+                },
+            );
     }
 
     pub(crate) fn connected_qobuz(&self) -> Option<&QobuzClient> {
@@ -301,6 +350,10 @@ impl RecommendService {
                 .taste_profile
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            self.for_you_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.emit_status();
             return self.status();
         }
@@ -400,6 +453,10 @@ impl RecommendService {
                     .taste_profile
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = taste;
+                self.for_you_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 self.meta
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -456,5 +513,16 @@ impl RecommendService {
         limit: usize,
     ) -> Result<UnifiedTracksResponse, String> {
         unified::vibe_tracks(self, prompt, limit).await
+    }
+
+    pub async fn for_you_albums(&self, source: ForYouSource, limit: usize) -> ForYouResponse {
+        for_you::for_you_albums(self, source, limit).await
+    }
+
+    /// Reranks a discover shelf's albums in place against the cached `TasteProfile`, if ready.
+    pub fn rerank_discover_albums(&self, albums: &mut [crate::library::Album]) {
+        if let (Some(eng), Some(prof)) = (self.engine(), self.taste_profile()) {
+            profile::rerank_albums_by_profile(albums, &eng, &prof);
+        }
     }
 }

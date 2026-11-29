@@ -570,6 +570,14 @@ export interface UnifiedTrackItem {
 
 export type SimilarMode = "personalized" | "smart" | "sonic" | "qobuz";
 
+export type ForYouSource = "catalog" | "qobuz";
+
+export interface ForYouResponse {
+  items: Album[];
+  source: ForYouSource;
+  availableSources?: ForYouSource[];
+}
+
 export interface UnifiedAlbumsResponse {
   items: Album[];
   signals?: string[];

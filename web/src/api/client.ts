@@ -10,6 +10,8 @@ import type {
   DiscoverShelfPage,
   DiscoverZonesResponse,
   EnrichmentStatus,
+  ForYouResponse,
+  ForYouSource,
   GenreSummary,
   HeavyRotationAlbum,
   LibraryAlbumsQuery,
@@ -847,6 +849,14 @@ export class TacetClient {
 
   getVibeTracks(prompt: string, limit = 20, opts?: RequestOptions): Promise<UnifiedTracksResponse> {
     return this.request("/api/v1/recommendations/vibe", {}, { q: prompt, limit }, opts);
+  }
+
+  getForYouAlbums(
+    source: ForYouSource = "catalog",
+    limit = 12,
+    opts?: RequestOptions,
+  ): Promise<ForYouResponse> {
+    return this.request("/api/v1/recommendations/for-you", {}, { source, limit }, opts);
   }
 
   getSonicSimilarTracks(

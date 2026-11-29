@@ -162,6 +162,7 @@ export const queryKeys = {
     similarTracks: (trackId: string, limit = 20, mode = "personalized") =>
       ["recommendations", "similar-tracks", trackId, limit, mode] as const,
     vibe: (prompt: string, limit = 20) => ["recommendations", "vibe", prompt.toLowerCase(), limit] as const,
+    forYou: (source = "catalog", limit = 12) => ["recommendations", "for-you", source, limit] as const,
   },
   radio: {
     preview: (kind: string, id: string, limit = 25) => ["radio", "preview", kind, id, limit] as const,

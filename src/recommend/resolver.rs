@@ -29,6 +29,13 @@ pub struct TrackLookupReq {
     pub isrc: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct AlbumLookupReq {
+    pub mbid: String,
+    pub artist: String,
+    pub title: String,
+}
+
 fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
     let ttl = if found {
         POSITIVE_TTL_SECS
@@ -257,4 +264,73 @@ pub async fn hydrate_tracks(
         }
     }
     hits
+}
+
+/// Hydrates up to `target` `tacet-rec` release groups into playable Qobuz `Album` objects,
+/// consulting `rec_qobuz_map` first (0 HTTP calls warm) and resolving cache misses concurrently.
+pub async fn hydrate_albums(
+    catalog: &Catalog,
+    qobuz: &QobuzClient,
+    sem: &Arc<Semaphore>,
+    reqs: Vec<AlbumLookupReq>,
+    target: usize,
+    max_uncached: usize,
+) -> Vec<Album> {
+    let now = Utc::now().timestamp();
+    let mut resolved: Vec<Option<Album>> = vec![None; reqs.len()];
+    let mut misses: Vec<(usize, AlbumLookupReq)> = Vec::new();
+    let mut hit_count = 0usize;
+
+    for (idx, req) in reqs.into_iter().enumerate() {
+        if hit_count + misses.len() >= target.saturating_add(4) {
+            break;
+        }
+        if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("album", &req.mbid)
+            && cache_valid(entry.found, entry.updated_at, now)
+        {
+            if entry.found
+                && let Ok(alb) = serde_json::from_str::<Album>(&entry.payload_json)
+            {
+                resolved[idx] = Some(alb);
+                hit_count += 1;
+            }
+            continue;
+        }
+        if misses.len() < max_uncached {
+            misses.push((idx, req));
+        }
+    }
+
+    if !misses.is_empty() && !qobuz.is_rate_limited() {
+        let fetched: Vec<(usize, String, Option<Album>)> = stream::iter(misses)
+            .map(|(idx, req)| {
+                let sem = Arc::clone(sem);
+                async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (idx, req.mbid, None);
+                    };
+                    let found = search_qobuz_album_fast(qobuz, &req.artist, &req.title).await;
+                    (idx, req.mbid, found)
+                }
+            })
+            .buffer_unordered(HYDRATE_CONCURRENCY)
+            .collect()
+            .await;
+
+        for (idx, mbid, opt) in fetched {
+            match opt {
+                Some(alb) => {
+                    let json = serde_json::to_string(&alb).unwrap_or_default();
+                    let _ =
+                        catalog.put_rec_qobuz_map("album", &mbid, &alb.external_id, &json, true);
+                    resolved[idx] = Some(alb);
+                }
+                None => {
+                    let _ = catalog.put_rec_qobuz_map("album", &mbid, "", "", false);
+                }
+            }
+        }
+    }
+
+    resolved.into_iter().flatten().take(target).collect()
 }
