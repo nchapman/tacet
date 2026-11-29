@@ -32,6 +32,9 @@ import type {
   QueuePosition,
   QueueSource,
   RadioPreviewResponse,
+  RecommendBundleVariant,
+  RecommendStatus,
+  SimilarMode,
   RegisterPlayerRequest,
   ServerInfo,
   Settings,
@@ -45,6 +48,9 @@ import type {
   StreamMode,
   Track,
   TransportAction,
+  UnifiedAlbumsResponse,
+  UnifiedArtistsResponse,
+  UnifiedTracksResponse,
   UpdatePlayerRequest,
   VolumeEvent,
   ZoneErrorEvent,
@@ -81,6 +87,7 @@ export interface EventHandlers {
   onLibraryUpdated?: (ev: LibraryStatus) => void;
   onSonicStatus?: (ev: SonicStatus) => void;
   onEnrichmentStatus?: (ev: EnrichmentStatus) => void;
+  onRecommendationsStatus?: (ev: RecommendStatus) => void;
   onResync?: () => void;
   onOpen?: () => void;
   onError?: () => void;
@@ -426,6 +433,7 @@ export class TacetClient {
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
     bind<SonicStatus>("sonic.status", handlers.onSonicStatus);
     bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
+    bind<RecommendStatus>("recommendations.status", handlers.onRecommendationsStatus);
     es.addEventListener("resync", () => handlers.onResync?.());
 
     return () => es.close();
@@ -765,12 +773,76 @@ export class TacetClient {
     );
   }
 
-  getSimilarAlbums(albumId: string, limit = 12, opts?: RequestOptions): Promise<{ items: Album[] }> {
-    return this.request(`/api/v1/albums/${encodeURIComponent(albumId)}/similar`, {}, { limit }, opts);
+  getSimilarAlbums(
+    albumId: string,
+    limit = 12,
+    opts?: RequestOptions,
+    mode?: SimilarMode,
+  ): Promise<UnifiedAlbumsResponse> {
+    return this.request(
+      `/api/v1/albums/${encodeURIComponent(albumId)}/similar`,
+      {},
+      { limit, mode: mode && mode !== "personalized" ? mode : undefined },
+      opts,
+    );
   }
 
   getSimilarArtists(artistId: number, limit = 12, opts?: RequestOptions): Promise<{ items: QobuzArtist[] }> {
     return this.request(`/api/v1/artists/${encodeURIComponent(String(artistId))}/similar`, {}, { limit }, opts);
+  }
+
+  getUnifiedSimilarArtists(
+    name: string,
+    qobuzId?: number,
+    limit = 12,
+    opts?: RequestOptions,
+    mode?: SimilarMode,
+  ): Promise<UnifiedArtistsResponse> {
+    return this.request(
+      "/api/v1/artists/similar",
+      {},
+      {
+        name,
+        qobuzId: qobuzId && qobuzId > 0 ? qobuzId : undefined,
+        limit,
+        mode: mode && mode !== "personalized" ? mode : undefined,
+      },
+      opts,
+    );
+  }
+
+  getUnifiedSimilarTracks(
+    trackId: string,
+    limit = 20,
+    opts?: RequestOptions,
+    mode?: SimilarMode,
+  ): Promise<UnifiedTracksResponse> {
+    return this.request(
+      `/api/v1/tracks/${encodeURIComponent(trackId)}/similar`,
+      {},
+      { limit, mode: mode && mode !== "personalized" ? mode : undefined },
+      opts,
+    );
+  }
+
+  getRecommendationsStatus(opts?: RequestOptions): Promise<RecommendStatus> {
+    return this.request("/api/v1/recommendations/status", {}, undefined, opts);
+  }
+
+  setRecommendationsConfig(
+    enabled: boolean,
+    variant?: RecommendBundleVariant,
+    opts?: RequestOptions,
+  ): Promise<RecommendStatus> {
+    return this.request(
+      "/api/v1/recommendations/config",
+      {
+        method: "PUT",
+        body: JSON.stringify(variant ? { enabled, variant } : { enabled }),
+      },
+      undefined,
+      opts,
+    );
   }
 
   getSonicSimilarTracks(

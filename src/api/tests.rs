@@ -961,3 +961,107 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
 
     ack_handle.abort();
 }
+
+#[tokio::test]
+async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
+    use crate::recommend::RecommendService;
+    use crate::sonic::SonicWorker;
+
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_sonic_test_catalog(&cat);
+
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let tmp = tempfile::tempdir().unwrap();
+    let sonic = SonicWorker::new(
+        Arc::clone(&cat),
+        tmp.path().join("sonic"),
+        state.shutdown.clone(),
+    );
+    let sonic_index = Arc::clone(sonic.index());
+    state.set_sonic(sonic);
+    let rec = RecommendService::new(
+        Arc::clone(&cat),
+        None,
+        sonic_index,
+        tmp.path().join("rec"),
+        state.shutdown.clone(),
+    );
+    state.set_recommend(rec);
+    let app = build_router(state);
+
+    // Status defaults to disabled mini bundle
+    let st = json_body(send(&app, Method::GET, "/api/v1/recommendations/status", "").await).await;
+    assert_eq!(st["enabled"], false);
+    assert_eq!(st["variant"], "mini");
+    assert_eq!(st["bundleReady"], false);
+
+    // Invalid variant is rejected with 400
+    let bad = send(
+        &app,
+        Method::PUT,
+        "/api/v1/recommendations/config",
+        r#"{"enabled":false,"variant":"huge"}"#,
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Switching variant while disabled persists cleanly without network download
+    let cfg = json_body(
+        send(
+            &app,
+            Method::PUT,
+            "/api/v1/recommendations/config",
+            r#"{"enabled":false,"variant":"lite"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cfg["enabled"], false);
+    assert_eq!(cfg["variant"], "lite");
+
+    // Unified similar albums works 100% locally via Sonic centroids
+    let alb_sim = json_body(
+        send(
+            &app,
+            Method::GET,
+            "/api/v1/albums/local:a1/similar?limit=5",
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(alb_sim["items"].as_array().unwrap().len(), 1);
+    assert_eq!(alb_sim["items"][0]["id"], "local:a2");
+    assert_eq!(alb_sim["signals"], serde_json::json!(["sonic"]));
+
+    // Unified similar artists works 100% locally via Sonic centroids
+    let art_sim = json_body(
+        send(
+            &app,
+            Method::GET,
+            "/api/v1/artists/similar?name=Test+Artist&limit=5",
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(art_sim["items"].as_array().unwrap().len(), 1);
+    assert_eq!(art_sim["items"][0]["name"], "Other Artist");
+    assert_eq!(art_sim["items"][0]["inLibrary"], true);
+
+    // Unified similar tracks works 100% locally via Sonic
+    let tr_sim = json_body(
+        send(
+            &app,
+            Method::GET,
+            "/api/v1/tracks/local:t1/similar?limit=5",
+            "",
+        )
+        .await,
+    )
+    .await;
+    let items = tr_sim["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    assert!(items.iter().any(|it| it["track"]["id"] == "local:t3"));
+}

@@ -8,6 +8,14 @@ use serde::de::DeserializeOwned;
 use super::LibraryStore;
 use crate::library::types::{LibraryError, Result};
 
+#[derive(Debug, Clone)]
+pub struct RecQobuzMapEntry {
+    pub qobuz_id: String,
+    pub payload_json: String,
+    pub found: bool,
+    pub updated_at: i64,
+}
+
 impl LibraryStore {
     pub fn get_pref(&self, key: &str) -> Result<Option<String>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -93,6 +101,55 @@ impl LibraryStore {
         conn.execute(
             "DELETE FROM provider_credentials WHERE provider = ?1",
             params![provider],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_rec_qobuz_map(
+        &self,
+        entity_type: &str,
+        mbid: &str,
+    ) -> Result<Option<RecQobuzMapEntry>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let row = conn
+            .query_row(
+                "SELECT qobuz_id, payload_json, found, updated_at
+                 FROM rec_qobuz_map WHERE entity_type = ?1 AND mbid = ?2",
+                params![entity_type, mbid],
+                |r| {
+                    Ok(RecQobuzMapEntry {
+                        qobuz_id: r.get(0)?,
+                        payload_json: r.get(1)?,
+                        found: r.get::<_, i32>(2)? != 0,
+                        updated_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn put_rec_qobuz_map(
+        &self,
+        entity_type: &str,
+        mbid: &str,
+        qobuz_id: &str,
+        payload_json: &str,
+        found: bool,
+    ) -> Result<()> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO rec_qobuz_map(entity_type, mbid, qobuz_id, payload_json, found, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(entity_type, mbid) DO UPDATE SET
+                 qobuz_id = excluded.qobuz_id,
+                 payload_json = excluded.payload_json,
+                 found = excluded.found,
+                 updated_at = excluded.updated_at",
+            params![entity_type, mbid, qobuz_id, payload_json, i32::from(found), now],
         )?;
         Ok(())
     }

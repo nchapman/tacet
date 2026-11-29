@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::library::{Catalog, Track, TrackFilter};
+use crate::library::{Album, Catalog, Track, TrackFilter};
 use crate::qobuz::Client as QobuzClient;
 
 use super::types::{RadioError, RadioScope, RadioSeed};
@@ -12,6 +12,8 @@ pub struct ResolvedSeed {
     pub label: String,
     /// Pinned at index 0 for Track Radio.
     pub seed_track: Option<Track>,
+    /// Resolved album metadata for Album Radio (works for both local and unsynced Qobuz albums).
+    pub seed_album: Option<Album>,
     /// Representative tracks for the seed (1 for track, album tracks for album, artist tracks for artist).
     pub seed_tracks: Vec<Track>,
     /// Track IDs excluded from the candidate tail (e.g. the seed track itself).
@@ -103,6 +105,7 @@ async fn resolve_track_seed(
         artist_name: track.artist.clone(),
         seed_tracks: vec![track.clone()],
         seed_track: Some(track),
+        seed_album: album,
         exclude_track_ids: exclude,
         qobuz_album_id,
         qobuz_artist_id,
@@ -172,19 +175,22 @@ async fn resolve_album_seed(
     };
 
     let label = album.title.clone();
+    let artist_name = album.artist.clone();
+    let year = album.year;
 
     Ok(ResolvedSeed {
         kind: "album",
         label,
         seed_track: None,
+        seed_album: Some(album),
         seed_tracks,
         exclude_track_ids: HashSet::new(),
-        artist_name: album.artist,
+        artist_name,
         qobuz_album_id,
         qobuz_artist_id,
         mb_artist_id,
         genre,
-        year: album.year,
+        year,
     })
 }
 
@@ -273,6 +279,7 @@ async fn resolve_artist_seed(
         kind: "artist",
         label: artist_name.clone(),
         seed_track: None,
+        seed_album: None,
         seed_tracks,
         exclude_track_ids: HashSet::new(),
         artist_name,

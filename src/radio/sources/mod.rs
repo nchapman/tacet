@@ -1,4 +1,4 @@
 pub mod fallback;
-pub mod listenbrainz;
 pub mod qobuz;
+pub mod recommender;
 pub mod sonic;

@@ -11,8 +11,12 @@ import type {
   QueuePosition,
   QueueSource,
   RadioSeedKind,
+  SimilarMode,
   Track,
+  UnifiedArtistItem,
+  UnifiedArtistsResponse,
 } from "@/api/types";
+import { SimilarModeSelect, useDefaultSimilarMode } from "@/components/SimilarModeSelect";
 import { AlbumArt, isArtworkLoaded, markArtworkLoaded, resolveArtworkSrc } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,6 +30,7 @@ import {
   useAlbumHoverPrefetch,
   useArtistHoverPrefetch,
 } from "@/lib/prefetch";
+import { useDebugMode } from "@/lib/debugMode";
 import { QOBUZ_ARTIST_GC_TIME_MS, QOBUZ_ARTIST_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
 import { useScrollRestoration } from "@/lib/scroll";
 import { cn } from "@/lib/utils";
@@ -54,8 +59,7 @@ interface ArtistDetailSnapshot {
   albums: Album[];
   remoteDetail: QobuzArtistDetail | null;
   remoteOnlyAlbums: Album[];
-  sonicSimilarArtists: ArtistSummary[];
-  similarArtists: QobuzArtistDetail["similarArtists"];
+  similarArtists: UnifiedArtistItem[];
   heroArt?: string;
 }
 
@@ -215,37 +219,67 @@ export function ArtistsView({
   const loadingRemote = remoteQuery.isLoading;
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
+  const [debugMode] = useDebugMode();
+  const defaultSimilarMode = useDefaultSimilarMode();
+  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
+  useEffect(() => {
+    setSimilarMode(defaultSimilarMode);
+  }, [effectiveArtist, defaultSimilarMode]);
+  useEffect(() => {
+    if (!debugMode) setSimilarMode(defaultSimilarMode);
+  }, [debugMode, defaultSimilarMode]);
+
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;
-  const inlineSimilar = remoteDetail?.similarArtists;
-  const similarArtistsQuery = useQuery({
-    queryKey: queryKeys.discover.similarArtists(similarArtistId ?? 0),
-    queryFn: ({ signal }) => tacetClient.getSimilarArtists(similarArtistId!, 12, { signal }),
-    enabled:
-      qobuzConnected &&
-      Boolean(similarArtistId && similarArtistId > 0) &&
-      (inlineSimilar?.length ?? 0) === 0 &&
-      !loadingRemote,
+  // Wait for Qobuz artist lookup to settle when connected so we don't fire and immediately abort a duplicate request
+  const readyForUnifiedSimilar = Boolean(effectiveArtist) && (!qobuzConnected || Boolean(similarArtistId) || !remoteQuery.isLoading);
+  const unifiedSimilarArtistsQuery = useQuery({
+    queryKey: queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, similarMode),
+    queryFn: ({ signal }) =>
+      tacetClient.getUnifiedSimilarArtists(effectiveArtist, similarArtistId, 10, { signal }, similarMode),
+    enabled: readyForUnifiedSimilar,
     staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
     gcTime: QOBUZ_ARTIST_GC_TIME_MS,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === effectiveArtist.toLowerCase() ? prev : undefined,
   });
-  const similarArtists = useMemo(
-    () =>
-      (inlineSimilar && inlineSimilar.length > 0 ? inlineSimilar : (similarArtistsQuery.data?.items ?? []))
-        .filter((a) => a.id !== similarArtistId)
-        .slice(0, 10),
-    [inlineSimilar, similarArtistsQuery.data?.items, similarArtistId],
-  );
-  const sonicSimilarArtistsQuery = useQuery({
-    queryKey: queryKeys.sonic.similarArtists(effectiveArtist, 10),
-    queryFn: ({ signal }) => tacetClient.getSonicSimilarArtists(effectiveArtist, 10, { signal }),
-    enabled: Boolean(effectiveArtist),
-    staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
-    gcTime: QOBUZ_ARTIST_GC_TIME_MS,
-  });
-  const sonicSimilarArtists = useMemo(
-    () => (sonicSimilarArtistsQuery.data?.items ?? []).map((it) => it.artist).slice(0, 10),
-    [sonicSimilarArtistsQuery.data?.items],
-  );
+  const availableSimilarModes =
+    unifiedSimilarArtistsQuery.data?.availableModes ??
+    queryClient.getQueryData<UnifiedArtistsResponse>(
+      queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, "personalized"),
+    )?.availableModes ??
+    queryClient.getQueryData<UnifiedArtistsResponse>(
+      queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10, "smart"),
+    )?.availableModes;
+  const effectiveSimilarMode: SimilarMode =
+    availableSimilarModes && availableSimilarModes.length > 0 && !availableSimilarModes.includes(similarMode)
+      ? availableSimilarModes[0]
+      : similarMode;
+  useEffect(() => {
+    if (effectiveSimilarMode !== similarMode) {
+      setSimilarMode(effectiveSimilarMode);
+    }
+  }, [effectiveSimilarMode, similarMode]);
+  const isDefaultSimilarMode =
+    effectiveSimilarMode === "personalized" || effectiveSimilarMode === "smart";
+  const similarArtists = useMemo<UnifiedArtistItem[]>(() => {
+    const unified = unifiedSimilarArtistsQuery.data?.items ?? [];
+    if (unified.length > 0) return unified.slice(0, 10);
+    if (!isDefaultSimilarMode) return [];
+    // Immediate fallback to Qobuz inline similar artists while unified query warms up
+    return (remoteDetail?.similarArtists ?? [])
+      .filter((a) => a.id !== similarArtistId)
+      .slice(0, 10)
+      .map((a) => ({
+        name: a.name,
+        qobuzId: a.id,
+        artworkUrl: a.artworkUrl,
+        inLibrary: false,
+        albumCount: a.albumsCount ?? 0,
+        trackCount: 0,
+        score: 0,
+        sources: ["qobuz"],
+      }));
+  }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, isDefaultSimilarMode]);
 
   // Deduplicate Qobuz albums already present in the library section above.
   const remoteOnlyAlbums = useMemo(() => {
@@ -307,11 +341,10 @@ export function ArtistsView({
       albums,
       remoteDetail,
       remoteOnlyAlbums,
-      sonicSimilarArtists,
       similarArtists,
       heroArt,
     });
-  }, [canRevealTarget, effectiveArtist, currentSummary, albums, remoteDetail, remoteOnlyAlbums, sonicSimilarArtists, similarArtists, heroArt]);
+  }, [canRevealTarget, effectiveArtist, currentSummary, albums, remoteDetail, remoteOnlyAlbums, similarArtists, heroArt]);
 
   useEffect(() => {
     if (!mobileDetailOpen && !initialArtist) {
@@ -333,7 +366,6 @@ export function ArtistsView({
           albums,
           remoteDetail,
           remoteOnlyAlbums,
-          sonicSimilarArtists,
           similarArtists,
           heroArt,
         };
@@ -602,45 +634,48 @@ export function ArtistsView({
                 <p className="mt-8 text-sm text-muted-foreground">No albums found for {view.artist}.</p>
               )}
 
-              {/* Sonically Similar Artists (local embedding centroids) */}
-              {view.sonicSimilarArtists.length > 0 && (
-                <section
-                  aria-label="Sonically Similar Artists"
-                  className="mt-10 border-t border-white/[0.08] pt-6 space-y-4"
-                >
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Sonically Similar Artists
-                  </h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                    {view.sonicSimilarArtists.map((sim) => (
-                      <SimilarArtistCard
-                        key={sim.name}
-                        name={sim.name}
-                        artworkUrl={sim.artworkUrl}
-                        onSelect={onSelectArtist}
-                      />
-                    ))}
+              {/* Unified Similar Artists (Recommendation Engine + Sonic + Qobuz) */}
+              {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar) || !isDefaultSimilarMode) && (
+                <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Similar Artists
+                    </h3>
+                    <SimilarModeSelect
+                      mode={effectiveSimilarMode}
+                      availableModes={availableSimilarModes}
+                      onChange={setSimilarMode}
+                    />
                   </div>
-                </section>
-              )}
-
-              {/* Contextual Related Artists */}
-              {(view.similarArtists?.length ?? 0) > 0 && (
-                <section aria-label="Related Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    Related Artists
-                  </h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                    {view.similarArtists!.map((sim) => (
-                      <SimilarArtistCard
-                        key={sim.id}
-                        id={sim.id}
-                        name={sim.name}
-                        artworkUrl={sim.artworkUrl}
-                        onSelect={onSelectArtist}
-                      />
-                    ))}
-                  </div>
+                  {view.similarArtists.length > 0 ? (
+                    <div
+                      className={cn(
+                        "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3 transition-opacity duration-150",
+                        unifiedSimilarArtistsQuery.isPlaceholderData && "opacity-60",
+                      )}
+                    >
+                      {view.similarArtists.map((sim) => (
+                        <SimilarArtistCard
+                          key={sim.qobuzId ? `q:${sim.qobuzId}` : sim.name}
+                          id={sim.qobuzId}
+                          name={sim.name}
+                          artworkUrl={sim.artworkUrl}
+                          onSelect={onSelectArtist}
+                        />
+                      ))}
+                    </div>
+                  ) : unifiedSimilarArtistsQuery.isPending ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                      {Array.from({ length: 5 }).map((_, i) => (
+                        <div key={i} className="flex flex-col items-center gap-2 p-2 animate-pulse">
+                          <div className="h-20 w-20 rounded-full bg-white/[0.06]" />
+                          <div className="h-3 w-20 rounded bg-white/[0.06]" />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">No similar artists found for this source.</p>
+                  )}
                 </section>
               )}
             </div>

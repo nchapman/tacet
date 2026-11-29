@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ort::environment::Environment;
@@ -302,16 +302,7 @@ fn maybe_push_mood(tags: &mut Vec<SonicTagEntry>, name: &str, val: f32) {
 }
 
 fn ort_env() -> Result<&'static Environment, String> {
-    static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
-    match ENV.get_or_init(|| {
-        ort::init()
-            .with_name("tacet-sonic")
-            .build()
-            .map_err(|e| format!("init ort environment: {e}"))
-    }) {
-        Ok(env) => Ok(env),
-        Err(e) => Err(e.clone()),
-    }
+    tacet_rec::shared_ort_env().map_err(|e| format!("init ort environment: {e}"))
 }
 
 fn load_session(path: &Path) -> Result<Session, String> {

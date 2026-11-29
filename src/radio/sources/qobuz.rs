@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::library::{Track, normalize_isrc};
+use crate::library::{Catalog, Track};
 use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
+use crate::recommend::resolver::{
+    resolve_cached_qobuz_album_id, resolve_cached_qobuz_artist_id, resolve_cached_qobuz_track,
+};
 
 use crate::radio::rank::source_base_weight;
 use crate::radio::seed::ResolvedSeed;
@@ -15,6 +18,7 @@ const QOBUZ_SOURCE_TIMEOUT: Duration = Duration::from_secs(4);
 /// `POST /dynamic/suggest` + concurrent similar-artist/album fan-out when needed.
 pub async fn candidates_from_qobuz(
     seed: &ResolvedSeed,
+    catalog: &Catalog,
     qobuz: &Arc<QobuzClient>,
     listened_qobuz_ids: &[i64],
     limit: usize,
@@ -25,7 +29,7 @@ pub async fn candidates_from_qobuz(
 
     match tokio::time::timeout(
         QOBUZ_SOURCE_TIMEOUT,
-        fetch_qobuz_candidates(seed, qobuz, listened_qobuz_ids, limit),
+        fetch_qobuz_candidates(seed, catalog, qobuz, listened_qobuz_ids, limit),
     )
     .await
     {
@@ -39,6 +43,7 @@ pub async fn candidates_from_qobuz(
 
 async fn fetch_qobuz_candidates(
     seed: &ResolvedSeed,
+    catalog: &Catalog,
     qobuz: &Arc<QobuzClient>,
     listened_qobuz_ids: &[i64],
     limit: usize,
@@ -46,7 +51,7 @@ async fn fetch_qobuz_candidates(
     let mut out = Vec::new();
 
     // 1. Primary fast path: Qobuz's dedicated single-request /radio/{artist,album,track}
-    let radio_tracks = fetch_dedicated_radio(seed, qobuz).await;
+    let radio_tracks = fetch_dedicated_radio(seed, catalog, qobuz).await;
     if !radio_tracks.is_empty() {
         let base = source_base_weight(CandidateSource::QobuzDynamic);
         let n = radio_tracks.len().max(1) as f32;
@@ -60,9 +65,9 @@ async fn fetch_qobuz_candidates(
         }
     }
 
-    // 2. For Track/Album Radio (or if /radio/* was empty), blend POST /dynamic/suggest
-    if seed.kind != "artist" || out.len() < limit / 2 {
-        let suggest_seeds = resolve_dynamic_seeds(seed, qobuz).await;
+    // 2. Fallback to POST /dynamic/suggest only when /radio/* came up thin or empty
+    if out.len() < limit / 2 {
+        let suggest_seeds = resolve_dynamic_seeds(seed, catalog, qobuz).await;
         if !suggest_seeds.is_empty()
             && let Ok(tracks) = qobuz
                 .dynamic_suggest(&suggest_seeds, listened_qobuz_ids, (limit as i32).min(30))
@@ -93,20 +98,17 @@ async fn fetch_qobuz_candidates(
     out
 }
 
-async fn fetch_dedicated_radio(seed: &ResolvedSeed, qobuz: &Arc<QobuzClient>) -> Vec<Track> {
+async fn fetch_dedicated_radio(
+    seed: &ResolvedSeed,
+    catalog: &Catalog,
+    qobuz: &Arc<QobuzClient>,
+) -> Vec<Track> {
     match seed.kind {
         "artist" => {
-            let aid = if seed.qobuz_artist_id > 0 {
-                seed.qobuz_artist_id
-            } else if !seed.artist_name.is_empty() {
-                qobuz
-                    .get_artist_by_name(&seed.artist_name, 1)
-                    .await
-                    .map(|d| d.artist.id)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let existing = (seed.qobuz_artist_id > 0).then_some(seed.qobuz_artist_id);
+            let aid = resolve_cached_qobuz_artist_id(catalog, qobuz, &seed.artist_name, existing)
+                .await
+                .unwrap_or(0);
             if aid > 0 {
                 qobuz.radio_artist(aid).await.unwrap_or_default()
             } else {
@@ -114,17 +116,29 @@ async fn fetch_dedicated_radio(seed: &ResolvedSeed, qobuz: &Arc<QobuzClient>) ->
             }
         }
         "album" => {
-            if !seed.qobuz_album_id.is_empty() {
-                qobuz
-                    .radio_album(&seed.qobuz_album_id)
-                    .await
-                    .unwrap_or_default()
+            let qid = if !seed.qobuz_album_id.is_empty() {
+                seed.qobuz_album_id.clone()
+            } else if let Some(first) = seed.seed_tracks.first()
+                && let Some(alb) = catalog.album(&first.album_id)
+            {
+                resolve_cached_qobuz_album_id(catalog, qobuz, &alb).await
+            } else {
+                String::new()
+            };
+            if !qid.is_empty() {
+                qobuz.radio_album(&qid).await.unwrap_or_default()
             } else {
                 Vec::new()
             }
         }
         "track" => {
-            let tid = seed.seed_track.as_ref().map_or(0, |t| t.qobuz_track_id);
+            let tid = if let Some(ref tr) = seed.seed_track {
+                resolve_cached_qobuz_track(catalog, qobuz, tr)
+                    .await
+                    .map_or(0, |s| s.track_id)
+            } else {
+                0
+            };
             if tid > 0 {
                 qobuz.radio_track(tid).await.unwrap_or_default()
             } else {
@@ -194,6 +208,7 @@ async fn fetch_similar_artist_tracks(artist_id: i64, qobuz: &Arc<QobuzClient>) -
 
 async fn resolve_dynamic_seeds(
     seed: &ResolvedSeed,
+    catalog: &Catalog,
     qobuz: &Arc<QobuzClient>,
 ) -> Vec<DynamicSuggestSeed> {
     let mut seeds = Vec::new();
@@ -206,24 +221,15 @@ async fn resolve_dynamic_seeds(
         return seeds;
     }
 
-    // If the seed is a local track with an ISRC (or artist+title), resolve its Qobuz edition once.
-    if let Some(tr) = seed.seed_tracks.first() {
-        let isrc = normalize_isrc(&tr.isrc);
-        let query = if !isrc.is_empty() {
-            isrc
-        } else if !tr.artist.is_empty() && !tr.title.is_empty() {
-            format!("{} {}", tr.artist, tr.title)
-        } else {
-            return seeds;
-        };
-        if let Ok(res) = qobuz.search(&query, 5, 0).await
-            && let Some(matched) = res
-                .tracks
-                .into_iter()
-                .find_map(|qt| track_to_suggest_seed(&qt))
-        {
-            seeds.push(matched);
-        }
+    // Resolve a local seed track once via the SQLite rec_qobuz_map cache (0 HTTP calls warm).
+    if let Some(tr) = seed.seed_tracks.first()
+        && let Some(ds) = resolve_cached_qobuz_track(catalog, qobuz, tr).await
+        && ds.track_id > 0
+        && ds.artist_id > 0
+        && ds.genre_id > 0
+        && ds.label_id > 0
+    {
+        seeds.push(ds);
     }
     seeds
 }

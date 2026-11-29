@@ -52,20 +52,20 @@ impl RadioRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateSource {
+    Recommender,
     Sonic,
     QobuzDynamic,
     QobuzSimilar,
-    ListenBrainz,
     LocalFallback,
 }
 
 impl CandidateSource {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Recommender => "recommender",
             Self::Sonic => "sonic",
             Self::QobuzDynamic => "qobuz_dynamic",
             Self::QobuzSimilar => "qobuz_similar",
-            Self::ListenBrainz => "listenbrainz",
             Self::LocalFallback => "local_fallback",
         }
     }

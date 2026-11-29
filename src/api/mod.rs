@@ -31,6 +31,7 @@ use crate::player::Registry as PlayerRegistry;
 use crate::qobuz::{Client as QobuzClient, FORMAT_FLAC_192, quality_label};
 use crate::queue::{Manager as QueueManager, StreamMode};
 use crate::radio::RadioEngine;
+use crate::recommend::RecommendService;
 use crate::resolver::EnrichmentWorker;
 use crate::sonic::{SonicIndex, SonicWorker};
 use crate::upnp::GenaClient;
@@ -61,6 +62,7 @@ pub struct AppState {
     pub auto_scanner: RwLock<Option<Arc<AutoScanner>>>,
     pub enrichment: RwLock<Option<Arc<EnrichmentWorker>>>,
     pub sonic: RwLock<Option<Arc<SonicWorker>>>,
+    pub recommend: RwLock<Option<Arc<RecommendService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
@@ -110,6 +112,7 @@ impl AppState {
             auto_scanner: RwLock::new(None),
             enrichment: RwLock::new(None),
             sonic: RwLock::new(None),
+            recommend: RwLock::new(None),
             radio: RwLock::new(radio),
             qobuz,
             manager,
@@ -154,17 +157,29 @@ impl AppState {
         self.rebuild_radio_engine();
     }
 
+    pub fn set_recommend(&self, svc: Arc<RecommendService>) {
+        *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
+        self.rebuild_radio_engine();
+    }
+
+    pub fn recommend(&self) -> Option<Arc<RecommendService>> {
+        self.recommend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn rebuild_radio_engine(&self) {
         let sonic_index = self
             .sonic()
             .map(|w| Arc::clone(w.index()))
             .unwrap_or_else(|| Arc::new(SonicIndex::new()));
-        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let recommend = self.recommend();
         let engine = Arc::new(RadioEngine::new(
             Arc::clone(&self.catalog),
             self.qobuz.clone(),
             sonic_index,
-            cache,
+            recommend,
         ));
         *self.radio.write().unwrap_or_else(|e| e.into_inner()) = engine;
     }
@@ -552,6 +567,22 @@ fn qobuz_and_discover_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/artists/{id}/similar",
             get(handlers_library::similar_artists),
+        )
+        .route(
+            "/api/v1/artists/similar",
+            get(handlers_library::similar_artists_unified),
+        )
+        .route(
+            "/api/v1/tracks/{id}/similar",
+            get(handlers_library::similar_tracks_unified),
+        )
+        .route(
+            "/api/v1/recommendations/status",
+            get(handlers_library::recommendations_status),
+        )
+        .route(
+            "/api/v1/recommendations/config",
+            put(handlers_library::recommendations_set_config),
         )
 }
 

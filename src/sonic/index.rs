@@ -82,6 +82,46 @@ impl SonicIndex {
             .contains_key(track_id)
     }
 
+    pub fn track_vector(&self, track_id: &str) -> Option<Int8UnitVec> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let &idx = guard.positions.get(track_id)?;
+        Some(guard.entries[idx].1.clone())
+    }
+
+    pub fn similarity_between(&self, a: &str, b: &str) -> Option<f32> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let &ia = guard.positions.get(a)?;
+        let &ib = guard.positions.get(b)?;
+        Some(guard.entries[ia].1.cosine_similarity(&guard.entries[ib].1))
+    }
+
+    /// Computes fixed-background `(mean, std)` of `query` cosine similarities against
+    /// a deterministic <=512-track subsample of the analyzed library, giving stable
+    /// z-scores independent of candidate pool size.
+    pub fn background_stats(&self, query: &Int8UnitVec) -> (f32, f32) {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let n = guard.entries.len();
+        if n < 16 {
+            return (0.45, 0.16);
+        }
+        let sample_n = n.min(512);
+        let mut sum = 0.0f32;
+        let mut vals = Vec::with_capacity(sample_n);
+        for i in 0..sample_n {
+            let idx = if sample_n == n {
+                i
+            } else {
+                (i * (n - 1)) / (sample_n - 1)
+            };
+            let s = query.cosine_similarity(&guard.entries[idx].1);
+            sum += s;
+            vals.push(s);
+        }
+        let mean = sum / sample_n as f32;
+        let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / sample_n as f32;
+        (mean, var.sqrt().max(0.05))
+    }
+
     pub fn similar_tracks(&self, seed_track_id: &str, limit: usize) -> Vec<(String, f32)> {
         if limit == 0 {
             return Vec::new();

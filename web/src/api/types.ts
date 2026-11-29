@@ -404,6 +404,7 @@ export interface SnapshotEvent {
   library: LibraryStatus;
   sonic?: SonicStatus | null;
   enrichment?: EnrichmentStatus | null;
+  recommendations?: RecommendStatus | null;
 }
 
 export type QobuzDelivery = "auto" | "force" | "direct";
@@ -501,6 +502,80 @@ export interface RadioStationSummary {
   seedTrackId?: string;
   trackCount: number;
   sourceCounts: Record<string, number>;
+}
+
+export type RecommendBundleVariant = "mini" | "lite" | "full";
+
+export interface RecommendDownloadProgress {
+  currentFile: string;
+  completedFiles: number;
+  totalFiles: number;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
+export interface TasteClusterSummary {
+  weight: number;
+  itemCount: number;
+  topGenres: string[];
+}
+
+export interface TasteProfileSummary {
+  itemCount: number;
+  clusters: TasteClusterSummary[];
+}
+
+export interface RecommendStatus {
+  enabled: boolean;
+  variant: RecommendBundleVariant;
+  approxSizeMb: number;
+  bundleReady: boolean;
+  loaded: boolean;
+  loading: boolean;
+  downloading: boolean;
+  hasVibe: boolean;
+  hasAcarec: boolean;
+  modelVersion?: string;
+  downloadProgress?: RecommendDownloadProgress;
+  tasteProfile?: TasteProfileSummary;
+  lastError?: string;
+}
+
+export interface UnifiedArtistItem {
+  name: string;
+  qobuzId?: number;
+  artworkUrl?: string;
+  inLibrary: boolean;
+  albumCount: number;
+  trackCount: number;
+  score: number;
+  sources: string[];
+}
+
+export interface UnifiedTrackItem {
+  track: Track;
+  score: number;
+  sources: string[];
+}
+
+export type SimilarMode = "personalized" | "smart" | "sonic" | "qobuz";
+
+export interface UnifiedAlbumsResponse {
+  items: Album[];
+  signals?: string[];
+  availableModes?: SimilarMode[];
+}
+
+export interface UnifiedArtistsResponse {
+  items: UnifiedArtistItem[];
+  signals?: string[];
+  availableModes?: SimilarMode[];
+}
+
+export interface UnifiedTracksResponse {
+  items: UnifiedTrackItem[];
+  signals?: string[];
+  availableModes?: SimilarMode[];
 }
 
 export interface StartRadioResponse {

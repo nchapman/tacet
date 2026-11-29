@@ -568,7 +568,7 @@ impl QRadioTrack {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicSuggestSeed {
     pub track_id: i64,
     pub artist_id: i64,

@@ -99,6 +99,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
 
   const activeZoneIdRef = useRef(selectedZoneId);
   const clockOffsetMsRef = useRef(0);
+  const recEngineKeyRef = useRef<string | null>(null);
   const getClockOffsetMs = useCallback(() => clockOffsetMsRef.current, []);
   const clearError = useCallback(() => setError(""), []);
 
@@ -178,6 +179,11 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         if (snap.library) setLibraryStatus(snap.library);
         if (snap.sonic) queryClient.setQueryData(queryKeys.sonic.status, snap.sonic);
         if (snap.enrichment) queryClient.setQueryData(queryKeys.enrichment.status, snap.enrichment);
+        if (snap.recommendations) {
+          queryClient.setQueryData(queryKeys.recommendations.status, snap.recommendations);
+          const hasProfile = (snap.recommendations.tasteProfile?.clusters.length ?? 0) > 0;
+          recEngineKeyRef.current = `${snap.recommendations.loaded}:${snap.recommendations.modelVersion ?? ""}:${hasProfile}`;
+        }
       },
       onZonesUpdated: (ev) => {
         replaceZones(ev.zones ?? []);
@@ -258,6 +264,19 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onSonicStatus: (st) => queryClient.setQueryData(queryKeys.sonic.status, st),
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
+      onRecommendationsStatus: (st) => {
+        queryClient.setQueryData(queryKeys.recommendations.status, st);
+        const hasProfile = (st.tasteProfile?.clusters.length ?? 0) > 0;
+        const key = `${st.loaded}:${st.modelVersion ?? ""}:${hasProfile}`;
+        if (recEngineKeyRef.current !== null && recEngineKeyRef.current !== key) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.recommendations.all,
+            predicate: (q) => q.queryKey[1] !== "status",
+          });
+        }
+        recEngineKeyRef.current = key;
+      },
     });
 
     return unsubscribe;

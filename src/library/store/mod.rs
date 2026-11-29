@@ -23,6 +23,7 @@ pub use history::{
     ListeningStats, PlayContext, PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecentCooldowns,
     RecentPlayRecency, TopArtistEntry, TrackFeedback,
 };
+pub use prefs::RecQobuzMapEntry;
 pub use query::build_fts_query;
 pub use sonic::{
     SonicStats, SonicTagEntry, StoredSonicEmbedding, TrackSonicHeadsWrite, TrackSonicWrite,

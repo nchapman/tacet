@@ -165,6 +165,9 @@ impl LibraryStore {
         }
 
         tx.commit()?;
+        if matches!(update.status.as_str(), "matched" | "partial") {
+            guard.catalog_generation += 1;
+        }
         Ok(())
     }
 

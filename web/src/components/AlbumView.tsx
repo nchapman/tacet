@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Award, Check, Clock3, FileText, Layers, ListPlus, Pause, Play, Plus, SkipForward, Sparkles, Users } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtAlbumQuality, fmtCount, fmtDuration, fmtQuality } from "@/api/format";
-import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind, SimilarMode, UnifiedAlbumsResponse } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
 import { RadioButton, RadioIconButton } from "@/components/RadioButton";
+import { SimilarModeSelect, useDefaultSimilarMode } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -15,6 +16,7 @@ import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { PlayingBars } from "@/components/ui/PlayingBars";
 import { SignalBadge } from "@/components/ui/SignalBadge";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
+import { useDebugMode } from "@/lib/debugMode";
 import { QOBUZ_ALBUM_GC_TIME_MS, QOBUZ_ALBUM_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -75,7 +77,6 @@ function fmtReleaseDate(iso?: string): string {
 export function AlbumView({
   album,
   backLabel,
-  qobuzConnected = false,
   loadingTracks = false,
   loadError,
   currentTrackId,
@@ -92,28 +93,45 @@ export function AlbumView({
 }: AlbumViewProps) {
   const queryClient = useQueryClient();
   const artistHoverPrefetch = useArtistHoverPrefetch(album.artist);
-  const canSuggest = qobuzConnected && Boolean(album.id);
+  const [debugMode] = useDebugMode();
+  const defaultSimilarMode = useDefaultSimilarMode();
+  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
+  useEffect(() => {
+    setSimilarMode(defaultSimilarMode);
+  }, [album.id, defaultSimilarMode]);
+  useEffect(() => {
+    if (!debugMode) setSimilarMode(defaultSimilarMode);
+  }, [debugMode, defaultSimilarMode]);
   const similarQuery = useQuery({
-    queryKey: queryKeys.discover.similarAlbums(album.id),
-    queryFn: ({ signal }) => tacetClient.getSimilarAlbums(album.id, 12, { signal }),
-    enabled: canSuggest,
-    staleTime: QOBUZ_ALBUM_STALE_TIME_MS,
-    gcTime: QOBUZ_ALBUM_GC_TIME_MS,
-  });
-  const sonicSimilarQuery = useQuery({
-    queryKey: queryKeys.sonic.similarAlbums(album.id, 6),
-    queryFn: ({ signal }) => tacetClient.getSonicSimilarAlbums(album.id, 6, { signal }),
+    queryKey: queryKeys.discover.similarAlbums(album.id, similarMode),
+    queryFn: ({ signal }) => tacetClient.getSimilarAlbums(album.id, 12, { signal }, similarMode),
     enabled: Boolean(album.id),
     staleTime: QOBUZ_ALBUM_STALE_TIME_MS,
     gcTime: QOBUZ_ALBUM_GC_TIME_MS,
+    // Keep the current shelf visible while switching modes on the same album to prevent layout/scroll jumps.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === album.id ? prev : undefined,
   });
-  const sonicSimilarAlbums = (sonicSimilarQuery.data?.items ?? [])
-    .map((it) => it.album)
+  const similarAlbums = (similarQuery.data?.items ?? [])
     .filter((a) => a.id !== album.id)
     .slice(0, 6);
-  const relatedAlbums = (similarQuery.data?.items ?? [])
-    .filter((a) => a.id !== album.id)
-    .slice(0, 6);
+  const availableSimilarModes =
+    similarQuery.data?.availableModes ??
+    queryClient.getQueryData<UnifiedAlbumsResponse>(queryKeys.discover.similarAlbums(album.id, "personalized"))
+      ?.availableModes ??
+    queryClient.getQueryData<UnifiedAlbumsResponse>(queryKeys.discover.similarAlbums(album.id, "smart"))
+      ?.availableModes;
+  const effectiveSimilarMode: SimilarMode =
+    availableSimilarModes && availableSimilarModes.length > 0 && !availableSimilarModes.includes(similarMode)
+      ? availableSimilarModes[0]
+      : similarMode;
+  useEffect(() => {
+    if (effectiveSimilarMode !== similarMode) {
+      setSimilarMode(effectiveSimilarMode);
+    }
+  }, [effectiveSimilarMode, similarMode]);
+  const isDefaultSimilarMode =
+    effectiveSimilarMode === (availableSimilarModes?.[0] ?? "personalized");
   const [busyLibrary, setBusyLibrary] = useState(false);
   const [busyPrimary, setBusyPrimary] = useState(false);
   const [creditsOpen, setCreditsOpen] = useState(false);
@@ -605,42 +623,47 @@ export function AlbumView({
           )}
         </div>
 
-        {/* Sonically Similar Albums (local embedding centroids) */}
-        {sonicSimilarAlbums.length > 0 && (
-          <section
-            aria-label="Sonically Similar Albums"
-            className="mt-12 border-t border-white/[0.08] pt-8 space-y-4"
-          >
-            <h2 className="text-base font-semibold tracking-tight text-white">Sonically Similar Albums</h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
-              {sonicSimilarAlbums.map((sim) => (
-                <AlbumCard
-                  key={sim.id}
-                  album={sim}
-                  showInLibraryBadge
-                  onOpen={(a) => onOpenAlbum(a.id)}
-                  onPlay={onPlay}
-                />
-              ))}
+        {/* Unified Similar Albums (Recommendation Engine + Sonic + Qobuz) */}
+        {(similarAlbums.length > 0 || similarQuery.isPending || !isDefaultSimilarMode) && (
+          <section aria-label="Similar Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
+              <SimilarModeSelect
+                mode={effectiveSimilarMode}
+                availableModes={availableSimilarModes}
+                onChange={setSimilarMode}
+              />
             </div>
-          </section>
-        )}
-
-        {/* Contextual Related Albums */}
-        {relatedAlbums.length > 0 && (
-          <section aria-label="Related Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
-            <h2 className="text-base font-semibold tracking-tight text-white">Related Albums</h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
-              {relatedAlbums.map((sim) => (
-                <AlbumCard
-                  key={sim.id}
-                  album={sim}
-                  showInLibraryBadge
-                  onOpen={(a) => onOpenAlbum(a.id)}
-                  onPlay={onPlay}
-                />
-              ))}
-            </div>
+            {similarAlbums.length > 0 ? (
+              <div
+                className={cn(
+                  "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6 transition-opacity duration-150",
+                  similarQuery.isPlaceholderData && "opacity-60",
+                )}
+              >
+                {similarAlbums.map((sim) => (
+                  <AlbumCard
+                    key={sim.id}
+                    album={sim}
+                    showInLibraryBadge
+                    onOpen={(a) => onOpenAlbum(a.id)}
+                    onPlay={onPlay}
+                  />
+                ))}
+              </div>
+            ) : similarQuery.isPending ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="space-y-2 animate-pulse">
+                    <div className="aspect-square rounded-md bg-white/[0.06]" />
+                    <div className="h-3.5 w-3/4 rounded bg-white/[0.06]" />
+                    <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">No similar albums found for this source.</p>
+            )}
           </section>
         )}
         </div>
