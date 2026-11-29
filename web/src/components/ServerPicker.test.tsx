@@ -57,8 +57,6 @@ describe("ServerPicker", () => {
         scanId: 1,
         servers: [lanServer, tsServer],
         mdnsStatus: "ok",
-        tailscaleStatus: "scanned",
-        tailscalePeersChecked: 3,
       } satisfies DiscoverySummary;
     });
 
@@ -104,8 +102,6 @@ describe("ServerPicker", () => {
       scanId: 1,
       servers: [],
       mdnsStatus: "ok",
-      tailscaleStatus: "stopped",
-      tailscalePeersChecked: 0,
     } satisfies DiscoverySummary));
 
     await render(
@@ -114,7 +110,7 @@ describe("ServerPicker", () => {
     await act(flush);
 
     expect(container.textContent).toContain("No servers found automatically");
-    expect(container.textContent).toContain("Checked local network · Tailscale paused.");
+    expect(container.textContent).toContain("Checked your local network.");
     expect(discoverServers).toHaveBeenCalledTimes(1);
 
     const rescanBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
@@ -161,8 +157,6 @@ describe("ServerPicker", () => {
         scanId: 1,
         servers: [existingServer],
         mdnsStatus: "ok",
-        tailscaleStatus: "unavailable",
-        tailscalePeersChecked: 0,
       } satisfies DiscoverySummary)
       .mockRejectedValueOnce(new Error("Network interface changed"));
 
@@ -190,8 +184,6 @@ describe("ServerPicker", () => {
       scanId: 1,
       servers: [],
       mdnsStatus: "ok",
-      tailscaleStatus: "unavailable",
-      tailscalePeersChecked: 0,
     } satisfies DiscoverySummary));
 
     await render(

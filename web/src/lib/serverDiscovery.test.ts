@@ -58,31 +58,20 @@ describe("mergeDiscoveredServers", () => {
 });
 
 describe("formatDiscoveryHint", () => {
-  it("summarizes checked local network and Tailscale peer counts cleanly", () => {
+  it("summarizes local network scan status cleanly", () => {
     const scanned: DiscoverySummary = {
       scanId: 1,
       servers: [],
       mdnsStatus: "ok",
-      tailscaleStatus: "scanned",
-      tailscalePeersChecked: 4,
     };
-    expect(formatDiscoveryHint(scanned)).toBe("Checked local network · 4 Tailscale devices.");
-
-    const paused: DiscoverySummary = {
-      scanId: 2,
-      servers: [],
-      mdnsStatus: "ok",
-      tailscaleStatus: "stopped",
-      tailscalePeersChecked: 0,
-    };
-    expect(formatDiscoveryHint(paused)).toBe("Checked local network · Tailscale paused.");
+    expect(formatDiscoveryHint(scanned)).toBe(
+      "Checked your local network. Make sure your server is running and on the same Wi-Fi.",
+    );
 
     const none: DiscoverySummary = {
-      scanId: 3,
+      scanId: 2,
       servers: [],
       mdnsStatus: "unavailable",
-      tailscaleStatus: "unavailable",
-      tailscalePeersChecked: 0,
     };
     expect(formatDiscoveryHint(none)).toBe("Enter your server URL below to connect.");
   });

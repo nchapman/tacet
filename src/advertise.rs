@@ -231,6 +231,7 @@ pub fn normalize_tailscale_url(raw: &str) -> Option<String> {
     let url = Url::parse(trimmed).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
+        || (url.path() != "/" && !url.path().is_empty())
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()

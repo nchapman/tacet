@@ -4,7 +4,6 @@ import { desktop } from "./platform";
 
 export type DiscoverySource = "local" | "lan" | "tailscale";
 export type SourceStatus = "ok" | "unavailable";
-export type TailscaleState = "scanned" | "stopped" | "unavailable";
 
 export interface DiscoveredServer {
   url: string;
@@ -22,8 +21,6 @@ export interface DiscoverySummary {
   scanId: number;
   servers: DiscoveredServer[];
   mdnsStatus: SourceStatus;
-  tailscaleStatus: TailscaleState;
-  tailscalePeersChecked: number;
 }
 
 type DiscoveryEvent =
@@ -82,8 +79,6 @@ export async function discoverDesktopServers(
       scanId: 0,
       servers: [],
       mdnsStatus: "unavailable",
-      tailscaleStatus: "unavailable",
-      tailscalePeersChecked: 0,
     };
   }
 
@@ -105,8 +100,6 @@ export async function discoverDesktopServers(
         scanId: 0,
         servers: [],
         mdnsStatus: "unavailable",
-        tailscaleStatus: "unavailable",
-        tailscalePeersChecked: 0,
       };
     }
     options.signal.addEventListener("abort", onAbort, { once: true });
@@ -131,8 +124,6 @@ export async function discoverDesktopServers(
         scanId: 0,
         servers: [],
         mdnsStatus: "unavailable",
-        tailscaleStatus: "unavailable",
-        tailscalePeersChecked: 0,
       };
     }
 
@@ -148,19 +139,8 @@ export async function discoverDesktopServers(
 }
 
 export function formatDiscoveryHint(summary: DiscoverySummary | null): string {
-  if (!summary) return "Checked local network and Tailscale.";
-  const parts: string[] = [];
-  if (summary.mdnsStatus === "ok") {
-    parts.push("local network");
+  if (!summary || summary.mdnsStatus === "ok") {
+    return "Checked your local network. Make sure your server is running and on the same Wi-Fi.";
   }
-  if (summary.tailscaleStatus === "scanned") {
-    const n = summary.tailscalePeersChecked;
-    parts.push(n === 1 ? "1 Tailscale device" : `${n} Tailscale devices`);
-  } else if (summary.tailscaleStatus === "stopped") {
-    parts.push("Tailscale paused");
-  }
-  if (parts.length === 0) {
-    return "Enter your server URL below to connect.";
-  }
-  return `Checked ${parts.join(" · ")}.`;
+  return "Enter your server URL below to connect.";
 }

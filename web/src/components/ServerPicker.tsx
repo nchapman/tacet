@@ -233,7 +233,7 @@ export function ServerPicker({
             <h1 className="text-[22px] font-semibold tracking-tight text-white">Connect to Tacet</h1>
             <p className="mt-1.5 max-w-[32ch] text-sm leading-relaxed text-white/60">
               {discoveryEnabled
-                ? "Pick a server on your network or Tailscale, or enter an address below."
+                ? "Pick a server on your network, or enter an address below."
                 : "Enter the address you use to open your music server in a browser."}
             </p>
           </div>
@@ -252,7 +252,7 @@ export function ServerPicker({
                         <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:animate-none" />
                         <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
                       </span>
-                      <span>Scanning network &amp; Tailscale…</span>
+                      <span>Scanning local network…</span>
                     </>
                   ) : (
                     <span>
