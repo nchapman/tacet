@@ -101,7 +101,8 @@ pub(crate) fn rescore_candidates_with_recommender(
             engine.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
         for (k, &pos) in art_pos.iter().enumerate() {
             let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            candidates[pos].score = rec_z_to_radio_score(z);
+            let discounted = if z > 0.0 { z * 0.82 } else { z };
+            candidates[pos].score = rec_z_to_radio_score(discounted);
         }
     }
 

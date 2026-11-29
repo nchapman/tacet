@@ -183,6 +183,59 @@ pub fn resolve_track_row(engine: &RecommenderEngine, t: &Track) -> Option<(Strin
     None
 }
 
+fn try_resolve_barcode(engine: &RecommenderEngine, raw: &str) -> Option<(String, usize)> {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 8 {
+        return None;
+    }
+    if let Some(hit) = engine.resolve_album_index(&digits) {
+        return Some(hit);
+    }
+    if digits.len() == 13
+        && let Some(stripped) = digits.strip_prefix('0')
+        && let Some(hit) = engine.resolve_album_index(stripped)
+    {
+        return Some(hit);
+    }
+    if digits.len() == 12 {
+        let ean13 = format!("0{digits}");
+        if let Some(hit) = engine.resolve_album_index(&ean13) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn strip_edition_suffix(title: &str) -> &str {
+    let mut s = title.trim();
+    for delim in ['(', '['] {
+        if let Some(idx) = s.rfind(delim) {
+            let tail = s[idx..].to_ascii_lowercase();
+            if tail.contains("edition")
+                || tail.contains("deluxe")
+                || tail.contains("remaster")
+                || tail.contains("expanded")
+                || tail.contains("anniversary")
+                || tail.contains("bonus")
+                || tail.contains("version")
+            {
+                s = s[..idx].trim();
+            }
+        }
+    }
+    if let Some(idx) = s.rfind(':') {
+        let tail = s[idx..].to_ascii_lowercase();
+        if tail.contains("edition")
+            || tail.contains("deluxe")
+            || tail.contains("remaster")
+            || tail.contains("expanded")
+        {
+            s = s[..idx].trim();
+        }
+    }
+    s
+}
+
 /// Resolves any album (local or Qobuz) to `(canonical_mbid, row_idx, confidence)`.
 pub fn resolve_album_row(engine: &RecommenderEngine, a: &Album) -> Option<(String, usize, f32)> {
     if !a.mb_release_group_id.trim().is_empty()
@@ -190,9 +243,14 @@ pub fn resolve_album_row(engine: &RecommenderEngine, a: &Album) -> Option<(Strin
     {
         return Some((mbid, idx, CONF_TIER0_MBID));
     }
-    let upc: String = a.upc.chars().filter(char::is_ascii_digit).collect();
-    if upc.len() >= 8
-        && let Some((mbid, idx)) = engine.resolve_album_index(&upc)
+    if let Some((mbid, idx)) = try_resolve_barcode(engine, &a.upc) {
+        return Some((mbid, idx, CONF_TIER1_CODE));
+    }
+    // Qobuz `/album/suggest` omits `upc` even when `external_id` is a 12-14 digit EAN/UPC barcode.
+    let ext = a.external_id.trim();
+    if (12..=14).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_digit())
+        && let Some((mbid, idx)) = try_resolve_barcode(engine, ext)
     {
         return Some((mbid, idx, CONF_TIER1_CODE));
     }
@@ -202,6 +260,13 @@ pub fn resolve_album_row(engine: &RecommenderEngine, a: &Album) -> Option<(Strin
         let query = format!("{artist} - {title}");
         if let Some((mbid, idx)) = engine.resolve_album_index(&query) {
             return Some((mbid, idx, CONF_TIER2_FUZZY));
+        }
+        let cleaned = strip_edition_suffix(title);
+        if !cleaned.is_empty() && cleaned != title {
+            let clean_query = format!("{artist} - {cleaned}");
+            if let Some((mbid, idx)) = engine.resolve_album_index(&clean_query) {
+                return Some((mbid, idx, CONF_TIER2_FUZZY));
+            }
         }
     }
     None

@@ -30,6 +30,23 @@ use super::resolver::{
 
 const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Discount applied when an album/track misses its exact `ReleaseGroup`/`Recording` table
+/// and falls back to the coarser `Artist` embedding table, preventing unmapped singles/EPs
+/// from outscoring exact studio albums by the same or nearby artist.
+const ARTIST_FALLBACK_Z_SCALE: f32 = 0.82;
+
+/// Minimum track count for Similar Albums candidates (when track count is known) so 1-3 track
+/// singles from Qobuz `/album/suggest` don't crowd out full studio albums.
+const MIN_SIMILAR_ALBUM_TRACKS: i32 = 4;
+
+fn discount_artist_fallback_z(z: f32) -> f32 {
+    if z > 0.0 {
+        z * ARTIST_FALLBACK_Z_SCALE
+    } else {
+        z
+    }
+}
+
 /// Ranking mode for Similar Albums / Artists / Tracks views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SimilarMode {
@@ -578,6 +595,9 @@ fn merge_qobuz_albums(
         if alb.id == seed_id {
             continue;
         }
+        if alb.track_count > 0 && alb.track_count < MIN_SIMILAR_ALBUM_TRACKS {
+            continue;
+        }
         let key = album_dedupe_key(&alb);
         if key == seed_key || key == "|" {
             continue;
@@ -645,8 +665,8 @@ fn rerank_and_cap_albums(
             let batch =
                 eng.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
             for (k, &pos) in art_pos.iter().enumerate() {
-                pool[pos].signal.rec_z =
-                    Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
+                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
+                pool[pos].signal.rec_z = Some(discount_artist_fallback_z(z));
             }
         }
     }
@@ -1422,7 +1442,8 @@ fn rerank_and_cap_tracks(
             let batch =
                 eng.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
             for (k, &p) in art_pos.iter().enumerate() {
-                pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
+                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
+                pool[p].signal.rec_z = Some(discount_artist_fallback_z(z));
             }
         }
     }
