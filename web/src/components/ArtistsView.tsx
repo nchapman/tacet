@@ -30,6 +30,7 @@ import {
   useAlbumHoverPrefetch,
   useArtistHoverPrefetch,
 } from "@/lib/prefetch";
+import { useDebugMode } from "@/lib/debugMode";
 import { QOBUZ_ARTIST_GC_TIME_MS, QOBUZ_ARTIST_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
 import { useScrollRestoration } from "@/lib/scroll";
 import { cn } from "@/lib/utils";
@@ -218,10 +219,14 @@ export function ArtistsView({
   const loadingRemote = remoteQuery.isLoading;
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
+  const [debugMode] = useDebugMode();
   const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
   useEffect(() => {
     setSimilarMode("personalized");
   }, [effectiveArtist]);
+  useEffect(() => {
+    if (!debugMode) setSimilarMode("personalized");
+  }, [debugMode]);
 
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;
   // Wait for Qobuz artist lookup to settle when connected so we don't fire and immediately abort a duplicate request

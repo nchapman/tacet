@@ -16,6 +16,7 @@ import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { PlayingBars } from "@/components/ui/PlayingBars";
 import { SignalBadge } from "@/components/ui/SignalBadge";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
+import { useDebugMode } from "@/lib/debugMode";
 import { QOBUZ_ALBUM_GC_TIME_MS, QOBUZ_ALBUM_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -92,10 +93,14 @@ export function AlbumView({
 }: AlbumViewProps) {
   const queryClient = useQueryClient();
   const artistHoverPrefetch = useArtistHoverPrefetch(album.artist);
+  const [debugMode] = useDebugMode();
   const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
   useEffect(() => {
     setSimilarMode("personalized");
   }, [album.id]);
+  useEffect(() => {
+    if (!debugMode) setSimilarMode("personalized");
+  }, [debugMode]);
   const similarQuery = useQuery({
     queryKey: queryKeys.discover.similarAlbums(album.id, similarMode),
     queryFn: ({ signal }) => tacetClient.getSimilarAlbums(album.id, 12, { signal }, similarMode),

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Compass, Download, Laptop, Plus, Radio, RefreshCw, Server, Speaker } from "lucide-react";
+import { Check, Code2, Compass, Download, Laptop, Plus, Radio, RefreshCw, Server, Speaker } from "lucide-react";
 import { useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
@@ -11,6 +11,7 @@ import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import type { NativePlayerController } from "@/hooks/useNativePlayer";
+import { useDebugMode } from "@/lib/debugMode";
 import { invalidateQobuzLogout, QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { desktop } from "@/lib/platform";
 import { checkForDesktopUpdate, installDesktopUpdate, type UpdateCheckResult } from "@/lib/updater";
@@ -64,6 +65,7 @@ export function SettingsView({
   onNotify,
 }: SettingsViewProps) {
   const queryClient = useQueryClient();
+  const [debugMode, setDebugMode] = useDebugMode();
   const [syncingQobuz, setSyncingQobuz] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -596,6 +598,28 @@ export function SettingsView({
                 })}
               </ul>
             )}
+          </div>
+        </section>
+
+        {/* Developer Mode */}
+        <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/[0.06] text-white/75 border border-white/[0.12]">
+                <Code2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-white">Developer mode</h2>
+                <p className="text-xs text-muted-foreground">
+                  Show diagnostic controls such as recommendation source switchers.
+                </p>
+              </div>
+            </div>
+            <Switch
+              aria-label="Developer mode"
+              checked={debugMode}
+              onCheckedChange={setDebugMode}
+            />
           </div>
         </section>
         </div>

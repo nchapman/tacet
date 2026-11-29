@@ -5,6 +5,7 @@ import { tacetClient } from "@/api/client";
 import type { QueuePosition, QueueSource, SimilarMode, Track, UnifiedTracksResponse } from "@/api/types";
 import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
+import { useDebugMode } from "@/lib/debugMode";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { queryKeys } from "@/lib/query";
 
@@ -20,11 +21,15 @@ interface QueueRelatedTabProps {
 export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRelatedTabProps) {
   const queryClient = useQueryClient();
   const trackId = currentTrack?.id ?? "";
+  const [debugMode] = useDebugMode();
   const [recentlyAdded, setRecentlyAdded] = useState<Set<string>>(() => new Set());
   const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
   useEffect(() => {
     setSimilarMode("personalized");
   }, [trackId]);
+  useEffect(() => {
+    if (!debugMode) setSimilarMode("personalized");
+  }, [debugMode]);
 
   const similarQuery = useQuery({
     queryKey: queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, similarMode),

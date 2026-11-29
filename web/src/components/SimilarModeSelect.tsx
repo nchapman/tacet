@@ -1,5 +1,6 @@
 import type { SimilarMode } from "@/api/types";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useDebugMode } from "@/lib/debugMode";
 import { cn } from "@/lib/utils";
 
 const MODE_LABELS: Record<SimilarMode, string> = {
@@ -18,8 +19,8 @@ interface SimilarModeSelectProps {
 
 /**
  * Compact inline selector for switching a similar-items shelf between Personalized (default
- * when a TasteProfile is active), Smart, Sonically Similar, and Qobuz. Renders nothing when
- * only a single mode is available.
+ * when a TasteProfile is active), Smart, Sonically Similar, and Qobuz. Only shown when
+ * Developer mode is enabled and more than one mode is available.
  */
 export function SimilarModeSelect({
   mode,
@@ -27,9 +28,10 @@ export function SimilarModeSelect({
   onChange,
   className,
 }: SimilarModeSelectProps) {
+  const [debugMode] = useDebugMode();
   const modes: SimilarMode[] =
     availableModes && availableModes.length > 0 ? availableModes : ["smart"];
-  if (modes.length <= 1) {
+  if (!debugMode || modes.length <= 1) {
     return null;
   }
 
