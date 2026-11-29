@@ -88,18 +88,49 @@ pub fn variant_dir(base_dir: &Path, variant: BundleVariant) -> PathBuf {
     base_dir.join(variant.hf_subdir())
 }
 
+/// Resolves the `model/` directory inside a bundle root (supports both flat and nested `model/`).
+pub fn resolve_model_dir(dir: &Path) -> Option<PathBuf> {
+    if dir.join("metadata.sqlite").is_file() {
+        Some(dir.to_path_buf())
+    } else if dir.join("model").join("metadata.sqlite").is_file() {
+        Some(dir.join("model"))
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when all core bundle artifacts required by `RecommenderEngine::load` are on disk.
 pub fn bundle_ready(dir: &Path) -> bool {
-    if !dir.join("manifest.json").is_file() || !dir.join("metadata.sqlite").is_file() {
+    let Some(model_dir) = resolve_model_dir(dir) else {
+        return false;
+    };
+    const REQUIRED_FILES: &[&str] = &[
+        "metadata.sqlite",
+        "model_meta.json",
+        "track_ids.json",
+        "album_ids.json",
+        "album_lp_ids.json",
+        "artist_ids.json",
+        "genre_ids.json",
+        "rht_signs.npy",
+        "tracks_b1.usearch",
+        "albums_lp_b1.usearch",
+        "artists_b1.usearch",
+        "genre_embeddings.npy",
+    ];
+    if !REQUIRED_FILES.iter().all(|f| model_dir.join(f).is_file()) {
         return false;
     }
-    let emb_dir = dir.join("embeddings");
-    let idx_dir = dir.join("indices");
-    if !emb_dir.is_dir() || !idx_dir.is_dir() {
-        return false;
-    }
-    let has_ids = |name: &str| emb_dir.join(format!("{name}_ids.bin")).is_file();
-    has_ids("tracks") && has_ids("albums") && has_ids("artists") && has_ids("genres")
+    let has_emb = |prefix: &str| {
+        model_dir
+            .join(format!("{prefix}_embeddings_nf4.npy"))
+            .is_file()
+            || model_dir
+                .join(format!("{prefix}_embeddings_int8.npy"))
+                .is_file()
+            || model_dir.join(format!("{prefix}_embeddings.npy")).is_file()
+    };
+    has_emb("track") && has_emb("album") && has_emb("artist")
 }
 
 /// Chooses an appropriate ONNX lifecycle based on host RAM (env override `TACET_REC_ONNX_MODE`).
@@ -354,4 +385,53 @@ where
         .await
         .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), dst.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch_bundle_files(model_dir: &Path, emb_suffix: &str) {
+        std::fs::create_dir_all(model_dir).unwrap();
+        for name in [
+            "metadata.sqlite",
+            "model_meta.json",
+            "track_ids.json",
+            "album_ids.json",
+            "album_lp_ids.json",
+            "artist_ids.json",
+            "genre_ids.json",
+            "rht_signs.npy",
+            "tracks_b1.usearch",
+            "albums_lp_b1.usearch",
+            "artists_b1.usearch",
+            "genre_embeddings.npy",
+        ] {
+            std::fs::write(model_dir.join(name), b"x").unwrap();
+        }
+        for prefix in ["track", "album", "artist"] {
+            std::fs::write(
+                model_dir.join(format!("{prefix}_embeddings{emb_suffix}.npy")),
+                b"x",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn bundle_ready_accepts_nested_model_dir_and_flat_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!bundle_ready(tmp.path()));
+
+        let nested = tmp.path().join("v8.2-mini");
+        touch_bundle_files(&nested.join("model"), "_nf4");
+        assert!(bundle_ready(&nested));
+
+        std::fs::remove_file(nested.join("model").join("tracks_b1.usearch")).unwrap();
+        assert!(!bundle_ready(&nested));
+
+        let flat = tmp.path().join("flat");
+        touch_bundle_files(&flat, "_int8");
+        assert!(bundle_ready(&flat));
+    }
 }
