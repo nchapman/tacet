@@ -213,6 +213,7 @@ async fn collect_pattern2_radio_tracks(
         qobuz,
         &recommend.qobuz_resolve_sem,
         reqs,
+        12,
     )
     .await;
     for (mbid, tr) in hydrated {

@@ -99,6 +99,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
 
   const activeZoneIdRef = useRef(selectedZoneId);
   const clockOffsetMsRef = useRef(0);
+  const recEngineKeyRef = useRef<string | null>(null);
   const getClockOffsetMs = useCallback(() => clockOffsetMsRef.current, []);
   const clearError = useCallback(() => setError(""), []);
 
@@ -261,7 +262,15 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onSonicStatus: (st) => queryClient.setQueryData(queryKeys.sonic.status, st),
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
-      onRecommendationsStatus: (st) => queryClient.setQueryData(queryKeys.recommendations.status, st),
+      onRecommendationsStatus: (st) => {
+        queryClient.setQueryData(queryKeys.recommendations.status, st);
+        const key = `${st.loaded}:${st.variant}`;
+        if (recEngineKeyRef.current !== null && recEngineKeyRef.current !== key) {
+          void queryClient.invalidateQueries({ queryKey: ["discover", "similar-albums"] });
+          void queryClient.invalidateQueries({ queryKey: ["recommendations"] });
+        }
+        recEngineKeyRef.current = key;
+      },
     });
 
     return unsubscribe;

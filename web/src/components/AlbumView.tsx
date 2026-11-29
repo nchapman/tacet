@@ -593,20 +593,32 @@ export function AlbumView({
         </div>
 
         {/* Unified Similar Albums (Recommendation Engine + Sonic + Qobuz) */}
-        {similarAlbums.length > 0 && (
+        {(similarAlbums.length > 0 || similarQuery.isPending) && (
           <section aria-label="Similar Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
             <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
-              {similarAlbums.map((sim) => (
-                <AlbumCard
-                  key={sim.id}
-                  album={sim}
-                  showInLibraryBadge
-                  onOpen={(a) => onOpenAlbum(a.id)}
-                  onPlay={onPlay}
-                />
-              ))}
-            </div>
+            {similarAlbums.length > 0 ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
+                {similarAlbums.map((sim) => (
+                  <AlbumCard
+                    key={sim.id}
+                    album={sim}
+                    showInLibraryBadge
+                    onOpen={(a) => onOpenAlbum(a.id)}
+                    onPlay={onPlay}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-x-4 gap-y-6">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="space-y-2 animate-pulse">
+                    <div className="aspect-square rounded-md bg-white/[0.06]" />
+                    <div className="h-3.5 w-3/4 rounded bg-white/[0.06]" />
+                    <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
         </div>

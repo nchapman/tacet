@@ -216,11 +216,13 @@ export function ArtistsView({
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;
+  // Wait for Qobuz artist lookup to settle when connected so we don't fire and immediately abort a duplicate request
+  const readyForUnifiedSimilar = Boolean(effectiveArtist) && (!qobuzConnected || Boolean(similarArtistId) || !remoteQuery.isLoading);
   const unifiedSimilarArtistsQuery = useQuery({
     queryKey: queryKeys.recommendations.similarArtists(effectiveArtist, similarArtistId, 10),
     queryFn: ({ signal }) =>
       tacetClient.getUnifiedSimilarArtists(effectiveArtist, similarArtistId, 10, { signal }),
-    enabled: Boolean(effectiveArtist),
+    enabled: readyForUnifiedSimilar,
     staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
     gcTime: QOBUZ_ARTIST_GC_TIME_MS,
   });
@@ -597,22 +599,33 @@ export function ArtistsView({
               )}
 
               {/* Unified Similar Artists (Recommendation Engine + Sonic + Qobuz) */}
-              {view.similarArtists.length > 0 && (
+              {(view.similarArtists.length > 0 || (unifiedSimilarArtistsQuery.isPending && readyForUnifiedSimilar)) && (
                 <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     Similar Artists
                   </h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                    {view.similarArtists.map((sim) => (
-                      <SimilarArtistCard
-                        key={sim.qobuzId ? `q:${sim.qobuzId}` : sim.name}
-                        id={sim.qobuzId}
-                        name={sim.name}
-                        artworkUrl={sim.artworkUrl}
-                        onSelect={onSelectArtist}
-                      />
-                    ))}
-                  </div>
+                  {view.similarArtists.length > 0 ? (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                      {view.similarArtists.map((sim) => (
+                        <SimilarArtistCard
+                          key={sim.qobuzId ? `q:${sim.qobuzId}` : sim.name}
+                          id={sim.qobuzId}
+                          name={sim.name}
+                          artworkUrl={sim.artworkUrl}
+                          onSelect={onSelectArtist}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
+                      {Array.from({ length: 5 }).map((_, i) => (
+                        <div key={i} className="flex flex-col items-center gap-2 p-2 animate-pulse">
+                          <div className="h-20 w-20 rounded-full bg-white/[0.06]" />
+                          <div className="h-3 w-20 rounded bg-white/[0.06]" />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </section>
               )}
             </div>

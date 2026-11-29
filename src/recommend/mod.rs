@@ -32,7 +32,7 @@ pub use unified::{
 };
 
 const IDLE_EVICT_TICK: Duration = Duration::from_secs(5 * 60);
-const MAX_CONCURRENT_QOBUZ_RESOLVES: usize = 3;
+const MAX_CONCURRENT_QOBUZ_RESOLVES: usize = 6;
 
 type StatusCallback = Arc<dyn Fn(RecommendStatus) + Send + Sync>;
 

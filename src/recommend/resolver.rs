@@ -21,7 +21,8 @@ use super::fusion::norm_key;
 const POSITIVE_TTL_SECS: i64 = 30 * 24 * 3600;
 const NEGATIVE_TTL_SECS: i64 = 7 * 24 * 3600;
 const PER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
-pub const MAX_UNCACHED_PER_REQUEST: usize = 8;
+pub const MAX_UNCACHED_PER_REQUEST: usize = 6;
+const HYDRATE_CONCURRENCY: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct AlbumLookupReq {
@@ -63,22 +64,64 @@ fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
     now.saturating_sub(updated_at) < ttl
 }
 
+/// Single-HTTP-call Qobuz album lookup via `/catalog/search`, matching normalized artist & title.
+pub async fn search_qobuz_album_fast(
+    qobuz: &QobuzClient,
+    artist: &str,
+    title: &str,
+) -> Option<Album> {
+    let target_artist = norm_key(artist);
+    let target_title = norm_key(title);
+    if target_artist.is_empty() || target_title.is_empty() {
+        return None;
+    }
+    let query = format!("{} {}", artist.trim(), title.trim());
+    let sr = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 6, 0))
+        .await
+        .ok()
+        .and_then(Result::ok)?;
+    // Prefer exact normalized artist + title match, then prefix/contains match on title
+    sr.albums
+        .iter()
+        .find(|a| norm_key(&a.artist) == target_artist && norm_key(&a.title) == target_title)
+        .or_else(|| {
+            sr.albums.iter().find(|a| {
+                let aa = norm_key(&a.artist);
+                let at = norm_key(&a.title);
+                !aa.is_empty()
+                    && !at.is_empty()
+                    && (aa == target_artist
+                        || aa.contains(&target_artist)
+                        || target_artist.contains(&aa))
+                    && (at == target_title
+                        || at.starts_with(&target_title)
+                        || target_title.starts_with(&at))
+            })
+        })
+        .cloned()
+}
+
 /// Resolves a batch of `tacet-rec` album candidates into playable Qobuz `Album`s using
-/// SQLite cache first, then at most `MAX_UNCACHED_PER_REQUEST` concurrent Qobuz lookups.
+/// SQLite cache first, then at most `MAX_UNCACHED_PER_REQUEST` concurrent 1-call Qobuz lookups.
 pub async fn hydrate_albums(
     catalog: &Catalog,
     qobuz: &QobuzClient,
     sem: &Arc<Semaphore>,
     reqs: Vec<AlbumLookupReq>,
+    target_count: usize,
 ) -> Vec<(String, Album)> {
     if reqs.is_empty() || !qobuz.is_connected() {
         return Vec::new();
     }
     let now = Utc::now().timestamp();
+    let cap = target_count.max(1);
     let mut hits = Vec::new();
     let mut misses = Vec::new();
 
     for req in reqs {
+        if hits.len() + misses.len() >= cap {
+            break;
+        }
         if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("album", &req.mbid)
             && cache_valid(entry.found, entry.updated_at, now)
         {
@@ -105,17 +148,11 @@ pub async fn hydrate_albums(
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return (req.mbid, None);
                 };
-                let found = tokio::time::timeout(
-                    PER_CALL_TIMEOUT,
-                    qobuz.match_album(&req.artist, &req.title),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok);
+                let found = search_qobuz_album_fast(qobuz, &req.artist, &req.title).await;
                 (req.mbid, found)
             }
         })
-        .buffer_unordered(3)
+        .buffer_unordered(HYDRATE_CONCURRENCY)
         .collect()
         .await;
 
@@ -140,15 +177,20 @@ pub async fn hydrate_artists(
     qobuz: &QobuzClient,
     sem: &Arc<Semaphore>,
     reqs: Vec<ArtistLookupReq>,
+    target_count: usize,
 ) -> Vec<(String, QobuzArtist)> {
     if reqs.is_empty() || !qobuz.is_connected() {
         return Vec::new();
     }
     let now = Utc::now().timestamp();
+    let cap = target_count.max(1);
     let mut hits = Vec::new();
     let mut misses = Vec::new();
 
     for req in reqs {
+        if hits.len() + misses.len() >= cap {
+            break;
+        }
         if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("artist", &req.mbid)
             && cache_valid(entry.found, entry.updated_at, now)
         {
@@ -197,7 +239,7 @@ pub async fn hydrate_artists(
                 (req.mbid, found)
             }
         })
-        .buffer_unordered(3)
+        .buffer_unordered(HYDRATE_CONCURRENCY)
         .collect()
         .await;
 
@@ -229,15 +271,20 @@ pub async fn hydrate_tracks(
     qobuz: &QobuzClient,
     sem: &Arc<Semaphore>,
     reqs: Vec<TrackLookupReq>,
+    target_count: usize,
 ) -> Vec<(String, Track)> {
     if reqs.is_empty() || !qobuz.is_connected() {
         return Vec::new();
     }
     let now = Utc::now().timestamp();
+    let cap = target_count.max(1);
     let mut hits = Vec::new();
     let mut misses = Vec::new();
 
     for req in reqs {
+        if hits.len() + misses.len() >= cap {
+            break;
+        }
         if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("track", &req.mbid)
             && cache_valid(entry.found, entry.updated_at, now)
         {
@@ -292,7 +339,7 @@ pub async fn hydrate_tracks(
                 (req.mbid, found)
             }
         })
-        .buffer_unordered(3)
+        .buffer_unordered(HYDRATE_CONCURRENCY)
         .collect()
         .await;
 
