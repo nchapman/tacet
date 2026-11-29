@@ -75,14 +75,9 @@ export function ServerAndUpdatesSection({ onChangeServer, onError }: ServerAndUp
   const activeServerUrl = tacetClient.resolveUrl("/").replace(/\/+$/, "");
   const primaryServerUrl = rememberedServer().replace(/\/+$/, "") || activeServerUrl;
   const tailscaleFallbackUrl = normalizeTailscaleUrl(rememberedTailscaleServer());
-  const usingTailscale = Boolean(tailscaleFallbackUrl && activeServerUrl === tailscaleFallbackUrl);
-  const secondaryLabel = usingTailscale
-    ? primaryServerUrl !== activeServerUrl
-      ? `Local · ${primaryServerUrl}`
-      : null
-    : tailscaleFallbackUrl && tailscaleFallbackUrl !== activeServerUrl
-      ? `Tailscale fallback · ${tailscaleFallbackUrl}`
-      : null;
+  const serverUrls = Array.from(
+    new Set([primaryServerUrl, tailscaleFallbackUrl, activeServerUrl].filter((u): u is string => Boolean(u))),
+  );
 
   return (
     <SettingsCard>
@@ -92,17 +87,17 @@ export function ServerAndUpdatesSection({ onChangeServer, onError }: ServerAndUp
           title="Tacet Server"
           subtitle={
             <span className="flex flex-col gap-0.5">
-              <span className="truncate font-mono text-white/75">
-                {activeServerUrl}
-                {usingTailscale && (
-                  <span className="ml-1.5 font-sans text-[11px] text-indigo-300">· Tailscale</span>
-                )}
-              </span>
-              {secondaryLabel && (
-                <span className="truncate font-mono text-[11px] text-muted-foreground/80">
-                  {secondaryLabel}
+              {serverUrls.map((url) => (
+                <span
+                  key={url}
+                  className={cn(
+                    "truncate font-mono",
+                    url === activeServerUrl ? "font-semibold text-white/85" : "text-muted-foreground/75",
+                  )}
+                >
+                  {url}
                 </span>
-              )}
+              ))}
             </span>
           }
           action={
