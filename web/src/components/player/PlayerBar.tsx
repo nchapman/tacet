@@ -111,11 +111,16 @@ export const PlayerBar = memo(function PlayerBar({
   const shownPos = scrubPos ?? Math.min(positionSec, duration || positionSec);
   const shownVol = volDraft ?? activeZone?.volume ?? 0;
   const isBrowserActive = Boolean(browserPlayer.enabled && activeZone?.zoneId === browserPlayer.zoneId);
+  const localPending =
+    browserPlayer.enabled &&
+    (browserPlayer.status === "connecting" ||
+      browserPlayer.status === "reconnecting" ||
+      Boolean(browserPlayer.zoneId && !zones.some((z) => z.zoneId === browserPlayer.zoneId)));
   const activeDeviceName = activeZone
     ? isBrowserActive
       ? localPlayerLabel
       : activeZone.renderer.name
-    : browserPlayer.enabled && (browserPlayer.status === "connecting" || browserPlayer.status === "reconnecting")
+    : localPending
       ? "Connecting…"
       : "No Device";
   const qualLabel = track

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
+import type { ZoneSnapshot } from "@/api/types";
 import { type BrowserPlayerController, useBrowserPlayer } from "@/hooks/useBrowserPlayer";
 import { useNativePlayer } from "@/hooks/useNativePlayer";
 import { useTacet } from "@/hooks/useTacet";
@@ -9,7 +10,9 @@ import { useTacet } from "@/hooks/useTacet";
  */
 export function useLocalPlayer() {
   const replaceSelectedZoneRef = useRef<((prevId: string, nextId: string) => void) | null>(null);
+  const upsertZoneRef = useRef<((zone: ZoneSnapshot) => void) | null>(null);
   const nativePlayer = useNativePlayer({
+    onZoneConnected: (zone) => upsertZoneRef.current?.(zone),
     onZoneRotated: (prevId, nextId) => replaceSelectedZoneRef.current?.(prevId, nextId),
   });
   const rawBrowserPlayer = useBrowserPlayer({
@@ -71,13 +74,8 @@ export function useLocalPlayer() {
   const browserReconnectRef = useRef(browserPlayer.reconnectNow);
   browserReconnectRef.current = browserPlayer.reconnectNow;
 
-  const preferLocalPending =
-    browserPlayer.enabled &&
-    (browserPlayer.status === "connecting" || browserPlayer.status === "reconnecting");
-
   const tacet = useTacet({
     defaultZoneId: browserPlayer.zoneId,
-    preferLocalPending,
     onSnapshotZones: (snapZones) => {
       const zid = browserZoneIdRef.current;
       if (browserEnabledRef.current && zid && !snapZones.some((z) => z.zoneId === zid)) {
@@ -86,6 +84,7 @@ export function useLocalPlayer() {
     },
   });
   replaceSelectedZoneRef.current = tacet.replaceSelectedZoneIfMatches;
+  upsertZoneRef.current = tacet.upsertZone;
 
   return { nativePlayer, browserPlayer, tacet };
 }

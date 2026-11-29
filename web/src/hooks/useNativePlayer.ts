@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
+import type { ZoneSnapshot } from "@/api/types";
 import {
   listNativeAudioDevices,
   loadNativeAudioConfig,
@@ -34,6 +35,7 @@ export interface NativePlayerController {
 }
 
 export interface UseNativePlayerOptions {
+  onZoneConnected?: (zone: ZoneSnapshot) => void;
   onZoneRotated?: (previousZoneId: string, nextZoneId: string) => void;
 }
 
@@ -61,6 +63,8 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
   const genRef = useRef(0);
   const transitionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastReconnectRef = useRef(0);
+  const onZoneConnectedRef = useRef(options?.onZoneConnected);
+  onZoneConnectedRef.current = options?.onZoneConnected;
   const onZoneRotatedRef = useRef(options?.onZoneRotated);
   onZoneRotatedRef.current = options?.onZoneRotated;
 
@@ -123,6 +127,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         const nextZid = connected.zone.zoneId;
         zoneIdRef.current = nextZid;
         lastReconnectRef.current = Date.now();
+        onZoneConnectedRef.current?.(connected.zone);
         setZoneId(nextZid);
         setStatus("connected");
         if (prevZid && prevZid !== nextZid) {
@@ -203,6 +208,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         const prevZid = zoneIdRef.current;
         const nextZid = connected.zone.zoneId;
         zoneIdRef.current = nextZid;
+        onZoneConnectedRef.current?.(connected.zone);
         setZoneId(nextZid);
         setStatus("connected");
         if (prevZid && prevZid !== nextZid) {

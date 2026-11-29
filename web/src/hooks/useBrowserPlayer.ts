@@ -129,6 +129,14 @@ export interface UseBrowserPlayerOptions {
 }
 
 const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 4000] as const;
+const MAX_REGISTER_RETRIES = 6;
+
+export function isRetryableRegistrationError(err: unknown): boolean {
+  if (err instanceof TacetAPIError) {
+    return err.status >= 500 || err.retryable;
+  }
+  return err instanceof TypeError || (err instanceof DOMException && err.name === "AbortError");
+}
 
 export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlayerController {
   const suppressed = Boolean(options?.suppressed);
@@ -314,10 +322,26 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           engine?.dispose();
           return null;
         }
+        const retryable =
+          isRetryableRegistrationError(err) && reconnectAttemptRef.current < MAX_REGISTER_RETRIES;
         stopSession();
-        setEnabled(false);
-        setStatus("off");
         setError(err instanceof Error ? err.message : "Failed to register browser player");
+        if (retryable && !suppressedRef.current && loadEnabled()) {
+          setStatus("reconnecting");
+          const retryGen = connectGenRef.current;
+          const delay =
+            RECONNECT_BACKOFF_MS[Math.min(reconnectAttemptRef.current, RECONNECT_BACKOFF_MS.length - 1)];
+          reconnectAttemptRef.current++;
+          reregisterTimerRef.current = setTimeout(() => {
+            reregisterTimerRef.current = null;
+            if (retryGen === connectGenRef.current && !suppressedRef.current && loadEnabled()) {
+              void connect(loadPlayerName(), false, selectAfter);
+            }
+          }, delay);
+        } else {
+          setEnabled(false);
+          setStatus("off");
+        }
         return null;
       }
     },
@@ -363,6 +387,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
 
   const enable = useCallback(
     async (selectAfter = true): Promise<string | null> => {
+      reconnectAttemptRef.current = 0;
       setEnabled(true);
       try {
         window.localStorage.setItem(PLAYER_ENABLED_KEY, "1");
@@ -419,9 +444,16 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
   }, []);
 
   const reconnectNow = useCallback(() => {
-    if (suppressedRef.current || !loadEnabled() || statusRef.current === "connecting") return;
+    if (
+      suppressedRef.current ||
+      !loadEnabled() ||
+      statusRef.current === "connecting" ||
+      reregisterTimerRef.current !== null ||
+      reconnectAttemptRef.current >= MAX_REGISTER_RETRIES
+    ) {
+      return;
+    }
     if (Date.now() - lastRegisteredAtRef.current < 1000) return;
-    reconnectAttemptRef.current = 0;
     void connect(loadPlayerName(), false, false);
   }, [connect]);
 

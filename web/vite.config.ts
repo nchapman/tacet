@@ -25,9 +25,9 @@ export default defineConfig(({ mode }) => {
       ? undefined
       : {
           proxy: {
-            "/api": { target: "http://127.0.0.1:4320", changeOrigin: true },
-            "/media": { target: "http://127.0.0.1:4320", changeOrigin: true },
-            "/upnp": { target: "http://127.0.0.1:4320", changeOrigin: true },
+            "/api": { target: "http://127.0.0.1:4320" },
+            "/media": { target: "http://127.0.0.1:4320" },
+            "/upnp": { target: "http://127.0.0.1:4320" },
           },
         },
     build: { outDir, emptyOutDir: true },

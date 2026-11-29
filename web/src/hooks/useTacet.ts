@@ -22,31 +22,42 @@ export type ConnectionStatus = "connecting" | "live" | "reconnecting";
 
 const SELECTED_ZONE_KEY = "tacet.selectedZoneId";
 
-function readSavedZoneId(): string {
+function selectedZoneKey(): string {
+  const server = tacetClient.resolveUrl("/");
+  return server === "/" ? SELECTED_ZONE_KEY : `${SELECTED_ZONE_KEY}:${server}`;
+}
+
+export function readSavedZoneId(): string {
   try {
-    return window.localStorage.getItem(SELECTED_ZONE_KEY) ?? "";
+    return window.localStorage.getItem(selectedZoneKey()) ?? "";
   } catch {
     return "";
   }
 }
 
-function saveZoneId(id: string) {
+export function saveZoneId(id: string) {
   try {
+    const key = selectedZoneKey();
     if (id) {
-      window.localStorage.setItem(SELECTED_ZONE_KEY, id);
+      window.localStorage.setItem(key, id);
     } else {
-      window.localStorage.removeItem(SELECTED_ZONE_KEY);
+      window.localStorage.removeItem(key);
     }
   } catch {
     // Ignore storage unavailability (private browsing, etc.)
   }
 }
 
+/**
+ * Resolves the active playback zone without ever auto-selecting an arbitrary
+ * network speaker: honors an explicitly saved online zone first, otherwise
+ * defaults strictly to the local device (`defaultZoneId`), or `null` if neither
+ * is present.
+ */
 export function resolveActiveZone(
   zones: ZoneSnapshot[],
   savedZoneId: string,
   defaultZoneId?: string | null,
-  preferLocalPending = false,
 ): ZoneSnapshot | null {
   if (!zones.length) return null;
   if (savedZoneId) {
@@ -57,18 +68,11 @@ export function resolveActiveZone(
     const fallbackLocal = zones.find((z) => z.zoneId === defaultZoneId);
     if (fallbackLocal) return fallbackLocal;
   }
-  // While the local browser player is still connecting/registering on startup
-  // or after a server restart, avoid briefly jumping to an arbitrary UPnP/Cast
-  // speaker in another room.
-  if (preferLocalPending) {
-    return null;
-  }
-  return zones[0];
+  return null;
 }
 
 export interface UseTacetOptions {
   defaultZoneId?: string | null;
-  preferLocalPending?: boolean;
   onSnapshotZones?: (zones: ZoneSnapshot[]) => void;
 }
 
@@ -76,7 +80,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const queryClient = useQueryClient();
   const opts: UseTacetOptions =
     typeof options === "string" || options == null ? { defaultZoneId: options } : options;
-  const { defaultZoneId, preferLocalPending = false, onSnapshotZones } = opts;
+  const { defaultZoneId, onSnapshotZones } = opts;
   const onSnapshotZonesRef = useRef(onSnapshotZones);
   onSnapshotZonesRef.current = onSnapshotZones;
   const [zones, setZones] = useState<ZoneSnapshot[]>([]);
@@ -283,8 +287,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   }, [queryClient, replaceZones, syncClockOffset]);
 
   const activeZone = useMemo<ZoneSnapshot | null>(
-    () => resolveActiveZone(zones, selectedZoneId, defaultZoneId, preferLocalPending),
-    [zones, selectedZoneId, defaultZoneId, preferLocalPending],
+    () => resolveActiveZone(zones, selectedZoneId, defaultZoneId),
+    [zones, selectedZoneId, defaultZoneId],
   );
   activeZoneIdRef.current = activeZone?.zoneId ?? "";
   activeZoneRevRef.current = activeZone?.revision ?? 0;
@@ -357,7 +361,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const playSource = useCallback(
     (source: QueueSource, startIndex = 0) => {
       if (!activeZoneId) {
-        setError("No UPnP renderer selected or discovered");
+        setError("No playback device selected — choose a device in the player bar");
         return Promise.resolve(undefined);
       }
       return runAction(() => tacetClient.zone(activeZoneId).play(source, startIndex), upsertZone);
@@ -368,7 +372,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const addSource = useCallback(
     (source: QueueSource, position: QueuePosition = "end", autoplay = true) => {
       if (!activeZoneId) {
-        setError("No UPnP renderer selected or discovered");
+        setError("No playback device selected — choose a device in the player bar");
         return Promise.resolve(undefined);
       }
       return runAction(() => tacetClient.zone(activeZoneId).addItems(source, { position, autoplay }), upsertZone);
@@ -379,7 +383,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const startRadio = useCallback(
     async (kind: RadioSeedKind, id: string) => {
       if (!activeZoneId) {
-        setError("No UPnP renderer selected or discovered");
+        setError("No playback device selected — choose a device in the player bar");
         return undefined;
       }
       if (radioInFlightRef.current) return undefined;
@@ -492,6 +496,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     discovering,
     radioLoadingKey,
     selectZone,
+    upsertZone,
     replaceSelectedZoneIfMatches,
     discoverZones,
     connectZone,

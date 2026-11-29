@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ZoneSnapshot } from "../api/types";
-import { selectTacetClient, TacetClient } from "../api/client";
-import { loadPlayerToken, savePlayerToken, shouldEnableBrowserPlayer } from "./useBrowserPlayer";
-import { resolveActiveZone } from "./useTacet";
+import { selectTacetClient, TacetAPIError, TacetClient } from "../api/client";
+import {
+  isRetryableRegistrationError,
+  loadPlayerToken,
+  savePlayerToken,
+  shouldEnableBrowserPlayer,
+} from "./useBrowserPlayer";
+import { readSavedZoneId, resolveActiveZone, saveZoneId } from "./useTacet";
 
 function makeZone(zoneId: string, name: string, kind: "upnp" | "player" = "upnp"): ZoneSnapshot {
   return {
@@ -58,21 +63,25 @@ describe("resolveActiveZone", () => {
     expect(resolveActiveZone([xbox, local, wiim], wiim.zoneId, local.zoneId)?.zoneId).toBe(wiim.zoneId);
   });
 
-  it("falls back to the first zone when browser player is disabled and nothing is saved", () => {
-    expect(resolveActiveZone([wiim, xbox], "", null)?.zoneId).toBe(wiim.zoneId);
+  it("never defaults to a network speaker when local player is unavailable and nothing is saved", () => {
+    expect(resolveActiveZone([wiim, xbox], "", null)).toBeNull();
   });
 
-  it("waits instead of jumping to an arbitrary UPnP speaker while the local browser player is still connecting", () => {
-    // Nothing saved + browser still registering -> wait instead of selecting wiim.
-    expect(resolveActiveZone([wiim, xbox], "", null, true)).toBeNull();
-    // Saved browser player not registered yet -> wait instead of selecting wiim.
-    expect(resolveActiveZone([wiim, xbox], local.zoneId, null, true)).toBeNull();
-    // Once local browser registers -> selects local immediately.
-    expect(resolveActiveZone([wiim, xbox, local], "", local.zoneId, false)?.zoneId).toBe(local.zoneId);
+  it("never jumps to an arbitrary network speaker while waiting for the local player or when local player is absent", () => {
+    // Nothing saved + local player not registered yet -> returns null instead of selecting wiim.
+    expect(resolveActiveZone([wiim, xbox], "", null)).toBeNull();
+    // Saved local player not registered yet -> returns null instead of selecting wiim.
+    expect(resolveActiveZone([wiim, xbox], local.zoneId, null)).toBeNull();
+    // Local player registered but SSE zone snapshot hasn't arrived yet -> returns null instead of wiim.
+    expect(resolveActiveZone([wiim, xbox], "", local.zoneId)).toBeNull();
+    // Saved network speaker offline and local player not in zones -> returns null instead of jumping to xbox.
+    expect(resolveActiveZone([xbox], wiim.zoneId, local.zoneId)).toBeNull();
+    // Once local browser appears in zones -> selects local immediately.
+    expect(resolveActiveZone([wiim, xbox, local], "", local.zoneId)?.zoneId).toBe(local.zoneId);
   });
 
   it("still selects an explicitly saved online UPnP speaker immediately even while browser player is connecting", () => {
-    expect(resolveActiveZone([xbox, wiim], wiim.zoneId, null, true)?.zoneId).toBe(wiim.zoneId);
+    expect(resolveActiveZone([xbox, wiim], wiim.zoneId, null)?.zoneId).toBe(wiim.zoneId);
   });
 });
 
@@ -127,6 +136,17 @@ describe("player token persistence", () => {
     expect(loadPlayerToken()).toBe("");
     expect(localStorage.getItem("tacet.browserPlayerToken")).toBeNull();
   });
+  it("scopes saved zone preference per server URL so switching servers never inherits a remote speaker", () => {
+    const localStorage = makeStorage();
+    (globalThis as { window?: unknown }).window = { localStorage, sessionStorage: makeStorage() };
+
+    selectTacetClient(new TacetClient({ baseUrl: "http://nas.local:4320" }));
+    saveZoneId("uuid:living-room");
+    expect(readSavedZoneId()).toBe("uuid:living-room");
+
+    selectTacetClient(new TacetClient({ baseUrl: "http://127.0.0.1:4321" }));
+    expect(readSavedZoneId()).toBe("");
+  });
 });
 
 describe("shouldEnableBrowserPlayer", () => {
@@ -137,5 +157,21 @@ describe("shouldEnableBrowserPlayer", () => {
 
   it("stays off only when explicitly disabled", () => {
     expect(shouldEnableBrowserPlayer("0")).toBe(false);
+  });
+});
+
+describe("isRetryableRegistrationError", () => {
+  it("retries network and 5xx/retryable API errors, but stops on permanent 4xx or unexpected errors", () => {
+    expect(isRetryableRegistrationError(new TypeError("Failed to fetch"))).toBe(true);
+    expect(
+      isRetryableRegistrationError(new TacetAPIError(503, { code: "UNAVAILABLE", message: "booting", retryable: false })),
+    ).toBe(true);
+    expect(
+      isRetryableRegistrationError(new TacetAPIError(429, { code: "RATE_LIMITED", message: "slow down", retryable: true })),
+    ).toBe(true);
+    expect(
+      isRetryableRegistrationError(new TacetAPIError(403, { code: "CSRF_REJECTED", message: "blocked", retryable: false })),
+    ).toBe(false);
+    expect(isRetryableRegistrationError(new Error("unexpected bug"))).toBe(false);
   });
 });
