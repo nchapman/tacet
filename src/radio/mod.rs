@@ -84,7 +84,14 @@ impl RadioEngine {
             && let Some(q) = &self.qobuz
             && q.is_connected()
         {
-            candidates_from_qobuz(&resolved, q, &listened_qobuz_ids, fetch_limit).await
+            candidates_from_qobuz(
+                &resolved,
+                &self.catalog,
+                q,
+                &listened_qobuz_ids,
+                fetch_limit,
+            )
+            .await
         } else {
             Vec::new()
         };
