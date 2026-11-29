@@ -27,7 +27,7 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
     effectiveMode: effectiveSimilarMode,
     setMode: setSimilarMode,
     availableModes: availableSimilarModes,
-    isDefaultMode: isDefaultSimilarMode,
+    isBlendedMode: isDefaultSimilarMode,
     debugMode,
   } = useSimilarQuery({
     seedKey: trackId,

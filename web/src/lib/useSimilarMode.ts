@@ -69,7 +69,8 @@ export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }
     }
   }, [effectiveMode, similarMode]);
 
-  const isDefaultMode = effectiveMode === "personalized" || effectiveMode === "smart";
+  const isDefaultMode = effectiveMode === (availableModes?.[0] ?? "personalized");
+  const isBlendedMode = effectiveMode === "personalized" || effectiveMode === "smart";
 
   return {
     query,
@@ -78,6 +79,7 @@ export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }
     setMode: setSimilarMode,
     availableModes,
     isDefaultMode,
+    isBlendedMode,
     debugMode,
   };
 }

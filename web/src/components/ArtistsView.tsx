@@ -148,7 +148,7 @@ export function ArtistsView({
     effectiveMode: effectiveSimilarMode,
     setMode: setSimilarMode,
     availableModes: availableSimilarModes,
-    isDefaultMode: isDefaultSimilarMode,
+    isBlendedMode: isDefaultSimilarMode,
   } = useSimilarQuery({
     seedKey: effectiveArtist,
     queryKeyForMode: (mode) =>
