@@ -23,6 +23,8 @@ export interface NativePlayerController {
   devicesError: string | null;
   status: NativePlayerStatus;
   zoneId: string | null;
+  /** All deterministic server zone IDs belonging to this desktop's embedded endpoint. */
+  ownZoneIds: string[];
   fallbackReason: string | null;
   activeDeviceLabel: string;
   /** True while direct audio is starting or connected, so the default HTTP player stays unregistered. */
@@ -37,6 +39,12 @@ export interface NativePlayerController {
 export interface UseNativePlayerOptions {
   onZoneConnected?: (zone: ZoneSnapshot) => void;
   onZoneRotated?: (previousZoneId: string, nextZoneId: string) => void;
+}
+
+export function expectedNativeZoneIds(uuid: string): string[] {
+  const clean = uuid.trim().replace(/^uuid:/i, "");
+  if (!clean) return [];
+  return [`openhome:uuid:${clean}`, `uuid:${clean}`];
 }
 
 function errorMessage(err: unknown): string {
@@ -227,6 +235,13 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     return match ? match.description : config.device;
   }, [config.device, devices]);
 
+  const ownZoneIds = useMemo(() => {
+    if (!desktop) return [];
+    const ids = new Set(expectedNativeZoneIds(uuidRef.current));
+    if (zoneId) ids.add(zoneId);
+    return Array.from(ids);
+  }, [zoneId]);
+
   const suppressBrowser = desktop && (status === "starting" || status === "connected");
 
   return {
@@ -237,6 +252,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     devicesError,
     status,
     zoneId,
+    ownZoneIds,
     fallbackReason,
     activeDeviceLabel,
     suppressBrowser,

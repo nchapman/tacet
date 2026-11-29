@@ -109,6 +109,8 @@ export interface BrowserPlayerController {
   status: BrowserPlayerStatus;
   zoneId: string | null;
   expectedZoneId: string;
+  /** All zone IDs representing this local machine (e.g. desktop native + browser fallback). */
+  ownZoneIds?: string[];
   name: string;
   needsUnlock: boolean;
   error: string | null;

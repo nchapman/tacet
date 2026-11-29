@@ -7,6 +7,7 @@ import {
   savePlayerToken,
   shouldEnableBrowserPlayer,
 } from "./useBrowserPlayer";
+import { expectedNativeZoneIds } from "./useNativePlayer";
 import { readSavedZoneId, resolveActiveZone, saveZoneId } from "./useTacet";
 
 function makeZone(zoneId: string, name: string, kind: "upnp" | "player" = "upnp"): ZoneSnapshot {
@@ -173,5 +174,13 @@ describe("isRetryableRegistrationError", () => {
       isRetryableRegistrationError(new TacetAPIError(403, { code: "CSRF_REJECTED", message: "blocked", retryable: false })),
     ).toBe(false);
     expect(isRetryableRegistrationError(new Error("unexpected bug"))).toBe(false);
+  });
+});
+
+describe("expectedNativeZoneIds", () => {
+  it("derives deterministic OpenHome and UPnP zone IDs for desktop local handoff", () => {
+    expect(expectedNativeZoneIds("abc-123")).toEqual(["openhome:uuid:abc-123", "uuid:abc-123"]);
+    expect(expectedNativeZoneIds("uuid:abc-123")).toEqual(["openhome:uuid:abc-123", "uuid:abc-123"]);
+    expect(expectedNativeZoneIds("  ")).toEqual([]);
   });
 });

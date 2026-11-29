@@ -20,6 +20,13 @@ export function useLocalPlayer() {
     onZoneRotated: (prevId, nextId) => replaceSelectedZoneRef.current?.(prevId, nextId),
   });
 
+  const ownLocalZoneIds = useMemo(() => {
+    const ids = new Set<string>(nativePlayer.ownZoneIds);
+    if (rawBrowserPlayer.zoneId) ids.add(rawBrowserPlayer.zoneId);
+    if (rawBrowserPlayer.expectedZoneId) ids.add(rawBrowserPlayer.expectedZoneId);
+    return Array.from(ids);
+  }, [nativePlayer.ownZoneIds, rawBrowserPlayer.zoneId, rawBrowserPlayer.expectedZoneId]);
+
   const browserPlayer = useMemo<BrowserPlayerController>(() => {
     if (nativePlayer.suppressBrowser) {
       const exclusive = Boolean(nativePlayer.config.exclusive && nativePlayer.config.device);
@@ -30,7 +37,8 @@ export function useLocalPlayer() {
         enabled: true,
         status: nativePlayer.status === "connected" ? "connected" : "connecting",
         zoneId: nativePlayer.zoneId,
-        expectedZoneId: nativePlayer.zoneId ?? "",
+        expectedZoneId: nativePlayer.zoneId ?? nativePlayer.ownZoneIds[0] ?? "",
+        ownZoneIds: ownLocalZoneIds,
         name: "Tacet Desktop",
         needsUnlock: false,
         error: nativePlayer.fallbackReason,
@@ -49,23 +57,35 @@ export function useLocalPlayer() {
     if (nativePlayer.supported && nativePlayer.status === "fallback") {
       return {
         ...rawBrowserPlayer,
+        ownZoneIds: ownLocalZoneIds,
         subtitle: "System Default",
         outputInfo: { exclusive: false },
       };
     }
-    return rawBrowserPlayer;
-  }, [nativePlayer, rawBrowserPlayer]);
+    return {
+      ...rawBrowserPlayer,
+      ownZoneIds: ownLocalZoneIds,
+    };
+  }, [nativePlayer, rawBrowserPlayer, ownLocalZoneIds]);
 
-  // Keep "This Computer" selected when switching between native DMR and browser audio.
+  // Keep "This Computer" selected when switching between native DMR and browser
+  // audio — including across desktop restarts when a stale local zone still
+  // exists on the server.
   const prevLocalZoneIdRef = useRef<string | null>(null);
   useEffect(() => {
-    const prev = prevLocalZoneIdRef.current;
     const next = browserPlayer.zoneId;
-    if (prev && next && prev !== next) {
+    if (!next) return;
+    const prev = prevLocalZoneIdRef.current;
+    if (prev && prev !== next) {
       replaceSelectedZoneRef.current?.(prev, next);
     }
-    if (next) prevLocalZoneIdRef.current = next;
-  }, [browserPlayer.zoneId]);
+    for (const ownId of ownLocalZoneIds) {
+      if (ownId && ownId !== next) {
+        replaceSelectedZoneRef.current?.(ownId, next);
+      }
+    }
+    prevLocalZoneIdRef.current = next;
+  }, [browserPlayer.zoneId, ownLocalZoneIds]);
 
   const browserZoneIdRef = useRef(browserPlayer.zoneId);
   browserZoneIdRef.current = browserPlayer.zoneId;
