@@ -4,6 +4,11 @@
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Tacet connects to your music server to browse your library and stream audio.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_tacet._tcp</string>
+  </array>
+  <!-- NSAllowsArbitraryLoadsInWebContent lets WKWebView reach user-chosen HTTP LAN/Tailscale/split-DNS servers (HTTPS still validates TLS certificates). -->
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

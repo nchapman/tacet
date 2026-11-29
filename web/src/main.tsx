@@ -48,7 +48,7 @@ function renderStartup(content: ReactNode) {
     <StrictMode>
       <div className="relative h-dvh overflow-hidden bg-[#09090b]">
         {windowChrome && (
-          <div className="app-workspace-frame">
+          <div className="absolute inset-x-0 top-0 z-60">
             <WindowTitlebar chrome={windowChrome} />
           </div>
         )}
@@ -66,5 +66,9 @@ try {
     startApp(new TacetClient({ baseUrl: startup.baseUrl }), startup.remembered ? changeServer : undefined);
   }
 } catch (err) {
-  renderStartup(<p role="alert">Invalid Tacet server configuration: {String(err)}</p>);
+  renderStartup(
+    <div className="flex min-h-full items-center justify-center px-6 pt-16 pb-8 text-sm text-rose-200">
+      <p role="alert">Invalid Tacet server configuration: {String(err)}</p>
+    </div>,
+  );
 }

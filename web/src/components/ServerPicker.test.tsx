@@ -143,4 +143,45 @@ describe("ServerPicker", () => {
     expect(container.textContent).toContain("Automatic discovery failed");
     expect(container.textContent).toContain("mDNS socket unavailable");
   });
+
+  it("still shows a discovery error banner when a rescan fails with existing servers listed", async () => {
+    const existingServer: DiscoveredServer = {
+      url: "http://192.168.1.42:4320",
+      name: "music-nas",
+      host: "192.168.1.42:4320",
+      version: "0.11.0",
+      source: "lan",
+      tls: false,
+      localLibrary: true,
+      qobuz: false,
+    };
+    const discoverServers = vi
+      .fn()
+      .mockResolvedValueOnce({
+        scanId: 1,
+        servers: [existingServer],
+        mdnsStatus: "ok",
+        tailscaleStatus: "unavailable",
+        tailscalePeersChecked: 0,
+      } satisfies DiscoverySummary)
+      .mockRejectedValueOnce(new Error("Network interface changed"));
+
+    await render(
+      <ServerPicker onConnect={vi.fn()} discoveryEnabled discoverServers={discoverServers} />,
+    );
+    await act(flush);
+    expect(container.textContent).toContain("music-nas");
+
+    const rescanBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("Rescan"),
+    );
+    await act(async () => {
+      rescanBtn!.click();
+      await flush();
+    });
+
+    expect(container.textContent).toContain("music-nas");
+    expect(container.textContent).toContain("Automatic discovery failed");
+    expect(container.textContent).toContain("Network interface changed");
+  });
 });

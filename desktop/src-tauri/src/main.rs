@@ -16,6 +16,11 @@ async fn discover_servers(app: tauri::AppHandle) -> Result<discovery::DiscoveryS
 }
 
 #[tauri::command]
+fn cancel_server_discovery(app: tauri::AppHandle) {
+    app.state::<discovery::DiscoveryManager>().cancel();
+}
+
+#[tauri::command]
 async fn endpoint_list_devices(
     app: tauri::AppHandle,
 ) -> Result<Vec<endpoint::AudioDevice>, String> {
@@ -75,6 +80,7 @@ fn main() {
         .manage(media::MediaController::default())
         .invoke_handler(tauri::generate_handler![
             discover_servers,
+            cancel_server_discovery,
             endpoint_list_devices,
             endpoint_start,
             endpoint_stop,

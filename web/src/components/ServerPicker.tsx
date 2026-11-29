@@ -1,5 +1,5 @@
 import { AlertCircle, ChevronRight, Laptop, Loader2, Lock, RefreshCw, Wifi } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { TacetClient } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -137,6 +137,8 @@ export function ServerPicker({
   const [summary, setSummary] = useState<DiscoverySummary | null>(null);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
   const [scanNonce, setScanNonce] = useState(0);
+  const onConnectRef = useRef(onConnect);
+  onConnectRef.current = onConnect;
 
   // Trigger connection when a discovered server card or manual form is submitted.
   useEffect(() => {
@@ -146,7 +148,7 @@ export function ServerPicker({
       .then(({ baseUrl, client }) => {
         if (controller.signal.aborted) return;
         rememberServer(baseUrl);
-        onConnect(client);
+        onConnectRef.current(client);
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
@@ -154,7 +156,7 @@ export function ServerPicker({
         setAttempt(null);
       });
     return () => controller.abort();
-  }, [attempt, onConnect]);
+  }, [attempt]);
 
   // Auto-discover local, LAN (mDNS), and Tailscale Tacet servers on desktop.
   useEffect(() => {
@@ -229,11 +231,14 @@ export function ServerPicker({
           {discoveryEnabled && (
             <div className="mt-6">
               <div className="mb-2.5 flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs font-medium text-white/65">
+                <div
+                  aria-live="polite"
+                  className="flex items-center gap-2 text-xs font-medium text-white/65"
+                >
                   {scanning ? (
                     <>
                       <span className="relative flex h-2 w-2">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:animate-none" />
                         <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
                       </span>
                       <span>Scanning network &amp; Tailscale…</span>
@@ -253,7 +258,7 @@ export function ServerPicker({
                   type="button"
                   onClick={handleRescan}
                   disabled={scanning || connecting}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-white/60 transition-colors hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-white/60 transition-colors hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <RefreshCw className={cn("h-3 w-3", scanning && "animate-spin")} />
                   <span>Rescan</span>
@@ -273,7 +278,7 @@ export function ServerPicker({
                           disabled={connecting}
                           onClick={() => handleSelectServer(srv.url)}
                           className={cn(
-                            "group flex w-full cursor-pointer items-center gap-3.5 rounded-2xl border px-3.5 py-3 text-left transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-60",
+                            "group flex w-full cursor-pointer items-center gap-3.5 rounded-2xl border px-3.5 py-3 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 disabled:cursor-not-allowed disabled:opacity-60",
                             isConnectingThis
                               ? "border-white/25 bg-white/[0.11]"
                               : "border-white/[0.08] bg-white/[0.04] hover:border-white/[0.18] hover:bg-white/[0.085]",
@@ -308,9 +313,11 @@ export function ServerPicker({
                               </span>
                             </div>
                             <div className="mt-0.5 flex items-center gap-1.5 text-xs text-white/50">
-                              <span className="truncate font-mono">{srv.host}</span>
+                              <span className="min-w-0 truncate font-mono">{srv.host}</span>
                               {srv.version && (
-                                <span className="shrink-0 text-white/35">· v{srv.version}</span>
+                                <span className="max-w-[7rem] shrink-0 truncate text-white/35">
+                                  · v{srv.version}
+                                </span>
                               )}
                             </div>
                           </div>
@@ -344,18 +351,23 @@ export function ServerPicker({
                     </div>
                   </div>
                 </div>
-              ) : discoveryError ? (
-                <div
-                  role="status"
-                  className="rounded-2xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3.5 text-center"
-                >
-                  <p className="text-xs font-medium text-amber-200">Automatic discovery failed</p>
-                  <p className="mt-1 text-[11px] text-amber-200/70">{discoveryError}</p>
-                </div>
-              ) : (
+              ) : !discoveryError ? (
                 <div className="rounded-2xl border border-dashed border-white/[0.1] bg-white/[0.02] px-4 py-3.5 text-center">
                   <p className="text-xs font-medium text-white/65">No servers found automatically</p>
                   <p className="mt-1 text-[11px] text-white/40">{formatDiscoveryHint(summary)}</p>
+                </div>
+              ) : null}
+
+              {discoveryError && (
+                <div
+                  role="status"
+                  className={cn(
+                    "rounded-2xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3 text-center",
+                    servers.length > 0 && "mt-2.5",
+                  )}
+                >
+                  <p className="text-xs font-medium text-amber-200">Automatic discovery failed</p>
+                  <p className="mt-1 text-[11px] text-amber-200/70">{discoveryError}</p>
                 </div>
               )}
 

@@ -120,7 +120,10 @@ pub fn sanitize_dns_label(raw: &str) -> String {
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.is_empty() && !out.ends_with('-') {
+        } else if (ch == '-' || ch == '_' || ch == ' ' || ch == '.')
+            && !out.is_empty()
+            && !out.ends_with('-')
+        {
             out.push('-');
         }
         if out.len() >= 63 {
@@ -145,9 +148,21 @@ fn build_service_info(
     let host_label = sanitize_dns_label(&display);
     let host_fqdn = format!("{host_label}.local.");
 
-    // Keep instance name unique across multiple ports on the same host.
-    let instance_base = format!("tacet-{host_label}-{port}");
-    let instance_name = sanitize_dns_label(&instance_base);
+    // Keep instance name unique across multiple ports on the same host by
+    // reserving space for the `tacet-` prefix and `-{port}` suffix inside the
+    // 63-byte RFC 1123 DNS label limit.
+    let prefix = "tacet-";
+    let suffix = format!("-{port}");
+    let max_host_len = 63usize.saturating_sub(prefix.len() + suffix.len());
+    let truncated_host = host_label
+        .get(..host_label.len().min(max_host_len))
+        .unwrap_or(&host_label)
+        .trim_end_matches('-');
+    let instance_name = if truncated_host.is_empty() {
+        format!("tacet{suffix}")
+    } else {
+        format!("{prefix}{truncated_host}{suffix}")
+    };
 
     let mut props = HashMap::new();
     props.insert("version".to_string(), version.to_string());
@@ -173,6 +188,7 @@ mod tests {
         );
         assert_eq!(clean_display_hostname("   "), None);
         assert_eq!(sanitize_dns_label("Nick's Mac Studio!"), "nicks-mac-studio");
+        assert_eq!(sanitize_dns_label("nas.home.arpa"), "nas-home-arpa");
         assert_eq!(sanitize_dns_label("---"), "tacet");
     }
 
@@ -186,5 +202,13 @@ mod tests {
         assert_eq!(info.get_property_val_str("api"), Some("1"));
         assert_eq!(info.get_property_val_str("name"), Some("music-nas"));
         assert_eq!(info.get_property_val_str("id"), Some("srv-123"));
+
+        // Long hostnames must still preserve the port suffix within the 63-byte DNS label limit.
+        let long_host = "a".repeat(80);
+        let long_info = build_service_info(4321, &long_host, "0.11.0", "srv-456").unwrap();
+        let fullname = long_info.get_fullname();
+        let label = fullname.split('.').next().unwrap();
+        assert!(label.len() <= 63);
+        assert!(label.ends_with("-4321"));
     }
 }

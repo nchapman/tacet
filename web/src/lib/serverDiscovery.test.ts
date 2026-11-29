@@ -38,6 +38,23 @@ describe("mergeDiscoveredServers", () => {
       "tailscale:music-nas",
     ]);
   });
+
+  it("collapses multi-homed LAN entries sharing the same serverId deterministically", () => {
+    const merged = mergeDiscoveredServers(
+      [
+        makeServer({ url: "http://192.168.1.20:4320", name: "studio", source: "lan", serverId: "srv-1" }),
+      ],
+      [
+        makeServer({ url: "http://192.168.1.10:4320", name: "studio", source: "lan", serverId: "srv-1" }),
+        makeServer({ url: "https://studio.tail123.ts.net", name: "studio", source: "tailscale", serverId: "srv-1" }),
+      ],
+    );
+
+    expect(merged.map((s) => s.url)).toEqual([
+      "http://192.168.1.10:4320",
+      "https://studio.tail123.ts.net",
+    ]);
+  });
 });
 
 describe("formatDiscoveryHint", () => {

@@ -45,21 +45,27 @@ export function mergeDiscoveredServers(
   for (const srv of [...existing, ...incoming]) {
     byUrl.set(srv.url.toLowerCase(), srv);
   }
-  const all = Array.from(byUrl.values());
-  const localIds = new Set(
-    all
-      .filter((s) => s.source === "local" && s.serverId)
-      .map((s) => s.serverId as string),
-  );
-  const filtered = all.filter(
-    (s) => !(s.source === "lan" && s.serverId && localIds.has(s.serverId)),
-  );
-  return filtered.sort((a, b) => {
+  const sorted = Array.from(byUrl.values()).sort((a, b) => {
     const srcDiff = SOURCE_ORDER[a.source] - SOURCE_ORDER[b.source];
     if (srcDiff !== 0) return srcDiff;
     const nameDiff = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
     if (nameDiff !== 0) return nameDiff;
     return a.url.localeCompare(b.url);
+  });
+  const localIds = new Set(
+    sorted
+      .filter((s) => s.source === "local" && s.serverId)
+      .map((s) => s.serverId as string),
+  );
+  const seenLanIds = new Set<string>();
+  return sorted.filter((s) => {
+    if (s.source === "lan" && s.serverId) {
+      if (localIds.has(s.serverId) || seenLanIds.has(s.serverId)) {
+        return false;
+      }
+      seenLanIds.add(s.serverId);
+    }
+    return true;
   });
 }
 
@@ -83,6 +89,28 @@ export async function discoverDesktopServers(
 
   let activeScanId: number | null = null;
   let unlisten: (() => void) | null = null;
+  const detach = () => {
+    const fn = unlisten;
+    unlisten = null;
+    fn?.();
+  };
+  const onAbort = () => {
+    detach();
+    void invoke("cancel_server_discovery").catch(() => {});
+  };
+
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      return {
+        scanId: 0,
+        servers: [],
+        mdnsStatus: "unavailable",
+        tailscaleStatus: "unavailable",
+        tailscalePeersChecked: 0,
+      };
+    }
+    options.signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   try {
     unlisten = await listen<DiscoveryEvent>("server-discovery", (event) => {
@@ -91,13 +119,14 @@ export async function discoverDesktopServers(
       if (payload.type === "started") {
         activeScanId = payload.scanId;
       } else if (payload.type === "found") {
-        if (activeScanId === null || payload.scanId === activeScanId) {
+        if (activeScanId !== null && payload.scanId === activeScanId) {
           options?.onServerFound?.(payload.server);
         }
       }
     });
 
     if (options?.signal?.aborted) {
+      detach();
       return {
         scanId: 0,
         servers: [],
@@ -113,7 +142,8 @@ export async function discoverDesktopServers(
       servers: mergeDiscoveredServers([], summary.servers),
     };
   } finally {
-    unlisten?.();
+    options?.signal?.removeEventListener("abort", onAbort);
+    detach();
   }
 }
 

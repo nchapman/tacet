@@ -22,8 +22,15 @@ const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const TCP_PRECHECK_TIMEOUT: Duration = Duration::from_millis(500);
 const TAILSCALE_CMD_TIMEOUT: Duration = Duration::from_millis(2500);
 const TAILSCALE_SCAN_BUDGET: Duration = Duration::from_secs(4);
+const MAX_MDNS_PROBES: usize = 48;
+const MAX_MDNS_ADDRS_PER_SERVICE: usize = 4;
+const MDNS_PROBE_CONCURRENCY: usize = 8;
 const MAX_TAILSCALE_PEERS: usize = 128;
 const TAILSCALE_PROBE_CONCURRENCY: usize = 16;
+const MAX_INFO_BODY_BYTES: usize = 32 * 1024;
+const MAX_DISPLAY_NAME_CHARS: usize = 64;
+const MAX_VERSION_CHARS: usize = 32;
+const MAX_SERVER_ID_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -134,6 +141,8 @@ struct TailscalePeerJson {
     online: bool,
     #[serde(rename = "OS", default)]
     os: String,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +172,14 @@ fn build_http_client() -> Result<reqwest::Client, String> {
 }
 
 impl DiscoveryManager {
+    pub fn cancel(&self) {
+        if let Ok(mut guard) = self.cancel_tx.lock() {
+            if let Some(prev) = guard.take() {
+                let _ = prev.send(true);
+            }
+        }
+    }
+
     pub async fn discover(&self, app: AppHandle) -> Result<DiscoverySummary, String> {
         let scan_id = self.scan_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -219,7 +236,7 @@ struct DiscoveryCollector {
 #[derive(Default)]
 struct CollectorState {
     seen_urls: HashSet<String>,
-    local_server_ids: HashSet<String>,
+    seen_local_or_lan_ids: HashSet<String>,
     servers: Vec<DiscoveredServer>,
 }
 
@@ -239,9 +256,20 @@ impl DiscoveryCollector {
             if !state.seen_urls.insert(url_key) {
                 return;
             }
-            if server.source == DiscoverySource::Local {
-                if let Some(sid) = &server.server_id {
-                    state.local_server_ids.insert(sid.clone());
+            if let Some(sid) = &server.server_id {
+                match server.source {
+                    DiscoverySource::Local => {
+                        state.seen_local_or_lan_ids.insert(sid.clone());
+                    }
+                    DiscoverySource::Lan => {
+                        if !state.seen_local_or_lan_ids.insert(sid.clone()) {
+                            // Already recorded on localhost or another LAN interface;
+                            // dedupe_and_sort_servers still guarantees Local wins if
+                            // Local arrives after Lan.
+                            return;
+                        }
+                    }
+                    DiscoverySource::Tailscale => {}
                 }
             }
             state.servers.push(server.clone());
@@ -274,21 +302,8 @@ fn dedupe_and_sort_servers(mut servers: Vec<DiscoveredServer>) -> Vec<Discovered
         .filter_map(|s| s.server_id.clone())
         .collect();
 
-    // If the exact same running process was found on 127.0.0.1 and via LAN mDNS,
-    // keep the Local entry (always reachable even across Wi-Fi changes). Keep
-    // Tailscale HTTPS/remote entries separately so users can pick Tailscale.
-    servers.retain(|s| {
-        if s.source == DiscoverySource::Lan {
-            if let Some(sid) = &s.server_id {
-                return !local_ids.contains(sid);
-            }
-        }
-        true
-    });
-
-    let mut seen_urls = HashSet::new();
-    servers.retain(|s| seen_urls.insert(s.url.to_ascii_lowercase()));
-
+    // Sort deterministically first so multi-homed LAN duplicates always keep the
+    // same preferred entry regardless of which NIC answered first.
     servers.sort_by(|a, b| {
         a.source
             .cmp(&b.source)
@@ -299,6 +314,27 @@ fn dedupe_and_sort_servers(mut servers: Vec<DiscoveredServer>) -> Vec<Discovered
             })
             .then_with(|| a.url.cmp(&b.url))
     });
+
+    // If the exact same running process was found on 127.0.0.1 and via LAN mDNS,
+    // keep the Local entry (always reachable even across Wi-Fi changes). Also
+    // collapse duplicate LAN cards for multi-homed servers (e.g. Ethernet + Wi-Fi).
+    // Keep Tailscale entries separately so users can deliberately pick Tailscale.
+    let mut seen_lan_ids = HashSet::new();
+    let mut seen_urls = HashSet::new();
+    servers.retain(|s| {
+        if !seen_urls.insert(s.url.to_ascii_lowercase()) {
+            return false;
+        }
+        if s.source == DiscoverySource::Lan {
+            if let Some(sid) = &s.server_id {
+                if local_ids.contains(sid) || !seen_lan_ids.insert(sid.clone()) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
     servers
 }
 
@@ -357,6 +393,7 @@ async fn discover_mdns(
 
     let mut probed = HashSet::new();
     let mut probe_tasks = Vec::new();
+    let sem = Arc::new(Semaphore::new(MDNS_PROBE_CONCURRENCY));
     let sleep = tokio::time::sleep(MDNS_BROWSE_WINDOW);
     tokio::pin!(sleep);
 
@@ -372,45 +409,63 @@ async fn discover_mdns(
             ev = receiver.recv_async() => {
                 match ev {
                     Ok(ServiceEvent::ServiceResolved(info)) => {
+                        if probe_tasks.len() >= MAX_MDNS_PROBES {
+                            continue;
+                        }
                         let port = info.get_port();
+                        if port == 0 {
+                            continue;
+                        }
                         let fallback_name = info
                             .get_property_val_str("name")
                             .and_then(clean_display_name)
                             .or_else(|| clean_display_name(info.get_hostname()));
-                        let Some(ip) = pick_preferred_lan_v4(info.get_addresses_v4()) else {
-                            continue;
-                        };
-                        if !probed.insert((ip, port)) {
+                        let candidates: Vec<Ipv4Addr> = ordered_lan_candidates_v4(info.get_addresses_v4())
+                            .into_iter()
+                            .filter(|&ip| probed.insert((ip, port)))
+                            .take(MAX_MDNS_ADDRS_PER_SERVICE)
+                            .collect();
+                        if candidates.is_empty() {
                             continue;
                         }
+                        let sem = Arc::clone(&sem);
                         let client = client.clone();
                         let collector = Arc::clone(&collector);
                         let cancel = cancel_rx.clone();
                         probe_tasks.push(tokio::spawn(async move {
-                            let url = format!("http://{ip}:{port}");
-                            let Some(info) = probe_tacet_info(&client, &url, HTTP_PROBE_TIMEOUT).await else {
+                            let Ok(_permit) = sem.acquire_owned().await else {
                                 return;
                             };
-                            if *cancel.borrow() {
+                            for ip in candidates {
+                                if *cancel.borrow() {
+                                    return;
+                                }
+                                let url = format!("http://{ip}:{port}");
+                                let Some(info) = probe_tacet_info(&client, &url, HTTP_PROBE_TIMEOUT).await else {
+                                    continue;
+                                };
+                                if *cancel.borrow() {
+                                    return;
+                                }
+                                let name = info
+                                    .hostname
+                                    .as_deref()
+                                    .and_then(clean_display_name)
+                                    .or(fallback_name)
+                                    .unwrap_or_else(|| ip.to_string());
+                                collector.record(DiscoveredServer {
+                                    url,
+                                    name,
+                                    host: format!("{ip}:{port}"),
+                                    version: info.version,
+                                    source: DiscoverySource::Lan,
+                                    tls: false,
+                                    server_id: info.server_id,
+                                    local_library: info.capabilities.local_library,
+                                    qobuz: info.capabilities.qobuz,
+                                });
                                 return;
                             }
-                            let name = info
-                                .hostname
-                                .as_deref()
-                                .and_then(clean_display_name)
-                                .or(fallback_name)
-                                .unwrap_or_else(|| ip.to_string());
-                            collector.record(DiscoveredServer {
-                                url,
-                                name,
-                                host: format!("{ip}:{port}"),
-                                version: info.version,
-                                source: DiscoverySource::Lan,
-                                tls: false,
-                                server_id: info.server_id,
-                                local_library: info.capabilities.local_library,
-                                qobuz: info.capabilities.qobuz,
-                            });
                         }));
                     }
                     Ok(_) => {}
@@ -436,7 +491,7 @@ async fn discover_tailscale(
         return (TailscaleState::Unavailable, 0);
     }
 
-    let status_json = match run_tailscale_status().await {
+    let status_json = match run_tailscale_status(&mut cancel_rx).await {
         Some(json) => json,
         None => return (TailscaleState::Unavailable, 0),
     };
@@ -630,73 +685,143 @@ async fn probe_tacet_info(
     base_url: &str,
     max_wait: Duration,
 ) -> Option<ProbeServerInfo> {
+    let deadline = tokio::time::Instant::now() + max_wait;
     let info_url = format!("{}/api/v1/info", base_url.trim_end_matches('/'));
-    let resp = timeout(max_wait, client.get(&info_url).send())
+    let mut resp = timeout(max_wait, client.get(&info_url).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let info = timeout(max_wait, resp.json::<ProbeServerInfo>())
-        .await
-        .ok()?
-        .ok()?;
-    if info.name == "tacet" && info.api_version == 1 {
-        Some(info)
-    } else {
-        None
+    if let Some(len) = resp.content_length() {
+        if len > MAX_INFO_BODY_BYTES as u64 {
+            return None;
+        }
     }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        timeout(remaining, resp.chunk()).await.ok()?.ok()?
+    } {
+        if body.len().saturating_add(chunk.len()) > MAX_INFO_BODY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    parse_probe_server_info(&body)
+}
+
+fn parse_probe_server_info(body: &[u8]) -> Option<ProbeServerInfo> {
+    if body.len() > MAX_INFO_BODY_BYTES {
+        return None;
+    }
+    let mut info: ProbeServerInfo = serde_json::from_slice(body).ok()?;
+    if info.name != "tacet" || info.api_version != 1 {
+        return None;
+    }
+    info.version = clean_bounded_text(&info.version, MAX_VERSION_CHARS).unwrap_or_default();
+    info.hostname = info.hostname.as_deref().and_then(clean_display_name);
+    info.server_id = info
+        .server_id
+        .as_deref()
+        .and_then(|s| clean_bounded_text(s, MAX_SERVER_ID_CHARS));
+    Some(info)
 }
 
 fn tailscale_binary_candidates() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         vec![
-            PathBuf::from("tailscale"),
             PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
             PathBuf::from("/opt/homebrew/bin/tailscale"),
             PathBuf::from("/usr/local/bin/tailscale"),
+            PathBuf::from("tailscale"),
         ]
     }
     #[cfg(target_os = "windows")]
     {
-        vec![
-            PathBuf::from("tailscale.exe"),
+        let mut candidates = vec![
             PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"),
             PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
-        ]
+        ];
+        // Also search explicit PATH entries without falling back to the current working directory.
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.is_absolute() {
+                    let candidate = dir.join("tailscale.exe");
+                    if !candidates.contains(&candidate) {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+        }
+        candidates
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         vec![
-            PathBuf::from("tailscale"),
             PathBuf::from("/usr/bin/tailscale"),
             PathBuf::from("/usr/local/bin/tailscale"),
+            PathBuf::from("tailscale"),
         ]
     }
 }
 
-async fn run_tailscale_status() -> Option<String> {
+async fn run_tailscale_status(cancel_rx: &mut watch::Receiver<bool>) -> Option<String> {
     for bin in tailscale_binary_candidates() {
+        if *cancel_rx.borrow() {
+            return None;
+        }
         let mut cmd = Command::new(&bin);
-        cmd.args(["status", "--json"]);
+        cmd.args(["status", "--json"]).kill_on_drop(true);
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let Ok(Ok(output)) = timeout(TAILSCALE_CMD_TIMEOUT, cmd.output()).await else {
-            continue;
+
+        let result = tokio::select! {
+            biased;
+            _ = async {
+                while !*cancel_rx.borrow() {
+                    if cancel_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => return None,
+            res = timeout(TAILSCALE_CMD_TIMEOUT, cmd.output()) => res,
         };
-        if !output.status.success() {
-            continue;
-        }
+
+        let output = match result {
+            Ok(Ok(output)) => output,
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            // Binary existed and either timed out or failed to execute; don't amplify
+            // timeouts by retrying duplicate wrapper paths serially.
+            Ok(Err(_)) | Err(_) => return None,
+        };
+
+        // Even when `tailscale status --json` exits non-zero (e.g. daemon stopped),
+        // it often still emits valid JSON containing `BackendState`.
         if let Ok(text) = String::from_utf8(output.stdout) {
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() && serde_json::from_str::<TailscaleStatusJson>(&text).is_ok()
+            {
                 return Some(text);
             }
         }
+        return None;
     }
     None
 }
@@ -709,6 +834,20 @@ fn is_tailscale_cgnat_v4(ip: Ipv4Addr) -> bool {
 fn is_mobile_os(os: &str) -> bool {
     let lower = os.trim().to_ascii_lowercase();
     lower == "ios" || lower == "android"
+}
+
+fn is_mullvad_exit_node(peer: &TailscalePeerJson) -> bool {
+    let dns = peer
+        .dns_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if dns.ends_with(".mullvad.ts.net") {
+        return true;
+    }
+    peer.tags
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case("tag:mullvad-exit-node"))
 }
 
 fn parse_tailscale_targets(raw_json: &str) -> (TailscaleState, Vec<TailscaleTarget>) {
@@ -726,7 +865,7 @@ fn parse_tailscale_targets(raw_json: &str) -> (TailscaleState, Vec<TailscaleTarg
         if targets.len() >= MAX_TAILSCALE_PEERS {
             return;
         }
-        if !peer.online || (!is_self && is_mobile_os(&peer.os)) {
+        if !peer.online || (!is_self && (is_mobile_os(&peer.os) || is_mullvad_exit_node(&peer))) {
             return;
         }
         let Some(ipv4) = peer
@@ -766,7 +905,16 @@ fn parse_tailscale_targets(raw_json: &str) -> (TailscaleState, Vec<TailscaleTarg
     }
 
     let mut peer_list: Vec<TailscalePeerJson> = parsed.peers.into_values().collect();
-    peer_list.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+    peer_list.sort_by(|a, b| {
+        a.host_name
+            .to_ascii_lowercase()
+            .cmp(&b.host_name.to_ascii_lowercase())
+            .then_with(|| {
+                a.dns_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.dns_name.to_ascii_lowercase())
+            })
+    });
     for peer in peer_list {
         push_peer(peer, false);
     }
@@ -774,45 +922,92 @@ fn parse_tailscale_targets(raw_json: &str) -> (TailscaleState, Vec<TailscaleTarg
     (TailscaleState::Scanned, targets)
 }
 
-fn pick_preferred_lan_v4(addrs: HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
-    let mut non_loopback: Vec<Ipv4Addr> = addrs
+fn is_cloud_metadata_v4(ip: Ipv4Addr) -> bool {
+    ip == Ipv4Addr::new(169, 254, 169, 254)
+}
+
+/// Strictly allowlists private RFC 1918 LAN IPv4 addresses (plus non-metadata
+/// link-local as a last resort) and orders them deterministically so multi-homed
+/// hosts (e.g. Docker `172.17.x.x` + home LAN `192.168.x.x`) probe the LAN NIC
+/// first and can fall back cleanly.
+fn ordered_lan_candidates_v4(addrs: HashSet<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut allowed: Vec<Ipv4Addr> = addrs
         .into_iter()
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .filter(|ip| ip.is_private() || (ip.is_link_local() && !is_cloud_metadata_v4(*ip)))
         .collect();
-    non_loopback.sort_by_key(|ip| {
-        // Prefer RFC1918 private LAN over link-local/CGNAT.
-        if ip.is_private() {
+    allowed.sort_by_key(|ip| {
+        let [a, b, ..] = ip.octets();
+        let rank = if a == 192 && b == 168 {
             0
-        } else if ip.is_link_local() {
+        } else if a == 10 {
+            1
+        } else if ip.is_private() {
+            // 172.16.0.0/12 (frequently used by Docker/container bridges)
             2
         } else {
-            1
-        }
+            // 169.254.0.0/16 link-local
+            3
+        };
+        (rank, ip.octets())
     });
-    non_loopback.into_iter().next()
+    allowed
 }
 
 fn clean_dns_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('.');
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.contains("..") {
+        return None;
+    }
+    let valid = trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    if valid {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn is_disallowed_control_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        )
+}
+
+fn clean_bounded_text(raw: &str, max_chars: usize) -> Option<String> {
+    let sanitized: String = raw
+        .chars()
+        .filter(|ch| !is_disallowed_control_char(*ch))
+        .collect();
+    let trimmed: String = sanitized.trim().chars().take(max_chars).collect();
+    let trimmed = trimmed.trim();
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_ascii_lowercase())
+        Some(trimmed.to_string())
     }
 }
 
 fn clean_display_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('.');
+    let sanitized: String = raw
+        .chars()
+        .filter(|ch| !is_disallowed_control_char(*ch))
+        .collect();
+    let trimmed = sanitized.trim().trim_end_matches('.');
     let without_local = trimmed
         .strip_suffix(".local")
         .or_else(|| trimmed.strip_suffix(".LOCAL"))
         .unwrap_or(trimmed)
         .trim();
-    if without_local.is_empty() {
-        None
-    } else {
-        Some(without_local.to_string())
-    }
+    clean_bounded_text(without_local, MAX_DISPLAY_NAME_CHARS)
 }
 
 #[cfg(test)]
@@ -878,7 +1073,51 @@ mod tests {
     }
 
     #[test]
-    fn dedupes_same_process_lan_against_local_but_keeps_tailscale_distinct() {
+    fn skips_mullvad_exit_nodes_and_sorts_case_insensitively() {
+        let raw = r#"{
+            "BackendState": "Running",
+            "Peer": {
+                "m1": {
+                    "HostName": "al-tia-wg-001",
+                    "DNSName": "al-tia-wg-001.mullvad.ts.net.",
+                    "TailscaleIPs": ["100.64.1.1"],
+                    "Online": true,
+                    "OS": "linux"
+                },
+                "m2": {
+                    "HostName": "de-fra-exit",
+                    "DNSName": "de-fra-exit.tail123.ts.net.",
+                    "TailscaleIPs": ["100.64.1.2"],
+                    "Online": true,
+                    "OS": "linux",
+                    "Tags": ["tag:mullvad-exit-node"]
+                },
+                "p1": {
+                    "HostName": "zeta-nas",
+                    "DNSName": "zeta-nas.tail123.ts.net.",
+                    "TailscaleIPs": ["100.88.10.9"],
+                    "Online": true,
+                    "OS": "linux"
+                },
+                "p2": {
+                    "HostName": "Alpha-Server",
+                    "DNSName": "alpha-server.tail123.ts.net.",
+                    "TailscaleIPs": ["100.88.10.8"],
+                    "Online": true,
+                    "OS": "linux"
+                }
+            }
+        }"#;
+
+        let (state, targets) = parse_tailscale_targets(raw);
+        assert_eq!(state, TailscaleState::Scanned);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].display_name, "Alpha-Server");
+        assert_eq!(targets[1].display_name, "zeta-nas");
+    }
+
+    #[test]
+    fn dedupes_same_process_lan_against_local_and_multi_homed_lan_but_keeps_tailscale() {
         let mk =
             |url: &str, name: &str, source: DiscoverySource, sid: Option<&str>| DiscoveredServer {
                 url: url.into(),
@@ -912,7 +1151,13 @@ mod tests {
                 Some("s-local"),
             ),
             mk(
-                "http://192.168.1.9:4320",
+                "http://192.168.1.20:4320",
+                "nas",
+                DiscoverySource::Lan,
+                Some("s-nas"),
+            ),
+            mk(
+                "http://192.168.1.10:4320",
                 "nas",
                 DiscoverySource::Lan,
                 Some("s-nas"),
@@ -922,24 +1167,62 @@ mod tests {
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].source, DiscoverySource::Local);
         assert_eq!(result[1].source, DiscoverySource::Lan);
-        assert_eq!(result[1].name, "nas");
+        assert_eq!(result[1].url, "http://192.168.1.10:4320");
         assert_eq!(result[2].source, DiscoverySource::Tailscale);
         assert_eq!(result[2].name, "nas");
     }
 
     #[test]
-    fn prefers_rfc1918_lan_ipv4_over_link_local() {
+    fn ordered_lan_candidates_rejects_public_metadata_cgnat_and_deprioritizes_docker_bridge() {
         let addrs: HashSet<Ipv4Addr> = [
-            Ipv4Addr::new(169, 254, 10, 2),
-            Ipv4Addr::new(192, 168, 1, 42),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(100, 88, 10, 5),
+            Ipv4Addr::new(224, 0, 0, 251),
             Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 10, 2),
+            Ipv4Addr::new(172, 17, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 15),
+            Ipv4Addr::new(192, 168, 1, 42),
         ]
         .into_iter()
         .collect();
         assert_eq!(
-            pick_preferred_lan_v4(addrs),
-            Some(Ipv4Addr::new(192, 168, 1, 42))
+            ordered_lan_candidates_v4(addrs),
+            vec![
+                Ipv4Addr::new(192, 168, 1, 42),
+                Ipv4Addr::new(10, 0, 0, 15),
+                Ipv4Addr::new(172, 17, 0, 1),
+                Ipv4Addr::new(169, 254, 10, 2),
+            ]
         );
+    }
+
+    #[test]
+    fn parse_probe_server_info_rejects_oversized_body_and_sanitizes_metadata() {
+        let oversized = vec![b' '; MAX_INFO_BODY_BYTES + 1];
+        assert!(parse_probe_server_info(&oversized).is_none());
+
+        let long_version = "9".repeat(120);
+        let payload = format!(
+            r#"{{"name":"tacet","version":"{long_version}\u0007\u202E","apiVersion":1,"hostname":"nas\u0000\u202E.local","serverId":"abc\n123"}}"#
+        );
+        let info = parse_probe_server_info(payload.as_bytes()).expect("valid info");
+        assert_eq!(info.version.len(), MAX_VERSION_CHARS);
+        assert_eq!(info.hostname.as_deref(), Some("nas"));
+        assert_eq!(info.server_id.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn clean_dns_name_rejects_unsafe_characters() {
+        assert_eq!(
+            clean_dns_name("Kamek.Tail94dbe.ts.net."),
+            Some("kamek.tail94dbe.ts.net".into())
+        );
+        assert_eq!(clean_dns_name("bad/host.ts.net"), None);
+        assert_eq!(clean_dns_name("user@host.ts.net"), None);
+        assert_eq!(clean_dns_name("a..b.ts.net"), None);
+        assert_eq!(clean_dns_name("-bad.ts.net"), None);
     }
 
     #[test]

@@ -40,7 +40,7 @@
         }]
       }, {
         "identifier": "media-controls",
-        "description": "Receive native OS media key and Now Playing transport events.",
+        "description": "Receive native OS media key, Now Playing transport, and server discovery events.",
         "windows": ["main"],
         "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
       }],
