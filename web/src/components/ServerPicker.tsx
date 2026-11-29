@@ -4,7 +4,7 @@ import type { TacetClient } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { desktop } from "@/lib/platform";
-import { connectToServer, rememberedServer, rememberServer } from "@/lib/serverConnection";
+import { connectToServer, normalizeServerUrl, rememberedServer, rememberServer } from "@/lib/serverConnection";
 import {
   discoverDesktopServers,
   formatDiscoveryHint,
@@ -19,6 +19,16 @@ const NOISE_DATA_URI =
   "url(\"data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E\")";
 
 /** Tacet vinyl-disc brand emblem matching web/public/favicon.svg. */
+function isValidServerUrl(input: string): boolean {
+  if (!input.trim()) return false;
+  try {
+    const normalized = normalizeServerUrl(input);
+    return new URL(normalized).hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function TacetMark({ className }: { className?: string }) {
   return (
     <svg
@@ -204,6 +214,7 @@ export function ServerPicker({
   }, []);
 
   const connecting = attempt !== null;
+  const hasValidManualUrl = isValidServerUrl(url);
 
   return (
     <main className="relative flex min-h-full items-center justify-center px-5 pt-14 pb-10">
@@ -436,8 +447,13 @@ export function ServerPicker({
 
             <Button
               type="submit"
-              disabled={connecting}
-              className="h-11 w-full rounded-xl bg-white text-sm font-medium text-zinc-950 shadow-sm hover:bg-white/90"
+              disabled={connecting || !hasValidManualUrl}
+              className={cn(
+                "h-11 w-full rounded-xl text-sm font-medium transition-colors duration-150",
+                hasValidManualUrl
+                  ? "bg-white text-zinc-950 shadow-sm hover:bg-white/90"
+                  : "border border-white/[0.09] bg-white/[0.05] text-white/45 shadow-none hover:bg-white/[0.05] disabled:opacity-100",
+              )}
             >
               {connecting ? (
                 <>

@@ -184,4 +184,41 @@ describe("ServerPicker", () => {
     expect(container.textContent).toContain("Automatic discovery failed");
     expect(container.textContent).toContain("Network interface changed");
   });
+
+  it("keeps the manual Connect button muted and disabled until a valid server URL is entered", async () => {
+    const discoverServers = vi.fn(async () => ({
+      scanId: 1,
+      servers: [],
+      mdnsStatus: "ok",
+      tailscaleStatus: "unavailable",
+      tailscalePeersChecked: 0,
+    } satisfies DiscoverySummary));
+
+    await render(
+      <ServerPicker onConnect={vi.fn()} discoveryEnabled discoverServers={discoverServers} />,
+    );
+    await act(flush);
+
+    const input = container.querySelector<HTMLInputElement>('input[type="url"]')!;
+    const submitBtn = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.className).not.toContain("bg-white ");
+
+    const setInputValue = (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    await act(async () => {
+      setInputValue("not-a-url");
+    });
+    expect(submitBtn.disabled).toBe(true);
+
+    await act(async () => {
+      setInputValue("http://nas.local:4320");
+    });
+    expect(submitBtn.disabled).toBe(false);
+    expect(submitBtn.className).toContain("bg-white");
+  });
 });
