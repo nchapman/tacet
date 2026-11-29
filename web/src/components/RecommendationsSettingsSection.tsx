@@ -133,7 +133,7 @@ export function RecommendationsSettingsSection({
       queryClient.setQueryData(queryKeys.recommendations.status, next);
       if (enabled && !next.loaded) {
         onNotify?.(
-          "Recommendation Model Enabled",
+          "Personal Curator Enabled",
           next.bundleReady
             ? "Loading recommendation model…"
             : `Downloading ${variantLabel(next.variant)} model (~${next.approxSizeMb} MB)…`,
@@ -289,17 +289,17 @@ export function RecommendationsSettingsSection({
         </div>
       )}
 
-      {/* Music Graph Model */}
+      {/* Personal Curator */}
       <div className="border-t border-white/[0.06] pt-4 space-y-3">
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <div className="text-sm font-medium text-white">Music graph model</div>
+            <div className="text-sm font-medium text-white">Personal curator</div>
             <p className="text-xs text-muted-foreground">
-              Powers personalized similar albums, artists, tracks, Discover, and radio offline.
+              Curates recommendations, radio, and Discover, privately, on your server.
             </p>
           </div>
           <Switch
-            aria-label="Music graph model"
+            aria-label="Personal curator"
             checked={Boolean(rec?.enabled)}
             disabled={recBusy || recQuery.isLoading}
             onCheckedChange={(checked) => void handleUpdateRec(checked)}
