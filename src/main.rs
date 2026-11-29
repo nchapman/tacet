@@ -177,13 +177,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "tacet listening");
 
-    let mdns_advertiser = start_mdns_advertiser(cli.port, &state);
+    let mdns_advertiser = start_mdns_advertiser(cli.port, Arc::clone(&state)).await;
 
     serve_with_drain(listener, router, state.shutdown.clone()).await;
 
     tracing::info!("shutting down tacet...");
     if let Some(adv) = mdns_advertiser {
-        adv.stop();
+        let _ = tokio::task::spawn_blocking(move || adv.stop()).await;
     }
     upnp_monitor.stop();
     cast_monitor.stop();
@@ -194,30 +194,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn start_mdns_advertiser(port: u16, state: &AppState) -> Option<tacet::advertise::MdnsAdvertiser> {
-    if let Some(ts_url) = tacet::advertise::detect_tailscale_url(port) {
-        tracing::info!(url = %ts_url, "detected Tailscale server address");
-        state.set_tailscale_url(Some(ts_url));
-    }
-    match tacet::advertise::MdnsAdvertiser::start(
-        port,
-        &state.hostname,
-        tacet::api::SERVER_VERSION,
-        &state.server_id,
-    ) {
-        Ok(adv) => {
-            tracing::info!(
-                service = tacet::advertise::SERVICE_TYPE,
-                port,
-                "advertising server over mDNS"
-            );
-            Some(adv)
+async fn start_mdns_advertiser(
+    port: u16,
+    state: Arc<AppState>,
+) -> Option<tacet::advertise::MdnsAdvertiser> {
+    tokio::task::spawn_blocking(move || {
+        if let Some(ts_url) = tacet::advertise::detect_tailscale_url(port) {
+            tracing::info!(url = %ts_url, "detected Tailscale server address");
+            state.set_tailscale_url(Some(ts_url));
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "mDNS server advertisement unavailable");
-            None
+        match tacet::advertise::MdnsAdvertiser::start(
+            port,
+            &state.hostname,
+            tacet::api::SERVER_VERSION,
+            &state.server_id,
+        ) {
+            Ok(adv) => {
+                tracing::info!(
+                    service = tacet::advertise::SERVICE_TYPE,
+                    port,
+                    "advertising server over mDNS"
+                );
+                Some(adv)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "mDNS server advertisement unavailable");
+                None
+            }
         }
-    }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn start_background_workers(

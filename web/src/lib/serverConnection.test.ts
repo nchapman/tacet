@@ -112,5 +112,19 @@ describe("React server selection", () => {
     expect(
       await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
     ).toBe("http://192.168.1.42:4320");
+
+    // Aborted signal -> rethrows instead of issuing a second probe
+    const controller = new AbortController();
+    controller.abort();
+    const fetchAborted = vi.fn().mockRejectedValue(new DOMException("Aborted", "AbortError"));
+    vi.stubGlobal("fetch", fetchAborted);
+    await expect(
+      resolveReachableServer(
+        "http://192.168.1.42:4320",
+        "http://kamek.tail94dbe.ts.net:4320",
+        controller.signal,
+      ),
+    ).rejects.toThrow();
+    expect(fetchAborted).toHaveBeenCalledTimes(1);
   });
 });

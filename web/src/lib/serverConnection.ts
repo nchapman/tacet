@@ -90,7 +90,8 @@ export async function resolveReachableServer(
       }
       return primaryUrl;
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     // Primary local/LAN server is unreachable; try Tailscale fallback next.
   }
 
@@ -102,7 +103,8 @@ export async function resolveReachableServer(
     if (tsInfo?.name === "tacet" && tsInfo.apiVersion === 1) {
       return fallbackTailscaleUrl;
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     // Both unreachable; boot against primary so the app shows its reconnecting UI.
   }
 

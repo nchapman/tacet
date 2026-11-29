@@ -183,7 +183,7 @@ struct DiscoveryCollector {
 #[derive(Default)]
 struct CollectorState {
     seen_urls: HashSet<String>,
-    seen_local_or_lan_ids: HashSet<String>,
+    seen_local_ids: HashSet<String>,
     servers: Vec<DiscoveredServer>,
 }
 
@@ -206,10 +206,10 @@ impl DiscoveryCollector {
             if let Some(sid) = &server.server_id {
                 match server.source {
                     DiscoverySource::Local => {
-                        state.seen_local_or_lan_ids.insert(sid.clone());
+                        state.seen_local_ids.insert(sid.clone());
                     }
                     DiscoverySource::Lan => {
-                        if !state.seen_local_or_lan_ids.insert(sid.clone()) {
+                        if state.seen_local_ids.contains(sid) {
                             return;
                         }
                     }
