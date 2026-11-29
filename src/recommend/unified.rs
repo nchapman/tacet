@@ -18,7 +18,7 @@ use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCA
 use crate::sonic::{MODEL_VERSION, SonicIndex};
 
 use super::RecommendService;
-use super::fusion::{RankSignal, norm_key, rank_score, z_score};
+use super::fusion::{RankSignal, discount_artist_fallback_z, norm_key, rank_score, z_score};
 use super::local_index::{
     CONF_GENRE_FALLBACK, CONF_TIER0_MBID, CONF_TIER3_ACAREC, LocalRecIndex, resolve_album_row,
     resolve_artist_row, resolve_genre_fallback, resolve_track_row,
@@ -26,26 +26,14 @@ use super::local_index::{
 use super::profile::rerank_options_with_profile;
 use super::resolver::{
     TrackLookupReq, hydrate_tracks, resolve_cached_qobuz_album_id, resolve_cached_qobuz_artist_id,
+    resolve_cached_qobuz_track,
 };
 
 const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Discount applied when an album/track misses its exact `ReleaseGroup`/`Recording` table
-/// and falls back to the coarser `Artist` embedding table, preventing unmapped singles/EPs
-/// from outscoring exact studio albums by the same or nearby artist.
-const ARTIST_FALLBACK_Z_SCALE: f32 = 0.82;
-
 /// Minimum track count for Similar Albums candidates (when track count is known) so 1-3 track
 /// singles from Qobuz `/album/suggest` don't crowd out full studio albums.
 const MIN_SIMILAR_ALBUM_TRACKS: i32 = 4;
-
-fn discount_artist_fallback_z(z: f32) -> f32 {
-    if z > 0.0 {
-        z * ARTIST_FALLBACK_Z_SCALE
-    } else {
-        z
-    }
-}
 
 /// Ranking mode for Similar Albums / Artists / Tracks views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1090,8 +1078,9 @@ pub async fn similar_tracks(
 
     if mode != SimilarMode::Sonic
         && let Some(qb) = svc.connected_qobuz()
-        && let Some(qtid) = resolve_qobuz_track_id(qb, &seed).await
-        && let Ok(Ok(tracks)) = tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qtid)).await
+        && let Some(qseed) = resolve_cached_qobuz_track(&svc.catalog, qb, &seed).await
+        && let Ok(Ok(tracks)) =
+            tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qseed.track_id)).await
         && !tracks.is_empty()
     {
         signals_used.push("qobuz");
@@ -1131,35 +1120,6 @@ async fn resolve_seed_track(svc: &RecommendService, track_id: &str) -> Option<Tr
             .and_then(Result::ok);
     }
     None
-}
-
-async fn resolve_qobuz_track_id(qobuz: &crate::qobuz::Client, track: &Track) -> Option<i64> {
-    if track.qobuz_track_id > 0 {
-        return Some(track.qobuz_track_id);
-    }
-    if let Some(raw) = track.id.strip_prefix("qobuz:")
-        && let Ok(id) = raw.parse::<i64>()
-        && id > 0
-    {
-        return Some(id);
-    }
-    if qobuz.is_rate_limited() || track.artist.trim().is_empty() || track.title.trim().is_empty() {
-        return None;
-    }
-    let q = format!("{} {}", track.artist.trim(), track.title.trim());
-    let ta = norm_key(&track.artist);
-    let tt = norm_key(&track.title);
-    tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qobuz.search(&q, 5, 0))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|sr| {
-            sr.tracks
-                .into_iter()
-                .find(|t| norm_key(&t.artist) == ta && norm_key(&t.title) == tt)
-        })
-        .map(|t| t.qobuz_track_id)
-        .filter(|&id| id > 0)
 }
 
 fn collect_local_rec_tracks(

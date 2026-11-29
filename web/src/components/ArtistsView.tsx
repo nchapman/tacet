@@ -16,7 +16,7 @@ import type {
   UnifiedArtistItem,
   UnifiedArtistsResponse,
 } from "@/api/types";
-import { SimilarModeSelect } from "@/components/SimilarModeSelect";
+import { SimilarModeSelect, useDefaultSimilarMode } from "@/components/SimilarModeSelect";
 import { AlbumArt, isArtworkLoaded, markArtworkLoaded, resolveArtworkSrc } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -220,13 +220,14 @@ export function ArtistsView({
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
   const [debugMode] = useDebugMode();
-  const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
+  const defaultSimilarMode = useDefaultSimilarMode();
+  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
   useEffect(() => {
-    setSimilarMode("personalized");
-  }, [effectiveArtist]);
+    setSimilarMode(defaultSimilarMode);
+  }, [effectiveArtist, defaultSimilarMode]);
   useEffect(() => {
-    if (!debugMode) setSimilarMode("personalized");
-  }, [debugMode]);
+    if (!debugMode) setSimilarMode(defaultSimilarMode);
+  }, [debugMode, defaultSimilarMode]);
 
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;
   // Wait for Qobuz artist lookup to settle when connected so we don't fire and immediately abort a duplicate request

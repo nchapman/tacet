@@ -17,14 +17,11 @@ use tacet_rec::{
 
 use crate::library::{Album, AlbumFilter, Catalog};
 
-use super::fusion::z_score;
+use super::fusion::{discount_artist_fallback_z, z_score};
 use super::local_index::{resolve_album_row, resolve_artist_row, resolve_track_row};
 
 /// Default personalization weight passed to `tacet-rec` (`0.0..=0.6`, adaptively gated).
 pub const DEFAULT_PERSONALIZATION: f32 = 0.25;
-
-/// Discount applied to Artist-table fallback z-scores when an album misses `ReleaseGroup`.
-const PROFILE_ARTIST_FALLBACK_Z_SCALE: f32 = 0.82;
 
 /// Lightweight summary of one discovered taste cluster for status / Settings display.
 #[derive(Debug, Clone, Serialize)]
@@ -202,11 +199,7 @@ pub fn rerank_albums_by_profile(
         let batch = engine.score_table_rows(EntityTable::Artist, &art_rows, &rq, &opts);
         for (k, &pos) in art_pos.iter().enumerate() {
             let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            scores[pos] = Some(if z > 0.0 {
-                z * PROFILE_ARTIST_FALLBACK_Z_SCALE
-            } else {
-                z
-            });
+            scores[pos] = Some(discount_artist_fallback_z(z));
         }
     }
 

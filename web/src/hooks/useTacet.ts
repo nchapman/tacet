@@ -266,8 +266,11 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         queryClient.setQueryData(queryKeys.recommendations.status, st);
         const key = `${st.loaded}:${st.variant}`;
         if (recEngineKeyRef.current !== null && recEngineKeyRef.current !== key) {
-          void queryClient.invalidateQueries({ queryKey: ["discover", "similar-albums"] });
-          void queryClient.invalidateQueries({ queryKey: ["recommendations"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.recommendations.all,
+            predicate: (q) => q.queryKey[1] !== "status",
+          });
         }
         recEngineKeyRef.current = key;
       },

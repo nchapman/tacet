@@ -8,7 +8,7 @@ use tacet_rec::{EntityTable, RecommenderEngine};
 
 use crate::library::Catalog;
 use crate::recommend::RecommendService;
-use crate::recommend::fusion::z_score;
+use crate::recommend::fusion::{discount_artist_fallback_z, z_score};
 use crate::recommend::local_index::{resolve_artist_row, resolve_track_row};
 use crate::recommend::profile::rerank_options_with_profile;
 use crate::recommend::unified::{
@@ -101,8 +101,7 @@ pub(crate) fn rescore_candidates_with_recommender(
             engine.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
         for (k, &pos) in art_pos.iter().enumerate() {
             let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            let discounted = if z > 0.0 { z * 0.82 } else { z };
-            candidates[pos].score = rec_z_to_radio_score(discounted);
+            candidates[pos].score = rec_z_to_radio_score(discount_artist_fallback_z(z));
         }
     }
 

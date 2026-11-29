@@ -6,7 +6,7 @@ import { fmtAlbumQuality, fmtCount, fmtDuration, fmtQuality } from "@/api/format
 import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind, SimilarMode, UnifiedAlbumsResponse } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
 import { RadioButton, RadioIconButton } from "@/components/RadioButton";
-import { SimilarModeSelect } from "@/components/SimilarModeSelect";
+import { SimilarModeSelect, useDefaultSimilarMode } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -94,13 +94,14 @@ export function AlbumView({
   const queryClient = useQueryClient();
   const artistHoverPrefetch = useArtistHoverPrefetch(album.artist);
   const [debugMode] = useDebugMode();
-  const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
+  const defaultSimilarMode = useDefaultSimilarMode();
+  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
   useEffect(() => {
-    setSimilarMode("personalized");
-  }, [album.id]);
+    setSimilarMode(defaultSimilarMode);
+  }, [album.id, defaultSimilarMode]);
   useEffect(() => {
-    if (!debugMode) setSimilarMode("personalized");
-  }, [debugMode]);
+    if (!debugMode) setSimilarMode(defaultSimilarMode);
+  }, [debugMode, defaultSimilarMode]);
   const similarQuery = useQuery({
     queryKey: queryKeys.discover.similarAlbums(album.id, similarMode),
     queryFn: ({ signal }) => tacetClient.getSimilarAlbums(album.id, 12, { signal }, similarMode),

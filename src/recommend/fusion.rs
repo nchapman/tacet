@@ -101,6 +101,19 @@ pub fn rank_score(input: &RankSignal, rec_active: bool) -> RankedScore {
     }
 }
 
+/// Discount applied when an album or track misses its exact `ReleaseGroup`/`Recording` table
+/// and falls back to the coarser `Artist` embedding table, preventing unmapped singles/EPs
+/// from outscoring exact studio albums or recordings.
+pub(crate) const ARTIST_FALLBACK_Z_SCALE: f32 = 0.82;
+
+pub(crate) fn discount_artist_fallback_z(z: f32) -> f32 {
+    if z > 0.0 {
+        z * ARTIST_FALLBACK_Z_SCALE
+    } else {
+        z
+    }
+}
+
 /// Normalizes an artist or title string for lightweight deduplication when `tacet-rec` is offline.
 pub fn norm_key(s: &str) -> String {
     s.trim()

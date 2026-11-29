@@ -1,7 +1,25 @@
+import { useQuery } from "@tanstack/react-query";
+import { tacetClient } from "@/api/client";
 import type { SimilarMode } from "@/api/types";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useDebugMode } from "@/lib/debugMode";
+import { queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
+
+/**
+ * Returns the default similarity mode for the current server state without firing extra
+ * requests: uses `"personalized"` when the recommendation model & taste profile are loaded
+ * (hydrated via SSE), else `"smart"`, avoiding a duplicate refetch when the model is off.
+ */
+export function useDefaultSimilarMode(): SimilarMode {
+  const { data: rec } = useQuery({
+    queryKey: queryKeys.recommendations.status,
+    queryFn: ({ signal }) => tacetClient.getRecommendationsStatus({ signal }),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  if (!rec) return "personalized";
+  return rec.loaded && (rec.tasteProfile?.clusters.length ?? 0) > 0 ? "personalized" : "smart";
+}
 
 const MODE_LABELS: Record<SimilarMode, string> = {
   personalized: "Personalized",

@@ -3,7 +3,7 @@ import { Check, Loader2, Plus, Radio, SkipForward } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { QueuePosition, QueueSource, SimilarMode, Track, UnifiedTracksResponse } from "@/api/types";
-import { SimilarModeSelect } from "@/components/SimilarModeSelect";
+import { SimilarModeSelect, useDefaultSimilarMode } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { useDebugMode } from "@/lib/debugMode";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
@@ -22,14 +22,15 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
   const queryClient = useQueryClient();
   const trackId = currentTrack?.id ?? "";
   const [debugMode] = useDebugMode();
+  const defaultSimilarMode = useDefaultSimilarMode();
   const [recentlyAdded, setRecentlyAdded] = useState<Set<string>>(() => new Set());
-  const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
+  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
   useEffect(() => {
-    setSimilarMode("personalized");
-  }, [trackId]);
+    setSimilarMode(defaultSimilarMode);
+  }, [trackId, defaultSimilarMode]);
   useEffect(() => {
-    if (!debugMode) setSimilarMode("personalized");
-  }, [debugMode]);
+    if (!debugMode) setSimilarMode(defaultSimilarMode);
+  }, [debugMode, defaultSimilarMode]);
 
   const similarQuery = useQuery({
     queryKey: queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, similarMode),

@@ -10,8 +10,8 @@ use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::Semaphore;
 
-use crate::library::{Album, Catalog, Track};
-use crate::qobuz::Client as QobuzClient;
+use crate::library::{Album, Catalog, Track, normalize_isrc};
+use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
 
 use super::fusion::norm_key;
 
@@ -161,6 +161,110 @@ pub async fn resolve_cached_qobuz_artist_id(
         }
         None => {
             let _ = catalog.put_rec_qobuz_map("seed_artist", &target, "", "", false);
+            None
+        }
+    }
+}
+
+/// Resolves a track to its Qobuz track/artist/genre/label IDs using `rec_qobuz_map` first
+/// (0 HTTP calls warm), falling back to a single Qobuz search (ISRC first, else artist + title).
+pub async fn resolve_cached_qobuz_track(
+    catalog: &Catalog,
+    qobuz: &QobuzClient,
+    track: &Track,
+) -> Option<DynamicSuggestSeed> {
+    let direct_id = if track.qobuz_track_id > 0 {
+        track.qobuz_track_id
+    } else {
+        track
+            .id
+            .strip_prefix("qobuz:")
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+            .unwrap_or(0)
+    };
+    if direct_id > 0 {
+        return Some(DynamicSuggestSeed {
+            track_id: direct_id,
+            artist_id: track.qobuz_artist_id,
+            genre_id: track.qobuz_genre_id,
+            label_id: track.qobuz_label_id,
+        });
+    }
+
+    let now = Utc::now().timestamp();
+    if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("seed_track", &track.id)
+        && cache_valid(entry.found, entry.updated_at, now)
+    {
+        if !entry.found {
+            return None;
+        }
+        if let Ok(seed) = serde_json::from_str::<DynamicSuggestSeed>(&entry.payload_json)
+            && seed.track_id > 0
+        {
+            return Some(seed);
+        }
+        if let Ok(tid) = entry.qobuz_id.parse::<i64>()
+            && tid > 0
+        {
+            return Some(DynamicSuggestSeed {
+                track_id: tid,
+                artist_id: 0,
+                genre_id: 0,
+                label_id: 0,
+            });
+        }
+        return None;
+    }
+
+    if qobuz.is_rate_limited() {
+        return None;
+    }
+    let isrc = normalize_isrc(&track.isrc);
+    let ta = norm_key(&track.artist);
+    let tt = norm_key(&track.title);
+    let query = if !isrc.is_empty() {
+        isrc.clone()
+    } else if !ta.is_empty() && !tt.is_empty() {
+        format!("{} {}", track.artist.trim(), track.title.trim())
+    } else {
+        return None;
+    };
+
+    let matched = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|sr| {
+            sr.tracks
+                .into_iter()
+                .find(|t| {
+                    t.qobuz_track_id > 0
+                        && ((!isrc.is_empty() && normalize_isrc(&t.isrc) == isrc)
+                            || (norm_key(&t.artist) == ta && norm_key(&t.title) == tt))
+                })
+                .map(|t| DynamicSuggestSeed {
+                    track_id: t.qobuz_track_id,
+                    artist_id: t.qobuz_artist_id,
+                    genre_id: t.qobuz_genre_id,
+                    label_id: t.qobuz_label_id,
+                })
+        });
+
+    match matched {
+        Some(seed) => {
+            let json = serde_json::to_string(&seed).unwrap_or_default();
+            let _ = catalog.put_rec_qobuz_map(
+                "seed_track",
+                &track.id,
+                &seed.track_id.to_string(),
+                &json,
+                true,
+            );
+            Some(seed)
+        }
+        None => {
+            let _ = catalog.put_rec_qobuz_map("seed_track", &track.id, "", "", false);
             None
         }
     }
