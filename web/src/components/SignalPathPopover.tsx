@@ -234,7 +234,8 @@ export function SignalPathPopover({
 
   if (zone) {
     const isPlayerKind = zone.renderer.kind === "player";
-    if (isPlayerKind) {
+    const isLocalPlayback = isPlayerKind || isBrowserActive;
+    if (isLocalPlayback) {
       stages.push({
         icon: Radio,
         title: "HTTP Audio Stream",
