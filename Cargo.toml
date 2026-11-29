@@ -78,7 +78,7 @@ openhome-core = { git = "https://github.com/nchapman/openhome-rs", branch = "mai
 # Local sonic analysis & embedded recommendation engine (ONNX Runtime + FFT)
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "tracing", "download-binaries", "tls-rustls"] }
 rustfft = "6"
-tacet-rec = { path = "../tacet-recommender/crates/tacet-rec" }
+tacet-rec = { git = "https://github.com/nchapman/tacet-recommender", branch = "main" }
 
 [dev-dependencies]
 tempfile = "3"

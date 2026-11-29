@@ -2997,6 +2997,7 @@ dependencies = [
 [[package]]
 name = "tacet-rec"
 version = "0.1.0"
+source = "git+https://github.com/nchapman/tacet-recommender?branch=main#a5d482d6e23d250e543c589e09aa9f3159cd1600"
 dependencies = [
  "anyhow",
  "half",
