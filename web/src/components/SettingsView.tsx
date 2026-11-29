@@ -611,7 +611,7 @@ export function SettingsView({
               <div className="min-w-0">
                 <h2 className="text-base font-semibold text-white">Developer mode</h2>
                 <p className="text-xs text-muted-foreground">
-                  Show diagnostic controls such as recommendation source switchers.
+                  Show diagnostic and debugging controls across the app.
                 </p>
               </div>
             </div>
