@@ -7,6 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import type { NativePlayerController } from "@/hooks/useNativePlayer";
 import { desktop } from "@/lib/platform";
+import { normalizeTailscaleUrl, rememberedServer, rememberedTailscaleServer } from "@/lib/serverConnection";
 import { checkForDesktopUpdate, installDesktopUpdate, type UpdateCheckResult } from "@/lib/updater";
 import { cn } from "@/lib/utils";
 
@@ -71,14 +72,39 @@ export function ServerAndUpdatesSection({ onChangeServer, onError }: ServerAndUp
     }
   };
 
+  const activeServerUrl = tacetClient.resolveUrl("/").replace(/\/+$/, "");
+  const primaryServerUrl = rememberedServer().replace(/\/+$/, "") || activeServerUrl;
+  const tailscaleFallbackUrl = normalizeTailscaleUrl(rememberedTailscaleServer());
+  const usingTailscale = Boolean(tailscaleFallbackUrl && activeServerUrl === tailscaleFallbackUrl);
+  const secondaryLabel = usingTailscale
+    ? primaryServerUrl !== activeServerUrl
+      ? `Local · ${primaryServerUrl}`
+      : null
+    : tailscaleFallbackUrl && tailscaleFallbackUrl !== activeServerUrl
+      ? `Tailscale fallback · ${tailscaleFallbackUrl}`
+      : null;
+
   return (
     <SettingsCard>
       {onChangeServer && (
         <SettingsSectionHeader
           icon={<Server className="h-5 w-5" />}
           title="Tacet Server"
-          subtitle={tacetClient.resolveUrl("/").replace(/\/+$/, "")}
-          truncateSubtitle
+          subtitle={
+            <span className="flex flex-col gap-0.5">
+              <span className="truncate font-mono text-white/75">
+                {activeServerUrl}
+                {usingTailscale && (
+                  <span className="ml-1.5 font-sans text-[11px] text-indigo-300">· Tailscale</span>
+                )}
+              </span>
+              {secondaryLabel && (
+                <span className="truncate font-mono text-[11px] text-muted-foreground/80">
+                  {secondaryLabel}
+                </span>
+              )}
+            </span>
+          }
           action={
             <Button type="button" variant="secondary" size="sm" onClick={onChangeServer}>
               Change Server
