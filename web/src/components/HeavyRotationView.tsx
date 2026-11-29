@@ -4,7 +4,7 @@ import { memo } from "react";
 import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
 import type { Album, HeavyRotationAlbum, QueueSource } from "@/api/types";
-import { AlbumCard } from "@/components/AlbumCard";
+import { AlbumGrid, AlbumGridSkeleton } from "@/components/AlbumShelf";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 
@@ -56,30 +56,13 @@ export const HeavyRotationView = memo(function HeavyRotationView({
       )}
 
       {rotationQuery.isPending && albums.length === 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-          {Array.from({ length: 12 }).map((_, i) => (
-            <div key={i} className="space-y-2.5 animate-pulse">
-              <div className="aspect-square w-full rounded-lg bg-white/[0.06]" />
-              <div className="h-3.5 w-3/4 rounded bg-white/[0.06]" />
-              <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
-            </div>
-          ))}
-        </div>
+        <AlbumGridSkeleton count={12} />
       ) : albums.length === 0 ? (
         <p className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-6 text-center text-sm text-muted-foreground">
           Play a few albums and your heavy rotation will appear here.
         </p>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-          {albums.map((alb) => (
-            <AlbumCard
-              key={alb.id}
-              album={alb}
-              onOpen={onOpenAlbum}
-              onPlay={onPlay}
-            />
-          ))}
-        </div>
+        <AlbumGrid albums={albums} onOpenAlbum={onOpenAlbum} onPlay={onPlay} />
       )}
         </div>
       </PageBody>

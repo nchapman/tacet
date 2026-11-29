@@ -4,11 +4,10 @@ import { memo, useMemo } from "react";
 import { Link, useParams } from "react-router";
 import { tacetClient } from "@/api/client";
 import type { Album, QueueSource } from "@/api/types";
-import { AlbumCard } from "@/components/AlbumCard";
+import { AlbumGrid, AlbumGridSkeleton } from "@/components/AlbumShelf";
 import { Button } from "@/components/ui/button";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
-import { cn } from "@/lib/utils";
 
 interface DiscoverShelfViewProps {
   discoverGenreIds: number[];
@@ -98,36 +97,19 @@ export const DiscoverShelfView = memo(function DiscoverShelfView({
       )}
 
       {shelfQuery.isPending && albums.length === 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-          {Array.from({ length: 18 }).map((_, i) => (
-            <div key={i} className="space-y-2.5 animate-pulse">
-              <div className="aspect-square w-full rounded-lg bg-white/[0.06]" />
-              <div className="h-3.5 w-3/4 rounded bg-white/[0.06]" />
-              <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
-            </div>
-          ))}
-        </div>
+        <AlbumGridSkeleton count={18} />
       ) : albums.length === 0 ? (
         <p className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-6 text-center text-sm text-muted-foreground">
           No albums found for your selected genres.
         </p>
       ) : (
-        <div
-          className={cn(
-            "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7 transition-opacity duration-200",
-            shelfQuery.isPlaceholderData && "opacity-60",
-          )}
-        >
-          {albums.map((alb) => (
-            <AlbumCard
-              key={alb.id}
-              album={alb}
-              showInLibraryBadge
-              onOpen={onOpenAlbum}
-              onPlay={onPlay}
-            />
-          ))}
-        </div>
+        <AlbumGrid
+          albums={albums}
+          showInLibraryBadge
+          dimmed={shelfQuery.isPlaceholderData}
+          onOpenAlbum={onOpenAlbum}
+          onPlay={onPlay}
+        />
       )}
 
       {shelfQuery.hasNextPage && (

@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
 import type { LibraryStatus, RecommendBundleVariant, RecommendStatus, SonicStatus } from "@/api/types";
-import { type ActivityStage, SettingsActivityStrip } from "@/components/SettingsActivityStrip";
+import { type ActivityStage, SettingsActivityStrip } from "@/components/settings/SettingsActivityStrip";
+import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { queryKeys } from "@/lib/query";
@@ -225,19 +226,14 @@ export function RecommendationsSettingsSection({
     localConfigured && Boolean(sonic?.enabled) && !sonicActive && (sonic?.pendingTracks ?? 0) > 0;
 
   return (
-    <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
-      {/* Header */}
-      <div className="flex items-center gap-3 min-w-0">
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-400/10 text-indigo-300 border border-indigo-400/20">
-          <Sparkles className="h-5 w-5" />
-        </div>
-        <div className="min-w-0">
-          <h2 className="text-base font-semibold text-white">Recommendations</h2>
-          <p className="text-xs text-muted-foreground truncate">
-            {formatSummarySubtitle(rec, sonic, localConfigured)}
-          </p>
-        </div>
-      </div>
+    <SettingsCard>
+      <SettingsSectionHeader
+        icon={<Sparkles className="h-5 w-5" />}
+        iconClassName="bg-indigo-400/10 text-indigo-300 border-indigo-400/20"
+        title="Recommendations"
+        subtitle={formatSummarySubtitle(rec, sonic, localConfigured)}
+        truncateSubtitle
+      />
 
       {/* Transient Activity Strip (only visible while downloading/loading/analyzing) */}
       <SettingsActivityStrip stages={activeStages} accent="indigo" />
@@ -355,6 +351,6 @@ export function RecommendationsSettingsSection({
           />
         </div>
       )}
-    </section>
+    </SettingsCard>
   );
 }

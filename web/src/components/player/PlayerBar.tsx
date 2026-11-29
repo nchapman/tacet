@@ -1,33 +1,19 @@
-import {
-  Laptop,
-  ListMusic,
-  Loader2,
-  Maximize2,
-  Pause,
-  Play,
-  Repeat,
-  Repeat1,
-  Shuffle,
-  SkipBack,
-  SkipForward,
-  Speaker,
-  Volume2,
-  VolumeX,
-} from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { Laptop, ListMusic, Loader2, Maximize2, Pause, Play, Speaker } from "lucide-react";
+import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
-import { type PlaybackClockState, syncPlaybackClock, tickPlaybackClock } from "@/lib/playbackClock";
 import type { AudioQuality, RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
-import { DeviceList } from "@/components/DevicePicker";
-import { NowPlayingOverlay } from "@/components/NowPlayingOverlay";
+import { DeviceList } from "@/components/player/DevicePicker";
+import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
+import { SignalPathPopover } from "@/components/player/SignalPathPopover";
+import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
 import { RadioIconButton } from "@/components/RadioButton";
-import { SignalPathPopover } from "@/components/SignalPathPopover";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
+import { usePlaybackClock } from "@/hooks/usePlaybackClock";
 import { localPlayerLabel } from "@/lib/platform";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
@@ -116,66 +102,14 @@ export const PlayerBar = memo(function PlayerBar({
     });
   }, [setSearchParams]);
 
-  const clockRef = useRef<PlaybackClockState | null>(null);
-  const [positionSec, setPositionSec] = useState<number>(() => activeZone?.positionSec ?? 0);
-
-  useEffect(() => {
-    if (!activeZone) {
-      clockRef.current = null;
-      setPositionSec(0);
-      return;
-    }
-    const nowMs = Date.now();
-    const rawUpdatedMs = Date.parse(activeZone.positionUpdatedAt);
-    const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs + getClockOffsetMs() : nowMs;
-    const trackKey = activeZone.currentItemId || activeZone.currentTrack?.id || String(activeZone.currentIndex);
-    const durationSec = Math.max(0, activeZone.durationSec || activeZone.currentTrack?.durationSec || 0);
-    const playing = activeZone.state === "playing";
-
-    const synced = syncPlaybackClock(clockRef.current, {
-      zoneId: activeZone.zoneId,
-      trackKey,
-      playing,
-      serverPosSec: activeZone.positionSec ?? 0,
-      positionUpdatedAtMs: updatedMs,
-      durationSec,
-      nowMs,
-    });
-    clockRef.current = synced;
-    const initialDisplay = Math.floor(synced.displayPos);
-    setPositionSec((prev) => (prev === initialDisplay ? prev : initialDisplay));
-
-    if (!playing) return;
-    const id = window.setInterval(() => {
-      if (!clockRef.current) return;
-      clockRef.current = tickPlaybackClock(clockRef.current, Date.now());
-      const next = Math.floor(clockRef.current.displayPos);
-      setPositionSec((prev) => (prev === next ? prev : next));
-    }, 250);
-    return () => window.clearInterval(id);
-  }, [activeZone, getClockOffsetMs]);
-
-  const track = activeZone?.currentTrack;
+  const positionSec = usePlaybackClock(activeZone, getClockOffsetMs);
+  const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
   const trackAlbumPrefetch = useAlbumHoverPrefetch(track?.albumId);
   const trackArtistPrefetch = useArtistHoverPrefetch(track?.artist);
-  const shuffle = Boolean(activeZone?.shuffle);
-  const repeat: RepeatMode = activeZone?.repeat ?? "off";
-  const nextRepeatMode: RepeatMode = repeat === "off" ? "all" : repeat === "all" ? "one" : "off";
-  const repeatLabel =
-    repeat === "one"
-      ? "Repeat One (click to turn off)"
-      : repeat === "all"
-        ? "Repeat All (click for Repeat One)"
-        : "Repeat Off (click for Repeat All)";
+
   const duration = Math.max(0, activeZone?.durationSec || track?.durationSec || 0);
   const shownPos = scrubPos ?? Math.min(positionSec, duration || positionSec);
   const shownVol = volDraft ?? activeZone?.volume ?? 0;
-  const playing = activeZone?.state === "playing";
-  const buffering = activeZone?.state === "buffering";
-  const hasZone = activeZone !== null;
-  const hasPlayable =
-    hasZone &&
-    Boolean(track || (activeZone?.queue?.length ?? 0) > 0 || playing || buffering || activeZone?.state === "paused");
   const isBrowserActive = Boolean(browserPlayer.enabled && activeZone?.zoneId === browserPlayer.zoneId);
   const activeDeviceName = activeZone
     ? isBrowserActive
@@ -260,83 +194,18 @@ export const PlayerBar = memo(function PlayerBar({
 
         {/* Center: Transport + Scrub Bar */}
         <div className="relative z-10 flex flex-col items-center gap-1.5">
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={!hasZone}
-              onClick={() => onShuffle(!shuffle)}
-              aria-label={shuffle ? "Disable shuffle" : "Enable shuffle"}
-              aria-pressed={shuffle}
-              title={shuffle ? "Shuffle On" : "Shuffle Off"}
-              className={cn(
-                "relative",
-                shuffle ? "text-emerald-400 hover:text-emerald-300" : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Shuffle className="h-3.5 w-3.5" />
-              {shuffle && <span className="absolute bottom-0.5 h-1 w-1 rounded-full bg-emerald-400" />}
-            </Button>
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={!hasPlayable}
-              onClick={() => onTransport("prev")}
-              aria-label="Previous"
-            >
-              <SkipBack className="h-4 w-4 fill-current" />
-            </Button>
-
-            <button
-              type="button"
-              disabled={!hasPlayable}
-              onClick={() => onTransport(playing || buffering ? "pause" : "play")}
-              aria-label={buffering ? "Buffering — click to pause" : playing ? "Pause" : "Play"}
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-black shadow-md transition-transform hover:scale-105 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:scale-100 cursor-pointer"
-            >
-              {buffering ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : playing ? (
-                <Pause className="h-4 w-4 fill-current" />
-              ) : (
-                <Play className="h-4 w-4 fill-current translate-x-[1px]" />
-              )}
-            </button>
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={!hasPlayable}
-              onClick={() => onTransport("next")}
-              aria-label="Next"
-            >
-              <SkipForward className="h-4 w-4 fill-current" />
-            </Button>
-
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={!hasZone}
-              onClick={() => onRepeat(nextRepeatMode)}
-              aria-label={repeatLabel}
-              aria-pressed={repeat !== "off"}
-              title={repeatLabel}
-              className={cn(
-                "relative",
-                repeat !== "off"
-                  ? "text-emerald-400 hover:text-emerald-300"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {repeat === "one" ? <Repeat1 className="h-3.5 w-3.5" /> : <Repeat className="h-3.5 w-3.5" />}
-              {repeat !== "off" && <span className="absolute bottom-0.5 h-1 w-1 rounded-full bg-emerald-400" />}
-            </Button>
-          </div>
+          <TransportButtons
+            shuffle={shuffle}
+            repeat={repeat}
+            playing={playing}
+            buffering={buffering}
+            hasZone={hasZone}
+            hasPlayable={hasPlayable}
+            size="sm"
+            onTransport={onTransport}
+            onShuffle={onShuffle}
+            onRepeat={onRepeat}
+          />
 
           <div className="flex w-full items-center gap-2.5">
             <span className="w-10 text-right text-[11px] font-mono tabular-nums text-muted-foreground">
@@ -362,7 +231,7 @@ export const PlayerBar = memo(function PlayerBar({
           </div>
         </div>
 
-        {/* Right: Integrated Output Device Popover, Queue Toggle, Volume */}
+        {/* Right: Output Device Popover, Radio, Queue Toggle, Volume, Expand */}
         <div className="relative z-10 flex items-center justify-end gap-1.5">
           <Popover open={devicePopoverOpen} onOpenChange={setDevicePopoverOpen}>
             <PopoverTrigger asChild>
@@ -430,33 +299,13 @@ export const PlayerBar = memo(function PlayerBar({
           </Button>
 
           <div className="flex items-center gap-1.5 pl-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={!hasZone}
-              onClick={() => onMute(!activeZone?.muted)}
-              aria-label={activeZone?.muted ? "Unmute" : "Mute"}
-            >
-              {activeZone?.muted || shownVol === 0 ? (
-                <VolumeX className="h-4 w-4" />
-              ) : (
-                <Volume2 className="h-4 w-4" />
-              )}
-            </Button>
-            <Slider
-              aria-label="Volume"
-              min={0}
-              max={100}
-              step={1}
-              value={[activeZone?.muted ? 0 : shownVol]}
-              disabled={!hasZone}
-              onValueChange={([v]) => setVolDraft(v)}
-              onValueCommit={([v]) => {
-                onVolume(v);
-                setVolDraft(null);
-              }}
-              className="w-24"
+            <VolumeControl
+              shownVol={shownVol}
+              muted={Boolean(activeZone?.muted)}
+              hasZone={hasZone}
+              onVolDraft={setVolDraft}
+              onVolume={onVolume}
+              onMute={onMute}
             />
           </div>
 
@@ -478,7 +327,6 @@ export const PlayerBar = memo(function PlayerBar({
       {/* ==================== MOBILE MINI-PLAYER (< lg) ==================== */}
       <div className="lg:hidden shrink-0 px-2 pb-1.5 bg-transparent">
         <div className="relative overflow-hidden rounded-2xl border border-white/[0.1] bg-[#141419]/65 backdrop-blur-2xl backdrop-saturate-150 shadow-xl">
-          {/* Thin top progress hairline */}
           <div className="h-[2px] w-full bg-white/[0.08]">
             <div className="h-full bg-emerald-400 transition-[width] duration-300" style={{ width: `${progressPct}%` }} />
           </div>

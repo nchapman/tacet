@@ -1,13 +1,13 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2, Plus, Radio, SkipForward } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
-import type { QueuePosition, QueueSource, SimilarMode, Track, UnifiedTracksResponse } from "@/api/types";
-import { SimilarModeSelect, useDefaultSimilarMode } from "@/components/SimilarModeSelect";
+import type { QueuePosition, QueueSource, Track } from "@/api/types";
+import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
-import { useDebugMode } from "@/lib/debugMode";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { queryKeys } from "@/lib/query";
+import { useSimilarQuery } from "@/hooks/useSimilarQuery";
 
 const RELATED_LIMIT = 20;
 const RELATED_STALE_MS = 5 * 60 * 1000;
@@ -19,50 +19,25 @@ interface QueueRelatedTabProps {
 }
 
 export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRelatedTabProps) {
-  const queryClient = useQueryClient();
   const trackId = currentTrack?.id ?? "";
-  const [debugMode] = useDebugMode();
-  const defaultSimilarMode = useDefaultSimilarMode();
   const [recentlyAdded, setRecentlyAdded] = useState<Set<string>>(() => new Set());
-  const [similarMode, setSimilarMode] = useState<SimilarMode>(defaultSimilarMode);
-  useEffect(() => {
-    setSimilarMode(defaultSimilarMode);
-  }, [trackId, defaultSimilarMode]);
-  useEffect(() => {
-    if (!debugMode) setSimilarMode(defaultSimilarMode);
-  }, [debugMode, defaultSimilarMode]);
-
-  const similarQuery = useQuery({
-    queryKey: queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, similarMode),
-    queryFn: ({ signal }) =>
-      tacetClient.getUnifiedSimilarTracks(trackId, RELATED_LIMIT, { signal }, similarMode),
+  const {
+    query: similarQuery,
+    mode: similarMode,
+    effectiveMode: effectiveSimilarMode,
+    setMode: setSimilarMode,
+    availableModes: availableSimilarModes,
+    isBlendedMode: isDefaultSimilarMode,
+    debugMode,
+  } = useSimilarQuery({
+    seedKey: trackId,
+    queryKeyForMode: (mode) => queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, mode),
+    queryFn: (mode, signal) =>
+      tacetClient.getUnifiedSimilarTracks(trackId, RELATED_LIMIT, { signal }, mode),
     enabled: Boolean(trackId),
     staleTime: RELATED_STALE_MS,
-    placeholderData: (prev, prevQuery) =>
-      prevQuery?.queryKey[2] === trackId ? prev : undefined,
+    matchesPlaceholderSeed: (prevKey) => prevKey[2] === trackId,
   });
-
-  const availableSimilarModes =
-    similarQuery.data?.availableModes ??
-    queryClient.getQueryData<UnifiedTracksResponse>(
-      queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, "personalized"),
-    )?.availableModes ??
-    queryClient.getQueryData<UnifiedTracksResponse>(
-      queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, "smart"),
-    )?.availableModes;
-
-  const effectiveSimilarMode: SimilarMode =
-    availableSimilarModes && availableSimilarModes.length > 0 && !availableSimilarModes.includes(similarMode)
-      ? availableSimilarModes[0]
-      : similarMode;
-  useEffect(() => {
-    if (effectiveSimilarMode !== similarMode) {
-      setSimilarMode(effectiveSimilarMode);
-    }
-  }, [effectiveSimilarMode, similarMode]);
-
-  const isDefaultSimilarMode =
-    effectiveSimilarMode === "personalized" || effectiveSimilarMode === "smart";
 
   // Fallback to radio preview only when default similar tracks returns empty (e.g. cold track with no signals)
   const needsFallback =

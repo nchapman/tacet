@@ -4,7 +4,8 @@ import { useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
 import type { LibraryStatus, QobuzStatus } from "@/api/types";
-import { type ActivityStage, SettingsActivityStrip } from "@/components/SettingsActivityStrip";
+import { type ActivityStage, SettingsActivityStrip } from "@/components/settings/SettingsActivityStrip";
+import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { queryKeys } from "@/lib/query";
@@ -112,30 +113,25 @@ export function LibrarySettingsSection({
   const showFailedEnrich = !enrich?.running && (enrich?.failedAlbums ?? 0) > 0;
 
   return (
-    <section className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-5 space-y-4">
-      {/* Header + Primary Action */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-400/10 text-emerald-300 border border-emerald-400/20">
-            <HardDrive className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <h2 className="text-base font-semibold text-white">Library</h2>
-            <p className="text-xs text-muted-foreground">{formatLibrarySubtitle(libraryStatus)}</p>
-          </div>
-        </div>
-
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          disabled={scanStarting || scanning}
-          onClick={() => void handleScan()}
-        >
-          <RefreshCw className={cn("h-3.5 w-3.5", (scanStarting || scanning) && "animate-spin")} />
-          {scanning ? "Scanning…" : localConfigured ? "Scan Library" : "Sync Library"}
-        </Button>
-      </div>
+    <SettingsCard>
+      <SettingsSectionHeader
+        icon={<HardDrive className="h-5 w-5" />}
+        iconClassName="bg-emerald-400/10 text-emerald-300 border-emerald-400/20"
+        title="Library"
+        subtitle={formatLibrarySubtitle(libraryStatus)}
+        action={
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={scanStarting || scanning}
+            onClick={() => void handleScan()}
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", (scanStarting || scanning) && "animate-spin")} />
+            {scanning ? "Scanning…" : localConfigured ? "Scan Library" : "Sync Library"}
+          </Button>
+        }
+      />
 
       {/* Activity Strip (scan / metadata enrichment) */}
       <SettingsActivityStrip stages={activeStages} accent="emerald" />
@@ -244,6 +240,6 @@ export function LibrarySettingsSection({
           onCheckedChange={onGroupVersionsChange}
         />
       </div>
-    </section>
+    </SettingsCard>
   );
 }

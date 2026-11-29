@@ -1,12 +1,12 @@
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListPlus, Play, SkipForward } from "lucide-react";
+import { Play } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtDuration, fmtQuality } from "@/api/format";
 import type { GenreSummary, QueuePosition, QueueSource, RadioSeedKind, Track } from "@/api/types";
+import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
-import { RadioIconButton } from "@/components/RadioButton";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
@@ -365,32 +365,16 @@ const SongRow = memo(function SongRow({
       </span>
 
       {/* Actions */}
-      <div className="flex items-center justify-end gap-0.5">
-        <RadioIconButton
-          kind="track"
-          seedId={tr.id}
-          label={`Start Radio from ${tr.title}`}
-          onStartRadio={onStartRadio}
-          radioLoadingKey={radioLoadingKey}
-          hoverReveal="md"
-        />
-        <button
-          type="button"
-          title="Play Next"
-          onClick={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "next")}
-          className="rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer md:opacity-0 md:group-hover:opacity-100"
-        >
-          <SkipForward className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="Append to Queue"
-          onClick={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
-          className="rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer md:opacity-0 md:group-hover:opacity-100"
-        >
-          <ListPlus className="h-3.5 w-3.5" />
-        </button>
-      </div>
+      <TrackRowActions
+        trackId={tr.id}
+        trackTitle={tr.title}
+        onPlayNext={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "next")}
+        onAddToQueue={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
+        onStartRadio={onStartRadio}
+        radioLoadingKey={radioLoadingKey}
+        hoverReveal="md"
+        addToQueueTitle="Append to Queue"
+      />
     </div>
   );
 });

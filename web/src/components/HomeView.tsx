@@ -16,7 +16,7 @@ import { memo } from "react";
 import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
 import type { Album, DiscoverShelf, HeavyRotationAlbum, LibraryStatus, QueueSource } from "@/api/types";
-import { AlbumCard } from "@/components/AlbumCard";
+import { AlbumShelf } from "@/components/AlbumShelf";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
@@ -117,13 +117,14 @@ export const HomeView = memo(function HomeView({
 
         {/* Heavy Rotation — single frecency-ranked row */}
         {rotation.length > 0 && (
-          <section aria-label="Heavy Rotation" className="space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
-                <Flame className="h-4 w-4 text-amber-400" />
-                <h2 className="text-lg font-semibold tracking-tight text-white">Heavy Rotation</h2>
-              </div>
-              {hasMoreRotation && (
+          <AlbumShelf
+            icon={<Flame className="h-4 w-4 text-amber-400" />}
+            title="Heavy Rotation"
+            albums={rotation}
+            onOpenAlbum={onOpenAlbum}
+            onPlay={onPlay}
+            action={
+              hasMoreRotation ? (
                 <Link
                   to="/heavy-rotation"
                   className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
@@ -131,30 +132,20 @@ export const HomeView = memo(function HomeView({
                   <span>More</span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-              {rotation.map((alb) => (
-                <AlbumCard
-                  key={alb.id}
-                  album={alb}
-                  onOpen={onOpenAlbum}
-                  onPlay={onPlay}
-                />
-              ))}
-            </div>
-          </section>
+              ) : undefined
+            }
+          />
         )}
 
         {/* Recently Added — single row, shown only when an album was added in the last 7 days */}
         {showRecentlyAdded && (
-          <section aria-label="Recently Added" className="space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
-                <CalendarPlus className="h-4 w-4 text-emerald-400" />
-                <h2 className="text-lg font-semibold tracking-tight text-white">Recently Added</h2>
-              </div>
+          <AlbumShelf
+            icon={<CalendarPlus className="h-4 w-4 text-emerald-400" />}
+            title="Recently Added"
+            albums={recent}
+            onOpenAlbum={onOpenAlbum}
+            onPlay={onPlay}
+            action={
               <button
                 type="button"
                 onClick={() => onNavigate("albums")}
@@ -163,19 +154,8 @@ export const HomeView = memo(function HomeView({
                 <span>See all</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-              {recent.map((alb) => (
-                <AlbumCard
-                  key={alb.id}
-                  album={alb}
-                  onOpen={onOpenAlbum}
-                  onPlay={onPlay}
-                />
-              ))}
-            </div>
-          </section>
+            }
+          />
         )}
 
         {/* Empty library onboarding state */}
@@ -204,18 +184,17 @@ export const HomeView = memo(function HomeView({
               const items = shelf.items.slice(0, HOME_ROW_LIMIT);
               if (items.length === 0) return null;
               return (
-                <section key={shelf.slug} aria-label={shelf.title} className="space-y-4">
-                  <div className="flex items-end justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        {shelfIcon(shelf.slug)}
-                        <h2 className="text-lg font-semibold tracking-tight text-white">{shelf.title}</h2>
-                      </div>
-                      {shelf.subtitle && (
-                        <p className="mt-0.5 text-xs text-muted-foreground truncate">{shelf.subtitle}</p>
-                      )}
-                    </div>
-                    {(shelf.hasMore || shelf.items.length > HOME_ROW_LIMIT) && (
+                <AlbumShelf
+                  key={shelf.slug}
+                  icon={shelfIcon(shelf.slug)}
+                  title={shelf.title}
+                  subtitle={shelf.subtitle}
+                  albums={items}
+                  showInLibraryBadge
+                  onOpenAlbum={onOpenAlbum}
+                  onPlay={onPlay}
+                  action={
+                    shelf.hasMore || shelf.items.length > HOME_ROW_LIMIT ? (
                       <Link
                         to={discoverShelfPath(shelf.slug)}
                         className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
@@ -223,21 +202,9 @@ export const HomeView = memo(function HomeView({
                         <span>See all</span>
                         <ArrowRight className="h-3.5 w-3.5" />
                       </Link>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-x-5 gap-y-7">
-                    {items.map((alb) => (
-                      <AlbumCard
-                        key={alb.id}
-                        album={alb}
-                        showInLibraryBadge
-                        onOpen={onOpenAlbum}
-                        onPlay={onPlay}
-                      />
-                    ))}
-                  </div>
-                </section>
+                    ) : undefined
+                  }
+                />
               );
             })}
           </div>

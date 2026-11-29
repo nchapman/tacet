@@ -119,6 +119,7 @@ export const queryKeys = {
       limit?: number;
       offset?: number;
     }) => ["library", "albums", params] as const,
+    artistsAll: ["library", "artists"] as const,
     artists: (params: { limit?: number; offset?: number }) => ["library", "artists", params] as const,
     genres: ["library", "genres"] as const,
     tracks: (params: { genre?: string; sort?: string; dir?: string; limit?: number; offset?: number }) =>
