@@ -10,7 +10,7 @@ import { HeavyRotationView } from "@/components/HeavyRotationView";
 import { PlayerBar } from "@/components/player/PlayerBar";
 import { DesktopQueueDrawer, MobileQueueSheet } from "@/components/player/QueueDrawer";
 import { QobuzView } from "@/components/QobuzView";
-import { SettingsView } from "@/components/SettingsView";
+import { SettingsView } from "@/components/settings/SettingsView";
 import { type AppSection, MobileBottomNav, Sidebar } from "@/components/Sidebar";
 import { SongsView } from "@/components/SongsView";
 import { Toaster } from "@/components/Toaster";
