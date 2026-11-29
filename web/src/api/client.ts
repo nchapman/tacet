@@ -782,7 +782,7 @@ export class TacetClient {
     return this.request(
       `/api/v1/albums/${encodeURIComponent(albumId)}/similar`,
       {},
-      { limit, mode: mode && mode !== "smart" ? mode : undefined },
+      { limit, mode: mode && mode !== "personalized" ? mode : undefined },
       opts,
     );
   }
@@ -805,7 +805,7 @@ export class TacetClient {
         name,
         qobuzId: qobuzId && qobuzId > 0 ? qobuzId : undefined,
         limit,
-        mode: mode && mode !== "smart" ? mode : undefined,
+        mode: mode && mode !== "personalized" ? mode : undefined,
       },
       opts,
     );
@@ -820,7 +820,7 @@ export class TacetClient {
     return this.request(
       `/api/v1/tracks/${encodeURIComponent(trackId)}/similar`,
       {},
-      { limit, mode: mode && mode !== "smart" ? mode : undefined },
+      { limit, mode: mode && mode !== "personalized" ? mode : undefined },
       opts,
     );
   }

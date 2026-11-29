@@ -3,6 +3,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { cn } from "@/lib/utils";
 
 const MODE_LABELS: Record<SimilarMode, string> = {
+  personalized: "Personalized",
   smart: "Smart",
   sonic: "Sonically Similar",
   qobuz: "Qobuz",
@@ -16,8 +17,9 @@ interface SimilarModeSelectProps {
 }
 
 /**
- * Compact inline selector for switching a similar-items shelf between Smart (default),
- * Sonically Similar, and Qobuz. Renders nothing when only a single mode is available.
+ * Compact inline selector for switching a similar-items shelf between Personalized (default
+ * when a TasteProfile is active), Smart, Sonically Similar, and Qobuz. Renders nothing when
+ * only a single mode is available.
  */
 export function SimilarModeSelect({
   mode,
@@ -31,8 +33,10 @@ export function SimilarModeSelect({
     return null;
   }
 
+  const effectiveMode = modes.includes(mode) ? mode : modes[0];
+
   return (
-    <Select value={mode} onValueChange={(v) => onChange(v as SimilarMode)}>
+    <Select value={effectiveMode} onValueChange={(v) => onChange(v as SimilarMode)}>
       <SelectTrigger
         aria-label="Similarity source"
         className={cn("h-7 pl-3 pr-2 text-[11px] font-medium text-muted-foreground hover:text-foreground", className)}

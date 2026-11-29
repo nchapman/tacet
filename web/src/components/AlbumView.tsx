@@ -92,9 +92,9 @@ export function AlbumView({
 }: AlbumViewProps) {
   const queryClient = useQueryClient();
   const artistHoverPrefetch = useArtistHoverPrefetch(album.artist);
-  const [similarMode, setSimilarMode] = useState<SimilarMode>("smart");
+  const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
   useEffect(() => {
-    setSimilarMode("smart");
+    setSimilarMode("personalized");
   }, [album.id]);
   const similarQuery = useQuery({
     queryKey: queryKeys.discover.similarAlbums(album.id, similarMode),

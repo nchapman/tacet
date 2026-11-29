@@ -218,9 +218,9 @@ export function ArtistsView({
   const loadingRemote = remoteQuery.isLoading;
   const remoteErr = queryErrorMessage(remoteQuery.error);
 
-  const [similarMode, setSimilarMode] = useState<SimilarMode>("smart");
+  const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
   useEffect(() => {
-    setSimilarMode("smart");
+    setSimilarMode("personalized");
   }, [effectiveArtist]);
 
   const similarArtistId = remoteDetail?.artist?.id ?? initialQobuzArtistId;

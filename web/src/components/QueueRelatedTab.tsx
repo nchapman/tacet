@@ -21,9 +21,9 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
   const queryClient = useQueryClient();
   const trackId = currentTrack?.id ?? "";
   const [recentlyAdded, setRecentlyAdded] = useState<Set<string>>(() => new Set());
-  const [similarMode, setSimilarMode] = useState<SimilarMode>("smart");
+  const [similarMode, setSimilarMode] = useState<SimilarMode>("personalized");
   useEffect(() => {
-    setSimilarMode("smart");
+    setSimilarMode("personalized");
   }, [trackId]);
 
   const similarQuery = useQuery({

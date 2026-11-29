@@ -33,8 +33,10 @@ const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Ranking mode for Similar Albums / Artists / Tracks views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SimilarMode {
-    /// Unified pool (local + Qobuz) reranked by `tacet-rec`.
+    /// Unified pool (local + Qobuz) reranked by `tacet-rec` + whole-library `TasteProfile`.
     #[default]
+    Personalized,
+    /// Unified pool (local + Qobuz) reranked by `tacet-rec` without profile personalization.
     Smart,
     /// Pure local `SonicIndex` acoustic similarity.
     Sonic,
@@ -45,16 +47,25 @@ pub enum SimilarMode {
 impl SimilarMode {
     pub fn parse(raw: Option<&str>) -> Result<Self, &'static str> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            None | Some("smart") => Ok(Self::Smart),
+            None | Some("personalized") => Ok(Self::Personalized),
+            Some("smart") => Ok(Self::Smart),
             Some("sonic") => Ok(Self::Sonic),
             Some("qobuz") => Ok(Self::Qobuz),
-            _ => Err("mode must be one of: smart, sonic, qobuz"),
+            _ => Err("mode must be one of: personalized, smart, sonic, qobuz"),
         }
+    }
+
+    fn uses_recommender(self) -> bool {
+        matches!(self, Self::Personalized | Self::Smart)
     }
 }
 
-fn build_available_modes(has_sonic: bool, has_qobuz: bool) -> Vec<&'static str> {
-    let mut modes = vec!["smart"];
+fn build_available_modes(has_profile: bool, has_sonic: bool, has_qobuz: bool) -> Vec<&'static str> {
+    let mut modes = Vec::with_capacity(4);
+    if has_profile {
+        modes.push("personalized");
+    }
+    modes.push("smart");
     if has_sonic {
         modes.push("sonic");
     }
@@ -354,7 +365,8 @@ pub async fn similar_albums(
             .sonic_track_groups(MODEL_VERSION)
             .map(|rows| rows.iter().any(|(_, alb_id, _)| alb_id == &seed.id))
             .unwrap_or(false);
-    let available_modes = build_available_modes(has_sonic, has_qobuz);
+    let has_profile = svc.taste_profile().is_some();
+    let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
 
     if mode == SimilarMode::Qobuz {
         return similar_albums_qobuz(svc, &seed, &seed_key, limit, available_modes).await;
@@ -362,7 +374,7 @@ pub async fn similar_albums(
 
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, AlbumCand> = HashMap::new();
-    let engine = (mode == SimilarMode::Smart).then(|| svc.engine()).flatten();
+    let engine = mode.uses_recommender().then(|| svc.engine()).flatten();
     let rec_seed = engine
         .as_deref()
         .and_then(|eng| build_album_rec_query(eng, &seed));
@@ -380,7 +392,7 @@ pub async fn similar_albums(
     ) {
         signals_used.push("sonic");
     }
-    if mode == SimilarMode::Smart
+    if mode.uses_recommender()
         && let Some(qb) = svc.connected_qobuz()
     {
         let qobuz_items = fetch_qobuz_similar_albums(&svc.catalog, qb, &seed, limit * 2).await;
@@ -390,7 +402,7 @@ pub async fn similar_albums(
         }
     }
 
-    let profile = (mode == SimilarMode::Smart)
+    let profile = (mode == SimilarMode::Personalized)
         .then(|| svc.taste_profile())
         .flatten();
     let items = rerank_and_cap_albums(
@@ -712,12 +724,13 @@ pub async fn similar_artists(
             .sonic_track_groups(MODEL_VERSION)
             .map(|rows| rows.iter().any(|(_, _, a)| norm_key(a) == seed_norm))
             .unwrap_or(false);
-    let available_modes = build_available_modes(has_sonic, has_qobuz);
+    let has_profile = svc.taste_profile().is_some();
+    let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
 
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, ArtistCand> = HashMap::new();
     let engine = svc.engine();
-    let rec_seed = if mode == SimilarMode::Smart {
+    let rec_seed = if mode.uses_recommender() {
         engine
             .as_deref()
             .and_then(|eng| build_artist_rec_query(eng, &seed_name, seed_mbid, seed_genre))
@@ -763,10 +776,11 @@ pub async fn similar_artists(
         );
     }
 
-    let rerank_eng = (mode == SimilarMode::Smart)
+    let rerank_eng = mode
+        .uses_recommender()
         .then_some(engine.as_deref())
         .flatten();
-    let profile = (mode == SimilarMode::Smart)
+    let profile = (mode == SimilarMode::Personalized)
         .then(|| svc.taste_profile())
         .flatten();
     let ranked = rerank_artists(
@@ -1026,13 +1040,14 @@ pub async fn similar_tracks(
     };
 
     let seed_key = track_dedupe_key(&seed);
+    let has_profile = svc.taste_profile().is_some();
     let has_qobuz = svc.connected_qobuz().is_some();
     let has_sonic = svc.sonic.track_vector(&seed.id).is_some();
-    let available_modes = build_available_modes(has_sonic, has_qobuz);
+    let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
 
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, TrackCand> = HashMap::new();
-    let engine = (mode == SimilarMode::Smart).then(|| svc.engine()).flatten();
+    let engine = mode.uses_recommender().then(|| svc.engine()).flatten();
     let rec_seed = engine
         .as_deref()
         .and_then(|eng| build_track_rec_query(eng, &seed));
@@ -1064,7 +1079,7 @@ pub async fn similar_tracks(
         merge_qobuz_tracks(preferred, &seed.id, &seed_key, &mut cands);
     }
 
-    let profile = (mode == SimilarMode::Smart)
+    let profile = (mode == SimilarMode::Personalized)
         .then(|| svc.taste_profile())
         .flatten();
     let items = rerank_and_cap_tracks(

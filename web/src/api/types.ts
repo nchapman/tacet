@@ -568,7 +568,7 @@ export interface UnifiedTrackItem {
   sources: string[];
 }
 
-export type SimilarMode = "smart" | "sonic" | "qobuz";
+export type SimilarMode = "personalized" | "smart" | "sonic" | "qobuz";
 
 export interface UnifiedAlbumsResponse {
   items: Album[];
