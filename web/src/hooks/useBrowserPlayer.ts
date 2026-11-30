@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { localPlayerModel } from "../lib/platform";
 import { TacetAPIError, tacetClient } from "../api/client";
 import type { PlayerStateReport } from "../api/types";
+import { canonicalServerKey } from "../lib/serverConnection";
 import { BrowserAudioEngine, defaultBrowserPlayerName, detectBrowserCodecs } from "../player/browserPlayer";
 
 const PLAYER_ID_KEY = "tacet.browserPlayerId";
@@ -20,7 +21,7 @@ function generateRandomPlayerId(): string {
 }
 
 function playerTokenKey() {
-  const server = tacetClient.resolveUrl("/");
+  const server = canonicalServerKey(tacetClient.resolveUrl("/"));
   return server === "/" ? PLAYER_TOKEN_KEY : `${PLAYER_TOKEN_KEY}:${server}`;
 }
 

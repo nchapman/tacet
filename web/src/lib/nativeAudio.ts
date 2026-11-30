@@ -114,14 +114,27 @@ export async function listNativeAudioDevices(): Promise<NativeAudioDevice[]> {
   return invoke<NativeAudioDevice[]>("endpoint_list_devices");
 }
 
+let nativeLifecycleQueue: Promise<void> = Promise.resolve();
+
+function enqueueNativeLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+  const next = nativeLifecycleQueue.then(fn, fn);
+  nativeLifecycleQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 export async function startNativeAudio(req: EndpointStartRequest): Promise<EndpointStartResult> {
   if (!desktop) {
     throw new Error("Native audio is only available in Tacet Desktop.");
   }
-  return invoke<EndpointStartResult>("endpoint_start", { req });
+  return enqueueNativeLifecycle(() => invoke<EndpointStartResult>("endpoint_start", { req }));
 }
 
 export async function stopNativeAudio(): Promise<void> {
   if (!desktop) return;
-  await invoke("endpoint_stop");
+  await enqueueNativeLifecycle(async () => {
+    await invoke("endpoint_stop");
+  });
 }

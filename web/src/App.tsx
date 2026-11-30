@@ -20,13 +20,20 @@ import { type AlbumLocationState, AlbumRoute, ArtistsRoute, HomeRoute, SearchRou
 import { useAppShortcuts, usePersistedPrefs, useServerSyncEffects } from "@/hooks/useAppEffects";
 import { useDesktopMediaControls } from "@/hooks/useDesktopMediaControls";
 import { useLocalPlayer } from "@/hooks/useLocalPlayer";
+import type { ConnectionStatus } from "@/hooks/useTacet";
 import { useToast } from "@/hooks/useToast";
 import { windowChrome } from "@/lib/windowChrome";
 import { albumPath, artistPath, SECTION_LABELS, SECTION_PATHS, sectionFromPathname } from "@/routes";
 
 const EMPTY_QUEUE: QueueItem[] = [];
 
-export function App({ onChangeServer }: { onChangeServer?: () => void }) {
+export interface AppProps {
+  onChangeServer?: () => void;
+  onConnectionChange?: (connection: ConnectionStatus) => void;
+  onPlaybackActiveChange?: (active: boolean) => void;
+}
+
+export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange }: AppProps) {
   const { nativePlayer, browserPlayer, tacet } = useLocalPlayer();
   const {
     groupVersions,
@@ -48,6 +55,16 @@ export function App({ onChangeServer }: { onChangeServer?: () => void }) {
   const stageRef = useRef<HTMLElement | null>(null);
 
   const activeState = tacet.activeZone?.state;
+  const playbackActive = activeState === "playing" || activeState === "buffering";
+
+  useEffect(() => {
+    onConnectionChange?.(tacet.connection);
+  }, [onConnectionChange, tacet.connection]);
+
+  useEffect(() => {
+    onPlaybackActiveChange?.(playbackActive);
+  }, [onPlaybackActiveChange, playbackActive]);
+
   const activeHasPlayable = Boolean(
     tacet.activeZone &&
       (tacet.activeZone.currentTrack ||

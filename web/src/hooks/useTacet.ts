@@ -17,13 +17,14 @@ import type {
   ZoneSnapshot,
 } from "../api/types";
 import { queryKeys } from "../lib/query";
+import { canonicalServerKey } from "../lib/serverConnection";
 
 export type ConnectionStatus = "connecting" | "live" | "reconnecting";
 
 const SELECTED_ZONE_KEY = "tacet.selectedZoneId";
 
 function selectedZoneKey(): string {
-  const server = tacetClient.resolveUrl("/");
+  const server = canonicalServerKey(tacetClient.resolveUrl("/"));
   return server === "/" ? SELECTED_ZONE_KEY : `${SELECTED_ZONE_KEY}:${server}`;
 }
 

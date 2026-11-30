@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   bakedServer,
+  canonicalServerKey,
   connectToServer,
   initialServer,
   normalizeServerUrl,
   normalizeTailscaleUrl,
+  probeReachableServer,
   rememberServer,
   rememberTailscaleServer,
   resolveReachableServer,
@@ -77,13 +79,83 @@ describe("React server selection", () => {
     expect(normalizeTailscaleUrl("https://evil.example.com")).toBeNull();
     expect(normalizeTailscaleUrl("https://kamek.tail94dbe.ts.net/extra")).toBeNull();
 
-    // Primary reachable -> stays on local/LAN
-    const fetchLocalOk = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 1 }));
+    // Primary reachable with matching tailscaleUrl -> fast-path stays on local/LAN in 1 request
+    const fetchLocalOk = vi.fn().mockResolvedValue(
+      Response.json({
+        name: "tacet",
+        apiVersion: 1,
+        serverId: "srv-home",
+        tailscaleUrl: "http://kamek.tail94dbe.ts.net:4320",
+      }),
+    );
     vi.stubGlobal("fetch", fetchLocalOk);
     expect(
       await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
     ).toBe("http://192.168.1.42:4320");
     expect(fetchLocalOk).toHaveBeenCalledTimes(1);
+
+    // Different Tacet server at the same RFC1918 IP on another LAN (different tailscaleUrl) -> uses Tailscale
+    const fetchDifferentTs = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          name: "tacet",
+          apiVersion: 1,
+          serverId: "srv-office",
+          tailscaleUrl: "http://office.tail94dbe.ts.net:4320",
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          name: "tacet",
+          apiVersion: 1,
+          serverId: "srv-home",
+          tailscaleUrl: "http://kamek.tail94dbe.ts.net:4320",
+        }),
+      );
+    vi.stubGlobal("fetch", fetchDifferentTs);
+    expect(
+      await probeReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toEqual({ url: "http://kamek.tail94dbe.ts.net:4320", serverId: "srv-home", primaryForeign: true });
+
+    // Proven-foreign office LAN server + unreachable Tailscale -> never boots against the foreign LAN server
+    const fetchForeignAndOffline = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          name: "tacet",
+          apiVersion: 1,
+          serverId: "srv-office",
+          tailscaleUrl: "http://office.tail94dbe.ts.net:4320",
+        }),
+      )
+      .mockRejectedValueOnce(new Error("tailscale offline"));
+    vi.stubGlobal("fetch", fetchForeignAndOffline);
+    expect(
+      await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toBe("http://kamek.tail94dbe.ts.net:4320");
+
+    // Different Tacet server on office LAN with no tailscaleUrl -> cross-check serverId rejects office LAN
+    const fetchDifferentId = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1, serverId: "srv-office" }))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1, serverId: "srv-home" }));
+    vi.stubGlobal("fetch", fetchDifferentId);
+    expect(
+      await probeReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
+    ).toEqual({ url: "http://kamek.tail94dbe.ts.net:4320", serverId: "srv-home" });
+
+    // Canonical storage key stays pinned to primary server across LAN <-> Tailscale roams
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    });
+    rememberServer("http://192.168.1.42:4320");
+    expect(canonicalServerKey("http://kamek.tail94dbe.ts.net:4320/")).toBe("http://192.168.1.42:4320/");
+    rememberServer(null);
+    expect(canonicalServerKey("/")).toBe("/");
 
     // Primary unreachable -> falls back to Tailscale
     const fetchFallback = vi

@@ -1,4 +1,5 @@
 import { TacetClient } from "../api/client";
+import type { ServerInfo } from "../api/types";
 
 /** Empty string means use relative URLs; null means ask the user. */
 export function bakedServer(mode: string, configuredUrl?: string): string | null {
@@ -54,20 +55,102 @@ export function normalizeTailscaleUrl(input?: string | null): string | null {
   return url.href.replace(/\/+$/, "");
 }
 
+function isCompatibleInfo(info: ServerInfo | null | undefined): info is ServerInfo {
+  return info?.name === "tacet" && info.apiVersion === 1;
+}
+
+export async function probeServerInfo(
+  baseUrl: string,
+  options: { signal?: AbortSignal; timeoutMs: number },
+): Promise<ServerInfo | null> {
+  try {
+    const info = await new TacetClient({ baseUrl }).info(options);
+    return isCompatibleInfo(info) ? info : null;
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    return null;
+  }
+}
+
 export async function connectToServer(input: string, signal: AbortSignal) {
   const baseUrl = normalizeServerUrl(input);
   const client = new TacetClient({ baseUrl });
   const info = await client.info({ signal, timeoutMs: 5000 });
-  if (info?.name !== "tacet" || info.apiVersion !== 1) {
+  if (!isCompatibleInfo(info)) {
     throw new Error("This address did not return a compatible Tacet server (API v1).");
   }
   const tailscaleUrl = normalizeTailscaleUrl(info.tailscaleUrl);
   return { baseUrl, tailscaleUrl: tailscaleUrl && tailscaleUrl !== baseUrl ? tailscaleUrl : null, client };
 }
 
+export interface ServerProbeOutcome {
+  url: string | null;
+  serverId: string | null;
+  /** True when primaryUrl responded as a different Tacet server (must not fall back to it). */
+  primaryForeign?: boolean;
+}
+
+/**
+ * Probes the primary (local/LAN) URL first and falls back to the remembered Tailscale URL.
+ * Guards against colliding with an unrelated Tacet server at the same RFC1918 IP on another LAN
+ * by verifying either the advertised `tailscaleUrl` (stable across server restarts) or `serverId`.
+ */
+export async function probeReachableServer(
+  primaryUrl: string,
+  fallbackTailscaleUrl: string | null,
+  options: { signal?: AbortSignal; knownServerId?: string | null } = {},
+): Promise<ServerProbeOutcome> {
+  const { signal, knownServerId } = options;
+
+  if (!fallbackTailscaleUrl || fallbackTailscaleUrl === primaryUrl) {
+    const info = await probeServerInfo(primaryUrl, { signal, timeoutMs: 1500 });
+    return { url: info ? primaryUrl : null, serverId: info?.serverId ?? null };
+  }
+
+  const primaryInfo = await probeServerInfo(primaryUrl, { signal, timeoutMs: 1500 });
+  if (primaryInfo) {
+    const primaryTs = normalizeTailscaleUrl(primaryInfo.tailscaleUrl);
+    // Fast path: advertised Tailscale URL matches our remembered server (survives restarts).
+    if (primaryTs === fallbackTailscaleUrl) {
+      return { url: primaryUrl, serverId: primaryInfo.serverId ?? null };
+    }
+    // Primary advertises a different Tailscale node -> definitely a different Tacet server on this LAN.
+    if (primaryTs && primaryTs !== fallbackTailscaleUrl) {
+      const tsInfo = await probeServerInfo(fallbackTailscaleUrl, { signal, timeoutMs: 3500 });
+      return {
+        url: tsInfo ? fallbackTailscaleUrl : null,
+        serverId: tsInfo?.serverId ?? null,
+        primaryForeign: true,
+      };
+    }
+    // Primary has no tailscaleUrl right now: trust in-session serverId match.
+    if (knownServerId && primaryInfo.serverId && primaryInfo.serverId === knownServerId) {
+      return { url: primaryUrl, serverId: primaryInfo.serverId };
+    }
+    // Otherwise cross-check Tailscale to make sure primary isn't a different server on another LAN.
+    const tsInfo = await probeServerInfo(fallbackTailscaleUrl, { signal, timeoutMs: 3500 });
+    if (tsInfo) {
+      if (primaryInfo.serverId && tsInfo.serverId && primaryInfo.serverId === tsInfo.serverId) {
+        return { url: primaryUrl, serverId: primaryInfo.serverId };
+      }
+      return { url: fallbackTailscaleUrl, serverId: tsInfo.serverId ?? null };
+    }
+    // Tailscale is unreachable and primary doesn't claim to be a different Tailscale node.
+    return { url: primaryUrl, serverId: primaryInfo.serverId ?? null };
+  }
+
+  const tsInfo = await probeServerInfo(fallbackTailscaleUrl, { signal, timeoutMs: 3500 });
+  if (tsInfo) {
+    return { url: fallbackTailscaleUrl, serverId: tsInfo.serverId ?? null };
+  }
+
+  return { url: null, serverId: null };
+}
+
 /**
  * Prefers the primary (local/LAN) server URL and seamlessly falls back to the
  * remembered Tailscale URL when the local address is unreachable (e.g. off home Wi-Fi).
+ * Falls back to `primaryUrl` when both are unreachable so the app boots into its reconnecting UI.
  */
 export async function resolveReachableServer(
   primaryUrl: string,
@@ -77,38 +160,19 @@ export async function resolveReachableServer(
   if (!fallbackTailscaleUrl || fallbackTailscaleUrl === primaryUrl) {
     return primaryUrl;
   }
+  const result = await probeReachableServer(primaryUrl, fallbackTailscaleUrl, { signal });
+  if (result.url) return result.url;
+  return result.primaryForeign ? fallbackTailscaleUrl : primaryUrl;
+}
 
-  try {
-    const primaryInfo = await new TacetClient({ baseUrl: primaryUrl }).info({
-      signal,
-      timeoutMs: 1500,
-    });
-    if (primaryInfo?.name === "tacet" && primaryInfo.apiVersion === 1) {
-      const refreshed = normalizeTailscaleUrl(primaryInfo.tailscaleUrl);
-      if (refreshed && refreshed !== primaryUrl) {
-        rememberTailscaleServer(refreshed);
-      }
-      return primaryUrl;
-    }
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    // Primary local/LAN server is unreachable; try Tailscale fallback next.
-  }
-
-  try {
-    const tsInfo = await new TacetClient({ baseUrl: fallbackTailscaleUrl }).info({
-      signal,
-      timeoutMs: 3500,
-    });
-    if (tsInfo?.name === "tacet" && tsInfo.apiVersion === 1) {
-      return fallbackTailscaleUrl;
-    }
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    // Both unreachable; boot against primary so the app shows its reconnecting UI.
-  }
-
-  return primaryUrl;
+/**
+ * Stable per-server storage suffix shared across local/LAN and Tailscale URLs for the same server.
+ * Preserves the trailing slash format used by `tacetClient.resolveUrl("/")` for existing keys.
+ */
+export function canonicalServerKey(activeResolvedRoot: string): string {
+  const saved = rememberedServer().trim();
+  if (!saved) return activeResolvedRoot;
+  return saved.endsWith("/") ? saved : `${saved}/`;
 }
 
 /** Resolve the startup server from build config or a previously remembered URL; null means prompt the user. */
