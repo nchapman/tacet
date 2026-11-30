@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
+  Cloud,
+  CloudOff,
   Copy,
   GripVertical,
   ListMusic,
@@ -23,6 +25,7 @@ import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tip } from "@/components/ui/tooltip";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
@@ -31,6 +34,8 @@ import { cn } from "@/lib/utils";
 interface PlaylistViewProps {
   playlistId: string;
   currentTrackId?: string;
+  qobuzConnected?: boolean;
+  defaultSyncToQobuz?: boolean;
   onBack: () => void;
   onOpenPlaylist?: (playlistId: string) => void;
   onOpenAlbumId: (albumId: string) => void;
@@ -45,6 +50,8 @@ interface PlaylistViewProps {
 export function PlaylistView({
   playlistId,
   currentTrackId,
+  qobuzConnected = false,
+  defaultSyncToQobuz = false,
   onBack,
   onOpenPlaylist,
   onOpenAlbumId,
@@ -66,6 +73,10 @@ export function PlaylistView({
   const [editDesc, setEditDesc] = useState("");
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmUnsync, setConfirmUnsync] = useState(false);
+  const [dupOpen, setDupOpen] = useState(false);
+  const [dupName, setDupName] = useState("");
+  const [dupSyncToQobuz, setDupSyncToQobuz] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
@@ -101,16 +112,51 @@ export function PlaylistView({
     }
   };
 
-  const handleCopyToLocal = async () => {
+  const openDuplicate = () => {
+    if (!playlist) return;
+    setDupName(`${playlist.name} (Copy)`);
+    setDupSyncToQobuz(qobuzConnected && (playlist.source === "qobuz" || defaultSyncToQobuz));
+    setDupOpen(true);
+  };
+
+  const handleDuplicate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!playlist || saving) return;
+    const trimmed = dupName.trim();
+    if (!trimmed) return;
+    setSaving(true);
+    try {
+      const copy = await tacetClient.copyPlaylist(playlist.id, {
+        name: trimmed,
+        syncToQobuz: qobuzConnected && dupSyncToQobuz,
+      });
+      void qc.invalidateQueries({ queryKey: queryKeys.playlists.list() });
+      onNotify?.(
+        copy.source === "qobuz" ? "Duplicated to Qobuz" : "Playlist Duplicated",
+        copy.name,
+      );
+      setDupOpen(false);
+      onOpenPlaylist?.(copy.id);
+    } catch (err) {
+      onNotify?.("Duplicate Failed", queryErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleQobuzSync = async (enable: boolean) => {
     if (!playlist || saving) return;
     setSaving(true);
     try {
-      const copy = await tacetClient.copyPlaylist(playlist.id);
-      void qc.invalidateQueries({ queryKey: queryKeys.playlists.list() });
-      onNotify?.("Copied to Local Playlist", copy.name);
-      onOpenPlaylist?.(copy.id);
+      const updated = await tacetClient.updatePlaylist(playlist.id, { syncToQobuz: enable });
+      syncPlaylistCache(updated);
+      setConfirmUnsync(false);
+      onNotify?.(
+        enable ? "Synced to Qobuz" : "Qobuz Sync Turned Off",
+        enable ? playlist.name : `${playlist.name} kept locally`,
+      );
     } catch (err) {
-      onNotify?.("Copy Failed", queryErrorMessage(err));
+      onNotify?.("Update Failed", queryErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -318,20 +364,76 @@ export function PlaylistView({
                 </Button>
               </Tip>
 
-              {playlist.source === "qobuz" && (
-                <Tip label="Copy to Local Playlist">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    disabled={saving}
-                    aria-label="Copy to local playlist"
-                    className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
-                    onClick={() => void handleCopyToLocal()}
-                  >
-                    <Copy className="h-4 w-4" />
-                  </Button>
-                </Tip>
+              <Tip label="Duplicate Playlist">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={saving}
+                  aria-label="Duplicate playlist"
+                  className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
+                  onClick={openDuplicate}
+                >
+                  <Copy className="h-4 w-4" />
+                </Button>
+              </Tip>
+
+              {!playlist.isReadOnly && qobuzConnected && (
+                confirmUnsync ? (
+                  <div className="flex items-center gap-1.5 rounded-full bg-white/[0.08] border border-white/15 pl-3 pr-1.5 py-1">
+                    <span className="text-xs text-foreground/90">Remove from Qobuz &amp; keep locally?</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={saving}
+                      className="h-7 rounded-full bg-white hover:bg-white/90 text-black px-3 text-xs"
+                      onClick={() => void handleToggleQobuzSync(false)}
+                    >
+                      {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : "Yes"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label="Cancel turning off Qobuz sync"
+                      className="h-7 w-7 rounded-full text-muted-foreground hover:text-white"
+                      onClick={() => setConfirmUnsync(false)}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ) : (
+                  <Tip label={playlist.source === "qobuz" ? "Synced to Qobuz (click to turn off)" : "Sync to Qobuz"}>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      aria-pressed={playlist.source === "qobuz"}
+                      aria-label="Sync to Qobuz"
+                      onClick={() => {
+                        if (playlist.source === "qobuz") {
+                          setConfirmUnsync(true);
+                        } else {
+                          void handleToggleQobuzSync(true);
+                        }
+                      }}
+                      className={cn(
+                        "inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                        playlist.source === "qobuz"
+                          ? "border-white/25 bg-white/[0.14] text-white hover:bg-white/[0.2]"
+                          : "border-white/10 bg-white/[0.06] text-muted-foreground hover:border-white/20 hover:bg-white/[0.12] hover:text-foreground",
+                      )}
+                    >
+                      {saving ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : playlist.source === "qobuz" ? (
+                        <Cloud className="h-3.5 w-3.5" />
+                      ) : (
+                        <CloudOff className="h-3.5 w-3.5" />
+                      )}
+                      Qobuz
+                    </button>
+                  </Tip>
+                )
               )}
 
               {!playlist.isReadOnly && (
@@ -516,6 +618,18 @@ export function PlaylistView({
                   </div>
                 </div>
 
+                {/* Local-only unsynced indicator (subtle, non-error) */}
+                {item.notSynced && (
+                  <Tip label="Local only — not synced to Qobuz">
+                    <span
+                      aria-label="Local only, not synced to Qobuz"
+                      className="inline-flex items-center justify-center text-muted-foreground/45 shrink-0"
+                    >
+                      <CloudOff className="h-3.5 w-3.5" />
+                    </span>
+                  </Tip>
+                )}
+
                 {/* Duration */}
                 <div className="hidden sm:block w-12 shrink-0 text-right text-xs font-mono text-muted-foreground/75">
                   {item.track.durationSec > 0 ? fmtDuration(item.track.durationSec) : ""}
@@ -576,6 +690,79 @@ export function PlaylistView({
         </div>
       )}
       </div>
+
+      {/* Duplicate Playlist Dialog */}
+      <Dialog
+        open={dupOpen}
+        onOpenChange={(open) => {
+          if (!open && !saving) setDupOpen(false);
+        }}
+      >
+        <DialogContent className="max-w-md border-white/10 bg-zinc-950/95 backdrop-blur-xl">
+          <div className="space-y-1">
+            <DialogTitle className="text-base font-semibold tracking-tight">Duplicate Playlist</DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              {fmtCount(playlist.trackCount)} {playlist.trackCount === 1 ? "track" : "tracks"}
+            </DialogDescription>
+          </div>
+          <form onSubmit={handleDuplicate} className="mt-3 space-y-3">
+            <Input
+              value={dupName}
+              onChange={(e) => setDupName(e.target.value)}
+              placeholder="Playlist name…"
+              maxLength={160}
+              autoFocus
+              disabled={saving}
+              className="h-9 bg-white/[0.05] border-white/10 text-sm"
+            />
+            {qobuzConnected && (
+              <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                <span className="text-xs text-muted-foreground">Sync to Qobuz</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Sync duplicate to Qobuz"
+                  aria-checked={dupSyncToQobuz}
+                  disabled={saving}
+                  onClick={() => setDupSyncToQobuz((v) => !v)}
+                  className={cn(
+                    "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50",
+                    dupSyncToQobuz ? "bg-white" : "bg-white/15",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "inline-block h-3.5 w-3.5 rounded-full transition-transform",
+                      dupSyncToQobuz ? "translate-x-[18px] bg-black" : "translate-x-1 bg-white/75",
+                    )}
+                  />
+                </button>
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={saving}
+                className="h-8 rounded-full px-4"
+                onClick={() => setDupOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!dupName.trim() || saving}
+                className="h-8 rounded-full px-4 gap-1.5"
+              >
+                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
+                Duplicate
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

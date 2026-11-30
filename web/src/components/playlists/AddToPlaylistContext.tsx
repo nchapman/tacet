@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { cn } from "@/lib/utils";
 
 export function trackToPlaylistInput(track: Track): PlaylistTrackInput {
   return {
@@ -45,23 +46,32 @@ export function useAddToPlaylist(): AddToPlaylistContextValue | null {
 
 export function AddToPlaylistProvider({
   children,
+  qobuzConnected = false,
+  defaultSyncToQobuz = false,
   onNotify,
 }: {
   children: ReactNode;
+  qobuzConnected?: boolean;
+  defaultSyncToQobuz?: boolean;
   onNotify?: (title: string, detail?: string) => void;
 }) {
   const qc = useQueryClient();
   const [req, setReq] = useState<AddToPlaylistRequest | null>(null);
   const [newName, setNewName] = useState("");
+  const [syncToQobuz, setSyncToQobuz] = useState(defaultSyncToQobuz);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const openAddToPlaylist = useCallback((next: AddToPlaylistRequest) => {
-    setReq(next);
-    setNewName(next.defaultName ?? "");
-    setBusyId(null);
-    setError(null);
-  }, []);
+  const openAddToPlaylist = useCallback(
+    (next: AddToPlaylistRequest) => {
+      setReq(next);
+      setNewName(next.defaultName ?? "");
+      setSyncToQobuz(defaultSyncToQobuz);
+      setBusyId(null);
+      setError(null);
+    },
+    [defaultSyncToQobuz],
+  );
 
   const close = useCallback(() => {
     setReq(null);
@@ -89,6 +99,7 @@ export function AddToPlaylistProvider({
       const created = await tacetClient.createPlaylist({
         name: trimmed,
         tracks: req.tracks,
+        syncToQobuz: qobuzConnected && syncToQobuz,
       });
       void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
       onNotify?.(
@@ -116,15 +127,13 @@ export function AddToPlaylistProvider({
         allowDuplicates: false,
       });
       void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
-      const unmatched = res.unmatched ?? 0;
-      if (res.added === 0 && unmatched > 0) {
-        onNotify?.("Could Not Match on Qobuz", `${unmatched} track${unmatched === 1 ? "" : "s"} not found on Qobuz`);
-      } else if (res.added === 0) {
+      const localOnly = res.localOnly ?? 0;
+      if (res.added === 0) {
         onNotify?.("Already in Playlist", playlistName);
-      } else if (res.skipped > 0 || unmatched > 0) {
+      } else if (res.skipped > 0 || localOnly > 0) {
         const notes = [
           res.skipped > 0 ? `${res.skipped} already there` : null,
-          unmatched > 0 ? `${unmatched} unmatched on Qobuz` : null,
+          localOnly > 0 ? `${localOnly} local only` : null,
         ].filter(Boolean);
         onNotify?.("Added to Playlist", `${res.added} added to ${playlistName} (${notes.join(", ")})`);
       } else {
@@ -165,28 +174,55 @@ export function AddToPlaylistProvider({
             </DialogDescription>
           </div>
 
-          <form onSubmit={handleCreate} className="mt-3 flex items-center gap-2">
-            <Input
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder="New playlist name…"
-              maxLength={160}
-              autoFocus
-              className="h-9 bg-white/[0.05] border-white/10 text-sm"
-            />
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!newName.trim() || busyId !== null}
-              className="h-9 shrink-0 rounded-full px-4"
-            >
-              {busyId === "__new__" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Plus className="h-3.5 w-3.5" />
-              )}
-              Create
-            </Button>
+          <form onSubmit={handleCreate} className="mt-3 space-y-2.5">
+            <div className="flex items-center gap-2">
+              <Input
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="New playlist name…"
+                maxLength={160}
+                autoFocus
+                disabled={busyId !== null}
+                className="h-9 bg-white/[0.05] border-white/10 text-sm"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!newName.trim() || busyId !== null}
+                className="h-9 shrink-0 rounded-full px-4"
+              >
+                {busyId === "__new__" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                Create
+              </Button>
+            </div>
+            {qobuzConnected && (
+              <div className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                <span className="text-xs text-muted-foreground">Sync to Qobuz</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Sync to Qobuz"
+                  aria-checked={syncToQobuz}
+                  disabled={busyId !== null}
+                  onClick={() => setSyncToQobuz((v) => !v)}
+                  className={cn(
+                    "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50",
+                    syncToQobuz ? "bg-white" : "bg-white/15",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "inline-block h-3.5 w-3.5 rounded-full transition-transform",
+                      syncToQobuz ? "translate-x-[18px] bg-black" : "translate-x-1 bg-white/75",
+                    )}
+                  />
+                </button>
+              </div>
+            )}
           </form>
 
           {error && (

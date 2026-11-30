@@ -303,6 +303,7 @@ export interface PlaylistItem {
   trackId: string;
   addedAt: string;
   available: boolean;
+  notSynced?: boolean;
   track: Track;
 }
 
@@ -319,7 +320,7 @@ export interface PlaylistAddTracksResponse {
   playlist: PlaylistDetail;
   added: number;
   skipped: number;
-  unmatched?: number;
+  localOnly?: number;
 }
 
 export interface SyncPlaylistsResponse {

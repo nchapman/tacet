@@ -301,7 +301,13 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
 
   return (
     <TooltipProvider delayDuration={250} skipDelayDuration={150}>
-      <AddToPlaylistProvider onNotify={handleNotify}>
+      <AddToPlaylistProvider
+      qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
+      defaultSyncToQobuz={
+        Boolean(tacet.qobuzStatus?.authenticated) && (tacet.libraryStatus?.localTracks ?? 0) === 0
+      }
+      onNotify={handleNotify}
+    >
       <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[#09090b] text-foreground">
       <AmbientBackdrop artworkUrl={ambientArtwork} intensity={ambientIntensity} />
 
@@ -419,6 +425,11 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               element={
                 <PlaylistRoute
                   currentTrackId={tacet.activeZone?.currentTrack?.id}
+                  qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
+                  defaultSyncToQobuz={
+                    Boolean(tacet.qobuzStatus?.authenticated) &&
+                    (tacet.libraryStatus?.localTracks ?? 0) === 0
+                  }
                   onOpenAlbumId={handleOpenAlbumId}
                   onOpenArtist={openArtist}
                   onPlay={handlePlay}

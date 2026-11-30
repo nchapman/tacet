@@ -251,6 +251,33 @@ impl Client {
         Ok(())
     }
 
+    pub async fn create_qobuz_playlist(&self, name: &str, description: &str) -> Result<i64> {
+        self.require_auth()?;
+        let n = name.trim();
+        let d = description.trim();
+        let fields = [
+            ("name", n),
+            ("description", d),
+            ("is_public", "false"),
+            ("is_collaborative", "false"),
+        ];
+        #[derive(Deserialize)]
+        struct CreateResp {
+            #[serde(default)]
+            id: i64,
+        }
+        let resp: CreateResp = self
+            .post_form_json("/playlist/create", &fields, true)
+            .await?;
+        if resp.id <= 0 {
+            return Err(QobuzError::Api {
+                status: 502,
+                body: "qobuz playlist/create response missing playlist id".into(),
+            });
+        }
+        Ok(resp.id)
+    }
+
     pub async fn update_qobuz_playlist(
         &self,
         playlist_id: i64,

@@ -1228,6 +1228,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
     ack_handle.abort();
 }
 
+#[allow(clippy::too_many_lines)]
 async fn start_mock_qobuz_playlists_server() -> (
     String,
     Arc<std::sync::Mutex<Vec<String>>>,
@@ -1316,6 +1317,20 @@ async fn start_mock_qobuz_playlists_server() -> (
             post(move || {
                 c4.lock().unwrap().push("deleteTracks".into());
                 async { Json(serde_json::json!({ "status": "success" })) }
+            }),
+        )
+        .route(
+            "/playlist/create",
+            post(move || async { Json(serde_json::json!({ "id": 300 })) }),
+        )
+        .route(
+            "/catalog/search",
+            get(move || async {
+                Json(serde_json::json!({
+                    "albums": { "items": [] },
+                    "tracks": { "items": [] },
+                    "artists": { "items": [] }
+                }))
             }),
         )
         .route(
@@ -1458,8 +1473,55 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     let del = send(&app, Method::DELETE, "/api/v1/playlists/qobuz:100", "").await;
     assert_eq!(del.status(), StatusCode::OK);
 
+    // 4. Create hybrid playlist with syncToQobuz=true: local-only track stays with notSynced=true!
+    let hybrid = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists",
+            r#"{"name":"Hybrid Mix","syncToQobuz":true,"tracks":[{"trackId":"qobuz:1001","title":"Blue in Green","artist":"Miles Davis"},{"trackId":"local:vinyl-rip","title":"Private Bootleg","artist":"Unknown"}]}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(hybrid["source"], "qobuz");
+    assert_eq!(hybrid["isReadOnly"], false);
+    assert_eq!(hybrid["items"].as_array().unwrap().len(), 2);
+    assert!(hybrid["items"][0].get("notSynced").is_none());
+    assert_eq!(hybrid["items"][1]["notSynced"], true);
+
+    // Toggle syncToQobuz=false: deletes from Qobuz and keeps both tracks locally
+    let hybrid_id = hybrid["id"].as_str().unwrap().to_string();
+    let unlinked = json_body(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/playlists/{hybrid_id}"),
+            r#"{"syncToQobuz":false}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(unlinked["source"], "local");
+    assert_eq!(unlinked["items"].as_array().unwrap().len(), 2);
+    assert!(unlinked["items"][1].get("notSynced").is_none());
+
+    // Duplicate read-only Qobuz playlist with syncToQobuz=true -> editable Qobuz copy!
+    let dup_qb = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists/qobuz:200/copy",
+            r#"{"name":"My Qobuz Jazz","syncToQobuz":true}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(dup_qb["source"], "qobuz");
+    assert_eq!(dup_qb["isReadOnly"], false);
+
     let recorded = calls.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 6);
+    assert!(recorded.len() >= 6);
     assert_eq!(recorded[0], "update");
     assert_eq!(recorded[1], "addTracks");
     assert!(

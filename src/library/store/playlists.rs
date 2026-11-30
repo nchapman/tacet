@@ -86,6 +86,8 @@ pub struct PlaylistItem {
     pub track_id: String,
     pub added_at: DateTime<Utc>,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_synced: bool,
     pub track: Track,
 }
 
@@ -100,6 +102,7 @@ pub struct PlaylistDetail {
 struct RawPlaylistRow {
     id: String,
     source: String,
+    external_id: String,
     is_read_only: bool,
     name: String,
     description: String,
@@ -113,6 +116,7 @@ struct RawItemRow {
     id: String,
     position: i32,
     track_id: String,
+    external_item_id: String,
     added_at: i64,
     title: String,
     artist: String,
@@ -159,7 +163,7 @@ fn validate_description(raw: &str) -> Result<String> {
 fn fetch_raw_playlist(conn: &Connection, id: &str) -> Result<Option<RawPlaylistRow>> {
     let row = conn
         .query_row(
-            "SELECT id, source, is_read_only, name, description, artwork_url,
+            "SELECT id, source, external_id, is_read_only, name, description, artwork_url,
                     created_at, updated_at, last_played_at
              FROM playlists
              WHERE id = ?1",
@@ -168,13 +172,14 @@ fn fetch_raw_playlist(conn: &Connection, id: &str) -> Result<Option<RawPlaylistR
                 Ok(RawPlaylistRow {
                     id: r.get(0)?,
                     source: r.get(1)?,
-                    is_read_only: r.get::<_, i64>(2)? != 0,
-                    name: r.get(3)?,
-                    description: r.get(4)?,
-                    artwork_url: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                    last_played_at: r.get(8)?,
+                    external_id: r.get(2)?,
+                    is_read_only: r.get::<_, i64>(3)? != 0,
+                    name: r.get(4)?,
+                    description: r.get(5)?,
+                    artwork_url: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                    last_played_at: r.get(9)?,
                 })
             },
         )
@@ -184,7 +189,7 @@ fn fetch_raw_playlist(conn: &Connection, id: &str) -> Result<Option<RawPlaylistR
 
 fn fetch_raw_items(conn: &Connection, playlist_id: &str) -> Result<Vec<RawItemRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, position, track_id, added_at, title, artist, album, album_id,
+        "SELECT id, position, track_id, external_item_id, added_at, title, artist, album, album_id,
                 duration_sec, artwork_url, isrc
          FROM playlist_items
          WHERE playlist_id = ?1
@@ -195,14 +200,15 @@ fn fetch_raw_items(conn: &Connection, playlist_id: &str) -> Result<Vec<RawItemRo
             id: r.get(0)?,
             position: r.get(1)?,
             track_id: r.get(2)?,
-            added_at: r.get(3)?,
-            title: r.get(4)?,
-            artist: r.get(5)?,
-            album: r.get(6)?,
-            album_id: r.get(7)?,
-            duration_sec: r.get(8)?,
-            artwork_url: r.get(9)?,
-            isrc: r.get(10)?,
+            external_item_id: r.get(3)?,
+            added_at: r.get(4)?,
+            title: r.get(5)?,
+            artist: r.get(6)?,
+            album: r.get(7)?,
+            album_id: r.get(8)?,
+            duration_sec: r.get(9)?,
+            artwork_url: r.get(10)?,
+            isrc: r.get(11)?,
         })
     })?;
     let mut out = Vec::new();
@@ -326,12 +332,14 @@ fn build_detail(conn: &Connection, pl: RawPlaylistRow) -> Result<PlaylistDetail>
         {
             mosaic.push(track.artwork_url.clone());
         }
+        let not_synced = pl.source == SOURCE_QOBUZ && raw.external_item_id.is_empty();
         items.push(PlaylistItem {
             id: raw.id,
             position: raw.position,
             track_id: raw.track_id,
             added_at: unix_to_dt(raw.added_at).unwrap_or_else(Utc::now),
             available,
+            not_synced,
             track,
         });
     }
@@ -437,7 +445,7 @@ impl LibraryStore {
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, source, is_read_only, name, description, artwork_url,
+            "SELECT id, source, external_id, is_read_only, name, description, artwork_url,
                     created_at, updated_at, last_played_at
              FROM playlists
              ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
@@ -447,13 +455,14 @@ impl LibraryStore {
                 Ok(RawPlaylistRow {
                     id: r.get(0)?,
                     source: r.get(1)?,
-                    is_read_only: r.get::<_, i64>(2)? != 0,
-                    name: r.get(3)?,
-                    description: r.get(4)?,
-                    artwork_url: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                    last_played_at: r.get(8)?,
+                    external_id: r.get(2)?,
+                    is_read_only: r.get::<_, i64>(3)? != 0,
+                    name: r.get(4)?,
+                    description: r.get(5)?,
+                    artwork_url: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                    last_played_at: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -819,6 +828,7 @@ impl LibraryStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn replace_remote_playlists(
         &self,
         source: &str,
@@ -829,9 +839,28 @@ impl LibraryStore {
         let now = Utc::now().timestamp();
         let tx = conn.transaction()?;
 
+        // Map existing remote playlists by external_id so local-created playlists
+        // toggled ON to Qobuz keep their stable id instead of duplicating.
+        let mut ext_to_id: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, external_id FROM playlists WHERE source = ?1 AND external_id != ''",
+            )?;
+            let rows = stmt.query_map(params![source], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, ext) = row?;
+                ext_to_id.insert(ext, id);
+            }
+        }
+
         let mut keep_ids = HashSet::with_capacity(playlists.len());
         for pl in playlists {
-            let pid = format!("{source}:{}", pl.external_id);
+            let pid = ext_to_id
+                .get(&pl.external_id)
+                .cloned()
+                .unwrap_or_else(|| format!("{source}:{}", pl.external_id));
             keep_ids.insert(pid.clone());
             let created = if pl.created_at > 0 {
                 pl.created_at
@@ -871,8 +900,9 @@ impl LibraryStore {
                 ],
             )?;
 
+            // Preserve any local-only unsynced items (external_item_id = '') on this playlist.
             tx.execute(
-                "DELETE FROM playlist_items WHERE playlist_id = ?1",
+                "DELETE FROM playlist_items WHERE playlist_id = ?1 AND external_item_id != ''",
                 params![pid],
             )?;
             for (idx, item) in pl.items.iter().enumerate() {
@@ -903,6 +933,14 @@ impl LibraryStore {
                     ],
                 )?;
             }
+            // Shift any preserved local-only items after the remote items and reindex cleanly.
+            let base = pl.items.len() as i32;
+            tx.execute(
+                "UPDATE playlist_items SET position = position + ?1
+                 WHERE playlist_id = ?2 AND external_item_id = ''",
+                params![base, pid],
+            )?;
+            reindex_positions(&tx, &pid)?;
         }
 
         // Remove stale playlists for this remote source that no longer exist upstream.
@@ -934,7 +972,7 @@ impl LibraryStore {
         let now = Utc::now().timestamp();
         let tx = conn.transaction()?;
         tx.execute(
-            "DELETE FROM playlist_items WHERE playlist_id = ?1",
+            "DELETE FROM playlist_items WHERE playlist_id = ?1 AND external_item_id != ''",
             params![playlist_id],
         )?;
         for (idx, item) in items.iter().enumerate() {
@@ -965,6 +1003,13 @@ impl LibraryStore {
                 ],
             )?;
         }
+        let base = items.len() as i32;
+        tx.execute(
+            "UPDATE playlist_items SET position = position + ?1
+             WHERE playlist_id = ?2 AND external_item_id = ''",
+            params![base, playlist_id],
+        )?;
+        reindex_positions(&tx, playlist_id)?;
         tx.execute(
             "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
             params![now, playlist_id],
@@ -973,6 +1018,136 @@ impl LibraryStore {
 
         let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
         build_detail(conn, pl)
+    }
+
+    pub fn get_playlist_qobuz_id(&self, playlist_id: &str) -> Result<Option<(i64, bool)>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let Some(pl) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        if pl.source != SOURCE_QOBUZ {
+            return Ok(None);
+        }
+        let Some(qid) = pl.external_id.parse::<i64>().ok().filter(|&n| n > 0) else {
+            return Ok(None);
+        };
+        Ok(Some((qid, pl.is_read_only)))
+    }
+
+    /// Link an existing local playlist to a newly created Qobuz playlist in place,
+    /// attaching `external_item_id`s to matched items while keeping unmatched local-only items intact.
+    pub fn link_playlist_to_qobuz(
+        &self,
+        playlist_id: &str,
+        qobuz_id: i64,
+        item_ext_links: &[(String, String)],
+    ) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(_) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        let now = Utc::now().timestamp();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE playlists
+             SET source = ?1, external_id = ?2, is_read_only = 0, updated_at = ?3
+             WHERE id = ?4",
+            params![SOURCE_QOBUZ, qobuz_id.to_string(), now, playlist_id],
+        )?;
+        tx.execute(
+            "UPDATE playlist_items SET external_item_id = '' WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        for (item_id, ext_item_id) in item_ext_links {
+            tx.execute(
+                "UPDATE playlist_items SET external_item_id = ?1
+                 WHERE id = ?2 AND playlist_id = ?3",
+                params![ext_item_id, item_id, playlist_id],
+            )?;
+        }
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    /// Convert a Qobuz-synced playlist back to a local-only playlist in place.
+    pub fn unlink_playlist_from_qobuz(&self, playlist_id: &str) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(_) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        let now = Utc::now().timestamp();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE playlists
+             SET source = ?1, external_id = '', is_read_only = 0, updated_at = ?2
+             WHERE id = ?3",
+            params![SOURCE_LOCAL, now, playlist_id],
+        )?;
+        tx.execute(
+            "UPDATE playlist_items SET external_item_id = '' WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    /// Compute `(qobuz_playlist_track_id, qobuz_insert_before)` for moving an item in a Qobuz-synced
+    /// playlist that may also contain local-only unsynced items. Returns `None` if the item itself
+    /// is local-only or if its relative order among synced items does not change.
+    pub fn compute_qobuz_move(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+        to_position: usize,
+    ) -> Result<Option<(i64, usize)>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let items = fetch_raw_items(conn, playlist_id)?;
+        let Some(from_idx) = items.iter().position(|i| i.id == item_id) else {
+            return Err(LibraryError::NotFound);
+        };
+        let Some(ptid) = items[from_idx]
+            .external_item_id
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+        else {
+            // Local-only unsynced item — no Qobuz call needed.
+            return Ok(None);
+        };
+        let target = to_position.min(items.len().saturating_sub(1));
+        if target == from_idx {
+            return Ok(None);
+        }
+        // Build the pre-removal list of synced items and find where `item_id` lands among them.
+        let mut order: Vec<&RawItemRow> = items.iter().collect();
+        let moved = order.remove(from_idx);
+        order.insert(target, moved);
+
+        let old_synced_pos = items[..from_idx]
+            .iter()
+            .filter(|i| !i.external_item_id.is_empty())
+            .count();
+        let new_synced_pos = order[..target]
+            .iter()
+            .filter(|i| !i.external_item_id.is_empty())
+            .count();
+        if old_synced_pos == new_synced_pos {
+            return Ok(None);
+        }
+        let insert_before = if new_synced_pos > old_synced_pos {
+            new_synced_pos + 1
+        } else {
+            new_synced_pos
+        };
+        Ok(Some((ptid, insert_before)))
     }
 
     pub fn clear_remote_playlists(&self, source: &str) -> Result<usize> {

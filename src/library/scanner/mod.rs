@@ -722,6 +722,37 @@ impl Catalog {
         self.store.clear_remote_playlists(source)
     }
 
+    pub fn get_playlist_qobuz_id(&self, playlist_id: &str) -> Result<Option<(i64, bool)>> {
+        self.store.get_playlist_qobuz_id(playlist_id)
+    }
+
+    pub fn link_playlist_to_qobuz(
+        &self,
+        playlist_id: &str,
+        qobuz_id: i64,
+        item_ext_links: &[(String, String)],
+    ) -> Result<super::store::PlaylistDetail> {
+        self.store
+            .link_playlist_to_qobuz(playlist_id, qobuz_id, item_ext_links)
+    }
+
+    pub fn unlink_playlist_from_qobuz(
+        &self,
+        playlist_id: &str,
+    ) -> Result<super::store::PlaylistDetail> {
+        self.store.unlink_playlist_from_qobuz(playlist_id)
+    }
+
+    pub fn compute_qobuz_move(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+        to_position: usize,
+    ) -> Result<Option<(i64, usize)>> {
+        self.store
+            .compute_qobuz_move(playlist_id, item_id, to_position)
+    }
+
     pub fn get_playlist_item_external_id(
         &self,
         playlist_id: &str,

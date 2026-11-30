@@ -271,6 +271,8 @@ export function AlbumRoute({
 
 export function PlaylistRoute({
   currentTrackId,
+  qobuzConnected,
+  defaultSyncToQobuz,
   onOpenAlbumId,
   onOpenArtist,
   onPlay,
@@ -280,6 +282,8 @@ export function PlaylistRoute({
   radioLoadingKey,
 }: {
   currentTrackId?: string;
+  qobuzConnected?: boolean;
+  defaultSyncToQobuz?: boolean;
   onOpenAlbumId: (albumId: string) => void;
   onOpenArtist: (artistName: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
@@ -297,6 +301,8 @@ export function PlaylistRoute({
       key={playlistId}
       playlistId={playlistId}
       currentTrackId={currentTrackId}
+      qobuzConnected={qobuzConnected}
+      defaultSyncToQobuz={defaultSyncToQobuz}
       onBack={() => void routerNavigate("/playlists")}
       onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
       onOpenAlbumId={onOpenAlbumId}

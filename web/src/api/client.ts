@@ -909,11 +909,14 @@ export class TacetClient {
     return this.request("/api/v1/playlists/sync", { method: "POST" }, undefined, opts);
   }
 
-  copyPlaylist(playlistId: string, name?: string, opts?: RequestOptions): Promise<PlaylistDetail> {
-    const body = name ? JSON.stringify({ name }) : "{}";
+  copyPlaylist(
+    playlistId: string,
+    req?: { name?: string; syncToQobuz?: boolean },
+    opts?: RequestOptions,
+  ): Promise<PlaylistDetail> {
     return this.request(
       `/api/v1/playlists/${encodeURIComponent(playlistId)}/copy`,
-      { method: "POST", body },
+      { method: "POST", body: JSON.stringify(req ?? {}) },
       undefined,
       opts,
     );
@@ -924,7 +927,13 @@ export class TacetClient {
   }
 
   createPlaylist(
-    req: { name: string; description?: string; trackIds?: string[]; tracks?: PlaylistTrackInput[] },
+    req: {
+      name: string;
+      description?: string;
+      trackIds?: string[];
+      tracks?: PlaylistTrackInput[];
+      syncToQobuz?: boolean;
+    },
     opts?: RequestOptions,
   ): Promise<PlaylistDetail> {
     return this.request("/api/v1/playlists", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
@@ -932,7 +941,7 @@ export class TacetClient {
 
   updatePlaylist(
     playlistId: string,
-    req: { name?: string; description?: string },
+    req: { name?: string; description?: string; syncToQobuz?: boolean },
     opts?: RequestOptions,
   ): Promise<PlaylistDetail> {
     return this.request(
