@@ -86,6 +86,7 @@ export interface Track {
   ext: string;
   size?: number;
   artworkUrl?: string;
+  isrc?: string;
   playCount?: number;
   lastPlayedAt?: string;
   addedAt?: string;
@@ -267,7 +268,62 @@ export interface ZoneSnapshot {
 
 export type QueueSource =
   | { type: "album"; albumId: string }
+  | { type: "playlist"; playlistId: string }
   | { type: "tracks"; trackIds: string[] };
+
+export interface PlaylistTrackInput {
+  trackId: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  albumId?: string;
+  durationSec?: number;
+  artworkUrl?: string;
+  isrc?: string;
+}
+
+export interface PlaylistSummary {
+  id: string;
+  source: string;
+  isReadOnly: boolean;
+  name: string;
+  description?: string;
+  artworkUrl?: string;
+  mosaicArtworkUrls: string[];
+  trackCount: number;
+  durationSec: number;
+  createdAt: string;
+  updatedAt: string;
+  lastPlayedAt?: string;
+}
+
+export interface PlaylistItem {
+  id: string;
+  position: number;
+  trackId: string;
+  addedAt: string;
+  available: boolean;
+  track: Track;
+}
+
+export interface PlaylistDetail extends PlaylistSummary {
+  items: PlaylistItem[];
+}
+
+export interface PlaylistsResponse {
+  playlists: PlaylistSummary[];
+  total: number;
+}
+
+export interface PlaylistAddTracksResponse {
+  playlist: PlaylistDetail;
+  added: number;
+  skipped: number;
+}
+
+export interface PlaylistsUpdatedEvent {
+  playlistId: string;
+}
 
 export interface ZonesResponse {
   zones: ZoneSnapshot[];

@@ -17,6 +17,16 @@ export function fmtDuration(seconds?: number): string {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
 }
 
+export function fmtTotalDuration(seconds?: number): string {
+  const secs = Math.max(0, Math.floor(seconds ?? 0));
+  if (!secs) return "";
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? `${h} hr ${m} min` : `${h} hr`;
+}
+
 export function fmtSampleRate(hz?: number): string {
   if (!hz || hz <= 0) return "";
   if (hz >= 1_000_000) {

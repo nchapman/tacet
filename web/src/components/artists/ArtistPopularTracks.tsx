@@ -150,6 +150,7 @@ const PopularTrackRow = memo(function PopularTrackRow({
           <TrackRowActions
             trackId={tr.id}
             trackTitle={tr.title}
+            track={tr}
             onPlayNext={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "next")}
             onAddToQueue={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
             onStartRadio={onStartRadio}

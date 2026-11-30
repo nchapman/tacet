@@ -1,0 +1,536 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Check,
+  GripVertical,
+  ListEnd,
+  ListMusic,
+  ListStart,
+  Loader2,
+  Pencil,
+  Play,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useState } from "react";
+import { tacetClient } from "@/api/client";
+import { fmtCount, fmtDuration, fmtTotalDuration } from "@/api/format";
+import type { PlaylistDetail, PlaylistItem, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
+import { TrackRowActions } from "@/components/TrackRowActions";
+import { AlbumArt } from "@/components/ui/artwork";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Tip } from "@/components/ui/tooltip";
+import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { cn } from "@/lib/utils";
+
+interface PlaylistViewProps {
+  playlistId: string;
+  currentTrackId?: string;
+  onBack: () => void;
+  onOpenAlbumId: (albumId: string) => void;
+  onOpenArtist: (artistName: string) => void;
+  onPlay: (source: QueueSource, startIndex?: number) => void;
+  onAdd: (source: QueueSource, position?: QueuePosition) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  onNotify?: (title: string, detail?: string) => void;
+  radioLoadingKey?: string | null;
+}
+
+export function PlaylistView({
+  playlistId,
+  currentTrackId,
+  onBack,
+  onOpenAlbumId,
+  onOpenArtist,
+  onPlay,
+  onAdd,
+  onStartRadio,
+  onNotify,
+  radioLoadingKey,
+}: PlaylistViewProps) {
+  const qc = useQueryClient();
+  const { data: playlist, isLoading, error } = useQuery({
+    queryKey: queryKeys.playlists.detail(playlistId),
+    queryFn: ({ signal }) => tacetClient.getPlaylist(playlistId, { signal }),
+  });
+
+  const [editing, setEditing] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editDesc, setEditDesc] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+
+  const syncPlaylistCache = (updated: PlaylistDetail) => {
+    qc.setQueryData(queryKeys.playlists.detail(playlistId), updated);
+    void qc.invalidateQueries({ queryKey: queryKeys.playlists.list() });
+  };
+
+  const startEditing = () => {
+    if (!playlist) return;
+    setEditName(playlist.name);
+    setEditDesc(playlist.description ?? "");
+    setEditing(true);
+  };
+
+  const handleSaveMeta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!playlist || !editName.trim()) return;
+    setSaving(true);
+    try {
+      const updated = await tacetClient.updatePlaylist(playlist.id, {
+        name: editName.trim(),
+        description: editDesc.trim(),
+      });
+      syncPlaylistCache(updated);
+      setEditing(false);
+      onNotify?.("Playlist Updated", updated.name);
+    } catch (err) {
+      onNotify?.("Update Failed", queryErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeletePlaylist = async () => {
+    if (!playlist || saving) return;
+    setSaving(true);
+    try {
+      await tacetClient.deletePlaylist(playlist.id);
+      qc.removeQueries({ queryKey: queryKeys.playlists.detail(playlist.id) });
+      void qc.invalidateQueries({ queryKey: queryKeys.playlists.list() });
+      onNotify?.("Playlist Deleted", playlist.name);
+      setConfirmDelete(false);
+      onBack();
+    } catch (err) {
+      onNotify?.("Delete Failed", queryErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemoveItem = async (item: PlaylistItem) => {
+    if (!playlist || busyItemId !== null) return;
+    setBusyItemId(item.id);
+    try {
+      const updated = await tacetClient.removePlaylistTrack(playlist.id, item.id);
+      syncPlaylistCache(updated);
+      onNotify?.("Removed from Playlist", item.track.title);
+    } catch (err) {
+      onNotify?.("Remove Failed", queryErrorMessage(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  };
+
+  const handleMoveItem = async (itemId: string, toPosition: number) => {
+    if (!playlist || busyItemId !== null) return;
+    const fromIdx = playlist.items.findIndex((i) => i.id === itemId);
+    if (fromIdx < 0 || fromIdx === toPosition) return;
+    setBusyItemId(itemId);
+    try {
+      const updated = await tacetClient.movePlaylistTrack(playlist.id, itemId, toPosition);
+      syncPlaylistCache(updated);
+    } catch (err) {
+      onNotify?.("Reorder Failed", queryErrorMessage(err));
+    } finally {
+      setBusyItemId(null);
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center py-24 text-sm text-muted-foreground">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        Loading playlist…
+      </div>
+    );
+  }
+
+  if (error || !playlist) {
+    return (
+      <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
+        <p className="text-sm text-red-300">{error ? queryErrorMessage(error) : "Playlist not found"}</p>
+        <Button type="button" variant="outline" size="sm" onClick={onBack}>
+          <ArrowLeft className="h-4 w-4" />
+          Back to Playlists
+        </Button>
+      </div>
+    );
+  }
+
+  const playableCount = playlist.items.filter((i) => i.available).length;
+  const durationLabel = playlist.durationSec > 0 ? fmtTotalDuration(playlist.durationSec) : null;
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-[1400px] px-4 sm:px-8 py-6 sm:py-8 space-y-8">
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+      >
+        <ArrowLeft className="h-3.5 w-3.5" />
+        Playlists
+      </button>
+
+      {/* Hero */}
+      <div className="flex flex-col sm:flex-row items-center sm:items-end gap-6 sm:gap-8">
+        <PlaylistArtwork
+          artworkUrl={playlist.artworkUrl}
+          mosaicArtworkUrls={playlist.mosaicArtworkUrls}
+          alt={playlist.name}
+          size="lg"
+          className="h-44 w-44 sm:h-52 sm:w-52 shrink-0 rounded-2xl ring-1 ring-white/15 shadow-2xl"
+        />
+
+        <div className="min-w-0 flex-1 space-y-3 text-center sm:text-left w-full">
+          <div className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground/70">
+            Playlist
+          </div>
+
+          {editing ? (
+            <form onSubmit={handleSaveMeta} className="space-y-2.5 max-w-lg mx-auto sm:mx-0">
+              <Input
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                placeholder="Playlist name"
+                maxLength={160}
+                autoFocus
+                className="h-9 bg-white/[0.06] border-white/15 text-base font-semibold"
+              />
+              <Input
+                value={editDesc}
+                onChange={(e) => setEditDesc(e.target.value)}
+                placeholder="Add an optional description…"
+                maxLength={2000}
+                className="h-9 bg-white/[0.04] border-white/10 text-sm"
+              />
+              <div className="flex items-center justify-center sm:justify-start gap-2">
+                <Button type="submit" size="sm" disabled={!editName.trim() || saving} className="h-8 rounded-full px-4">
+                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  Save
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setEditing(false)}
+                  className="h-8 rounded-full px-3"
+                >
+                  Cancel
+                </Button>
+              </div>
+            </form>
+          ) : (
+            <>
+              <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-foreground break-words">
+                {playlist.name}
+              </h1>
+              {playlist.description && (
+                <p className="max-w-2xl text-sm text-muted-foreground">{playlist.description}</p>
+              )}
+              <div className="text-xs sm:text-sm text-muted-foreground">
+                {fmtCount(playlist.trackCount)} {playlist.trackCount === 1 ? "track" : "tracks"}
+                {durationLabel ? ` · ${durationLabel}` : ""}
+              </div>
+            </>
+          )}
+
+          {!editing && (
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
+              <Button
+                type="button"
+                size="sm"
+                disabled={playableCount === 0}
+                className="h-9 rounded-full px-5 font-medium"
+                onClick={() => onPlay({ type: "playlist", playlistId: playlist.id }, 0)}
+              >
+                <Play className="h-4 w-4 fill-current" />
+                Play
+              </Button>
+
+              <Tip label="Play Next">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={playableCount === 0}
+                  aria-label="Play next"
+                  className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
+                  onClick={() => onAdd({ type: "playlist", playlistId: playlist.id }, "next")}
+                >
+                  <ListStart className="h-4 w-4" />
+                </Button>
+              </Tip>
+
+              <Tip label="Add to Queue">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={playableCount === 0}
+                  aria-label="Add to queue"
+                  className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
+                  onClick={() => onAdd({ type: "playlist", playlistId: playlist.id }, "end")}
+                >
+                  <ListEnd className="h-4 w-4" />
+                </Button>
+              </Tip>
+
+              {!playlist.isReadOnly && (
+                <>
+                  <Tip label="Edit Details">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label="Edit playlist"
+                      className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
+                      onClick={startEditing}
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </Button>
+                  </Tip>
+
+                  {confirmDelete ? (
+                    <div className="flex items-center gap-1.5 rounded-full bg-red-500/15 border border-red-500/30 pl-3 pr-1.5 py-1">
+                      <span className="text-xs text-red-200">Delete?</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={saving}
+                        className="h-7 rounded-full bg-red-600 hover:bg-red-500 text-white px-3 text-xs"
+                        onClick={handleDeletePlaylist}
+                      >
+                        {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : "Yes"}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="Cancel delete"
+                        className="h-7 w-7 rounded-full text-red-200 hover:text-white"
+                        onClick={() => setConfirmDelete(false)}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <Tip label="Delete Playlist">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        aria-label="Delete playlist"
+                        className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-red-500/20 hover:text-red-300 text-muted-foreground"
+                        onClick={() => setConfirmDelete(true)}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </Tip>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Tracklist */}
+      {playlist.items.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-white/[0.02] px-6 py-16 text-center">
+          <ListMusic className="mb-2.5 h-8 w-8 text-muted-foreground/40" />
+          <p className="text-sm font-medium text-foreground">This playlist is empty</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Use the Add to Playlist button on any track, album, or queue to add music here.
+          </p>
+        </div>
+      ) : (
+        <div className="divide-y divide-white/[0.05] rounded-xl border border-white/[0.06] bg-white/[0.02] overflow-hidden">
+          {playlist.items.map((item, idx) => {
+            const isCurrent = item.track.id === currentTrackId;
+            const isBusy = busyItemId === item.id;
+            const anyBusy = busyItemId !== null;
+            return (
+              <div
+                key={item.id}
+                draggable={!playlist.isReadOnly}
+                onDragStart={() => setDraggedItemId(item.id)}
+                onDragOver={(e) => {
+                  if (!draggedItemId) return;
+                  e.preventDefault();
+                  setDragOverIdx(idx);
+                }}
+                onDragLeave={() => setDragOverIdx((cur) => (cur === idx ? null : cur))}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const fromId = draggedItemId;
+                  setDraggedItemId(null);
+                  setDragOverIdx(null);
+                  if (fromId) void handleMoveItem(fromId, idx);
+                }}
+                onDragEnd={() => {
+                  setDraggedItemId(null);
+                  setDragOverIdx(null);
+                }}
+                className={cn(
+                  "group flex items-center gap-3 px-3 sm:px-4 py-2.5 transition-colors",
+                  item.available ? "hover:bg-white/[0.04]" : "opacity-55",
+                  isCurrent && "bg-white/[0.06]",
+                  dragOverIdx === idx && "ring-1 ring-inset ring-white/40 bg-white/[0.07]",
+                )}
+              >
+                {/* Index / drag grip */}
+                <div className="flex w-7 shrink-0 items-center justify-center text-xs font-mono text-muted-foreground/70">
+                  {!playlist.isReadOnly && (
+                    <GripVertical className="hidden sm:group-hover:block h-3.5 w-3.5 text-muted-foreground/60 cursor-grab" />
+                  )}
+                  <span className={cn(!playlist.isReadOnly && "sm:group-hover:hidden", isCurrent && "text-emerald-400 font-semibold")}>
+                    {idx + 1}
+                  </span>
+                </div>
+
+                {/* Cover + play on click */}
+                <button
+                  type="button"
+                  disabled={!item.available}
+                  onClick={() => onPlay({ type: "playlist", playlistId: playlist.id }, idx)}
+                  className="relative h-10 w-10 shrink-0 overflow-hidden rounded-md ring-1 ring-white/10 disabled:cursor-not-allowed cursor-pointer"
+                  aria-label={`Play ${item.track.title}`}
+                >
+                  <AlbumArt artworkUrl={item.track.artworkUrl} alt={item.track.title} className="h-full w-full" />
+                  {item.available && (
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100">
+                      <Play className="h-4 w-4 fill-white text-white" />
+                    </span>
+                  )}
+                </button>
+
+                {/* Title & artist */}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!item.available}
+                      onClick={() => onPlay({ type: "playlist", playlistId: playlist.id }, idx)}
+                      className={cn(
+                        "truncate text-left text-sm font-medium cursor-pointer disabled:cursor-default",
+                        isCurrent ? "text-emerald-400" : "text-foreground hover:text-white",
+                      )}
+                    >
+                      {item.track.title}
+                    </button>
+                    {!item.available && (
+                      <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        Unavailable
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
+                    {item.track.artist && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenArtist(item.track.artist)}
+                        className="truncate hover:text-foreground hover:underline cursor-pointer"
+                      >
+                        {item.track.artist}
+                      </button>
+                    )}
+                    {item.track.album && (
+                      <>
+                        <span className="hidden md:inline text-muted-foreground/40">·</span>
+                        {item.track.albumId ? (
+                          <button
+                            type="button"
+                            onClick={() => item.track.albumId && onOpenAlbumId(item.track.albumId)}
+                            className="hidden md:inline truncate hover:text-foreground hover:underline cursor-pointer"
+                          >
+                            {item.track.album}
+                          </button>
+                        ) : (
+                          <span className="hidden md:inline truncate">{item.track.album}</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Duration */}
+                <div className="hidden sm:block w-12 shrink-0 text-right text-xs font-mono text-muted-foreground/75">
+                  {item.track.durationSec > 0 ? fmtDuration(item.track.durationSec) : ""}
+                </div>
+
+                {/* Actions */}
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {item.available && (
+                    <TrackRowActions
+                      trackId={item.track.id}
+                      trackTitle={item.track.title}
+                      onPlayNext={() => onAdd({ type: "tracks", trackIds: [item.track.id] }, "next")}
+                      onAddToQueue={() => onAdd({ type: "tracks", trackIds: [item.track.id] }, "end")}
+                      onStartRadio={onStartRadio}
+                      radioLoadingKey={radioLoadingKey}
+                      hoverReveal="sm"
+                    />
+                  )}
+
+                  {!playlist.isReadOnly && (
+                    <>
+                      <Tip label="Move Up">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={idx === 0 || anyBusy}
+                          aria-label={`Move ${item.track.title} up`}
+                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-white/[0.08] hover:text-foreground disabled:opacity-20"
+                          onClick={() => void handleMoveItem(item.id, idx - 1)}
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </Button>
+                      </Tip>
+                      <Tip label="Move Down">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={idx === playlist.items.length - 1 || anyBusy}
+                          aria-label={`Move ${item.track.title} down`}
+                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-white/[0.08] hover:text-foreground disabled:opacity-20"
+                          onClick={() => void handleMoveItem(item.id, idx + 1)}
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </Button>
+                      </Tip>
+                      <Tip label="Remove from Playlist">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={anyBusy}
+                          aria-label={`Remove ${item.track.title} from playlist`}
+                          className="h-7 w-7 rounded-full text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-300"
+                          onClick={() => void handleRemoveItem(item)}
+                        >
+                          {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+                        </Button>
+                      </Tip>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      </div>
+    </div>
+  );
+}

@@ -1,5 +1,6 @@
-import { ListPlus, SkipForward } from "lucide-react";
-import type { RadioSeedKind } from "@/api/types";
+import { ListMusic, ListPlus, SkipForward } from "lucide-react";
+import type { RadioSeedKind, Track } from "@/api/types";
+import { trackToPlaylistInput, useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { RadioIconButton } from "@/components/RadioButton";
 import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
@@ -7,6 +8,8 @@ import { cn } from "@/lib/utils";
 interface TrackRowActionsProps {
   trackId: string;
   trackTitle: string;
+  /** Optional full track object; when provided, shows an "Add to Playlist" action. */
+  track?: Track;
   onPlayNext: () => void;
   onAddToQueue: () => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
@@ -19,12 +22,13 @@ interface TrackRowActionsProps {
 }
 
 /**
- * Shared hover-reveal action cluster (Play Next, Add to Queue, Start Radio) used by track rows
- * across Album, Artist Popular Tracks, Songs, and Search views.
+ * Shared hover-reveal action cluster (Play Next, Add to Queue, Start Radio, Add to Playlist) used by track rows
+ * across Album, Artist Popular Tracks, Songs, Search, and Playlist views.
  */
 export function TrackRowActions({
   trackId,
   trackTitle,
+  track,
   onPlayNext,
   onAddToQueue,
   onStartRadio,
@@ -34,6 +38,7 @@ export function TrackRowActions({
   addToQueueTitle = "Add to Queue",
   className,
 }: TrackRowActionsProps) {
+  const addToPlaylist = useAddToPlaylist();
   const revealClass =
     hoverReveal === "sm"
       ? "sm:opacity-0 sm:group-hover:opacity-100"
@@ -85,6 +90,24 @@ export function TrackRowActions({
           hoverReveal={hoverReveal}
           stopPropagation={stopPropagation}
         />
+      )}
+      {track && addToPlaylist && (
+        <Tip label="Add to Playlist">
+          <button
+            type="button"
+            aria-label={`Add ${trackTitle} to playlist`}
+            onClick={(e) => {
+              if (stopPropagation) e.stopPropagation();
+              addToPlaylist.openAddToPlaylist({ tracks: [trackToPlaylistInput(track)] });
+            }}
+            className={cn(
+              "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer",
+              revealClass,
+            )}
+          >
+            <ListMusic className="h-3.5 w-3.5" />
+          </button>
+        </Tip>
       )}
     </div>
   );

@@ -9,6 +9,8 @@ import { DiscoverShelfView } from "@/components/DiscoverShelfView";
 import { HeavyRotationView } from "@/components/HeavyRotationView";
 import { PlayerBar } from "@/components/player/PlayerBar";
 import { DesktopQueueDrawer, MobileQueueSheet } from "@/components/player/QueueDrawer";
+import { AddToPlaylistProvider } from "@/components/playlists/AddToPlaylistContext";
+import { PlaylistsView } from "@/components/PlaylistsView";
 import { QobuzView } from "@/components/QobuzView";
 import { SettingsView } from "@/components/settings/SettingsView";
 import { type AppSection, MobileBottomNav, Sidebar } from "@/components/Sidebar";
@@ -17,14 +19,21 @@ import { Toaster } from "@/components/Toaster";
 import { AmbientBackdrop } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { type AlbumLocationState, AlbumRoute, ArtistsRoute, HomeRoute, SearchRoute } from "@/components/ViewRoutes";
+import {
+  type AlbumLocationState,
+  AlbumRoute,
+  ArtistsRoute,
+  HomeRoute,
+  PlaylistRoute,
+  SearchRoute,
+} from "@/components/ViewRoutes";
 import { useAppShortcuts, usePersistedPrefs, useServerSyncEffects } from "@/hooks/useAppEffects";
 import { useDesktopMediaControls } from "@/hooks/useDesktopMediaControls";
 import { useLocalPlayer } from "@/hooks/useLocalPlayer";
 import type { ConnectionStatus } from "@/hooks/useTacet";
 import { useToast } from "@/hooks/useToast";
 import { windowChrome } from "@/lib/windowChrome";
-import { albumPath, artistPath, SECTION_LABELS, SECTION_PATHS, sectionFromPathname } from "@/routes";
+import { albumPath, artistPath, playlistPath, SECTION_LABELS, SECTION_PATHS, sectionFromPathname } from "@/routes";
 
 const EMPTY_QUEUE: QueueItem[] = [];
 
@@ -159,9 +168,11 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
         const noun =
           src.type === "album"
             ? "Album"
-            : src.type === "tracks" && src.trackIds.length > 1
-              ? `${src.trackIds.length} tracks`
-              : "Track";
+            : src.type === "playlist"
+              ? "Playlist"
+              : src.type === "tracks" && src.trackIds.length > 1
+                ? `${src.trackIds.length} tracks`
+                : "Track";
         pushToast({
           tone: "info",
           title: pos === "next" ? "Playing Next" : "Added to Queue",
@@ -290,6 +301,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
 
   return (
     <TooltipProvider delayDuration={250} skipDelayDuration={150}>
+      <AddToPlaylistProvider onNotify={handleNotify}>
       <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[#09090b] text-foreground">
       <AmbientBackdrop artworkUrl={ambientArtwork} intensity={ambientIntensity} />
 
@@ -387,6 +399,30 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   onPlay={handlePlay}
                   onAdd={handleAdd}
                   onStartRadio={handleStartRadio}
+                  radioLoadingKey={tacet.radioLoadingKey}
+                />
+              }
+            />
+            <Route
+              path="/playlists"
+              element={
+                <PlaylistsView
+                  onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
+                  onPlay={handlePlay}
+                />
+              }
+            />
+            <Route
+              path="/playlists/:playlistKey"
+              element={
+                <PlaylistRoute
+                  currentTrackId={tacet.activeZone?.currentTrack?.id}
+                  onOpenAlbumId={handleOpenAlbumId}
+                  onOpenArtist={openArtist}
+                  onPlay={handlePlay}
+                  onAdd={handleAdd}
+                  onStartRadio={handleStartRadio}
+                  onNotify={handleNotify}
                   radioLoadingKey={tacet.radioLoadingKey}
                 />
               }
@@ -513,6 +549,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
         onConnect={(url) => tacet.connectZone(url)}
       />
       </div>
+      </AddToPlaylistProvider>
     </TooltipProvider>
   );
 }

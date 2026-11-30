@@ -1,0 +1,782 @@
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::{LibraryStore, TRACK_SELECT_COLS, row_to_track, unix_to_dt};
+use crate::library::types::{
+    LibraryError, Result, SOURCE_LOCAL, SOURCE_QOBUZ, SOURCE_TYPE_LOCAL, SOURCE_TYPE_REMOTE, Track,
+};
+
+pub const MAX_PLAYLIST_NAME_LEN: usize = 160;
+pub const MAX_PLAYLIST_DESC_LEN: usize = 2000;
+pub const MAX_PLAYLIST_ITEMS: usize = 2000;
+
+fn new_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 8];
+    rand::fill(&mut bytes);
+    format!("{prefix}:{}", hex::encode(bytes))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistTrackInput {
+    pub track_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_id: String,
+    #[serde(default)]
+    pub duration_sec: i32,
+    #[serde(default)]
+    pub artwork_url: String,
+    #[serde(default)]
+    pub isrc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub source: String,
+    pub is_read_only: bool,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artwork_url: String,
+    #[serde(default)]
+    pub mosaic_artwork_urls: Vec<String>,
+    pub track_count: i32,
+    pub duration_sec: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistItem {
+    pub id: String,
+    pub position: i32,
+    pub track_id: String,
+    pub added_at: DateTime<Utc>,
+    pub available: bool,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistDetail {
+    #[serde(flatten)]
+    pub summary: PlaylistSummary,
+    pub items: Vec<PlaylistItem>,
+}
+
+struct RawPlaylistRow {
+    id: String,
+    source: String,
+    is_read_only: bool,
+    name: String,
+    description: String,
+    artwork_url: String,
+    created_at: i64,
+    updated_at: i64,
+    last_played_at: Option<i64>,
+}
+
+struct RawItemRow {
+    id: String,
+    position: i32,
+    track_id: String,
+    added_at: i64,
+    title: String,
+    artist: String,
+    album: String,
+    album_id: String,
+    duration_sec: i32,
+    artwork_url: String,
+    isrc: String,
+}
+
+fn validate_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LibraryError::InvalidArgument(
+            "playlist name is required".into(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_PLAYLIST_NAME_LEN {
+        return Err(LibraryError::InvalidArgument(format!(
+            "playlist name exceeds {MAX_PLAYLIST_NAME_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_description(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_PLAYLIST_DESC_LEN {
+        return Err(LibraryError::InvalidArgument(format!(
+            "playlist description exceeds {MAX_PLAYLIST_DESC_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn fetch_raw_playlist(conn: &Connection, id: &str) -> Result<Option<RawPlaylistRow>> {
+    let row = conn
+        .query_row(
+            "SELECT id, source, is_read_only, name, description, artwork_url,
+                    created_at, updated_at, last_played_at
+             FROM playlists
+             WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(RawPlaylistRow {
+                    id: r.get(0)?,
+                    source: r.get(1)?,
+                    is_read_only: r.get::<_, i64>(2)? != 0,
+                    name: r.get(3)?,
+                    description: r.get(4)?,
+                    artwork_url: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    last_played_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn fetch_raw_items(conn: &Connection, playlist_id: &str) -> Result<Vec<RawItemRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, position, track_id, added_at, title, artist, album, album_id,
+                duration_sec, artwork_url, isrc
+         FROM playlist_items
+         WHERE playlist_id = ?1
+         ORDER BY position ASC, added_at ASC",
+    )?;
+    let rows = stmt.query_map(params![playlist_id], |r| {
+        Ok(RawItemRow {
+            id: r.get(0)?,
+            position: r.get(1)?,
+            track_id: r.get(2)?,
+            added_at: r.get(3)?,
+            title: r.get(4)?,
+            artist: r.get(5)?,
+            album: r.get(6)?,
+            album_id: r.get(7)?,
+            duration_sec: r.get(8)?,
+            artwork_url: r.get(9)?,
+            isrc: r.get(10)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn fetch_tracks_map(conn: &Connection, track_ids: &[String]) -> Result<HashMap<String, Track>> {
+    let mut map = HashMap::new();
+    if track_ids.is_empty() {
+        return Ok(map);
+    }
+    let unique: Vec<&str> = {
+        let mut seen = HashSet::new();
+        track_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty() && seen.insert(*id))
+            .collect()
+    };
+    if unique.is_empty() {
+        return Ok(map);
+    }
+    // Query in chunks well under SQLite's bind variable limit.
+    for chunk in unique.chunks(250) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks WHERE id IN ({placeholders}) AND available = 1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_track)?;
+        for r in rows {
+            let tr = r?;
+            map.insert(tr.id.clone(), tr);
+        }
+    }
+    Ok(map)
+}
+
+fn build_snapshot_track(raw: &RawItemRow) -> (Track, bool) {
+    let (source, source_type, provider, external_id, qobuz_track_id, available) =
+        if let Some(ext) = raw.track_id.strip_prefix("qobuz:") {
+            let parsed = ext.parse::<i64>().ok().filter(|&n| n > 0);
+            (
+                SOURCE_QOBUZ.to_string(),
+                SOURCE_TYPE_REMOTE.to_string(),
+                SOURCE_QOBUZ.to_string(),
+                ext.to_string(),
+                parsed.unwrap_or(0),
+                parsed.is_some(),
+            )
+        } else {
+            (
+                SOURCE_LOCAL.to_string(),
+                SOURCE_TYPE_LOCAL.to_string(),
+                SOURCE_LOCAL.to_string(),
+                String::new(),
+                0,
+                false,
+            )
+        };
+
+    let track = Track {
+        id: raw.track_id.clone(),
+        source,
+        source_type,
+        provider,
+        external_id,
+        qobuz_track_id,
+        title: if raw.title.is_empty() {
+            raw.track_id.clone()
+        } else {
+            raw.title.clone()
+        },
+        artist: raw.artist.clone(),
+        album: raw.album.clone(),
+        album_id: raw.album_id.clone(),
+        duration_sec: raw.duration_sec,
+        artwork_url: raw.artwork_url.clone(),
+        isrc: raw.isrc.clone(),
+        ..Default::default()
+    };
+    (track, available)
+}
+
+fn build_detail(conn: &Connection, pl: RawPlaylistRow) -> Result<PlaylistDetail> {
+    let raw_items = fetch_raw_items(conn, &pl.id)?;
+    let track_ids: Vec<String> = raw_items.iter().map(|i| i.track_id.clone()).collect();
+    let hydrated = fetch_tracks_map(conn, &track_ids)?;
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut duration_sec: i32 = 0;
+    let mut mosaic: Vec<String> = Vec::new();
+    let mut seen_art: HashSet<String> = HashSet::new();
+
+    for raw in raw_items {
+        let (track, available) = if let Some(live) = hydrated.get(&raw.track_id) {
+            (live.clone(), true)
+        } else {
+            build_snapshot_track(&raw)
+        };
+        duration_sec = duration_sec.saturating_add(track.duration_sec.max(0));
+        if mosaic.len() < 4
+            && !track.artwork_url.is_empty()
+            && seen_art.insert(track.artwork_url.clone())
+        {
+            mosaic.push(track.artwork_url.clone());
+        }
+        items.push(PlaylistItem {
+            id: raw.id,
+            position: raw.position,
+            track_id: raw.track_id,
+            added_at: unix_to_dt(raw.added_at).unwrap_or_else(Utc::now),
+            available,
+            track,
+        });
+    }
+
+    let summary = PlaylistSummary {
+        id: pl.id,
+        source: pl.source,
+        is_read_only: pl.is_read_only,
+        name: pl.name,
+        description: pl.description,
+        artwork_url: pl.artwork_url,
+        mosaic_artwork_urls: mosaic,
+        track_count: items.len() as i32,
+        duration_sec,
+        created_at: unix_to_dt(pl.created_at).unwrap_or_else(Utc::now),
+        updated_at: unix_to_dt(pl.updated_at).unwrap_or_else(Utc::now),
+        last_played_at: pl.last_played_at.and_then(unix_to_dt),
+    };
+    Ok(PlaylistDetail { summary, items })
+}
+
+fn fill_snapshot_from_catalog(
+    conn: &Connection,
+    input: &PlaylistTrackInput,
+) -> Result<(String, String, String, String, i32, String, String)> {
+    let tid = input.track_id.trim();
+    if tid.is_empty() {
+        return Err(LibraryError::InvalidArgument(
+            "trackId must not be empty".into(),
+        ));
+    }
+    let live: Option<(String, String, String, String, i32, String, String)> = conn
+        .query_row(
+            "SELECT title, artist, album, album_id, duration_sec, artwork_url, isrc
+             FROM tracks WHERE id = ?1",
+            params![tid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let pick = |a: &str, b: String| {
+        let t = a.trim();
+        if !t.is_empty() { t.to_string() } else { b }
+    };
+
+    if let Some((t, ar, al, aid, dur, art, isrc)) = live {
+        Ok((
+            pick(&input.title, t),
+            pick(&input.artist, ar),
+            pick(&input.album, al),
+            pick(&input.album_id, aid),
+            if input.duration_sec > 0 {
+                input.duration_sec
+            } else {
+                dur
+            },
+            pick(&input.artwork_url, art),
+            pick(&input.isrc, isrc),
+        ))
+    } else {
+        Ok((
+            input.title.trim().to_string(),
+            input.artist.trim().to_string(),
+            input.album.trim().to_string(),
+            input.album_id.trim().to_string(),
+            input.duration_sec.max(0),
+            input.artwork_url.trim().to_string(),
+            input.isrc.trim().to_string(),
+        ))
+    }
+}
+
+fn reindex_positions(conn: &Connection, playlist_id: &str) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC, added_at ASC",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map(params![playlist_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for (idx, item_id) in ids.iter().enumerate() {
+        conn.execute(
+            "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
+            params![idx as i32, item_id],
+        )?;
+    }
+    Ok(())
+}
+
+impl LibraryStore {
+    pub fn list_playlists(&self) -> Result<Vec<PlaylistSummary>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, source, is_read_only, name, description, artwork_url,
+                    created_at, updated_at, last_played_at
+             FROM playlists
+             ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
+        )?;
+        let raw_playlists: Vec<RawPlaylistRow> = stmt
+            .query_map([], |r| {
+                Ok(RawPlaylistRow {
+                    id: r.get(0)?,
+                    source: r.get(1)?,
+                    is_read_only: r.get::<_, i64>(2)? != 0,
+                    name: r.get(3)?,
+                    description: r.get(4)?,
+                    artwork_url: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    last_played_at: r.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        if raw_playlists.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Single query for item stats + artwork URLs across all playlists.
+        let mut stats: HashMap<String, (i32, i32, Vec<String>, HashSet<String>)> = HashMap::new();
+        let mut item_stmt = conn.prepare(
+            "SELECT pi.playlist_id,
+                    COALESCE(NULLIF(t.duration_sec, 0), pi.duration_sec),
+                    COALESCE(NULLIF(t.artwork_url, ''), pi.artwork_url)
+             FROM playlist_items pi
+             LEFT JOIN tracks t ON t.id = pi.track_id AND t.available = 1
+             ORDER BY pi.playlist_id, pi.position ASC, pi.added_at ASC",
+        )?;
+        let item_rows = item_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in item_rows {
+            let (pid, dur, art) = r?;
+            let entry = stats
+                .entry(pid)
+                .or_insert_with(|| (0, 0, Vec::new(), HashSet::new()));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(dur.max(0));
+            if entry.2.len() < 4 && !art.is_empty() && entry.3.insert(art.clone()) {
+                entry.2.push(art);
+            }
+        }
+        drop(item_stmt);
+
+        let mut out = Vec::with_capacity(raw_playlists.len());
+        for pl in raw_playlists {
+            let (track_count, duration_sec, mosaic_artwork_urls) = stats
+                .remove(&pl.id)
+                .map(|(c, d, m, _)| (c, d, m))
+                .unwrap_or_default();
+            out.push(PlaylistSummary {
+                id: pl.id,
+                source: pl.source,
+                is_read_only: pl.is_read_only,
+                name: pl.name,
+                description: pl.description,
+                artwork_url: pl.artwork_url,
+                mosaic_artwork_urls,
+                track_count,
+                duration_sec,
+                created_at: unix_to_dt(pl.created_at).unwrap_or_else(Utc::now),
+                updated_at: unix_to_dt(pl.updated_at).unwrap_or_else(Utc::now),
+                last_played_at: pl.last_played_at.and_then(unix_to_dt),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_playlist(&self, id: &str) -> Result<Option<PlaylistDetail>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let Some(pl) = fetch_raw_playlist(conn, id)? else {
+            return Ok(None);
+        };
+        build_detail(conn, pl).map(Some)
+    }
+
+    pub fn create_playlist(
+        &self,
+        name: &str,
+        description: &str,
+        items: &[PlaylistTrackInput],
+    ) -> Result<PlaylistDetail> {
+        let name = validate_name(name)?;
+        let description = validate_description(description)?;
+        if items.len() > MAX_PLAYLIST_ITEMS {
+            return Err(LibraryError::InvalidArgument(format!(
+                "playlist exceeds maximum of {MAX_PLAYLIST_ITEMS} items"
+            )));
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let now = Utc::now().timestamp();
+        let id = new_id(SOURCE_LOCAL);
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO playlists (id, source, name, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, SOURCE_LOCAL, name, description, now],
+        )?;
+
+        for (idx, item) in items.iter().enumerate() {
+            let tid = item.track_id.trim();
+            let (title, artist, album, album_id, dur, art, isrc) =
+                fill_snapshot_from_catalog(&tx, item)?;
+            let item_id = new_id("pli");
+            tx.execute(
+                "INSERT INTO playlist_items
+                    (id, playlist_id, position, track_id, added_at,
+                     title, artist, album, album_id, duration_sec, artwork_url, isrc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    item_id, id, idx as i32, tid, now, title, artist, album, album_id, dur, art,
+                    isrc
+                ],
+            )?;
+        }
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, &id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    pub fn update_playlist(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(existing) = fetch_raw_playlist(conn, id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
+
+        let new_name = match name {
+            Some(n) => validate_name(n)?,
+            None => existing.name,
+        };
+        let new_desc = match description {
+            Some(d) => validate_description(d)?,
+            None => existing.description,
+        };
+        let now = Utc::now().timestamp();
+
+        conn.execute(
+            "UPDATE playlists SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+            params![new_name, new_desc, now, id],
+        )?;
+
+        let pl = fetch_raw_playlist(conn, id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    pub fn delete_playlist(&self, id: &str) -> Result<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(existing) = fetch_raw_playlist(conn, id)? else {
+            return Ok(false);
+        };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
+        let n = conn.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn add_playlist_items(
+        &self,
+        playlist_id: &str,
+        items: &[PlaylistTrackInput],
+        allow_duplicates: bool,
+    ) -> Result<(PlaylistDetail, usize)> {
+        if items.is_empty() {
+            return Err(LibraryError::InvalidArgument(
+                "tracks must not be empty".into(),
+            ));
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(existing) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
+
+        let tx = conn.transaction()?;
+        let current_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let max_pos: i32 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+
+        let mut existing_ids: HashSet<String> = if !allow_duplicates {
+            let mut stmt =
+                tx.prepare("SELECT track_id FROM playlist_items WHERE playlist_id = ?1")?;
+            let rows = stmt.query_map(params![playlist_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            HashSet::new()
+        };
+
+        let now = Utc::now().timestamp();
+        let mut next_pos = max_pos + 1;
+        let mut added: usize = 0;
+
+        for item in items {
+            let tid = item.track_id.trim();
+            if tid.is_empty() {
+                return Err(LibraryError::InvalidArgument(
+                    "trackId must not be empty".into(),
+                ));
+            }
+            if !allow_duplicates && !existing_ids.insert(tid.to_string()) {
+                continue;
+            }
+            if (current_count as usize + added) >= MAX_PLAYLIST_ITEMS {
+                return Err(LibraryError::InvalidArgument(format!(
+                    "playlist exceeds maximum of {MAX_PLAYLIST_ITEMS} items"
+                )));
+            }
+            let (title, artist, album, album_id, dur, art, isrc) =
+                fill_snapshot_from_catalog(&tx, item)?;
+            let item_id = new_id("pli");
+            tx.execute(
+                "INSERT INTO playlist_items
+                    (id, playlist_id, position, track_id, added_at,
+                     title, artist, album, album_id, duration_sec, artwork_url, isrc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    item_id,
+                    playlist_id,
+                    next_pos,
+                    tid,
+                    now,
+                    title,
+                    artist,
+                    album,
+                    album_id,
+                    dur,
+                    art,
+                    isrc
+                ],
+            )?;
+            next_pos += 1;
+            added += 1;
+        }
+
+        if added > 0 {
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, playlist_id],
+            )?;
+        }
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
+        let detail = build_detail(conn, pl)?;
+        Ok((detail, added))
+    }
+
+    pub fn remove_playlist_item(&self, playlist_id: &str, item_id: &str) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(existing) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
+
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM playlist_items WHERE id = ?1 AND playlist_id = ?2",
+            params![item_id, playlist_id],
+        )?;
+        if deleted == 0 {
+            return Err(LibraryError::NotFound);
+        }
+        reindex_positions(&tx, playlist_id)?;
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), playlist_id],
+        )?;
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    pub fn reorder_playlist_item(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+        to_position: usize,
+    ) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(existing) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
+
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT id FROM playlist_items WHERE playlist_id = ?1 ORDER BY position ASC, added_at ASC",
+        )?;
+        let mut ids: Vec<String> = stmt
+            .query_map(params![playlist_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let Some(from_idx) = ids.iter().position(|id| id == item_id) else {
+            return Err(LibraryError::NotFound);
+        };
+        let target_idx = to_position.min(ids.len().saturating_sub(1));
+        if from_idx != target_idx {
+            let moved = ids.remove(from_idx);
+            ids.insert(target_idx, moved);
+            for (idx, id) in ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE playlist_items SET position = ?1 WHERE id = ?2",
+                    params![idx as i32, id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![Utc::now().timestamp(), playlist_id],
+            )?;
+        }
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    pub fn touch_playlist_played(&self, playlist_id: &str) -> Result<()> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        conn.execute(
+            "UPDATE playlists SET last_played_at = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), playlist_id],
+        )?;
+        Ok(())
+    }
+}

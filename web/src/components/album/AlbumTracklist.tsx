@@ -64,7 +64,7 @@ export function AlbumTracklist({
 
   return (
     <div className="mt-8">
-      <div className="hidden sm:grid grid-cols-[40px_1fr_auto_72px_120px] items-center gap-4 border-b border-white/[0.07] px-3 pb-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground/75">
+      <div className="hidden sm:grid grid-cols-[40px_1fr_auto_72px_148px] items-center gap-4 border-b border-white/[0.07] px-3 pb-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground/75">
         <span className="text-right">#</span>
         <span>Title</span>
         <span>Format</span>
@@ -105,7 +105,7 @@ export function AlbumTracklist({
             <div
               key={tr.id}
               className={cn(
-                "group grid grid-cols-[32px_1fr_auto] sm:grid-cols-[40px_1fr_auto_72px_120px] items-center gap-3 sm:gap-4 rounded-xl px-2.5 sm:px-3 py-2.5",
+                "group grid grid-cols-[32px_1fr_auto] sm:grid-cols-[40px_1fr_auto_72px_148px] items-center gap-3 sm:gap-4 rounded-xl px-2.5 sm:px-3 py-2.5",
                 active ? "bg-white/[0.08]" : "hover:bg-white/[0.06]",
               )}
             >
@@ -178,6 +178,7 @@ export function AlbumTracklist({
                 <TrackRowActions
                   trackId={tr.id}
                   trackTitle={tr.title}
+                  track={tr}
                   onPlayNext={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "next")}
                   onAddToQueue={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
                   onStartRadio={onStartRadio}

@@ -1,5 +1,6 @@
 pub mod errors;
 pub mod handlers_library;
+pub mod handlers_playlists;
 pub mod handlers_radio;
 pub mod handlers_zones;
 #[cfg(test)]
@@ -334,6 +335,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/events", get(handlers_zones::events_sse))
         .merge(zone_and_player_routes())
         .merge(library_routes())
+        .merge(playlist_routes())
         .merge(qobuz_and_discover_routes())
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
@@ -555,6 +557,32 @@ fn intelligence_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/artists/similar-sonic",
             get(handlers_library::artist_similar_sonic),
+        )
+}
+
+fn playlist_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/api/v1/playlists",
+            get(handlers_playlists::list_playlists).post(handlers_playlists::create_playlist),
+        )
+        .route(
+            "/api/v1/playlists/{playlistId}",
+            get(handlers_playlists::get_playlist)
+                .patch(handlers_playlists::update_playlist)
+                .delete(handlers_playlists::delete_playlist),
+        )
+        .route(
+            "/api/v1/playlists/{playlistId}/tracks",
+            post(handlers_playlists::add_playlist_tracks),
+        )
+        .route(
+            "/api/v1/playlists/{playlistId}/tracks/{itemId}",
+            delete(handlers_playlists::remove_playlist_track),
+        )
+        .route(
+            "/api/v1/playlists/{playlistId}/tracks/{itemId}/move",
+            post(handlers_playlists::move_playlist_track),
         )
 }
 

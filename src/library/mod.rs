@@ -10,9 +10,10 @@ pub use probe::{AudioProps, probe_audio};
 pub use scanner::Catalog;
 pub use store::{
     AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, ListeningStats, PlayContext,
-    PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecQobuzMapEntry, RecentCooldowns,
-    RecentPlayRecency, SonicStats, SonicTagEntry, StoredSonicEmbedding, TopArtistEntry,
-    TrackEnrichmentPatch, TrackFeedback, TrackSonicHeadsWrite, TrackSonicWrite,
+    PlayEventRecord, PlayHistoryEntry, PlayOutcome, PlaylistDetail, PlaylistItem, PlaylistSummary,
+    PlaylistTrackInput, RecQobuzMapEntry, RecentCooldowns, RecentPlayRecency, SonicStats,
+    SonicTagEntry, StoredSonicEmbedding, TopArtistEntry, TrackEnrichmentPatch, TrackFeedback,
+    TrackSonicHeadsWrite, TrackSonicWrite,
 };
 pub use types::*;
 
@@ -37,7 +38,7 @@ mod tests {
     #[test]
     fn store_prefs_credentials_and_search() {
         let cat = Catalog::new_in_memory(vec![]);
-        assert_eq!(cat.schema_version().unwrap(), 5);
+        assert_eq!(cat.schema_version().unwrap(), 6);
 
         cat.set_pref(PREF_STREAM_MODE, "direct").unwrap();
         assert_eq!(

@@ -5,13 +5,14 @@ import type { Album, QueuePosition, QueueSource, RadioSeedKind, RadioStartOption
 import { AlbumView } from "@/components/AlbumView";
 import { ArtistsView } from "@/components/ArtistsView";
 import { HomeView } from "@/components/HomeView";
+import { PlaylistView } from "@/components/PlaylistView";
 import { SearchView } from "@/components/SearchView";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
 import type { useTacet } from "@/hooks/useTacet";
 import { albumDetailQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
-import { albumPath, decodeAlbumKey } from "@/routes";
+import { albumPath, decodeAlbumKey, decodePlaylistKey } from "@/routes";
 
 export interface AlbumLocationState {
   album?: Album;
@@ -260,6 +261,46 @@ export function AlbumRoute({
       onAlbumUpdated={handleAlbumUpdated}
       onPlay={onPlay}
       onTogglePlayPause={onTogglePlayPause}
+      onAdd={onAdd}
+      onStartRadio={onStartRadio}
+      onNotify={onNotify}
+      radioLoadingKey={radioLoadingKey}
+    />
+  );
+}
+
+export function PlaylistRoute({
+  currentTrackId,
+  onOpenAlbumId,
+  onOpenArtist,
+  onPlay,
+  onAdd,
+  onStartRadio,
+  onNotify,
+  radioLoadingKey,
+}: {
+  currentTrackId?: string;
+  onOpenAlbumId: (albumId: string) => void;
+  onOpenArtist: (artistName: string) => void;
+  onPlay: (source: QueueSource, startIndex?: number) => void;
+  onAdd: (source: QueueSource, position?: QueuePosition) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  onNotify?: (title: string, detail?: string) => void;
+  radioLoadingKey?: string | null;
+}) {
+  const { playlistKey } = useParams<{ playlistKey: string }>();
+  const routerNavigate = useNavigate();
+  const playlistId = decodePlaylistKey(playlistKey ?? "");
+
+  return (
+    <PlaylistView
+      key={playlistId}
+      playlistId={playlistId}
+      currentTrackId={currentTrackId}
+      onBack={() => void routerNavigate("/playlists")}
+      onOpenAlbumId={onOpenAlbumId}
+      onOpenArtist={onOpenArtist}
+      onPlay={onPlay}
       onAdd={onAdd}
       onStartRadio={onStartRadio}
       onNotify={onNotify}

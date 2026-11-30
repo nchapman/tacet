@@ -61,6 +61,9 @@ export function shouldPersistQuery(query: Query): boolean {
       return isFirstPageList(params);
     }
   }
+  if (scope === "playlists") {
+    return kind === "list";
+  }
   return false;
 }
 
@@ -168,6 +171,11 @@ export const queryKeys = {
   },
   albums: ["album"] as const,
   album: (albumId: string) => ["album", albumId] as const,
+  playlists: {
+    all: ["playlists"] as const,
+    list: () => ["playlists", "list"] as const,
+    detail: (playlistId: string) => ["playlists", "detail", playlistId] as const,
+  },
 };
 
 /** Marks library, album, and Qobuz queries stale after an SSE library ETag change (mounted views refetch in background; Qobuz overlays fresh inLibrary flags from Go catalogCache). */

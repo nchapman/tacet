@@ -1,4 +1,4 @@
-import { Disc3, Home, ListMusic, Loader2, Search, Settings, Users } from "lucide-react";
+import { Disc3, Home, ListMusic, Loader2, Music, Search, Settings, Users } from "lucide-react";
 import { memo } from "react";
 import { Link } from "react-router";
 import { fmtCount } from "@/api/format";
@@ -7,7 +7,7 @@ import { windowChrome } from "@/lib/windowChrome";
 import { cn } from "@/lib/utils";
 import { SECTION_PATHS } from "@/routes";
 
-export type AppSection = "home" | "search" | "albums" | "artists" | "songs" | "qobuz" | "settings";
+export type AppSection = "home" | "search" | "albums" | "artists" | "songs" | "playlists" | "qobuz" | "settings";
 
 interface SidebarProps {
   activeSection: AppSection;
@@ -18,7 +18,8 @@ interface SidebarProps {
 const LIBRARY_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }> = [
   { id: "albums", label: "Albums", icon: Disc3 },
   { id: "artists", label: "Artists", icon: Users },
-  { id: "songs", label: "Songs", icon: ListMusic },
+  { id: "songs", label: "Songs", icon: Music },
+  { id: "playlists", label: "Playlists", icon: ListMusic },
 ];
 
 export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onNavigate }: SidebarProps) {
@@ -149,6 +150,7 @@ const MOBILE_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }> 
   { id: "home", label: "Home", icon: Home },
   { id: "search", label: "Search", icon: Search },
   { id: "albums", label: "Albums", icon: Disc3 },
+  { id: "playlists", label: "Playlists", icon: ListMusic },
   { id: "artists", label: "Artists", icon: Users },
   { id: "settings", label: "Settings", icon: Settings },
 ];
@@ -165,7 +167,7 @@ export function MobileBottomNav({
       aria-label="Mobile navigation"
       className="lg:hidden shrink-0 border-t border-white/[0.08] bg-[#09090b]/70 pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="grid grid-cols-5 h-15">
+      <div className="grid grid-cols-6 h-15">
         {MOBILE_ITEMS.map((item) => {
           const active = activeSection === item.id || (item.id === "albums" && activeSection === "songs");
           const Icon = item.icon;
@@ -176,7 +178,7 @@ export function MobileBottomNav({
               aria-current={active ? "page" : undefined}
               onClick={() => onNavigate?.(item.id)}
               className={cn(
-                "flex flex-col items-center justify-center gap-1 text-[10.5px] font-medium transition-colors cursor-pointer",
+                "flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors cursor-pointer",
                 active ? "text-foreground" : "text-muted-foreground",
               )}
             >

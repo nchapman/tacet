@@ -1,6 +1,7 @@
 mod enrichment;
 mod history;
 mod ingest;
+mod playlists;
 mod prefs;
 mod query;
 mod sonic;
@@ -23,6 +24,7 @@ pub use history::{
     ListeningStats, PlayContext, PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecentCooldowns,
     RecentPlayRecency, TopArtistEntry, TrackFeedback,
 };
+pub use playlists::{PlaylistDetail, PlaylistItem, PlaylistSummary, PlaylistTrackInput};
 pub use prefs::RecQobuzMapEntry;
 pub use query::build_fts_query;
 pub use sonic::{

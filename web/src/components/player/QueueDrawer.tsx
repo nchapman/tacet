@@ -1,11 +1,13 @@
-import { ListMusic, Play, Trash2, X } from "lucide-react";
+import { ListMusic, ListPlus, Play, Trash2, X } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
 import type { QueueItem, QueuePosition, QueueSource } from "@/api/types";
 import { QueueRelatedTab } from "@/components/player/QueueRelatedTab";
+import { trackToPlaylistInput, useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Tip } from "@/components/ui/tooltip";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 import { windowChrome } from "@/lib/windowChrome";
@@ -34,6 +36,7 @@ export function QueueContent({
   onClose,
 }: QueueContentProps) {
   const [tab, setTab] = useState<QueueTab>("up-next");
+  const addToPlaylist = useAddToPlaylist();
   const currentIdx = items.findIndex((it) => it.itemId === currentItemId);
   const current = currentIdx >= 0 ? items[currentIdx] : undefined;
   const upNext = currentIdx >= 0 ? items.slice(currentIdx + 1) : items;
@@ -53,6 +56,26 @@ export function QueueContent({
             )}
           </div>
           <div className="flex items-center gap-1">
+            {tab === "up-next" && items.length > 0 && addToPlaylist && (
+              <Tip label="Save Queue as Playlist">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() =>
+                    addToPlaylist.openAddToPlaylist({
+                      tracks: items.map((it) => trackToPlaylistInput(it.track)),
+                      title: "Save Queue as Playlist",
+                      defaultName: `Queue · ${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}`,
+                    })
+                  }
+                >
+                  <ListPlus className="h-3.5 w-3.5" />
+                  Save
+                </Button>
+              </Tip>
+            )}
             {tab === "up-next" && items.length > 0 && (
               <Button
                 type="button"

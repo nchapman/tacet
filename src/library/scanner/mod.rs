@@ -637,6 +637,70 @@ impl Catalog {
             .flatten()?;
         local::load_track_cover_art(&t)
     }
+
+    // --- Playlists ---
+
+    pub fn list_playlists(&self) -> Result<Vec<super::PlaylistSummary>> {
+        self.store.list_playlists()
+    }
+
+    pub fn get_playlist(&self, id: &str) -> Result<Option<super::PlaylistDetail>> {
+        self.store.get_playlist(id)
+    }
+
+    pub fn create_playlist(
+        &self,
+        name: &str,
+        description: &str,
+        items: &[super::PlaylistTrackInput],
+    ) -> Result<super::PlaylistDetail> {
+        self.store.create_playlist(name, description, items)
+    }
+
+    pub fn update_playlist(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<super::PlaylistDetail> {
+        self.store.update_playlist(id, name, description)
+    }
+
+    pub fn delete_playlist(&self, id: &str) -> Result<bool> {
+        self.store.delete_playlist(id)
+    }
+
+    pub fn add_playlist_items(
+        &self,
+        playlist_id: &str,
+        items: &[super::PlaylistTrackInput],
+        allow_duplicates: bool,
+    ) -> Result<(super::PlaylistDetail, usize)> {
+        self.store
+            .add_playlist_items(playlist_id, items, allow_duplicates)
+    }
+
+    pub fn remove_playlist_item(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+    ) -> Result<super::PlaylistDetail> {
+        self.store.remove_playlist_item(playlist_id, item_id)
+    }
+
+    pub fn reorder_playlist_item(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+        to_position: usize,
+    ) -> Result<super::PlaylistDetail> {
+        self.store
+            .reorder_playlist_item(playlist_id, item_id, to_position)
+    }
+
+    pub fn touch_playlist_played(&self, playlist_id: &str) -> Result<()> {
+        self.store.touch_playlist_played(playlist_id)
+    }
 }
 
 fn norm_media_key(s: &str) -> String {

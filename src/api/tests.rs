@@ -1065,3 +1065,165 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
     assert!(!items.is_empty());
     assert!(items.iter().any(|it| it["track"]["id"] == "local:t3"));
 }
+
+#[tokio::test]
+async fn playlists_crud_and_reorder() {
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_sonic_test_catalog(&cat);
+
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let app = build_router(state);
+
+    let list0 = json_body(send(&app, Method::GET, "/api/v1/playlists", "").await).await;
+    assert_eq!(list0["total"], 0);
+
+    let create_res = send(
+        &app,
+        Method::POST,
+        "/api/v1/playlists",
+        r#"{
+            "name": "Late Night Mix",
+            "description": "Warm jazz & downtempo",
+            "tracks": [
+                {"trackId": "local:t1"},
+                {"trackId": "local:missing", "title": "Lost Tape", "artist": "Ghost", "durationSec": 180},
+                {"trackId": "qobuz:999", "title": "Cloud Track", "artist": "Qobuz Artist", "durationSec": 210, "artworkUrl": "https://example.test/art1.jpg"}
+            ]
+        }"#,
+    )
+    .await;
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created = json_body(create_res).await;
+    let pl_id = created["id"].as_str().unwrap().to_string();
+    assert!(pl_id.starts_with("local:"));
+    assert_eq!(created["trackCount"], 3);
+    assert_eq!(created["items"][0]["available"], true);
+    assert_eq!(created["items"][1]["available"], false);
+    assert_eq!(created["items"][2]["available"], false);
+    assert_eq!(created["items"][2]["track"]["source"], "qobuz");
+
+    let both_err = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/playlists/{pl_id}/tracks"),
+        r#"{"trackIds":["local:t2"],"tracks":[{"trackId":"local:t3"}]}"#,
+    )
+    .await;
+    assert_eq!(both_err.status(), StatusCode::BAD_REQUEST);
+
+    let patched = json_body(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/playlists/{pl_id}"),
+            r#"{"name": "After Hours"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(patched["name"], "After Hours");
+    assert_eq!(patched["description"], "Warm jazz & downtempo");
+
+    let add1 = json_body(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/playlists/{pl_id}/tracks"),
+            r#"{"trackIds": ["local:t1", "local:t2"]}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(add1["added"], 1);
+    assert_eq!(add1["skipped"], 1);
+
+    let last_item_id = add1["playlist"]["items"][3]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let moved = json_body(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/playlists/{pl_id}/tracks/{last_item_id}/move"),
+            r#"{"toPosition": 0}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(moved["items"][0]["trackId"], "local:t2");
+    assert_eq!(moved["items"][1]["trackId"], "local:t1");
+
+    let removed_item = json_body(
+        send(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/playlists/{pl_id}/tracks/{last_item_id}"),
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(removed_item["trackCount"], 3);
+
+    let del = send(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/playlists/{pl_id}"),
+        "",
+    )
+    .await;
+    assert_eq!(del.status(), StatusCode::OK);
+    let gone = send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn playlists_playback_skips_unavailable_and_updates_last_played() {
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_sonic_test_catalog(&cat);
+
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let app = build_router(Arc::clone(&state));
+
+    let created = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists",
+            r#"{"name":"Mix","tracks":[{"trackId":"local:t2"},{"trackId":"local:missing","title":"Gone"},{"trackId":"local:t1"}]}"#,
+        )
+        .await,
+    )
+    .await;
+    let pl_id = created["id"].as_str().unwrap().to_string();
+
+    let (zone_id, _token, ack_handle) =
+        register_ack_player(&app, &state.players, "Test Player", "pl-test-1").await;
+
+    let play_snap = json_body(
+        send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/zones/{zone_id}/queue"),
+            &serde_json::json!({
+                "source": { "type": "playlist", "playlistId": pl_id },
+                "startIndex": 2
+            })
+            .to_string(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(play_snap["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(play_snap["currentIndex"], 1);
+    assert_eq!(play_snap["currentTrack"]["id"], "local:t1");
+
+    let fetched =
+        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+    assert!(fetched["lastPlayedAt"].is_string());
+
+    ack_handle.abort();
+}

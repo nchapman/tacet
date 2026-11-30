@@ -37,6 +37,11 @@ import type {
   SimilarMode,
   RegisterPlayerRequest,
   ServerInfo,
+  PlaylistAddTracksResponse,
+  PlaylistDetail,
+  PlaylistsResponse,
+  PlaylistsUpdatedEvent,
+  PlaylistTrackInput,
   Settings,
   SnapshotEvent,
   SonicSimilarAlbumItem,
@@ -85,6 +90,7 @@ export interface EventHandlers {
   onSettingsUpdated?: (ev: Settings) => void;
   onQobuzStatus?: (ev: QobuzStatus) => void;
   onLibraryUpdated?: (ev: LibraryStatus) => void;
+  onPlaylistsUpdated?: (ev: PlaylistsUpdatedEvent) => void;
   onSonicStatus?: (ev: SonicStatus) => void;
   onEnrichmentStatus?: (ev: EnrichmentStatus) => void;
   onRecommendationsStatus?: (ev: RecommendStatus) => void;
@@ -431,6 +437,7 @@ export class TacetClient {
     bind<Settings>("settings.updated", handlers.onSettingsUpdated);
     bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
+    bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);
     bind<SonicStatus>("sonic.status", handlers.onSonicStatus);
     bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
     bind<RecommendStatus>("recommendations.status", handlers.onRecommendationsStatus);
@@ -889,6 +896,81 @@ export class TacetClient {
   runEnrichment(retryFailed = false, opts?: RequestOptions): Promise<EnrichmentStatus> {
     const query = retryFailed ? { retryFailed: "true" } : undefined;
     return this.request("/api/v1/library/enrichment/run", { method: "POST" }, query, opts);
+  }
+
+  // Playlists
+
+  listPlaylists(opts?: RequestOptions): Promise<PlaylistsResponse> {
+    return this.request("/api/v1/playlists", {}, undefined, opts);
+  }
+
+  getPlaylist(playlistId: string, opts?: RequestOptions): Promise<PlaylistDetail> {
+    return this.request(`/api/v1/playlists/${encodeURIComponent(playlistId)}`, {}, undefined, opts);
+  }
+
+  createPlaylist(
+    req: { name: string; description?: string; trackIds?: string[]; tracks?: PlaylistTrackInput[] },
+    opts?: RequestOptions,
+  ): Promise<PlaylistDetail> {
+    return this.request("/api/v1/playlists", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
+  }
+
+  updatePlaylist(
+    playlistId: string,
+    req: { name?: string; description?: string },
+    opts?: RequestOptions,
+  ): Promise<PlaylistDetail> {
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}`,
+      { method: "PATCH", body: JSON.stringify(req) },
+      undefined,
+      opts,
+    );
+  }
+
+  deletePlaylist(playlistId: string, opts?: RequestOptions): Promise<{ removed: boolean; id: string }> {
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}`,
+      { method: "DELETE" },
+      undefined,
+      opts,
+    );
+  }
+
+  addPlaylistTracks(
+    playlistId: string,
+    req: { trackIds?: string[]; tracks?: PlaylistTrackInput[]; allowDuplicates?: boolean },
+    opts?: RequestOptions,
+  ): Promise<PlaylistAddTracksResponse> {
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks`,
+      { method: "POST", body: JSON.stringify(req) },
+      undefined,
+      opts,
+    );
+  }
+
+  removePlaylistTrack(playlistId: string, itemId: string, opts?: RequestOptions): Promise<PlaylistDetail> {
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}`,
+      { method: "DELETE" },
+      undefined,
+      opts,
+    );
+  }
+
+  movePlaylistTrack(
+    playlistId: string,
+    itemId: string,
+    toPosition: number,
+    opts?: RequestOptions,
+  ): Promise<PlaylistDetail> {
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}/move`,
+      { method: "POST", body: JSON.stringify({ toPosition }) },
+      undefined,
+      opts,
+    );
   }
 }
 

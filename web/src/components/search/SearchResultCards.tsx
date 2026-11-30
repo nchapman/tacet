@@ -448,6 +448,7 @@ export function TrackResultRow({
       <TrackRowActions
         trackId={track.id}
         trackTitle={track.title}
+        track={track}
         onPlayNext={onPlayNext}
         onAddToQueue={onQueue}
         onStartRadio={onStartRadio}

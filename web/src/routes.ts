@@ -6,6 +6,7 @@ export const SECTION_PATHS: Record<AppSection, string> = {
   albums: "/albums",
   artists: "/artists",
   songs: "/songs",
+  playlists: "/playlists",
   qobuz: "/qobuz",
   settings: "/settings",
 };
@@ -16,6 +17,7 @@ export const SECTION_LABELS: Record<AppSection, string> = {
   albums: "Albums",
   artists: "Artists",
   songs: "Songs",
+  playlists: "Playlists",
   qobuz: "Qobuz",
   settings: "Settings",
 };
@@ -25,6 +27,7 @@ export function sectionFromPathname(pathname: string): AppSection {
   if (pathname === "/albums" || pathname.startsWith("/albums/")) return "albums";
   if (pathname === "/artists" || pathname.startsWith("/artists/")) return "artists";
   if (pathname === "/songs" || pathname.startsWith("/songs/")) return "songs";
+  if (pathname === "/playlists" || pathname.startsWith("/playlists/")) return "playlists";
   if (pathname === "/qobuz" || pathname.startsWith("/qobuz/")) return "qobuz";
   if (pathname === "/settings" || pathname.startsWith("/settings/")) return "settings";
   return "home";
@@ -67,6 +70,14 @@ export function decodeAlbumKey(rawParam: string): string {
     }
   }
   return rawParam;
+}
+
+export function playlistPath(playlistId: string): string {
+  return `/playlists/${encodeAlbumKey(playlistId)}`;
+}
+
+export function decodePlaylistKey(rawParam: string): string {
+  return decodeAlbumKey(rawParam);
 }
 
 export function albumPath(

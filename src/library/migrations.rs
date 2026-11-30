@@ -368,6 +368,50 @@ CREATE INDEX IF NOT EXISTS idx_rec_qobuz_map_updated
     ON rec_qobuz_map(updated_at);
 "#,
     },
+    Migration {
+        version: 6,
+        name: "playlists",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS playlists (
+    id              TEXT PRIMARY KEY,
+    source          TEXT NOT NULL DEFAULT 'local',
+    external_id     TEXT NOT NULL DEFAULT '',
+    external_etag   TEXT NOT NULL DEFAULT '',
+    is_read_only    INTEGER NOT NULL DEFAULT 0,
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    artwork_url     TEXT NOT NULL DEFAULT '',
+    seed_json       TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    last_played_at  INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlists_source ON playlists(source);
+CREATE INDEX IF NOT EXISTS idx_playlists_updated ON playlists(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS playlist_items (
+    id                TEXT PRIMARY KEY,
+    playlist_id       TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    position          INTEGER NOT NULL,
+    track_id          TEXT NOT NULL,
+    external_item_id  TEXT NOT NULL DEFAULT '',
+    added_at          INTEGER NOT NULL,
+    title             TEXT NOT NULL DEFAULT '',
+    artist            TEXT NOT NULL DEFAULT '',
+    album             TEXT NOT NULL DEFAULT '',
+    album_id          TEXT NOT NULL DEFAULT '',
+    duration_sec      INTEGER NOT NULL DEFAULT 0,
+    artwork_url       TEXT NOT NULL DEFAULT '',
+    isrc              TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_items_playlist_pos
+    ON playlist_items(playlist_id, position);
+CREATE INDEX IF NOT EXISTS idx_playlist_items_track
+    ON playlist_items(track_id);
+"#,
+    },
 ];
 
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {

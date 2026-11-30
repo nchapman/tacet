@@ -1,6 +1,7 @@
-import { Award, Check, Layers, ListPlus, Loader2, Pause, Play, Plus, SkipForward, Sparkles } from "lucide-react";
+import { Award, Check, Layers, ListMusic, ListPlus, Loader2, Pause, Play, Plus, SkipForward, Sparkles } from "lucide-react";
 import { fmtCount } from "@/api/format";
 import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import { trackToPlaylistInput, useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { RadioIconButton } from "@/components/RadioButton";
 import { Tip } from "@/components/ui/tooltip";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -72,6 +73,7 @@ export function AlbumHero({
   onMakePrimary,
 }: AlbumHeroProps) {
   const artistHoverPrefetch = useArtistHoverPrefetch(album.artist);
+  const addToPlaylist = useAddToPlaylist();
   const versions = album.versions ?? [];
   const tracks = album.tracks ?? [];
   const totalTime = totalAlbumDuration(album);
@@ -168,6 +170,25 @@ export function AlbumHero({
               variant="circle"
               size="md"
             />
+            {addToPlaylist && album.tracks && album.tracks.length > 0 && (
+              <Tip label="Add to Playlist">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon"
+                  aria-label={`Add ${album.title} to playlist`}
+                  className="h-9 w-9 rounded-full"
+                  onClick={() =>
+                    addToPlaylist.openAddToPlaylist({
+                      tracks: album.tracks!.map(trackToPlaylistInput),
+                      defaultName: album.title,
+                    })
+                  }
+                >
+                  <ListMusic className="h-4 w-4" />
+                </Button>
+              </Tip>
+            )}
             {isRemote && (
               <Tip label={busyLibrary ? "Syncing…" : album.inLibrary ? "Remove from Library" : "Add to Library"}>
                 <Button

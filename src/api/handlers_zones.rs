@@ -174,10 +174,53 @@ struct QueueSource {
     #[serde(default)]
     album_id: String,
     #[serde(default)]
+    playlist_id: String,
+    #[serde(default)]
     track_ids: Vec<String>,
 }
 
-async fn resolve_source(st: &AppState, src: QueueSource) -> ApiResult<Vec<Track>> {
+fn resolve_playlist_source(
+    st: &AppState,
+    playlist_id: &str,
+    default_start: i32,
+) -> ApiResult<(Vec<Track>, i32)> {
+    let id = playlist_id.trim();
+    if id.is_empty() {
+        return Err(ApiError::bad_request("source.playlistId is required"));
+    }
+    let detail = st.catalog.get_playlist(id)?.ok_or_else(|| {
+        ApiError::not_found("PLAYLIST_NOT_FOUND", format!("playlist {id:?} not found"))
+    })?;
+    let qobuz_connected = st.qobuz.as_ref().is_some_and(|q| q.is_connected());
+    let want_start = default_start.max(0) as usize;
+    let mut out = Vec::with_capacity(detail.items.len());
+    let mut adjusted_start: usize = 0;
+    for (idx, item) in detail.items.into_iter().enumerate() {
+        if !item.available {
+            continue;
+        }
+        if item.track_id.starts_with("qobuz:") && !qobuz_connected {
+            continue;
+        }
+        if idx < want_start {
+            adjusted_start += 1;
+        }
+        out.push(item.track);
+    }
+    if out.is_empty() {
+        return Err(ApiError::bad_request("playlist has no playable tracks"));
+    }
+    let _ = st.catalog.touch_playlist_played(id);
+    let final_start = adjusted_start.min(out.len().saturating_sub(1)) as i32;
+    Ok((out, final_start))
+}
+
+async fn resolve_source(
+    st: &AppState,
+    src: QueueSource,
+    start_index: Option<i32>,
+) -> ApiResult<(Vec<Track>, i32)> {
+    let default_start = start_index.unwrap_or(0);
     match src.source_type.as_str() {
         "album" => {
             let id = src.album_id.trim();
@@ -188,7 +231,7 @@ async fn resolve_source(st: &AppState, src: QueueSource) -> ApiResult<Vec<Track>
                 && !alb.tracks.is_empty()
                 && !alb.is_partial
             {
-                return Ok(alb.tracks);
+                return Ok((alb.tracks, default_start));
             }
             if id.starts_with("qobuz:") {
                 let qb = st.qobuz.as_ref().ok_or_else(|| {
@@ -200,13 +243,14 @@ async fn resolve_source(st: &AppState, src: QueueSource) -> ApiResult<Vec<Track>
                     )
                 })?;
                 let alb = qb.get_album(id).await?;
-                return Ok(alb.tracks);
+                return Ok((alb.tracks, default_start));
             }
             let alb = st.catalog.album(id).ok_or_else(|| {
                 ApiError::not_found("ALBUM_NOT_FOUND", format!("album {id:?} not found"))
             })?;
-            Ok(alb.tracks)
+            Ok((alb.tracks, default_start))
         }
+        "playlist" => resolve_playlist_source(st, &src.playlist_id, default_start),
         "tracks" => {
             if src.track_ids.is_empty() {
                 return Err(ApiError::bad_request("source.trackIds must not be empty"));
@@ -244,10 +288,10 @@ async fn resolve_source(st: &AppState, src: QueueSource) -> ApiResult<Vec<Track>
                     format!("track {id:?} not found"),
                 ));
             }
-            Ok(out)
+            Ok((out, default_start))
         }
         _ => Err(ApiError::bad_request(
-            "source.type must be 'album' or 'tracks'",
+            "source.type must be 'album', 'playlist', or 'tracks'",
         )),
     }
 }
@@ -266,10 +310,10 @@ pub async fn replace_queue(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: ReplaceQueueReq = parse_strict_json(&body)?;
-    let tracks = resolve_source(&st, req.source).await?;
+    let (tracks, start_index) = resolve_source(&st, req.source, Some(req.start_index)).await?;
     let snap = st
         .manager
-        .set_queue(&zone_id, tracks, req.start_index, true)
+        .set_queue(&zone_id, tracks, start_index, true)
         .await?;
     Ok(Json(serde_json::to_value(snap).unwrap_or_default()))
 }
@@ -304,7 +348,7 @@ pub async fn add_queue_items(
             "position must be \"end\" or \"next\"",
         ));
     }
-    let tracks = resolve_source(&st, req.source).await?;
+    let (tracks, _) = resolve_source(&st, req.source, None).await?;
     let autoplay = req.autoplay.unwrap_or(true);
     let snap = if pos.eq_ignore_ascii_case("next") {
         st.manager

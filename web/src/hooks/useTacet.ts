@@ -272,6 +272,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onSettingsUpdated: (s) => setSettings(s),
       onQobuzStatus: (st) => setQobuzStatus(st),
       onLibraryUpdated: (st) => setLibraryStatus(st),
+      onPlaylistsUpdated: () => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.all });
+      },
       onSonicStatus: (st) => queryClient.setQueryData(queryKeys.sonic.status, st),
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
       onRecommendationsStatus: (st) => {
