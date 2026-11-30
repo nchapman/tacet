@@ -32,6 +32,21 @@ enum LookupOutcome<T> {
     Failed,
 }
 
+const SEED_ALBUM_MAP_KIND: &str = "seed_album_v2";
+
+fn strip_bracketed_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(idx) = trimmed.find(['(', '['])
+        && idx > 0
+    {
+        let base = trimmed[..idx].trim();
+        if !base.is_empty() {
+            return base;
+        }
+    }
+    trimmed
+}
+
 /// Single-HTTP-call Qobuz album lookup via `/catalog/search`, matching normalized artist & title.
 /// Distinguishes a confirmed unmatched search (`NotFound`) from transient timeout/HTTP/auth
 /// failures (`Failed`) so callers never negative-cache transient errors.
@@ -41,11 +56,12 @@ async fn search_qobuz_album_fast(
     title: &str,
 ) -> LookupOutcome<Album> {
     let target_artist = norm_key(artist);
-    let target_title = norm_key(title);
+    let clean_title = strip_bracketed_suffix(title);
+    let target_title = norm_key(clean_title);
     if target_artist.is_empty() || target_title.is_empty() {
         return LookupOutcome::NotFound;
     }
-    let query = format!("{} {}", artist.trim(), title.trim());
+    let query = format!("{} {}", artist.trim(), clean_title);
     let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 6, 0)).await
     else {
         return LookupOutcome::Failed;
@@ -53,11 +69,14 @@ async fn search_qobuz_album_fast(
     match sr
         .albums
         .iter()
-        .find(|a| norm_key(&a.artist) == target_artist && norm_key(&a.title) == target_title)
+        .find(|a| {
+            norm_key(&a.artist) == target_artist
+                && norm_key(strip_bracketed_suffix(&a.title)) == target_title
+        })
         .or_else(|| {
             sr.albums.iter().find(|a| {
                 let aa = norm_key(&a.artist);
-                let at = norm_key(&a.title);
+                let at = norm_key(strip_bracketed_suffix(&a.title));
                 !aa.is_empty()
                     && !at.is_empty()
                     && (aa == target_artist
@@ -91,7 +110,7 @@ pub async fn resolve_cached_qobuz_album_id(
         }
     }
     let now = Utc::now().timestamp();
-    if let Ok(Some(entry)) = catalog.get_rec_qobuz_map("seed_album", &alb.id)
+    if let Ok(Some(entry)) = catalog.get_rec_qobuz_map(SEED_ALBUM_MAP_KIND, &alb.id)
         && cache_valid(entry.found, entry.updated_at, now)
     {
         return if entry.found {
@@ -110,11 +129,12 @@ pub async fn resolve_cached_qobuz_album_id(
                     .strip_prefix("qobuz:")
                     .unwrap_or(m.id.trim())
                     .to_string();
-            let _ = catalog.put_rec_qobuz_map("seed_album", &alb.id, &qid, "", !qid.is_empty());
+            let _ =
+                catalog.put_rec_qobuz_map(SEED_ALBUM_MAP_KIND, &alb.id, &qid, "", !qid.is_empty());
             qid
         }
         LookupOutcome::NotFound => {
-            let _ = catalog.put_rec_qobuz_map("seed_album", &alb.id, "", "", false);
+            let _ = catalog.put_rec_qobuz_map(SEED_ALBUM_MAP_KIND, &alb.id, "", "", false);
             String::new()
         }
         LookupOutcome::Failed => String::new(),
