@@ -207,6 +207,8 @@ export function AlbumTracklist({
                         trackInLib
                           ? "text-emerald-400/80 hover:bg-emerald-400/15 hover:text-emerald-300"
                           : "text-muted-foreground hover:bg-white/10 hover:text-foreground",
+                        // On mobile, omit redundant per-track checkmarks when the whole album is already in library.
+                        trackInLib && album.inLibrary && !trackBusy && "hidden sm:inline-flex",
                         // Keep saved-track checkmarks subtly visible on unsaved albums; hover-reveal otherwise.
                         trackBusy || (trackInLib && !album.inLibrary)
                           ? "opacity-100"

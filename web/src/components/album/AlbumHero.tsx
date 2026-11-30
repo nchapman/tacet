@@ -107,7 +107,7 @@ export function AlbumHero({
             {album.year ? <span className="text-muted-foreground">· {album.year}</span> : null}
             <span className="text-muted-foreground">· {fmtCount(album.trackCount || tracks.length)} tracks</span>
             {totalTime && <span className="text-muted-foreground">· {totalTime}</span>}
-            {album.label && <span className="text-muted-foreground">· {album.label}</span>}
+            {album.label && <span className="hidden sm:inline text-muted-foreground">· {album.label}</span>}
             {album.playCount ? <span className="text-muted-foreground">· {fmtCount(album.playCount)} plays</span> : null}
           </div>
 

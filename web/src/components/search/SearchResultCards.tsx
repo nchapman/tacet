@@ -441,7 +441,7 @@ export function TrackResultRow({
         </span>
       )}
 
-      <span className="w-10 text-right font-mono text-xs tabular-nums text-muted-foreground">
+      <span className="hidden sm:block w-10 text-right font-mono text-xs tabular-nums text-muted-foreground">
         {fmtDuration(track.durationSec)}
       </span>
 
