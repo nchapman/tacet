@@ -1,6 +1,7 @@
 import { ListPlus, SkipForward } from "lucide-react";
 import type { RadioSeedKind } from "@/api/types";
 import { RadioIconButton } from "@/components/RadioButton";
+import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 interface TrackRowActionsProps {
@@ -42,36 +43,38 @@ export function TrackRowActions({
 
   return (
     <div className={cn("flex items-center justify-end gap-0.5", className)}>
-      <button
-        type="button"
-        title="Play Next"
-        aria-label={`Play ${trackTitle} next`}
-        onClick={(e) => {
-          if (stopPropagation) e.stopPropagation();
-          onPlayNext();
-        }}
-        className={cn(
-          "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer",
-          revealClass,
-        )}
-      >
-        <SkipForward className="h-3.5 w-3.5" />
-      </button>
-      <button
-        type="button"
-        title={addToQueueTitle}
-        aria-label={`Add ${trackTitle} to queue`}
-        onClick={(e) => {
-          if (stopPropagation) e.stopPropagation();
-          onAddToQueue();
-        }}
-        className={cn(
-          "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer",
-          revealClass,
-        )}
-      >
-        <ListPlus className="h-3.5 w-3.5" />
-      </button>
+      <Tip label="Play Next">
+        <button
+          type="button"
+          aria-label={`Play ${trackTitle} next`}
+          onClick={(e) => {
+            if (stopPropagation) e.stopPropagation();
+            onPlayNext();
+          }}
+          className={cn(
+            "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer",
+            revealClass,
+          )}
+        >
+          <SkipForward className="h-3.5 w-3.5" />
+        </button>
+      </Tip>
+      <Tip label={addToQueueTitle}>
+        <button
+          type="button"
+          aria-label={`Add ${trackTitle} to queue`}
+          onClick={(e) => {
+            if (stopPropagation) e.stopPropagation();
+            onAddToQueue();
+          }}
+          className={cn(
+            "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer",
+            revealClass,
+          )}
+        >
+          <ListPlus className="h-3.5 w-3.5" />
+        </button>
+      </Tip>
       {onStartRadio && (
         <RadioIconButton
           kind="track"

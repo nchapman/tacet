@@ -3,6 +3,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TrackRowActions } from "@/components/TrackRowActions";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -20,7 +21,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const render = (node: ReactNode) => act(() => root.render(node));
+const render = (node: ReactNode) => act(() => root.render(<TooltipProvider>{node}</TooltipProvider>));
 
 describe("TrackRowActions", () => {
   it("invokes Radio, Play Next, and Add to Queue callbacks and stops propagation when configured", async () => {

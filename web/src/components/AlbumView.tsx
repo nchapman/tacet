@@ -27,6 +27,7 @@ interface AlbumViewProps {
   onTogglePlayPause?: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  onNotify?: (title: string, detail?: string) => void;
   radioLoadingKey?: string | null;
 }
 
@@ -45,6 +46,7 @@ export function AlbumView({
   onTogglePlayPause,
   onAdd,
   onStartRadio,
+  onNotify,
   radioLoadingKey,
 }: AlbumViewProps) {
   const queryClient = useQueryClient();
@@ -79,9 +81,11 @@ export function AlbumView({
           versionCount: 1,
           tracks: album.tracks?.map((t) => ({ ...t, inLibrary: false })),
         });
+        onNotify?.("Removed from Library", album.title);
       } else {
         const saved = await tacetClient.addRemoteAlbum(provider, externalId);
         onAlbumUpdated?.({ ...album, ...saved, inLibrary: true });
+        onNotify?.("Added to Library", album.title);
       }
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err));

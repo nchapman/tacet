@@ -2,6 +2,7 @@ import { Award, Check, Layers, ListPlus, Loader2, Pause, Play, Plus, SkipForward
 import { fmtCount } from "@/api/format";
 import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
 import { RadioIconButton } from "@/components/RadioButton";
+import { Tip } from "@/components/ui/tooltip";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { EditorialNote } from "@/components/ui/EditorialNote";
@@ -134,28 +135,30 @@ export function AlbumHero({
                 </>
               )}
             </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              size="icon"
-              title="Play Next"
-              aria-label={`Play ${album.title} next`}
-              className="h-9 w-9 rounded-full"
-              onClick={() => onAdd({ type: "album", albumId: album.id }, "next")}
-            >
-              <SkipForward className="h-4 w-4" />
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              size="icon"
-              title="Add to Queue"
-              aria-label={`Add ${album.title} to queue`}
-              className="h-9 w-9 rounded-full"
-              onClick={() => onAdd({ type: "album", albumId: album.id }, "end")}
-            >
-              <ListPlus className="h-4 w-4" />
-            </Button>
+            <Tip label="Play Next">
+              <Button
+                type="button"
+                variant="secondary"
+                size="icon"
+                aria-label={`Play ${album.title} next`}
+                className="h-9 w-9 rounded-full"
+                onClick={() => onAdd({ type: "album", albumId: album.id }, "next")}
+              >
+                <SkipForward className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <Tip label="Add to Queue">
+              <Button
+                type="button"
+                variant="secondary"
+                size="icon"
+                aria-label={`Add ${album.title} to queue`}
+                className="h-9 w-9 rounded-full"
+                onClick={() => onAdd({ type: "album", albumId: album.id }, "end")}
+              >
+                <ListPlus className="h-4 w-4" />
+              </Button>
+            </Tip>
             <RadioIconButton
               kind="album"
               seedId={album.id}
@@ -166,27 +169,28 @@ export function AlbumHero({
               size="md"
             />
             {isRemote && (
-              <Button
-                type="button"
-                variant="secondary"
-                size="icon"
-                disabled={busyLibrary}
-                onClick={onToggleLibrary}
-                title={busyLibrary ? "Syncing…" : album.inLibrary ? "In Library" : "Add to Library"}
-                aria-label={busyLibrary ? "Syncing library status" : album.inLibrary ? "Remove from Library" : "Add to Library"}
-                className={cn(
-                  "h-9 w-9 rounded-full",
-                  album.inLibrary && "border-emerald-400/35 bg-emerald-400/12 text-emerald-300 hover:bg-emerald-400/20",
-                )}
-              >
-                {busyLibrary ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : album.inLibrary ? (
-                  <Check className="h-4 w-4" />
-                ) : (
-                  <Plus className="h-4 w-4" />
-                )}
-              </Button>
+              <Tip label={busyLibrary ? "Syncing…" : album.inLibrary ? "Remove from Library" : "Add to Library"}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon"
+                  disabled={busyLibrary}
+                  onClick={onToggleLibrary}
+                  aria-label={busyLibrary ? "Syncing library status" : album.inLibrary ? "Remove from Library" : "Add to Library"}
+                  className={cn(
+                    "h-9 w-9 rounded-full",
+                    album.inLibrary && "border-emerald-400/35 bg-emerald-400/12 text-emerald-300 hover:bg-emerald-400/20",
+                  )}
+                >
+                  {busyLibrary ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : album.inLibrary ? (
+                    <Check className="h-4 w-4" />
+                  ) : (
+                    <Plus className="h-4 w-4" />
+                  )}
+                </Button>
+              </Tip>
             )}
           </div>
 

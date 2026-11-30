@@ -5,6 +5,7 @@ import { RadioIconButton } from "@/components/RadioButton";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Tip } from "@/components/ui/tooltip";
 import { useAlbumHoverPrefetch } from "@/lib/prefetch";
 
 interface StackedAlbumCardProps {
@@ -102,34 +103,36 @@ export function StackedAlbumCard({
             <Play className="h-3.5 w-3.5 fill-current" />
             Play
           </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="icon"
-            title="Play Next"
-            aria-label={`Play ${alb.title} next`}
-            className="h-8 w-8 rounded-full"
-            onClick={(e) => {
-              e.stopPropagation();
-              onAdd({ type: "album", albumId: alb.id }, "next");
-            }}
-          >
-            <SkipForward className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="icon"
-            title="Add to Queue"
-            aria-label={`Add ${alb.title} to queue`}
-            className="h-8 w-8 rounded-full"
-            onClick={(e) => {
-              e.stopPropagation();
-              onAdd({ type: "album", albumId: alb.id }, "end");
-            }}
-          >
-            <ListPlus className="h-3.5 w-3.5" />
-          </Button>
+          <Tip label="Play Next">
+            <Button
+              type="button"
+              variant="secondary"
+              size="icon"
+              aria-label={`Play ${alb.title} next`}
+              className="h-8 w-8 rounded-full"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAdd({ type: "album", albumId: alb.id }, "next");
+              }}
+            >
+              <SkipForward className="h-3.5 w-3.5" />
+            </Button>
+          </Tip>
+          <Tip label="Add to Queue">
+            <Button
+              type="button"
+              variant="secondary"
+              size="icon"
+              aria-label={`Add ${alb.title} to queue`}
+              className="h-8 w-8 rounded-full"
+              onClick={(e) => {
+                e.stopPropagation();
+                onAdd({ type: "album", albumId: alb.id }, "end");
+              }}
+            >
+              <ListPlus className="h-3.5 w-3.5" />
+            </Button>
+          </Tip>
           <RadioIconButton
             kind="album"
             seedId={alb.id}

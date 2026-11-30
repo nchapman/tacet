@@ -152,6 +152,7 @@ export function AlbumRoute({
   onTogglePlayPause,
   onAdd,
   onStartRadio,
+  onNotify,
   radioLoadingKey,
 }: {
   qobuzConnected: boolean;
@@ -164,6 +165,7 @@ export function AlbumRoute({
   onTogglePlayPause?: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
   onStartRadio: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  onNotify?: (title: string, detail?: string) => void;
   radioLoadingKey?: string | null;
 }) {
   const { albumKey } = useParams<{ albumKey: string }>();
@@ -254,6 +256,7 @@ export function AlbumRoute({
       onTogglePlayPause={onTogglePlayPause}
       onAdd={onAdd}
       onStartRadio={onStartRadio}
+      onNotify={onNotify}
       radioLoadingKey={radioLoadingKey}
     />
   );

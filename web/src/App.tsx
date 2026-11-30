@@ -16,6 +16,7 @@ import { SongsView } from "@/components/SongsView";
 import { Toaster } from "@/components/Toaster";
 import { AmbientBackdrop } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { type AlbumLocationState, AlbumRoute, ArtistsRoute, HomeRoute, SearchRoute } from "@/components/ViewRoutes";
 import { useAppShortcuts, usePersistedPrefs, useServerSyncEffects } from "@/hooks/useAppEffects";
 import { useDesktopMediaControls } from "@/hooks/useDesktopMediaControls";
@@ -144,19 +145,31 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
     },
     [tacet.playSource],
   );
-  const handleAdd = useCallback(
-    (src: QueueSource, pos?: QueuePosition) => {
-      void tacet.addSource(src, pos);
-    },
-    [tacet.addSource],
-  );
-
   const { toasts, pushToast, dismissToast } = useToast();
   const handleNotify = useCallback(
     (title: string, detail?: string) => {
       pushToast({ tone: "info", title, detail });
     },
     [pushToast],
+  );
+  const handleAdd = useCallback(
+    (src: QueueSource, pos?: QueuePosition) => {
+      void tacet.addSource(src, pos).then((res) => {
+        if (!res) return;
+        const noun =
+          src.type === "album"
+            ? "Album"
+            : src.type === "tracks" && src.trackIds.length > 1
+              ? `${src.trackIds.length} tracks`
+              : "Track";
+        pushToast({
+          tone: "info",
+          title: pos === "next" ? "Playing Next" : "Added to Queue",
+          detail: noun,
+        });
+      });
+    },
+    [tacet.addSource, pushToast],
   );
   const handleStartRadio = useCallback(
     (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => {
@@ -256,6 +269,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
       onTogglePlayPause={handleTogglePlayPause}
       onAdd={handleAdd}
       onStartRadio={handleStartRadio}
+      onNotify={handleNotify}
       radioLoadingKey={tacet.radioLoadingKey}
     />
   );
@@ -275,7 +289,8 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
   );
 
   return (
-    <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[#09090b] text-foreground">
+    <TooltipProvider delayDuration={250} skipDelayDuration={150}>
+      <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[#09090b] text-foreground">
       <AmbientBackdrop artworkUrl={ambientArtwork} intensity={ambientIntensity} />
 
       {windowChrome && <AppTitlebar chrome={windowChrome} />}
@@ -495,6 +510,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
         onClose={() => setConnectOpen(false)}
         onConnect={(url) => tacet.connectZone(url)}
       />
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }

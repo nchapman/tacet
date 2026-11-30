@@ -1,6 +1,7 @@
 import { Loader2, Radio } from "lucide-react";
 import type { RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { Button } from "@/components/ui/button";
+import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 export function radioSeedKey(kind: RadioSeedKind, id: string, keySuffix?: string): string {
@@ -60,35 +61,37 @@ export function RadioIconButton({
     const dimClass = size === "sm" ? "h-8 w-8" : "h-9 w-9";
     const iconClass = size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4";
     return (
-      <Button
-        type="button"
-        variant="secondary"
-        size="icon"
-        disabled={Boolean(radioLoadingKey)}
-        onClick={trigger}
-        title={title}
-        aria-label={label}
-        className={cn("rounded-full shrink-0", dimClass, className)}
-      >
-        {spinning ? <Loader2 className={cn(iconClass, "animate-spin")} /> : <Radio className={iconClass} />}
-      </Button>
+      <Tip label={title}>
+        <Button
+          type="button"
+          variant="secondary"
+          size="icon"
+          disabled={Boolean(radioLoadingKey)}
+          onClick={trigger}
+          aria-label={label}
+          className={cn("rounded-full shrink-0", dimClass, className)}
+        >
+          {spinning ? <Loader2 className={cn(iconClass, "animate-spin")} /> : <Radio className={iconClass} />}
+        </Button>
+      </Tip>
     );
   }
 
   if (variant === "toolbar") {
     return (
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        disabled={Boolean(radioLoadingKey)}
-        onClick={trigger}
-        title={title}
-        aria-label={label}
-        className={className}
-      >
-        {spinning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Radio className="h-4 w-4" />}
-      </Button>
+      <Tip label={title}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={Boolean(radioLoadingKey)}
+          onClick={trigger}
+          aria-label={label}
+          className={className}
+        >
+          {spinning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Radio className="h-4 w-4" />}
+        </Button>
+      </Tip>
     );
   }
 
@@ -101,18 +104,19 @@ export function RadioIconButton({
         : "";
 
   return (
-    <button
-      type="button"
-      disabled={Boolean(radioLoadingKey)}
-      title={title}
-      aria-label={label}
-      onClick={trigger}
-      className={cn(
-        "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer disabled:cursor-default",
-        revealClass,
-      )}
-    >
-      {spinning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Radio className="h-3.5 w-3.5" />}
-    </button>
+    <Tip label={title}>
+      <button
+        type="button"
+        disabled={Boolean(radioLoadingKey)}
+        aria-label={label}
+        onClick={trigger}
+        className={cn(
+          "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer disabled:cursor-default",
+          revealClass,
+        )}
+      >
+        {spinning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Radio className="h-3.5 w-3.5" />}
+      </button>
+    </Tip>
   );
 }
