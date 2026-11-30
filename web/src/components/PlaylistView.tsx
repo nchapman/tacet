@@ -5,12 +5,12 @@ import {
   ArrowUp,
   Check,
   GripVertical,
-  ListEnd,
   ListMusic,
-  ListStart,
+  ListPlus,
   Loader2,
   Pencil,
   Play,
+  SkipForward,
   Trash2,
   X,
 } from "lucide-react";
@@ -266,7 +266,7 @@ export function PlaylistView({
                   className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
                   onClick={() => onAdd({ type: "playlist", playlistId: playlist.id }, "next")}
                 >
-                  <ListStart className="h-4 w-4" />
+                  <SkipForward className="h-4 w-4" />
                 </Button>
               </Tip>
 
@@ -280,7 +280,7 @@ export function PlaylistView({
                   className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
                   onClick={() => onAdd({ type: "playlist", playlistId: playlist.id }, "end")}
                 >
-                  <ListEnd className="h-4 w-4" />
+                  <ListPlus className="h-4 w-4" />
                 </Button>
               </Tip>
 
@@ -490,7 +490,7 @@ export function PlaylistView({
                           size="icon-sm"
                           disabled={idx === 0 || anyBusy}
                           aria-label={`Move ${item.track.title} up`}
-                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-white/[0.08] hover:text-foreground disabled:opacity-20"
+                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 group-hover:disabled:opacity-20 hover:bg-white/[0.08] hover:text-foreground"
                           onClick={() => void handleMoveItem(item.id, idx - 1)}
                         >
                           <ArrowUp className="h-3.5 w-3.5" />
@@ -503,7 +503,7 @@ export function PlaylistView({
                           size="icon-sm"
                           disabled={idx === playlist.items.length - 1 || anyBusy}
                           aria-label={`Move ${item.track.title} down`}
-                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-white/[0.08] hover:text-foreground disabled:opacity-20"
+                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 group-hover:disabled:opacity-20 hover:bg-white/[0.08] hover:text-foreground"
                           onClick={() => void handleMoveItem(item.id, idx + 1)}
                         >
                           <ArrowDown className="h-3.5 w-3.5" />
