@@ -1,11 +1,13 @@
 import { memo } from "react";
-import type { SimilarMode, UnifiedArtistItem } from "@/api/types";
+import type { RadioSeedKind, RadioStartOptions, SimilarMode, UnifiedArtistItem } from "@/api/types";
+import { RadioIconButton } from "@/components/RadioButton";
 import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 
 interface SimilarArtistsShelfProps {
+  artistSeedId: string;
   similarArtists: UnifiedArtistItem[];
   isPending: boolean;
   isPlaceholderData: boolean;
@@ -15,9 +17,12 @@ interface SimilarArtistsShelfProps {
   isBlendedMode: boolean;
   onModeChange: (mode: SimilarMode) => void;
   onSelectArtist?: (artistName: string, qobuzArtistId?: number) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioLoadingKey?: string | null;
 }
 
 export function SimilarArtistsShelf({
+  artistSeedId,
   similarArtists,
   isPending,
   isPlaceholderData,
@@ -27,17 +32,35 @@ export function SimilarArtistsShelf({
   isBlendedMode,
   onModeChange,
   onSelectArtist,
+  onStartRadio,
+  radioLoadingKey,
 }: SimilarArtistsShelfProps) {
   if (similarArtists.length === 0 && !(isPending && ready) && isBlendedMode) {
     return null;
   }
 
   return (
-    <section aria-label="Similar Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
+    <section aria-label="Suggested Artists" className="mt-10 border-t border-white/[0.08] pt-6 space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-          Similar Artists
-        </h3>
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            Suggested Artists
+          </h3>
+          {similarArtists.length > 0 && (
+            <RadioIconButton
+              kind="artist"
+              seedId={artistSeedId}
+              label="Start Suggested Artists Radio"
+              title="Start Radio from Suggested Artists"
+              onStartRadio={onStartRadio}
+              radioOptions={{
+                candidateArtistIds: similarArtists.map((a) => (a.qobuzId ? `qobuz:${a.qobuzId}` : a.name)),
+                keySuffix: "suggested",
+              }}
+              radioLoadingKey={radioLoadingKey}
+            />
+          )}
+        </div>
         <SimilarModeSelect
           mode={effectiveMode}
           availableModes={availableModes}
@@ -71,7 +94,7 @@ export function SimilarArtistsShelf({
           ))}
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">No similar artists found for this source.</p>
+        <p className="text-xs text-muted-foreground">No suggested artists found for this source.</p>
       )}
     </section>
   );

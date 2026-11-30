@@ -85,7 +85,7 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
         <Radio className="h-8 w-8 text-white/20 mb-3" />
         <p className="text-sm font-medium text-foreground/80">Nothing playing</p>
         <p className="mt-1 text-xs text-muted-foreground max-w-[210px]">
-          Play a track to see similar and related recommendations.
+          Play a track to see suggested tracks.
         </p>
       </div>
     );
@@ -96,7 +96,7 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
   const showModeSelect = debugMode && (availableSimilarModes?.length ?? 0) > 1;
 
   return (
-    <section aria-label="Similar tracks" className="space-y-1">
+    <section aria-label="Suggested tracks" className="space-y-1">
       {showModeSelect && (
         <div className="flex items-center justify-end px-2 pb-2">
           <SimilarModeSelect
@@ -109,12 +109,12 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
       {tracks.length === 0 && loading ? (
         <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
-          Finding similar tracks…
+          Finding suggested tracks…
         </div>
       ) : tracks.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-12 text-center">
           <Radio className="h-8 w-8 text-white/20 mb-3" />
-          <p className="text-sm font-medium text-foreground/80">No similar tracks found</p>
+          <p className="text-sm font-medium text-foreground/80">No suggested tracks found</p>
           <p className="mt-1 text-xs text-muted-foreground max-w-[210px]">
             {similarMode === "smart"
               ? "Enable the Recommendation Engine or Sonic Analysis in Settings for deeper local matches."

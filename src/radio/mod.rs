@@ -18,6 +18,7 @@ use seed::resolve_seed;
 use sources::fallback::candidates_from_fallback;
 use sources::qobuz::candidates_from_qobuz;
 use sources::recommender::{rescore_candidates_with_recommender, resolve_radio_rec_query};
+use sources::shelf::{candidates_from_shelf_albums, candidates_from_shelf_artists};
 use sources::sonic::candidates_from_sonic;
 
 pub use types::{
@@ -51,6 +52,56 @@ impl RadioEngine {
         }
     }
 
+    async fn gather_candidates(
+        &self,
+        req: &RadioRequest,
+        resolved: &seed::ResolvedSeed,
+        listened_qobuz_ids: &[i64],
+        fetch_limit: usize,
+    ) -> Vec<Candidate> {
+        if !req.candidate_album_ids.is_empty() {
+            return candidates_from_shelf_albums(
+                &req.candidate_album_ids,
+                &self.catalog,
+                self.qobuz.as_ref(),
+                req.scope,
+            )
+            .await;
+        }
+        if !req.candidate_artist_ids.is_empty() {
+            return candidates_from_shelf_artists(
+                &req.candidate_artist_ids,
+                &self.catalog,
+                self.qobuz.as_ref(),
+                req.scope,
+            )
+            .await;
+        }
+
+        // Local candidates come from Sonic (+ metadata fallback when Sonic is unindexed)
+        let sonic_cands =
+            candidates_from_sonic(resolved, &self.catalog, &self.sonic_index, fetch_limit);
+        let fallback_cands =
+            candidates_from_fallback(resolved, &self.catalog, req.scope, fetch_limit);
+
+        // Remote candidates come from Qobuz Pattern 1 (0-2 calls, no per-track search hydration)
+        let qobuz_cands = if req.scope == RadioScope::All
+            && let Some(q) = &self.qobuz
+            && q.is_connected()
+        {
+            candidates_from_qobuz(resolved, &self.catalog, q, listened_qobuz_ids, fetch_limit).await
+        } else {
+            Vec::new()
+        };
+
+        let mut cands =
+            Vec::with_capacity(sonic_cands.len() + qobuz_cands.len() + fallback_cands.len());
+        cands.extend(sonic_cands);
+        cands.extend(qobuz_cands);
+        cands.extend(fallback_cands);
+        cands
+    }
+
     pub async fn build_station(&self, req: RadioRequest) -> Result<RadioStation, RadioError> {
         let limit = req.clamped_limit();
         let resolved =
@@ -68,39 +119,18 @@ impl RadioEngine {
 
         let listened_qobuz_ids: Vec<i64> = cooldowns.qobuz_track_ids.iter().copied().collect();
         let fetch_limit = (limit * 2).max(30);
-
-        // Local candidates come from Sonic (+ metadata fallback when Sonic is unindexed)
-        let sonic_cands =
-            candidates_from_sonic(&resolved, &self.catalog, &self.sonic_index, fetch_limit);
-        let fallback_cands =
-            candidates_from_fallback(&resolved, &self.catalog, req.scope, fetch_limit);
         let rec_query = self
             .recommend
             .as_deref()
             .and_then(|svc| resolve_radio_rec_query(&resolved, svc));
 
-        // Remote candidates come from Qobuz Pattern 1 (0-2 calls, no per-track search hydration)
-        let qobuz_cands = if req.scope == RadioScope::All
-            && let Some(q) = &self.qobuz
-            && q.is_connected()
-        {
-            candidates_from_qobuz(
-                &resolved,
-                &self.catalog,
-                q,
-                &listened_qobuz_ids,
-                fetch_limit,
-            )
-            .await
-        } else {
-            Vec::new()
-        };
+        let is_shelf_albums = !req.candidate_album_ids.is_empty();
+        let is_shelf_artists = !req.candidate_artist_ids.is_empty();
+        let is_shelf_radio = is_shelf_albums || is_shelf_artists;
 
-        let mut all_candidates =
-            Vec::with_capacity(sonic_cands.len() + qobuz_cands.len() + fallback_cands.len());
-        all_candidates.extend(sonic_cands);
-        all_candidates.extend(qobuz_cands);
-        all_candidates.extend(fallback_cands);
+        let mut all_candidates = self
+            .gather_candidates(&req, &resolved, &listened_qobuz_ids, fetch_limit)
+            .await;
 
         // Upgrade any remote candidates to local editions via ISRC-first matching before ranking
         let upgraded_tracks = self
@@ -110,30 +140,38 @@ impl RadioEngine {
             cand.track = upgraded;
         }
 
-        // Unified consensus rescoring: score Sonic/Qobuz/fallback candidates with tacet-rec + TasteProfile
+        // Unified consensus rescoring: score candidates with tacet-rec + TasteProfile
         let rec_engine = self.recommend.as_deref().and_then(RecommendService::engine);
         if let (Some(svc), Some(rq)) = (self.recommend.as_deref(), rec_query.as_ref()) {
             rescore_candidates_with_recommender(&mut all_candidates, svc, rq);
         }
 
-        let opener_rule = match &req.seed {
-            RadioSeed::Track { .. } => OpenerRule::None,
-            RadioSeed::Album { id } => OpenerRule::Album {
-                album_id: id.as_str(),
-                seed_tracks: &resolved.seed_tracks,
-            },
-            RadioSeed::Artist { .. } => OpenerRule::Artist {
-                artist: &resolved.artist_name,
-                qobuz_artist_id: resolved.qobuz_artist_id,
-                seed_tracks: &resolved.seed_tracks,
-            },
+        let opener_rule = if is_shelf_radio {
+            OpenerRule::None
+        } else {
+            match &req.seed {
+                RadioSeed::Track { .. } => OpenerRule::None,
+                RadioSeed::Album { id } => OpenerRule::Album {
+                    album_id: id.as_str(),
+                    seed_tracks: &resolved.seed_tracks,
+                },
+                RadioSeed::Artist { .. } => OpenerRule::Artist {
+                    artist: &resolved.artist_name,
+                    qobuz_artist_id: resolved.qobuz_artist_id,
+                    seed_tracks: &resolved.seed_tracks,
+                },
+            }
         };
 
         let mut rng = rand::rng();
         let ranked = rank_candidates_with_signals(
             all_candidates,
             &RankContext {
-                seed_track: resolved.seed_track.as_ref(),
+                seed_track: if is_shelf_radio {
+                    None
+                } else {
+                    resolved.seed_track.as_ref()
+                },
                 opener_rule,
                 exclude_track_ids: &resolved.exclude_track_ids,
                 scope: req.scope,
@@ -152,10 +190,22 @@ impl RadioEngine {
             return Err(RadioError::EmptyStation);
         }
 
+        let seed_label = if is_shelf_albums {
+            format!("Suggested Albums · {}", resolved.label)
+        } else if is_shelf_artists {
+            format!("Suggested Artists · {}", resolved.label)
+        } else {
+            resolved.label
+        };
+
         Ok(RadioStation {
             seed_kind: resolved.kind.to_string(),
-            seed_label: resolved.label,
-            seed_track_id: resolved.seed_track.map(|t| t.id),
+            seed_label,
+            seed_track_id: if is_shelf_radio {
+                None
+            } else {
+                resolved.seed_track.map(|t| t.id)
+            },
             tracks: ranked.tracks,
             source_counts: ranked.source_counts,
         })
@@ -278,6 +328,8 @@ mod tests {
                 },
                 limit: 4,
                 scope: RadioScope::All,
+                candidate_album_ids: Vec::new(),
+                candidate_artist_ids: Vec::new(),
             })
             .await
             .unwrap();
@@ -302,6 +354,8 @@ mod tests {
                 },
                 limit: 4,
                 scope: RadioScope::Local,
+                candidate_album_ids: Vec::new(),
+                candidate_artist_ids: Vec::new(),
             })
             .await
             .unwrap();
@@ -317,6 +371,8 @@ mod tests {
                 },
                 limit: 4,
                 scope: RadioScope::Local,
+                candidate_album_ids: Vec::new(),
+                candidate_artist_ids: Vec::new(),
             })
             .await
             .unwrap();
@@ -332,9 +388,71 @@ mod tests {
                 },
                 limit: 10,
                 scope: RadioScope::Local,
+                candidate_album_ids: Vec::new(),
+                candidate_artist_ids: Vec::new(),
             })
             .await
             .unwrap_err();
         assert!(matches!(err, RadioError::SeedNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn shelf_albums_and_artists_radio_build_stations() {
+        let (cat, sonic) = seed_local_library();
+        let engine = RadioEngine::new(cat, None, sonic, None);
+
+        // Suggested Albums Radio draws strictly from candidate_album_ids
+        let shelf_albums_station = engine
+            .build_station(RadioRequest {
+                seed: RadioSeed::Album {
+                    id: "local:a1".into(),
+                },
+                limit: 10,
+                scope: RadioScope::Local,
+                candidate_album_ids: vec!["local:a2".into(), "local:a3".into()],
+                candidate_artist_ids: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(shelf_albums_station.seed_kind, "album");
+        assert!(
+            shelf_albums_station
+                .seed_label
+                .starts_with("Suggested Albums · ")
+        );
+        assert_eq!(shelf_albums_station.tracks.len(), 2);
+        assert!(
+            shelf_albums_station
+                .tracks
+                .iter()
+                .all(|t| t.album_id == "local:a2" || t.album_id == "local:a3")
+        );
+        assert_eq!(shelf_albums_station.source_counts.get("shelf"), Some(&2));
+
+        // Suggested Artists Radio draws strictly from candidate_artist_ids
+        let shelf_artists_station = engine
+            .build_station(RadioRequest {
+                seed: RadioSeed::Artist {
+                    id: "Miles Davis".into(),
+                },
+                limit: 10,
+                scope: RadioScope::Local,
+                candidate_album_ids: Vec::new(),
+                candidate_artist_ids: vec!["Bill Evans".into(), "John Coltrane".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(shelf_artists_station.seed_kind, "artist");
+        assert_eq!(
+            shelf_artists_station.seed_label,
+            "Suggested Artists · Miles Davis"
+        );
+        assert_eq!(shelf_artists_station.tracks.len(), 2);
+        assert!(
+            shelf_artists_station
+                .tracks
+                .iter()
+                .all(|t| t.artist == "Bill Evans" || t.artist == "John Coltrane")
+        );
     }
 }

@@ -443,6 +443,7 @@ pub fn source_base_weight(source: CandidateSource) -> f32 {
         CandidateSource::Recommender => 0.96,
         CandidateSource::Sonic => 0.92,
         CandidateSource::QobuzDynamic => 0.90,
+        CandidateSource::Shelf => 0.85,
         CandidateSource::QobuzSimilar => 0.78,
         CandidateSource::LocalFallback => 0.45,
     }

@@ -1,6 +1,7 @@
 import { tacetClient } from "@/api/client";
-import type { QueueSource } from "@/api/types";
+import type { QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
+import { RadioIconButton } from "@/components/RadioButton";
 import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { QOBUZ_ALBUM_GC_TIME_MS, QOBUZ_ALBUM_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { useSimilarQuery } from "@/hooks/useSimilarQuery";
@@ -10,9 +11,17 @@ interface SimilarAlbumsShelfProps {
   albumId: string;
   onOpenAlbum: (albumId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioLoadingKey?: string | null;
 }
 
-export function SimilarAlbumsShelf({ albumId, onOpenAlbum, onPlay }: SimilarAlbumsShelfProps) {
+export function SimilarAlbumsShelf({
+  albumId,
+  onOpenAlbum,
+  onPlay,
+  onStartRadio,
+  radioLoadingKey,
+}: SimilarAlbumsShelfProps) {
   const {
     query: similarQuery,
     effectiveMode: effectiveSimilarMode,
@@ -38,9 +47,25 @@ export function SimilarAlbumsShelf({ albumId, onOpenAlbum, onPlay }: SimilarAlbu
   }
 
   return (
-    <section aria-label="Similar Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
+    <section aria-label="Suggested Albums" className="mt-12 border-t border-white/[0.08] pt-8 space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-base font-semibold tracking-tight text-white">Similar Albums</h2>
+        <div className="flex items-center gap-1.5">
+          <h2 className="text-base font-semibold tracking-tight text-white">Suggested Albums</h2>
+          {similarAlbums.length > 0 && (
+            <RadioIconButton
+              kind="album"
+              seedId={albumId}
+              label="Start Suggested Albums Radio"
+              title="Start Radio from Suggested Albums"
+              onStartRadio={onStartRadio}
+              radioOptions={{
+                candidateAlbumIds: similarAlbums.map((a) => a.id),
+                keySuffix: "suggested",
+              }}
+              radioLoadingKey={radioLoadingKey}
+            />
+          )}
+        </div>
         <SimilarModeSelect
           mode={effectiveSimilarMode}
           availableModes={availableSimilarModes}
@@ -75,7 +100,7 @@ export function SimilarAlbumsShelf({ albumId, onOpenAlbum, onPlay }: SimilarAlbu
           ))}
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">No similar albums found for this source.</p>
+        <p className="text-xs text-muted-foreground">No suggested albums found for this source.</p>
       )}
     </section>
   );

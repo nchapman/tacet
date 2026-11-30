@@ -3,7 +3,7 @@ import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtAlbumQuality } from "@/api/format";
-import type { Album, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import type { Album, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumHero } from "@/components/album/AlbumHero";
 import { AlbumTracklist } from "@/components/album/AlbumTracklist";
 import { SimilarAlbumsShelf } from "@/components/album/SimilarAlbumsShelf";
@@ -26,7 +26,7 @@ interface AlbumViewProps {
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onTogglePlayPause?: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
   radioLoadingKey?: string | null;
 }
 
@@ -176,6 +176,8 @@ export function AlbumView({
             albumId={album.id}
             onOpenAlbum={onOpenAlbum}
             onPlay={onPlay}
+            onStartRadio={onStartRadio}
+            radioLoadingKey={radioLoadingKey}
           />
         </div>
       </PageBody>

@@ -10,6 +10,7 @@ import type {
   QueuePosition,
   QueueSource,
   RadioSeedKind,
+  RadioStartOptions,
   UnifiedArtistItem,
 } from "@/api/types";
 import { ArtistHero } from "@/components/artists/ArtistHero";
@@ -48,7 +49,7 @@ interface ArtistsViewProps {
   onOpenAlbumId?: (albumId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
   radioLoadingKey?: string | null;
 }
 
@@ -404,6 +405,7 @@ export function ArtistsView({
               )}
 
               <SimilarArtistsShelf
+                artistSeedId={view.remoteDetail?.artist.id ? String(view.remoteDetail.artist.id) : view.artist}
                 similarArtists={view.similarArtists}
                 isPending={unifiedSimilarArtistsQuery.isPending}
                 isPlaceholderData={unifiedSimilarArtistsQuery.isPlaceholderData}
@@ -413,6 +415,8 @@ export function ArtistsView({
                 isBlendedMode={isBlendedSimilarMode}
                 onModeChange={setSimilarMode}
                 onSelectArtist={onSelectArtist}
+                onStartRadio={onStartRadio}
+                radioLoadingKey={radioLoadingKey}
               />
             </div>
           ) : isHoldingCold ? (

@@ -22,6 +22,10 @@ struct RadioBody {
     limit: usize,
     #[serde(default)]
     scope: RadioScope,
+    #[serde(default)]
+    candidate_album_ids: Vec<String>,
+    #[serde(default)]
+    candidate_artist_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,10 +62,29 @@ fn parse_radio_request(body: Bytes) -> ApiResult<RadioRequest> {
             )));
         }
     };
+    let candidate_album_ids: Vec<String> = req
+        .candidate_album_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let candidate_artist_ids: Vec<String> = req
+        .candidate_artist_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !candidate_album_ids.is_empty() && !candidate_artist_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "candidateAlbumIds and candidateArtistIds cannot both be specified",
+        ));
+    }
     Ok(RadioRequest {
         seed,
         limit: req.limit,
         scope: req.scope,
+        candidate_album_ids,
+        candidate_artist_ids,
     })
 }
 

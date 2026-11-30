@@ -10,6 +10,7 @@ import type {
   QueuePosition,
   QueueSource,
   RadioSeedKind,
+  RadioStartOptions,
   RepeatMode,
   Settings,
   StreamMode,
@@ -386,19 +387,25 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   );
 
   const startRadio = useCallback(
-    async (kind: RadioSeedKind, id: string) => {
+    async (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => {
       if (!activeZoneId) {
         setError("No playback device selected — choose a device in the player bar");
         return undefined;
       }
       if (radioInFlightRef.current) return undefined;
-      const key = radioSeedKey(kind, id);
+      const key = radioSeedKey(kind, id, options?.keySuffix);
       radioInFlightRef.current = key;
       radioStartRevRef.current = activeZoneRevRef.current;
       setRadioLoadingKey(key);
       try {
         return await runAction(
-          () => tacetClient.zone(activeZoneId).startRadio({ kind, id }),
+          () =>
+            tacetClient.zone(activeZoneId).startRadio({
+              kind,
+              id,
+              ...(options?.candidateAlbumIds?.length ? { candidateAlbumIds: options.candidateAlbumIds } : {}),
+              ...(options?.candidateArtistIds?.length ? { candidateArtistIds: options.candidateArtistIds } : {}),
+            }),
           (res) => upsertZone(res.zone),
         );
       } finally {

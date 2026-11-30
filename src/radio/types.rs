@@ -37,6 +37,12 @@ pub struct RadioRequest {
     pub seed: RadioSeed,
     pub limit: usize,
     pub scope: RadioScope,
+    /// Optional explicit candidate album IDs (e.g. from the Suggested Albums shelf):
+    /// gather playable tracks from these albums and rerank against `seed` + TasteProfile.
+    pub candidate_album_ids: Vec<String>,
+    /// Optional explicit candidate artist identifiers (numeric Qobuz ID, `qobuz:<id>`, or name;
+    /// e.g. from the Suggested Artists shelf): gather top/local tracks and rerank against `seed`.
+    pub candidate_artist_ids: Vec<String>,
 }
 
 impl RadioRequest {
@@ -56,6 +62,7 @@ pub enum CandidateSource {
     Sonic,
     QobuzDynamic,
     QobuzSimilar,
+    Shelf,
     LocalFallback,
 }
 
@@ -66,6 +73,7 @@ impl CandidateSource {
             Self::Sonic => "sonic",
             Self::QobuzDynamic => "qobuz_dynamic",
             Self::QobuzSimilar => "qobuz_similar",
+            Self::Shelf => "shelf",
             Self::LocalFallback => "local_fallback",
         }
     }

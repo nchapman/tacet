@@ -492,11 +492,19 @@ export interface DiscoverShelfPage {
 export type RadioSeedKind = "track" | "album" | "artist";
 export type RadioScope = "all" | "local";
 
+export interface RadioStartOptions {
+  candidateAlbumIds?: string[];
+  candidateArtistIds?: string[];
+  keySuffix?: string;
+}
+
 export interface StartRadioRequest {
   kind: RadioSeedKind;
   id: string;
   limit?: number;
   scope?: RadioScope;
+  candidateAlbumIds?: string[];
+  candidateArtistIds?: string[];
 }
 
 export interface RadioStationSummary {

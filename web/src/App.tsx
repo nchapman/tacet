@@ -1,7 +1,7 @@
 import { Volume2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
-import type { Album, QueueItem, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import type { Album, QueueItem, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumsView } from "@/components/AlbumsView";
 import { AppTitlebar } from "@/components/AppTitlebar";
 import { ConnectModal } from "@/components/ConnectModal";
@@ -159,18 +159,23 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
     [pushToast],
   );
   const handleStartRadio = useCallback(
-    (kind: RadioSeedKind, id: string) => {
-      void tacet.startRadio(kind, id).then((res) => {
+    (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => {
+      void tacet.startRadio(kind, id, options).then((res) => {
         if (!res?.station) return;
-        const kindLabel =
-          res.station.seedKind === "album"
-            ? "Album Radio"
-            : res.station.seedKind === "artist"
-              ? "Artist Radio"
-              : "Song Radio";
+        const label = res.station.seedLabel?.trim();
+        const isSuggestedAlbums = Boolean(options?.candidateAlbumIds?.length);
+        const isSuggestedArtists = Boolean(options?.candidateArtistIds?.length);
+        const kindLabel = isSuggestedAlbums
+          ? "Suggested Albums Radio"
+          : isSuggestedArtists
+            ? "Suggested Artists Radio"
+            : res.station.seedKind === "album"
+              ? "Album Radio"
+              : res.station.seedKind === "artist"
+                ? "Artist Radio"
+                : "Song Radio";
         const count = res.station.trackCount;
         const countLabel = `${count} ${count === 1 ? "track" : "tracks"}`;
-        const label = res.station.seedLabel?.trim();
         pushToast({
           tone: "radio",
           title: label ? `${label} Radio Started` : `${kindLabel} Started`,

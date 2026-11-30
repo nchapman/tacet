@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import type { Album, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import type { Album, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumView } from "@/components/AlbumView";
 import { ArtistsView } from "@/components/ArtistsView";
 import { HomeView } from "@/components/HomeView";
@@ -115,7 +115,7 @@ export function ArtistsRoute({
   onOpenAlbumId: (albumId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onStartRadio: (kind: RadioSeedKind, id: string) => void;
+  onStartRadio: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
   radioLoadingKey?: string | null;
 }) {
   const { artistName } = useParams<{ artistName?: string }>();
@@ -163,7 +163,7 @@ export function AlbumRoute({
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onTogglePlayPause?: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onStartRadio: (kind: RadioSeedKind, id: string) => void;
+  onStartRadio: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
   radioLoadingKey?: string | null;
 }) {
   const { albumKey } = useParams<{ albumKey: string }>();

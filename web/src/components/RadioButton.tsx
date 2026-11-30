@@ -1,10 +1,10 @@
 import { Loader2, Radio } from "lucide-react";
-import type { RadioSeedKind } from "@/api/types";
+import type { RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-export function radioSeedKey(kind: RadioSeedKind, id: string): string {
-  return `${kind}:${id}`;
+export function radioSeedKey(kind: RadioSeedKind, id: string, keySuffix?: string): string {
+  return keySuffix ? `${kind}:${id}:${keySuffix}` : `${kind}:${id}`;
 }
 
 interface RadioButtonProps {
@@ -54,7 +54,8 @@ interface RadioIconButtonProps {
   seedId: string;
   label: string;
   title?: string;
-  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioOptions?: RadioStartOptions;
   radioLoadingKey?: string | null;
   /** Keep hover-revealed row icons visible while this button's own spinner is active. */
   hoverReveal?: "none" | "sm" | "md";
@@ -63,20 +64,30 @@ interface RadioIconButtonProps {
   stopPropagation?: boolean;
 }
 
-/** Compact icon-only Radio trigger for track rows and the player bar. */
+/** Compact icon-only Radio trigger for track rows, section headers, and the player bar. */
 export function RadioIconButton({
   kind,
   seedId,
   label,
   title = "Start Radio",
   onStartRadio,
+  radioOptions,
   radioLoadingKey,
   hoverReveal = "none",
   variant = "row",
   stopPropagation = false,
 }: RadioIconButtonProps) {
   if (!onStartRadio || !seedId) return null;
-  const spinning = radioLoadingKey === radioSeedKey(kind, seedId);
+  const spinning = radioLoadingKey === radioSeedKey(kind, seedId, radioOptions?.keySuffix);
+
+  const trigger = (e: React.MouseEvent) => {
+    if (stopPropagation) e.stopPropagation();
+    if (radioOptions) {
+      onStartRadio(kind, seedId, radioOptions);
+    } else {
+      onStartRadio(kind, seedId);
+    }
+  };
 
   if (variant === "toolbar") {
     return (
@@ -85,10 +96,7 @@ export function RadioIconButton({
         variant="ghost"
         size="icon-sm"
         disabled={Boolean(radioLoadingKey)}
-        onClick={(e) => {
-          if (stopPropagation) e.stopPropagation();
-          onStartRadio(kind, seedId);
-        }}
+        onClick={trigger}
         title={title}
         aria-label={label}
       >
@@ -111,10 +119,7 @@ export function RadioIconButton({
       disabled={Boolean(radioLoadingKey)}
       title={title}
       aria-label={label}
-      onClick={(e) => {
-        if (stopPropagation) e.stopPropagation();
-        onStartRadio(kind, seedId);
-      }}
+      onClick={trigger}
       className={cn(
         "rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer disabled:cursor-default",
         revealClass,

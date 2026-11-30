@@ -99,7 +99,7 @@ export function QueueContent({
                 : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
-            Similar
+            Suggested
           </button>
         </div>
       </div>
