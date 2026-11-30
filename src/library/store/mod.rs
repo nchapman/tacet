@@ -26,7 +26,7 @@ pub use history::{
 };
 pub use playlists::{
     PlaylistDetail, PlaylistItem, PlaylistSummary, PlaylistTrackInput, SyncedRemotePlaylist,
-    SyncedRemotePlaylistItem,
+    SyncedRemotePlaylistItem, validate_playlist_description, validate_playlist_name,
 };
 pub use prefs::RecQobuzMapEntry;
 pub use query::build_fts_query;

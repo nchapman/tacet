@@ -191,6 +191,7 @@ export function invalidateLibraryQueries(client: QueryClient = queryClient): voi
 export function invalidateQobuzLogout(client: QueryClient = queryClient): void {
   client.removeQueries({ queryKey: queryKeys.qobuz.all });
   client.removeQueries({ queryKey: queryKeys.discover.all });
+  client.removeQueries({ queryKey: queryKeys.playlists.all });
   void client.invalidateQueries({ queryKey: queryKeys.recommendations.all });
   void client.invalidateQueries({ queryKey: queryKeys.library.all });
   void client.invalidateQueries({ queryKey: queryKeys.albums });

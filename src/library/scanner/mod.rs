@@ -731,6 +731,10 @@ impl Catalog {
             .get_playlist_item_external_id(playlist_id, item_id)
     }
 
+    pub fn find_qobuz_track_id_by_isrc(&self, isrc: &str) -> Option<i64> {
+        self.store.find_qobuz_track_id_by_isrc(isrc)
+    }
+
     pub fn copy_playlist_to_local(
         &self,
         playlist_id: &str,

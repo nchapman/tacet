@@ -138,19 +138,29 @@ export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay, onNotify
       ) : playlists.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/10 bg-white/[0.02] px-6 py-20 text-center">
           <ListMusic className="mb-3 h-10 w-10 text-muted-foreground/40" />
-          <h2 className="text-base font-semibold text-foreground">No playlists yet</h2>
+          <h2 className="text-base font-semibold text-foreground">
+            {effectiveFilter === "local"
+              ? "No local playlists yet"
+              : effectiveFilter === "qobuz"
+                ? "No Qobuz playlists synced"
+                : "No playlists yet"}
+          </h2>
           <p className="mt-1 max-w-sm text-sm text-muted-foreground">
-            Create a playlist to mix local files and Qobuz tracks, or save your current queue anytime.
+            {effectiveFilter === "qobuz"
+              ? "Sync your Qobuz account to bring in your Qobuz playlists."
+              : "Create a playlist to mix local files and Qobuz tracks, or save your current queue anytime."}
           </p>
-          <Button
-            type="button"
-            size="sm"
-            className="mt-5 h-9 rounded-full px-5"
-            onClick={handleNewPlaylist}
-          >
-            <Plus className="h-4 w-4" />
-            Create your first playlist
-          </Button>
+          {effectiveFilter !== "qobuz" && (
+            <Button
+              type="button"
+              size="sm"
+              className="mt-5 h-9 rounded-full px-5"
+              onClick={handleNewPlaylist}
+            >
+              <Plus className="h-4 w-4" />
+              {effectiveFilter === "local" ? "Create a local playlist" : "Create your first playlist"}
+            </Button>
+          )}
         </div>
       ) : (
         <div className={ALBUM_GRID_CLASS}>

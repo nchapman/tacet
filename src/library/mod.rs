@@ -14,6 +14,7 @@ pub use store::{
     PlaylistTrackInput, RecQobuzMapEntry, RecentCooldowns, RecentPlayRecency, SonicStats,
     SonicTagEntry, StoredSonicEmbedding, SyncedRemotePlaylist, SyncedRemotePlaylistItem,
     TopArtistEntry, TrackEnrichmentPatch, TrackFeedback, TrackSonicHeadsWrite, TrackSonicWrite,
+    validate_playlist_description, validate_playlist_name,
 };
 pub use types::*;
 

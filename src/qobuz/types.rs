@@ -629,6 +629,8 @@ pub(crate) struct QTrack {
     #[serde(default)]
     pub parental_warning: bool,
     #[serde(default)]
+    pub streamable: Option<bool>,
+    #[serde(default)]
     pub performers: String,
     #[serde(default)]
     pub performer: QPerformer,
@@ -734,7 +736,7 @@ impl QTrack {
             qobuz_artist_id,
             qobuz_genre_id,
             qobuz_label_id,
-            available: true,
+            available: self.streamable.unwrap_or(true),
             ..Default::default()
         }
     }

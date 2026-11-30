@@ -205,12 +205,22 @@ fn resolve_playlist_source(
         if idx < want_start {
             adjusted_start += 1;
         }
-        out.push(item.track);
+        let track = if item.track.qobuz_track_id > 0
+            && item.track.sample_rate == 0
+            && let Some(cached) = st
+                .qobuz
+                .as_ref()
+                .and_then(|q| q.cached_track(item.track.qobuz_track_id))
+        {
+            cached
+        } else {
+            item.track
+        };
+        out.push(track);
     }
     if out.is_empty() {
         return Err(ApiError::bad_request("playlist has no playable tracks"));
     }
-    let _ = st.catalog.touch_playlist_played(id);
     let final_start = adjusted_start.min(out.len().saturating_sub(1)) as i32;
     Ok((out, final_start))
 }
@@ -310,11 +320,30 @@ pub async fn replace_queue(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: ReplaceQueueReq = parse_strict_json(&body)?;
+    let playlist_id = if req.source.source_type == "playlist" {
+        Some(req.source.playlist_id.trim().to_string())
+    } else {
+        None
+    };
     let (tracks, start_index) = resolve_source(&st, req.source, Some(req.start_index)).await?;
-    let snap = st
-        .manager
-        .set_queue(&zone_id, tracks, start_index, true)
-        .await?;
+    let snap = if playlist_id.is_some() {
+        st.manager
+            .set_queue_with_context(
+                &zone_id,
+                tracks,
+                start_index,
+                true,
+                Some(crate::library::PlayContext::Playlist),
+            )
+            .await?
+    } else {
+        st.manager
+            .set_queue(&zone_id, tracks, start_index, true)
+            .await?
+    };
+    if let Some(pid) = playlist_id.filter(|s| !s.is_empty()) {
+        let _ = st.catalog.touch_playlist_played(&pid);
+    }
     Ok(Json(serde_json::to_value(snap).unwrap_or_default()))
 }
 
@@ -348,6 +377,11 @@ pub async fn add_queue_items(
             "position must be \"end\" or \"next\"",
         ));
     }
+    let playlist_id = if req.source.source_type == "playlist" {
+        Some(req.source.playlist_id.trim().to_string())
+    } else {
+        None
+    };
     let (tracks, _) = resolve_source(&st, req.source, None).await?;
     let autoplay = req.autoplay.unwrap_or(true);
     let snap = if pos.eq_ignore_ascii_case("next") {
@@ -359,6 +393,9 @@ pub async fn add_queue_items(
             .enqueue_with_autoplay(&zone_id, tracks, autoplay)
             .await?
     };
+    if autoplay && let Some(pid) = playlist_id.filter(|s| !s.is_empty()) {
+        let _ = st.catalog.touch_playlist_played(&pid);
+    }
     Ok(Json(serde_json::to_value(snap).unwrap_or_default()))
 }
 

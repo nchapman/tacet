@@ -1186,8 +1186,18 @@ pub async fn qobuz_login(
         .catalog
         .set_provider_credentials(SOURCE_QOBUZ, &qb.export_credentials());
     let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, true);
+    let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
     st.manager.broadcast("qobuz.status", &status);
-    st.prewarm_artists();
+    st.manager.broadcast(
+        "playlists.updated",
+        &serde_json::json!({ "playlistId": "" }),
+    );
+    let st_bg = Arc::clone(&st);
+    tokio::spawn(async move {
+        let _ = st_bg.catalog.sync_remote(SOURCE_QOBUZ).await;
+        let _ = super::handlers_playlists::sync_qobuz_playlists_inner(&st_bg).await;
+        st_bg.prewarm_artists();
+    });
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }
 
@@ -1203,12 +1213,11 @@ pub async fn qobuz_logout(State(st): State<Arc<AppState>>) -> ApiResult<Json<ser
     let status = qb.logout();
     let _ = st.catalog.delete_provider_credentials(SOURCE_QOBUZ);
     let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, false);
-    if st.catalog.clear_remote_playlists(SOURCE_QOBUZ).unwrap_or(0) > 0 {
-        st.manager.broadcast(
-            "playlists.updated",
-            &serde_json::json!({ "playlistId": "" }),
-        );
-    }
+    let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
+    st.manager.broadcast(
+        "playlists.updated",
+        &serde_json::json!({ "playlistId": "" }),
+    );
     st.manager.broadcast("qobuz.status", &status);
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }

@@ -324,6 +324,18 @@ impl Client {
         now_ms() < self.cooldown_until_ms.load(Ordering::Relaxed)
     }
 
+    pub fn auth_gen(&self) -> u64 {
+        self.auth_gen.load(Ordering::Relaxed)
+    }
+
+    pub fn cached_track(&self, id: i64) -> Option<Track> {
+        if id <= 0 {
+            return None;
+        }
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.track_cache.get(&id).cloned()
+    }
+
     pub(super) fn cache_track(&self, tr: Track) {
         if tr.qobuz_track_id <= 0 {
             return;

@@ -147,7 +147,12 @@ export function AddToPlaylistProvider({
   return (
     <AddToPlaylistContext.Provider value={{ openAddToPlaylist }}>
       {children}
-      <Dialog open={req !== null} onOpenChange={(open) => !open && close()}>
+      <Dialog
+        open={req !== null}
+        onOpenChange={(open) => {
+          if (!open && !busyId) close();
+        }}
+      >
         <DialogContent className="max-w-md border-white/10 bg-zinc-950/95 backdrop-blur-xl">
           <div className="space-y-1">
             <DialogTitle className="text-base font-semibold tracking-tight">

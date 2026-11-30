@@ -123,7 +123,7 @@ struct RawItemRow {
     isrc: String,
 }
 
-fn validate_name(raw: &str) -> Result<String> {
+pub fn validate_playlist_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(LibraryError::InvalidArgument(
@@ -138,7 +138,7 @@ fn validate_name(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_description(raw: &str) -> Result<String> {
+pub fn validate_playlist_description(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.chars().count() > MAX_PLAYLIST_DESC_LEN {
         return Err(LibraryError::InvalidArgument(format!(
@@ -146,6 +146,14 @@ fn validate_description(raw: &str) -> Result<String> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+fn validate_name(raw: &str) -> Result<String> {
+    validate_playlist_name(raw)
+}
+
+fn validate_description(raw: &str) -> Result<String> {
+    validate_playlist_description(raw)
 }
 
 fn fetch_raw_playlist(conn: &Connection, id: &str) -> Result<Option<RawPlaylistRow>> {
@@ -259,6 +267,7 @@ fn build_snapshot_track(raw: &RawItemRow) -> (Track, bool) {
             )
         };
 
+    let is_qobuz = source == SOURCE_QOBUZ;
     let track = Track {
         id: raw.track_id.clone(),
         source,
@@ -277,6 +286,18 @@ fn build_snapshot_track(raw: &RawItemRow) -> (Track, bool) {
         duration_sec: raw.duration_sec,
         artwork_url: raw.artwork_url.clone(),
         isrc: raw.isrc.clone(),
+        channels: if is_qobuz { 2 } else { 0 },
+        mime: if is_qobuz {
+            "audio/flac".to_string()
+        } else {
+            String::new()
+        },
+        ext: if is_qobuz {
+            ".flac".to_string()
+        } else {
+            String::new()
+        },
+        available,
         ..Default::default()
     };
     (track, available)
@@ -978,6 +999,25 @@ impl LibraryStore {
         Ok(row)
     }
 
+    pub fn find_qobuz_track_id_by_isrc(&self, isrc: &str) -> Option<i64> {
+        let norm = crate::library::normalize_isrc(isrc);
+        if norm.is_empty() {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref()?;
+        conn.query_row(
+            "SELECT qobuz_track_id FROM tracks
+             WHERE isrc = ?1 AND provider = ?2 AND available = 1 AND qobuz_track_id > 0
+             LIMIT 1",
+            params![norm, SOURCE_QOBUZ],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn copy_playlist_to_local(
         &self,
         source_playlist_id: &str,
@@ -991,8 +1031,24 @@ impl LibraryStore {
         let raw_items = fetch_raw_items(conn, source_playlist_id)?;
         let name = match new_name {
             Some(n) => validate_name(n)?,
-            None => validate_name(&format!("{} (Copy)", src.name))?,
+            None => {
+                let suffix = " (Copy)";
+                let max_base = MAX_PLAYLIST_NAME_LEN.saturating_sub(suffix.chars().count());
+                let base: String = src.name.trim().chars().take(max_base).collect();
+                let candidate = if base.trim().is_empty() {
+                    "Playlist (Copy)".to_string()
+                } else {
+                    format!("{}{}", base.trim_end(), suffix)
+                };
+                validate_name(&candidate)?
+            }
         };
+        let description: String = src
+            .description
+            .trim()
+            .chars()
+            .take(MAX_PLAYLIST_DESC_LEN)
+            .collect();
         let now = Utc::now().timestamp();
         let new_pl_id = new_id(SOURCE_LOCAL);
 
@@ -1004,7 +1060,7 @@ impl LibraryStore {
                 new_pl_id,
                 SOURCE_LOCAL,
                 name,
-                src.description,
+                description,
                 src.artwork_url,
                 now
             ],

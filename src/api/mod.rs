@@ -77,6 +77,7 @@ pub struct AppState {
     pub public_url: RwLock<String>,
     pub shutdown: CancellationToken,
     pub oauth_state: Mutex<HashMap<String, Instant>>,
+    pub qobuz_playlist_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -135,6 +136,7 @@ impl AppState {
             public_url: RwLock::new(String::new()),
             shutdown: CancellationToken::new(),
             oauth_state: Mutex::new(HashMap::new()),
+            qobuz_playlist_lock: tokio::sync::Mutex::new(()),
         })
     }
 

@@ -1,6 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Check,
   Copy,
   GripVertical,
@@ -150,10 +152,22 @@ export function PlaylistView({
     const fromIdx = playlist.items.findIndex((i) => i.id === itemId);
     if (fromIdx < 0 || fromIdx === toPosition) return;
     setBusyItemId(itemId);
+    const previous = playlist;
+    // Optimistically reorder so Qobuz and local drags never snap back mid-flight.
+    const nextItems = [...playlist.items];
+    const [moved] = nextItems.splice(fromIdx, 1);
+    nextItems.splice(toPosition, 0, moved);
+    const optimistic: PlaylistDetail = {
+      ...playlist,
+      items: nextItems.map((it, idx) => ({ ...it, position: idx })),
+    };
+    void qc.cancelQueries({ queryKey: queryKeys.playlists.detail(playlist.id) });
+    qc.setQueryData(queryKeys.playlists.detail(playlist.id), optimistic);
     try {
       const updated = await tacetClient.movePlaylistTrack(playlist.id, itemId, toPosition);
       syncPlaylistCache(updated);
     } catch (err) {
+      qc.setQueryData(queryKeys.playlists.detail(playlist.id), previous);
       onNotify?.("Reorder Failed", queryErrorMessage(err));
     } finally {
       setBusyItemId(null);
@@ -404,7 +418,11 @@ export function PlaylistView({
                   e.preventDefault();
                   setDragOverIdx(idx);
                 }}
-                onDragLeave={() => setDragOverIdx((cur) => (cur === idx ? null : cur))}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverIdx((cur) => (cur === idx ? null : cur));
+                  }
+                }}
                 onDrop={(e) => {
                   e.preventDefault();
                   const fromId = draggedItemId;
@@ -518,17 +536,38 @@ export function PlaylistView({
                   )}
 
                   {!playlist.isReadOnly && (
-                    <Tip label="Remove from Playlist">
+                    <>
+                      {/* Touch-only compact reorder buttons (HTML5 DnD is unavailable on touchscreens) */}
                       <button
                         type="button"
-                        disabled={anyBusy}
-                        aria-label={`Remove ${item.track.title} from playlist`}
-                        className="inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-300 disabled:pointer-events-none transition-colors cursor-pointer"
-                        onClick={() => void handleRemoveItem(item)}
+                        disabled={anyBusy || idx === 0}
+                        aria-label={`Move ${item.track.title} up`}
+                        className="hidden [@media(hover:none)]:inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground hover:text-foreground disabled:opacity-30 transition-colors"
+                        onClick={() => void handleMoveItem(item.id, idx - 1)}
                       >
-                        {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+                        <ArrowUp className="h-3.5 w-3.5" />
                       </button>
-                    </Tip>
+                      <button
+                        type="button"
+                        disabled={anyBusy || idx === playlist.items.length - 1}
+                        aria-label={`Move ${item.track.title} down`}
+                        className="hidden [@media(hover:none)]:inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground hover:text-foreground disabled:opacity-30 transition-colors"
+                        onClick={() => void handleMoveItem(item.id, idx + 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <Tip label="Remove from Playlist">
+                        <button
+                          type="button"
+                          disabled={anyBusy}
+                          aria-label={`Remove ${item.track.title} from playlist`}
+                          className="inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-300 disabled:pointer-events-none transition-colors cursor-pointer"
+                          onClick={() => void handleRemoveItem(item)}
+                        >
+                          {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
+                        </button>
+                      </Tip>
+                    </>
                   )}
                 </div>
               </div>

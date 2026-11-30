@@ -1306,8 +1306,8 @@ async fn start_mock_qobuz_playlists_server() -> (
         )
         .route(
             "/playlist/updateTracksPosition",
-            post(move || {
-                c3.lock().unwrap().push("move".into());
+            post(move |body: String| {
+                c3.lock().unwrap().push(format!("move:{body}"));
                 async { Json(serde_json::json!({ "status": "success" })) }
             }),
         )
@@ -1335,6 +1335,7 @@ async fn start_mock_qobuz_playlists_server() -> (
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     let (base_url, calls, srv) = start_mock_qobuz_playlists_server().await;
     let qb = crate::qobuz::Client::new(crate::qobuz::Config {
@@ -1381,6 +1382,17 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     assert_eq!(copy["isReadOnly"], false);
     assert_eq!(copy["trackCount"], 1);
 
+    // Empty name must fail validation BEFORE calling Qobuz
+    let bad_rename = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/playlists/qobuz:100",
+        r#"{"name":"   "}"#,
+    )
+    .await;
+    assert_eq!(bad_rename.status(), StatusCode::BAD_REQUEST);
+    assert!(calls.lock().unwrap().is_empty());
+
     let _ = json_body(
         send(
             &app,
@@ -1407,7 +1419,8 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         .unwrap()
         .to_string();
 
-    let moved = json_body(
+    // Move UP: 1 -> 0 expects insert_before=0
+    let moved_up = json_body(
         send(
             &app,
             Method::POST,
@@ -1417,7 +1430,20 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         .await,
     )
     .await;
-    assert_eq!(moved["items"][0]["trackId"], "qobuz:1002");
+    assert_eq!(moved_up["items"][0]["trackId"], "qobuz:1002");
+
+    // Move DOWN: 0 -> 1 expects insert_before=2 (pre-removal index!)
+    let moved_down = json_body(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/playlists/qobuz:100/tracks/{second_item_id}/move"),
+            r#"{"toPosition":1}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(moved_down["items"][1]["trackId"], "qobuz:1002");
 
     let _ = json_body(
         send(
@@ -1432,9 +1458,21 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     let del = send(&app, Method::DELETE, "/api/v1/playlists/qobuz:100", "").await;
     assert_eq!(del.status(), StatusCode::OK);
 
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec!["update", "addTracks", "move", "deleteTracks", "delete"]
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded[0], "update");
+    assert_eq!(recorded[1], "addTracks");
+    assert!(
+        recorded[2].contains("insert_before=0"),
+        "got {}",
+        recorded[2]
     );
+    assert!(
+        recorded[3].contains("insert_before=2"),
+        "got {}",
+        recorded[3]
+    );
+    assert_eq!(recorded[4], "deleteTracks");
+    assert_eq!(recorded[5], "delete");
     srv.abort();
 }
