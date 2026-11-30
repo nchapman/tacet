@@ -1,4 +1,4 @@
-import { Clock3, FileText, Pause, Play, Plus, Users } from "lucide-react";
+import { Check, Clock3, FileText, Loader2, Pause, Play, Plus, Users } from "lucide-react";
 import { useState } from "react";
 import { fmtDuration, fmtQuality } from "@/api/format";
 import type { Album, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
@@ -32,12 +32,13 @@ interface AlbumTracklistProps {
   loadingTracks: boolean;
   currentTrackId?: string;
   isPlaying?: boolean;
-  addedTrackIds: Record<string, boolean>;
+  trackLibraryOverrides: Record<string, boolean>;
+  busyTrackIds: Record<string, boolean>;
   onOpenArtist?: (artist: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onTogglePlayPause?: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onAddRemoteTrack: (trackId: string, trackExtId?: string) => void;
+  onToggleRemoteTrack: (trackId: string, inLibrary: boolean, trackExtId?: string) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
   radioLoadingKey?: string | null;
 }
@@ -48,12 +49,13 @@ export function AlbumTracklist({
   loadingTracks,
   currentTrackId,
   isPlaying,
-  addedTrackIds,
+  trackLibraryOverrides,
+  busyTrackIds,
   onOpenArtist,
   onPlay,
   onTogglePlayPause,
   onAdd,
-  onAddRemoteTrack,
+  onToggleRemoteTrack,
   onStartRadio,
   radioLoadingKey,
 }: AlbumTracklistProps) {
@@ -94,7 +96,9 @@ export function AlbumTracklist({
 
         {tracks.map((tr, idx) => {
           const active = tr.id === currentTrackId;
-          const trackInLib = Boolean(tr.inLibrary || addedTrackIds[tr.id]);
+          const trackInLib =
+            trackLibraryOverrides[tr.id] !== undefined ? trackLibraryOverrides[tr.id] : Boolean(tr.inLibrary);
+          const trackBusy = Boolean(busyTrackIds[tr.id]);
           const trQual = fmtQuality(tr);
 
           return (
@@ -181,15 +185,41 @@ export function AlbumTracklist({
                   hoverReveal="sm"
                   addToQueueTitle="Add to Queue"
                 />
-                {isRemote && !trackInLib && (
-                  <Tip label="Add Track to Library">
+                {isRemote && (
+                  <Tip
+                    label={
+                      trackBusy
+                        ? "Syncing…"
+                        : trackInLib
+                          ? "Remove Track from Library"
+                          : "Add Track to Library"
+                    }
+                  >
                     <button
                       type="button"
-                      aria-label={`Add ${tr.title} to library`}
-                      onClick={() => onAddRemoteTrack(tr.id, tr.externalId)}
-                      className="rounded-full p-1.5 text-muted-foreground hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer sm:opacity-0 sm:group-hover:opacity-100"
+                      disabled={trackBusy}
+                      aria-label={
+                        trackInLib ? `Remove ${tr.title} from library` : `Add ${tr.title} to library`
+                      }
+                      onClick={() => onToggleRemoteTrack(tr.id, trackInLib, tr.externalId)}
+                      className={cn(
+                        "rounded-full p-1.5 transition-colors cursor-pointer disabled:cursor-default",
+                        trackInLib
+                          ? "text-emerald-400/80 hover:bg-emerald-400/15 hover:text-emerald-300"
+                          : "text-muted-foreground hover:bg-white/10 hover:text-foreground",
+                        // Keep saved-track checkmarks subtly visible on unsaved albums; hover-reveal otherwise.
+                        trackBusy || (trackInLib && !album.inLibrary)
+                          ? "opacity-100"
+                          : "sm:opacity-0 sm:group-hover:opacity-100",
+                      )}
                     >
-                      <Plus className="h-3.5 w-3.5" />
+                      {trackBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : trackInLib ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" />
+                      )}
                     </button>
                   </Tip>
                 )}

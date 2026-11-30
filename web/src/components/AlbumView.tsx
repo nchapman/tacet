@@ -52,7 +52,8 @@ export function AlbumView({
   const queryClient = useQueryClient();
   const [busyLibrary, setBusyLibrary] = useState(false);
   const [busyPrimary, setBusyPrimary] = useState(false);
-  const [addedTrackIds, setAddedTrackIds] = useState<Record<string, boolean>>({});
+  const [trackLibraryOverrides, setTrackLibraryOverrides] = useState<Record<string, boolean>>({});
+  const [busyTrackIds, setBusyTrackIds] = useState<Record<string, boolean>>({});
   const [actionErr, setActionErr] = useState("");
 
   const isRemote = album.sourceType === "remote" || album.source !== "local";
@@ -108,16 +109,26 @@ export function AlbumView({
     }
   };
 
-  const handleAddTrack = async (trackId: string, trackExtId?: string) => {
+  const handleToggleRemoteTrack = async (trackId: string, inLibrary: boolean, trackExtId?: string) => {
+    if (busyTrackIds[trackId]) return;
+    setBusyTrackIds((prev) => ({ ...prev, [trackId]: true }));
     setActionErr("");
     try {
-      await tacetClient.addRemoteTrack(provider, trackExtId || trackId.replace(`${provider}:`, ""));
-      setAddedTrackIds((prev) => ({ ...prev, [trackId]: true }));
       const title = album.tracks?.find((t) => t.id === trackId)?.title;
-      onNotify?.("Added to Library", title);
+      if (inLibrary) {
+        await tacetClient.removeRemoteTrack(trackId);
+        setTrackLibraryOverrides((prev) => ({ ...prev, [trackId]: false }));
+        onNotify?.("Removed from Library", title);
+      } else {
+        await tacetClient.addRemoteTrack(provider, trackExtId || trackId.replace(`${provider}:`, ""));
+        setTrackLibraryOverrides((prev) => ({ ...prev, [trackId]: true }));
+        onNotify?.("Added to Library", title);
+      }
       void queryClient.invalidateQueries({ queryKey: queryKeys.library.all });
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTrackIds((prev) => ({ ...prev, [trackId]: false }));
     }
   };
 
@@ -168,12 +179,15 @@ export function AlbumView({
             loadingTracks={loadingTracks}
             currentTrackId={currentTrackId}
             isPlaying={isPlaying}
-            addedTrackIds={addedTrackIds}
+            trackLibraryOverrides={trackLibraryOverrides}
+            busyTrackIds={busyTrackIds}
             onOpenArtist={onOpenArtist}
             onPlay={onPlay}
             onTogglePlayPause={onTogglePlayPause}
             onAdd={onAdd}
-            onAddRemoteTrack={(trackId, trackExtId) => void handleAddTrack(trackId, trackExtId)}
+            onToggleRemoteTrack={(trackId, inLibrary, trackExtId) =>
+              void handleToggleRemoteTrack(trackId, inLibrary, trackExtId)
+            }
             onStartRadio={onStartRadio}
             radioLoadingKey={radioLoadingKey}
           />
