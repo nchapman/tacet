@@ -3,6 +3,7 @@ import { ListMusic, Loader2, Play, Plus } from "lucide-react";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtTotalDuration } from "@/api/format";
 import type { PlaylistSummary, QueueSource } from "@/api/types";
+import { ALBUM_GRID_CLASS } from "@/components/AlbumShelf";
 import { useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { Button } from "@/components/ui/button";
@@ -32,7 +33,7 @@ export function PlaylistsView({ onOpenPlaylist, onPlay }: PlaylistsViewProps) {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-[1600px] px-4 sm:px-8 py-6 sm:py-8 space-y-6">
+      <div className="mx-auto max-w-7xl px-4 sm:px-8 py-6 sm:py-8 space-y-6">
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-baseline gap-3">
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">Playlists</h1>
@@ -80,7 +81,7 @@ export function PlaylistsView({ onOpenPlaylist, onPlay }: PlaylistsViewProps) {
           </Button>
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-x-5 gap-y-7">
+        <div className={ALBUM_GRID_CLASS}>
           {playlists.map((pl) => (
             <PlaylistCard
               key={pl.id}
