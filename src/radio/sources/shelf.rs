@@ -167,7 +167,9 @@ pub async fn candidates_from_shelf_artists(
     // immediately — including Qobuz artist IDs that map to an artist in the local catalog.
     for (idx, raw) in ids.iter().enumerate() {
         let local_name = match parse_qobuz_artist_id(raw) {
-            Some(qid) => catalog.artist_name_by_qobuz_id(qid),
+            Some(qid) => catalog
+                .artist_name_by_qobuz_id(qid)
+                .or_else(|| (!raw.starts_with("qobuz:")).then(|| raw.clone())),
             None => Some(raw.clone()),
         };
         if let Some(name) = local_name
