@@ -1,6 +1,8 @@
 mod catalog;
 mod favorites;
 
+pub(crate) use catalog::strip_bracketed_suffix;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -371,6 +373,11 @@ impl Client {
         let k = format!("aname:{}", norm_match_key(name));
         let raw = kv.get(&k).ok()??;
         std::str::from_utf8(&raw).ok()?.parse().ok()
+    }
+
+    /// Returns a positively cached Qobuz artist ID for `name` (0 HTTP calls).
+    pub fn cached_artist_id(&self, name: &str) -> Option<i64> {
+        self.get_cached_artist_name(name).filter(|&id| id > 0)
     }
 
     pub(super) fn put_cached_album_match(&self, artist: &str, title: &str, album_id: &str) {

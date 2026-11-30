@@ -312,7 +312,9 @@ impl Client {
         self.get_artist(art.id, limit).await
     }
 
-    pub async fn match_album(&self, artist: &str, title: &str) -> Result<Album> {
+    /// Resolves `(artist, title)` to a raw Qobuz album ID using the shared `amatch2` cache
+    /// (0 HTTP calls when warm), falling back to artist discography and cleaned-title search.
+    pub async fn match_album_id(&self, artist: &str, title: &str) -> Result<String> {
         let artist = artist.trim();
         let title = title.trim();
         if artist.is_empty() || title.is_empty() {
@@ -322,7 +324,7 @@ impl Client {
             if cached_id.is_empty() {
                 return Err(QobuzError::NotFound);
             }
-            return self.get_album(&cached_id).await;
+            return Ok(cached_id);
         }
 
         let want_artist = norm_match_key(artist);
@@ -340,7 +342,7 @@ impl Client {
             )
         {
             self.put_cached_album_match(artist, title, &id);
-            return self.get_album(&id).await;
+            return Ok(id);
         }
 
         let query = format!("{artist} {clean_title}");
@@ -357,6 +359,11 @@ impl Client {
             return Err(QobuzError::NotFound);
         };
         self.put_cached_album_match(artist, title, &id);
+        Ok(id)
+    }
+
+    pub async fn match_album(&self, artist: &str, title: &str) -> Result<Album> {
+        let id = self.match_album_id(artist, title).await?;
         self.get_album(&id).await
     }
 
@@ -763,7 +770,7 @@ fn put_url_cache_locked(cache: &mut HashMap<i64, StreamInfo>, track_id: i64, inf
     cache.insert(track_id, info);
 }
 
-fn strip_bracketed_suffix(s: &str) -> &str {
+pub(crate) fn strip_bracketed_suffix(s: &str) -> &str {
     let trimmed = s.trim();
     if let Some(idx) = trimmed.find(['(', '['])
         && idx > 0

@@ -9,13 +9,15 @@ use std::time::Duration;
 use chrono::Utc;
 
 use crate::library::{Album, Catalog, Track, normalize_isrc};
-use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
+use crate::qobuz::client::strip_bracketed_suffix;
+use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed, QobuzError};
 
 use super::fusion::norm_key;
 
 const POSITIVE_TTL_SECS: i64 = 30 * 24 * 3600;
 const NEGATIVE_TTL_SECS: i64 = 7 * 24 * 3600;
 const PER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+const SEED_ALBUM_MAP_KIND: &str = "seed_album_v2";
 
 fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
     let ttl = if found {
@@ -26,76 +28,8 @@ fn cache_valid(found: bool, updated_at: i64, now: i64) -> bool {
     now.saturating_sub(updated_at) < ttl
 }
 
-enum LookupOutcome<T> {
-    Found(T),
-    NotFound,
-    Failed,
-}
-
-const SEED_ALBUM_MAP_KIND: &str = "seed_album_v2";
-
-fn strip_bracketed_suffix(s: &str) -> &str {
-    let trimmed = s.trim();
-    if let Some(idx) = trimmed.find(['(', '['])
-        && idx > 0
-    {
-        let base = trimmed[..idx].trim();
-        if !base.is_empty() {
-            return base;
-        }
-    }
-    trimmed
-}
-
-/// Single-HTTP-call Qobuz album lookup via `/catalog/search`, matching normalized artist & title.
-/// Distinguishes a confirmed unmatched search (`NotFound`) from transient timeout/HTTP/auth
-/// failures (`Failed`) so callers never negative-cache transient errors.
-async fn search_qobuz_album_fast(
-    qobuz: &QobuzClient,
-    artist: &str,
-    title: &str,
-) -> LookupOutcome<Album> {
-    let target_artist = norm_key(artist);
-    let clean_title = strip_bracketed_suffix(title);
-    let target_title = norm_key(clean_title);
-    if target_artist.is_empty() || target_title.is_empty() {
-        return LookupOutcome::NotFound;
-    }
-    let query = format!("{} {}", artist.trim(), clean_title);
-    let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 6, 0)).await
-    else {
-        return LookupOutcome::Failed;
-    };
-    match sr
-        .albums
-        .iter()
-        .find(|a| {
-            norm_key(&a.artist) == target_artist
-                && norm_key(strip_bracketed_suffix(&a.title)) == target_title
-        })
-        .or_else(|| {
-            sr.albums.iter().find(|a| {
-                let aa = norm_key(&a.artist);
-                let at = norm_key(strip_bracketed_suffix(&a.title));
-                !aa.is_empty()
-                    && !at.is_empty()
-                    && (aa == target_artist
-                        || aa.contains(&target_artist)
-                        || target_artist.contains(&aa))
-                    && (at == target_title
-                        || at.starts_with(&target_title)
-                        || target_title.starts_with(&at))
-            })
-        })
-        .cloned()
-    {
-        Some(alb) => LookupOutcome::Found(alb),
-        None => LookupOutcome::NotFound,
-    }
-}
-
-/// Resolves a local album to its Qobuz album ID using `rec_qobuz_map` first (0 HTTP calls warm),
-/// falling back to a single Qobuz search on cache miss.
+/// Resolves a local album to its Qobuz album ID, sharing `qobuz.match_album_id`'s
+/// matcher and `amatch2` cache (0 HTTP calls when warm in either `rec_qobuz_map` or `AppCache`).
 pub async fn resolve_cached_qobuz_album_id(
     catalog: &Catalog,
     qobuz: &QobuzClient,
@@ -122,26 +56,28 @@ pub async fn resolve_cached_qobuz_album_id(
     if qobuz.is_rate_limited() {
         return String::new();
     }
-    match search_qobuz_album_fast(qobuz, &alb.artist, &alb.title).await {
-        LookupOutcome::Found(m) => {
-            let qid =
-                m.id.trim()
-                    .strip_prefix("qobuz:")
-                    .unwrap_or(m.id.trim())
-                    .to_string();
+    match tokio::time::timeout(
+        PER_CALL_TIMEOUT,
+        qobuz.match_album_id(&alb.artist, &alb.title),
+    )
+    .await
+    {
+        Ok(Ok(qid)) => {
             let _ =
                 catalog.put_rec_qobuz_map(SEED_ALBUM_MAP_KIND, &alb.id, &qid, "", !qid.is_empty());
             qid
         }
-        LookupOutcome::NotFound => {
+        Ok(Err(QobuzError::NotFound)) => {
             let _ = catalog.put_rec_qobuz_map(SEED_ALBUM_MAP_KIND, &alb.id, "", "", false);
             String::new()
         }
-        LookupOutcome::Failed => String::new(),
+        // Transient timeout / HTTP / auth error: do not negative-cache.
+        Ok(Err(_)) | Err(_) => String::new(),
     }
 }
 
-/// Resolves an artist name to its Qobuz artist ID using `rec_qobuz_map` first (0 HTTP calls warm).
+/// Resolves an artist name to its Qobuz artist ID, checking Qobuz's `aname` cache and
+/// `rec_qobuz_map` before issuing a search (0 HTTP calls warm).
 pub async fn resolve_cached_qobuz_artist_id(
     catalog: &Catalog,
     qobuz: &QobuzClient,
@@ -151,6 +87,9 @@ pub async fn resolve_cached_qobuz_artist_id(
     if let Some(id) = hint
         && id > 0
     {
+        return Some(id);
+    }
+    if let Some(id) = qobuz.cached_artist_id(name) {
         return Some(id);
     }
     let target = norm_key(name);
@@ -246,11 +185,13 @@ pub async fn resolve_cached_qobuz_track(
     }
     let isrc = normalize_isrc(&track.isrc);
     let ta = norm_key(&track.artist);
-    let tt = norm_key(&track.title);
+    let clean_title = strip_bracketed_suffix(&track.title);
+    let tt_exact = norm_key(&track.title);
+    let tt_base = norm_key(clean_title);
     let query = if !isrc.is_empty() {
         isrc.clone()
-    } else if !ta.is_empty() && !tt.is_empty() {
-        format!("{} {}", track.artist.trim(), track.title.trim())
+    } else if !ta.is_empty() && !tt_base.is_empty() {
+        format!("{} {}", track.artist.trim(), clean_title)
     } else {
         return None;
     };
@@ -265,7 +206,9 @@ pub async fn resolve_cached_qobuz_track(
         .find(|t| {
             t.qobuz_track_id > 0
                 && ((!isrc.is_empty() && normalize_isrc(&t.isrc) == isrc)
-                    || (norm_key(&t.artist) == ta && norm_key(&t.title) == tt))
+                    || (norm_key(&t.artist) == ta
+                        && (norm_key(&t.title) == tt_exact
+                            || norm_key(strip_bracketed_suffix(&t.title)) == tt_base)))
         })
         .map(|t| DynamicSuggestSeed {
             track_id: t.qobuz_track_id,
