@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
 import { fmtCount } from "@/api/format";
 import type { ArtistSummary, QobuzArtistDetail, RadioSeedKind } from "@/api/types";
-import { RadioButton } from "@/components/RadioButton";
+import { RadioIconButton } from "@/components/RadioButton";
 import { AlbumArt, isArtworkLoaded, markArtworkLoaded, resolveArtworkSrc } from "@/components/ui/artwork";
 import { EditorialNote } from "@/components/ui/EditorialNote";
 import { cn } from "@/lib/utils";
@@ -70,13 +70,14 @@ export function ArtistHero({
             )}
           </p>
         </div>
-        <RadioButton
+        <RadioIconButton
           kind="artist"
           seedId={remoteDetail?.artist.id ? String(remoteDetail.artist.id) : artist}
+          label={`Start ${artist} Radio`}
           onStartRadio={onStartRadio}
           radioLoadingKey={radioLoadingKey}
-          size="sm"
-          className="h-9 px-4 shrink-0"
+          variant="circle"
+          size="md"
         />
       </div>
 

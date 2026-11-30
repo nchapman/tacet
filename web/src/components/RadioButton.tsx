@@ -7,48 +7,6 @@ export function radioSeedKey(kind: RadioSeedKind, id: string, keySuffix?: string
   return keySuffix ? `${kind}:${id}:${keySuffix}` : `${kind}:${id}`;
 }
 
-interface RadioButtonProps {
-  kind: RadioSeedKind;
-  seedId: string;
-  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
-  radioLoadingKey?: string | null;
-  size?: "sm" | "default";
-  stopPropagation?: boolean;
-  className?: string;
-}
-
-/** Pill "Radio" action button used in Album/Artist headers and cards. */
-export function RadioButton({
-  kind,
-  seedId,
-  onStartRadio,
-  radioLoadingKey,
-  size = "default",
-  stopPropagation = false,
-  className,
-}: RadioButtonProps) {
-  if (!onStartRadio || !seedId) return null;
-  const spinning = radioLoadingKey === radioSeedKey(kind, seedId);
-  const iconClass = size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4";
-
-  return (
-    <Button
-      type="button"
-      variant="secondary"
-      size={size}
-      disabled={Boolean(radioLoadingKey)}
-      className={cn("rounded-full", className)}
-      onClick={(e) => {
-        if (stopPropagation) e.stopPropagation();
-        onStartRadio(kind, seedId);
-      }}
-    >
-      {spinning ? <Loader2 className={cn(iconClass, "animate-spin")} /> : <Radio className={iconClass} />}
-      Radio
-    </Button>
-  );
-}
-
 interface RadioIconButtonProps {
   kind: RadioSeedKind;
   seedId: string;
@@ -59,12 +17,19 @@ interface RadioIconButtonProps {
   radioLoadingKey?: string | null;
   /** Keep hover-revealed row icons visible while this button's own spinner is active. */
   hoverReveal?: "none" | "sm" | "md";
-  /** Use shadcn ghost icon-sm Button styling (PlayerBar) instead of bare row icon button. */
-  variant?: "row" | "toolbar";
+  /**
+   * - `row`: bare hover-revealed icon button for track rows and shelf headers
+   * - `toolbar`: shadcn ghost icon-sm Button (PlayerBar)
+   * - `circle`: circular secondary glass button for heroes and album cards
+   */
+  variant?: "row" | "toolbar" | "circle";
+  /** Size for `circle` variant (`sm` = 32px, `md` = 36px). */
+  size?: "sm" | "md";
   stopPropagation?: boolean;
+  className?: string;
 }
 
-/** Compact icon-only Radio trigger for track rows, section headers, and the player bar. */
+/** Compact icon-only Radio trigger for track rows, section headers, heroes, cards, and the player bar. */
 export function RadioIconButton({
   kind,
   seedId,
@@ -75,7 +40,9 @@ export function RadioIconButton({
   radioLoadingKey,
   hoverReveal = "none",
   variant = "row",
+  size = "md",
   stopPropagation = false,
+  className,
 }: RadioIconButtonProps) {
   if (!onStartRadio || !seedId) return null;
   const spinning = radioLoadingKey === radioSeedKey(kind, seedId, radioOptions?.keySuffix);
@@ -89,6 +56,25 @@ export function RadioIconButton({
     }
   };
 
+  if (variant === "circle") {
+    const dimClass = size === "sm" ? "h-8 w-8" : "h-9 w-9";
+    const iconClass = size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4";
+    return (
+      <Button
+        type="button"
+        variant="secondary"
+        size="icon"
+        disabled={Boolean(radioLoadingKey)}
+        onClick={trigger}
+        title={title}
+        aria-label={label}
+        className={cn("rounded-full shrink-0", dimClass, className)}
+      >
+        {spinning ? <Loader2 className={cn(iconClass, "animate-spin")} /> : <Radio className={iconClass} />}
+      </Button>
+    );
+  }
+
   if (variant === "toolbar") {
     return (
       <Button
@@ -99,6 +85,7 @@ export function RadioIconButton({
         onClick={trigger}
         title={title}
         aria-label={label}
+        className={className}
       >
         {spinning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Radio className="h-4 w-4" />}
       </Button>

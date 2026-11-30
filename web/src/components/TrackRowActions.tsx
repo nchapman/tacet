@@ -18,7 +18,7 @@ interface TrackRowActionsProps {
 }
 
 /**
- * Shared hover-reveal action cluster (Start Radio, Play Next, Add to Queue) used by track rows
+ * Shared hover-reveal action cluster (Play Next, Add to Queue, Start Radio) used by track rows
  * across Album, Artist Popular Tracks, Songs, and Search views.
  */
 export function TrackRowActions({
@@ -42,17 +42,6 @@ export function TrackRowActions({
 
   return (
     <div className={cn("flex items-center justify-end gap-0.5", className)}>
-      {onStartRadio && (
-        <RadioIconButton
-          kind="track"
-          seedId={trackId}
-          label={`Start Radio from ${trackTitle}`}
-          onStartRadio={onStartRadio}
-          radioLoadingKey={radioLoadingKey}
-          hoverReveal={hoverReveal}
-          stopPropagation={stopPropagation}
-        />
-      )}
       <button
         type="button"
         title="Play Next"
@@ -83,6 +72,17 @@ export function TrackRowActions({
       >
         <ListPlus className="h-3.5 w-3.5" />
       </button>
+      {onStartRadio && (
+        <RadioIconButton
+          kind="track"
+          seedId={trackId}
+          label={`Start Radio from ${trackTitle}`}
+          onStartRadio={onStartRadio}
+          radioLoadingKey={radioLoadingKey}
+          hoverReveal={hoverReveal}
+          stopPropagation={stopPropagation}
+        />
+      )}
     </div>
   );
 }

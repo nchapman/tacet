@@ -1,7 +1,7 @@
-import { ListPlus, Play } from "lucide-react";
+import { ListPlus, Play, SkipForward } from "lucide-react";
 import { fmtAlbumQuality, fmtCount, isHiRes } from "@/api/format";
 import type { Album, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
-import { RadioButton } from "@/components/RadioButton";
+import { RadioIconButton } from "@/components/RadioButton";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -89,11 +89,11 @@ export function StackedAlbumCard({
           </p>
         </button>
 
-        <div className="flex flex-wrap items-center gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
           <Button
             type="button"
             size="sm"
-            className="rounded-full bg-white text-black hover:bg-white/90 h-8 px-4"
+            className="h-8 rounded-full bg-white px-3.5 text-xs font-semibold text-black hover:bg-white/90"
             onClick={(e) => {
               e.stopPropagation();
               onPlay({ type: "album", albumId: alb.id }, 0);
@@ -105,24 +105,40 @@ export function StackedAlbumCard({
           <Button
             type="button"
             variant="secondary"
-            size="sm"
-            className="rounded-full h-8 px-3.5"
+            size="icon"
+            title="Play Next"
+            aria-label={`Play ${alb.title} next`}
+            className="h-8 w-8 rounded-full"
+            onClick={(e) => {
+              e.stopPropagation();
+              onAdd({ type: "album", albumId: alb.id }, "next");
+            }}
+          >
+            <SkipForward className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="icon"
+            title="Add to Queue"
+            aria-label={`Add ${alb.title} to queue`}
+            className="h-8 w-8 rounded-full"
             onClick={(e) => {
               e.stopPropagation();
               onAdd({ type: "album", albumId: alb.id }, "end");
             }}
           >
             <ListPlus className="h-3.5 w-3.5" />
-            Queue
           </Button>
-          <RadioButton
+          <RadioIconButton
             kind="album"
             seedId={alb.id}
+            label={`Start Radio from ${alb.title}`}
             onStartRadio={onStartRadio}
             radioLoadingKey={radioLoadingKey}
+            variant="circle"
             size="sm"
             stopPropagation
-            className="h-8 px-3.5"
           />
         </div>
       </div>
