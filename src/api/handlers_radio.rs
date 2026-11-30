@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::PlayContext;
 use crate::queue::ZoneSnapshot;
-use crate::radio::{RadioError, RadioRequest, RadioScope, RadioSeed};
+use crate::radio::{
+    RadioError, RadioRequest, RadioScope, RadioSeed, sources::shelf::MAX_SHELF_SEEDS,
+};
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
@@ -67,12 +69,14 @@ fn parse_radio_request(body: Bytes) -> ApiResult<RadioRequest> {
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .take(MAX_SHELF_SEEDS)
         .collect();
     let candidate_artist_ids: Vec<String> = req
         .candidate_artist_ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .take(MAX_SHELF_SEEDS)
         .collect();
     if !candidate_album_ids.is_empty() && !candidate_artist_ids.is_empty() {
         return Err(ApiError::bad_request(

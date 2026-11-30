@@ -109,6 +109,36 @@ impl LibraryStore {
         query_tracks_conn(conn, f)
     }
 
+    /// Resolves a Qobuz artist ID to an artist name present in the local catalog
+    /// (tracks first, then albums) so offline/local-scope lookups can match by name.
+    pub fn artist_name_by_qobuz_id(&self, qobuz_artist_id: i64) -> Option<String> {
+        if qobuz_artist_id <= 0 {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref()?;
+        let from_tracks: Option<String> = conn
+            .query_row(
+                "SELECT artist FROM tracks WHERE qobuz_artist_id = ?1 AND available = 1 AND artist != '' LIMIT 1",
+                params![qobuz_artist_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if from_tracks.is_some() {
+            return from_tracks;
+        }
+        conn.query_row(
+            "SELECT artist FROM albums WHERE qobuz_artist_id = ?1 AND available = 1 AND artist != '' LIMIT 1",
+            params![qobuz_artist_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn get_track(&self, id: &str) -> Result<Option<Track>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;

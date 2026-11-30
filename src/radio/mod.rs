@@ -399,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn shelf_albums_and_artists_radio_build_stations() {
         let (cat, sonic) = seed_local_library();
-        let engine = RadioEngine::new(cat, None, sonic, None);
+        let engine = RadioEngine::new(Arc::clone(&cat), None, sonic, None);
 
         // Suggested Albums Radio draws strictly from candidate_album_ids
         let shelf_albums_station = engine
@@ -453,6 +453,35 @@ mod tests {
                 .tracks
                 .iter()
                 .all(|t| t.artist == "Bill Evans" || t.artist == "John Coltrane")
+        );
+
+        // Local-scope shelf-artist radio also resolves qobuz:<id> seeds when the local catalog
+        // has tracks/albums tagged with that qobuz_artist_id.
+        let mut alb2 = cat.album("local:a2").unwrap();
+        alb2.qobuz_artist_id = 777;
+        let mut tr2 = cat.track("local:t2").unwrap();
+        tr2.qobuz_artist_id = 777;
+        cat.store()
+            .upsert_album_with_tracks(&alb2, std::slice::from_ref(&tr2))
+            .unwrap();
+        let qid_local_station = engine
+            .build_station(RadioRequest {
+                seed: RadioSeed::Artist {
+                    id: "Miles Davis".into(),
+                },
+                limit: 10,
+                scope: RadioScope::Local,
+                candidate_album_ids: Vec::new(),
+                candidate_artist_ids: vec!["qobuz:777".into()],
+            })
+            .await
+            .unwrap();
+        assert!(!qid_local_station.tracks.is_empty());
+        assert!(
+            qid_local_station
+                .tracks
+                .iter()
+                .all(|t| t.artist == "Bill Evans")
         );
     }
 }

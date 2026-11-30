@@ -163,12 +163,16 @@ pub async fn candidates_from_shelf_artists(
 
     let mut out = Vec::new();
 
-    // Always gather local tracks for name-based artist identifiers so local libraries work
-    // immediately without waiting on Qobuz.
+    // Always gather local tracks for shelf artists so local-only and offline radio work
+    // immediately — including Qobuz artist IDs that map to an artist in the local catalog.
     for (idx, raw) in ids.iter().enumerate() {
-        if parse_qobuz_artist_id(raw).is_none()
+        let local_name = match parse_qobuz_artist_id(raw) {
+            Some(qid) => catalog.artist_name_by_qobuz_id(qid),
+            None => Some(raw.clone()),
+        };
+        if let Some(name) = local_name
             && let Ok((tracks, _)) = catalog.query_tracks(&TrackFilter {
-                artist: raw.clone(),
+                artist: name,
                 limit: ARTIST_TRACKS_PER_SEED,
                 ..Default::default()
             })

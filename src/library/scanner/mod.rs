@@ -240,6 +240,10 @@ impl Catalog {
         self.store.query_tracks(f)
     }
 
+    pub fn artist_name_by_qobuz_id(&self, qobuz_artist_id: i64) -> Option<String> {
+        self.store.artist_name_by_qobuz_id(qobuz_artist_id)
+    }
+
     pub fn list_artists(&self, f: &FacetFilter) -> Result<(Vec<ArtistSummary>, i32)> {
         self.store.list_artists(f)
     }
