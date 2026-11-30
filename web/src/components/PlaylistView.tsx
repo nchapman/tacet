@@ -484,43 +484,37 @@ export function PlaylistView({
                   {!playlist.isReadOnly && (
                     <>
                       <Tip label="Move Up">
-                        <Button
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="icon-sm"
                           disabled={idx === 0 || anyBusy}
                           aria-label={`Move ${item.track.title} up`}
-                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 group-hover:disabled:opacity-20 hover:bg-white/[0.08] hover:text-foreground"
+                          className="hidden sm:inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 sm:group-hover:disabled:opacity-20 hover:bg-white/10 hover:text-foreground disabled:pointer-events-none transition-colors cursor-pointer"
                           onClick={() => void handleMoveItem(item.id, idx - 1)}
                         >
                           <ArrowUp className="h-3.5 w-3.5" />
-                        </Button>
+                        </button>
                       </Tip>
                       <Tip label="Move Down">
-                        <Button
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="icon-sm"
                           disabled={idx === playlist.items.length - 1 || anyBusy}
                           aria-label={`Move ${item.track.title} down`}
-                          className="hidden sm:inline-flex h-7 w-7 rounded-full text-muted-foreground opacity-0 group-hover:opacity-100 group-hover:disabled:opacity-20 hover:bg-white/[0.08] hover:text-foreground"
+                          className="hidden sm:inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 sm:group-hover:disabled:opacity-20 hover:bg-white/10 hover:text-foreground disabled:pointer-events-none transition-colors cursor-pointer"
                           onClick={() => void handleMoveItem(item.id, idx + 1)}
                         >
                           <ArrowDown className="h-3.5 w-3.5" />
-                        </Button>
+                        </button>
                       </Tip>
                       <Tip label="Remove from Playlist">
-                        <Button
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="icon-sm"
                           disabled={anyBusy}
                           aria-label={`Remove ${item.track.title} from playlist`}
-                          className="h-7 w-7 rounded-full text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-300"
+                          className="inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-300 disabled:pointer-events-none transition-colors cursor-pointer"
                           onClick={() => void handleRemoveItem(item)}
                         >
                           {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
-                        </Button>
+                        </button>
                       </Tip>
                     </>
                   )}
