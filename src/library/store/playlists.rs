@@ -19,6 +19,24 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}:{}", hex::encode(bytes))
 }
 
+#[derive(Debug, Clone)]
+pub struct SyncedRemotePlaylistItem {
+    pub external_item_id: String,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncedRemotePlaylist {
+    pub external_id: String,
+    pub name: String,
+    pub description: String,
+    pub artwork_url: String,
+    pub is_read_only: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub items: Vec<SyncedRemotePlaylistItem>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistTrackInput {
@@ -778,5 +796,245 @@ impl LibraryStore {
             params![Utc::now().timestamp(), playlist_id],
         )?;
         Ok(())
+    }
+
+    pub fn replace_remote_playlists(
+        &self,
+        source: &str,
+        playlists: &[SyncedRemotePlaylist],
+    ) -> Result<usize> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let now = Utc::now().timestamp();
+        let tx = conn.transaction()?;
+
+        let mut keep_ids = HashSet::with_capacity(playlists.len());
+        for pl in playlists {
+            let pid = format!("{source}:{}", pl.external_id);
+            keep_ids.insert(pid.clone());
+            let created = if pl.created_at > 0 {
+                pl.created_at
+            } else {
+                now
+            };
+            let updated = if pl.updated_at > 0 {
+                pl.updated_at
+            } else {
+                now
+            };
+            let name = if pl.name.trim().is_empty() {
+                format!("Playlist {}", pl.external_id)
+            } else {
+                pl.name.trim().to_string()
+            };
+            tx.execute(
+                "INSERT INTO playlists
+                    (id, source, external_id, is_read_only, name, description, artwork_url, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    is_read_only = excluded.is_read_only,
+                    name = excluded.name,
+                    description = excluded.description,
+                    artwork_url = excluded.artwork_url,
+                    updated_at = excluded.updated_at",
+                params![
+                    pid,
+                    source,
+                    pl.external_id,
+                    i32::from(pl.is_read_only),
+                    name,
+                    pl.description.trim(),
+                    pl.artwork_url.trim(),
+                    created,
+                    updated,
+                ],
+            )?;
+
+            tx.execute(
+                "DELETE FROM playlist_items WHERE playlist_id = ?1",
+                params![pid],
+            )?;
+            for (idx, item) in pl.items.iter().enumerate() {
+                let item_id = if !item.external_item_id.is_empty() {
+                    format!("pli:{source}:{}:{}", pl.external_id, item.external_item_id)
+                } else {
+                    new_id("pli")
+                };
+                tx.execute(
+                    "INSERT INTO playlist_items
+                        (id, playlist_id, position, track_id, external_item_id, added_at,
+                         title, artist, album, album_id, duration_sec, artwork_url, isrc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        item_id,
+                        pid,
+                        idx as i32,
+                        item.track.id,
+                        item.external_item_id,
+                        updated,
+                        item.track.title,
+                        item.track.artist,
+                        item.track.album,
+                        item.track.album_id,
+                        item.track.duration_sec,
+                        item.track.artwork_url,
+                        item.track.isrc,
+                    ],
+                )?;
+            }
+        }
+
+        // Remove stale playlists for this remote source that no longer exist upstream.
+        let mut stmt = tx.prepare("SELECT id FROM playlists WHERE source = ?1")?;
+        let existing_ids: Vec<String> = stmt
+            .query_map(params![source], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        for old_id in existing_ids {
+            if !keep_ids.contains(&old_id) {
+                tx.execute("DELETE FROM playlists WHERE id = ?1", params![old_id])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(playlists.len())
+    }
+
+    pub fn replace_remote_playlist_items(
+        &self,
+        playlist_id: &str,
+        items: &[SyncedRemotePlaylistItem],
+    ) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(existing) = fetch_raw_playlist(conn, playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        let now = Utc::now().timestamp();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_items WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        for (idx, item) in items.iter().enumerate() {
+            let item_id = if !item.external_item_id.is_empty() {
+                format!("pli:{}:{}", existing.id, item.external_item_id)
+            } else {
+                new_id("pli")
+            };
+            tx.execute(
+                "INSERT INTO playlist_items
+                    (id, playlist_id, position, track_id, external_item_id, added_at,
+                     title, artist, album, album_id, duration_sec, artwork_url, isrc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    item_id,
+                    playlist_id,
+                    idx as i32,
+                    item.track.id,
+                    item.external_item_id,
+                    now,
+                    item.track.title,
+                    item.track.artist,
+                    item.track.album,
+                    item.track.album_id,
+                    item.track.duration_sec,
+                    item.track.artwork_url,
+                    item.track.isrc,
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        )?;
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, playlist_id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    pub fn clear_remote_playlists(&self, source: &str) -> Result<usize> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let n = conn.execute("DELETE FROM playlists WHERE source = ?1", params![source])?;
+        Ok(n)
+    }
+
+    pub fn get_playlist_item_external_id(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+    ) -> Result<Option<(String, i32)>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let row = conn
+            .query_row(
+                "SELECT external_item_id, position FROM playlist_items WHERE id = ?1 AND playlist_id = ?2",
+                params![item_id, playlist_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn copy_playlist_to_local(
+        &self,
+        source_playlist_id: &str,
+        new_name: Option<&str>,
+    ) -> Result<PlaylistDetail> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let Some(src) = fetch_raw_playlist(conn, source_playlist_id)? else {
+            return Err(LibraryError::NotFound);
+        };
+        let raw_items = fetch_raw_items(conn, source_playlist_id)?;
+        let name = match new_name {
+            Some(n) => validate_name(n)?,
+            None => validate_name(&format!("{} (Copy)", src.name))?,
+        };
+        let now = Utc::now().timestamp();
+        let new_pl_id = new_id(SOURCE_LOCAL);
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO playlists (id, source, name, description, artwork_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![
+                new_pl_id,
+                SOURCE_LOCAL,
+                name,
+                src.description,
+                src.artwork_url,
+                now
+            ],
+        )?;
+        for (idx, item) in raw_items.iter().enumerate() {
+            let item_id = new_id("pli");
+            tx.execute(
+                "INSERT INTO playlist_items
+                    (id, playlist_id, position, track_id, added_at,
+                     title, artist, album, album_id, duration_sec, artwork_url, isrc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    item_id,
+                    new_pl_id,
+                    idx as i32,
+                    item.track_id,
+                    now,
+                    item.title,
+                    item.artist,
+                    item.album,
+                    item.album_id,
+                    item.duration_sec,
+                    item.artwork_url,
+                    item.isrc,
+                ],
+            )?;
+        }
+        tx.commit()?;
+
+        let pl = fetch_raw_playlist(conn, &new_pl_id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
     }
 }

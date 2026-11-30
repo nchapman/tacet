@@ -116,10 +116,17 @@ export function AddToPlaylistProvider({
         allowDuplicates: false,
       });
       void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
-      if (res.added === 0) {
+      const unmatched = res.unmatched ?? 0;
+      if (res.added === 0 && unmatched > 0) {
+        onNotify?.("Could Not Match on Qobuz", `${unmatched} track${unmatched === 1 ? "" : "s"} not found on Qobuz`);
+      } else if (res.added === 0) {
         onNotify?.("Already in Playlist", playlistName);
-      } else if (res.skipped > 0) {
-        onNotify?.("Added to Playlist", `${res.added} added to ${playlistName} (${res.skipped} already there)`);
+      } else if (res.skipped > 0 || unmatched > 0) {
+        const notes = [
+          res.skipped > 0 ? `${res.skipped} already there` : null,
+          unmatched > 0 ? `${unmatched} unmatched on Qobuz` : null,
+        ].filter(Boolean);
+        onNotify?.("Added to Playlist", `${res.added} added to ${playlistName} (${notes.join(", ")})`);
       } else {
         onNotify?.(
           "Added to Playlist",
@@ -217,7 +224,14 @@ export function AddToPlaylistProvider({
                           className="h-10 w-10 shrink-0 rounded-md ring-1 ring-white/10"
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium text-foreground">{pl.name}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-foreground">{pl.name}</span>
+                            {pl.source === "qobuz" && (
+                              <span className="shrink-0 rounded-full bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                Qobuz
+                              </span>
+                            )}
+                          </div>
                           <div className="text-xs text-muted-foreground">
                             {fmtCount(pl.trackCount)} {pl.trackCount === 1 ? "track" : "tracks"}
                           </div>

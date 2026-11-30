@@ -701,6 +701,43 @@ impl Catalog {
     pub fn touch_playlist_played(&self, playlist_id: &str) -> Result<()> {
         self.store.touch_playlist_played(playlist_id)
     }
+
+    pub fn replace_remote_playlists(
+        &self,
+        source: &str,
+        playlists: &[super::SyncedRemotePlaylist],
+    ) -> Result<usize> {
+        self.store.replace_remote_playlists(source, playlists)
+    }
+
+    pub fn replace_remote_playlist_items(
+        &self,
+        playlist_id: &str,
+        items: &[super::SyncedRemotePlaylistItem],
+    ) -> Result<super::PlaylistDetail> {
+        self.store.replace_remote_playlist_items(playlist_id, items)
+    }
+
+    pub fn clear_remote_playlists(&self, source: &str) -> Result<usize> {
+        self.store.clear_remote_playlists(source)
+    }
+
+    pub fn get_playlist_item_external_id(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+    ) -> Result<Option<(String, i32)>> {
+        self.store
+            .get_playlist_item_external_id(playlist_id, item_id)
+    }
+
+    pub fn copy_playlist_to_local(
+        &self,
+        playlist_id: &str,
+        new_name: Option<&str>,
+    ) -> Result<super::PlaylistDetail> {
+        self.store.copy_playlist_to_local(playlist_id, new_name)
+    }
 }
 
 fn norm_media_key(s: &str) -> String {

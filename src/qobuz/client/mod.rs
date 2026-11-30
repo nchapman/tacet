@@ -1,7 +1,9 @@
 mod catalog;
 mod favorites;
+mod playlists;
 
 pub(crate) use catalog::strip_bracketed_suffix;
+pub use playlists::{QobuzSyncedPlaylist, QobuzSyncedPlaylistTrack};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};

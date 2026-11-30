@@ -567,10 +567,18 @@ fn playlist_routes() -> Router<Arc<AppState>> {
             get(handlers_playlists::list_playlists).post(handlers_playlists::create_playlist),
         )
         .route(
+            "/api/v1/playlists/sync",
+            post(handlers_playlists::sync_playlists),
+        )
+        .route(
             "/api/v1/playlists/{playlistId}",
             get(handlers_playlists::get_playlist)
                 .patch(handlers_playlists::update_playlist)
                 .delete(handlers_playlists::delete_playlist),
+        )
+        .route(
+            "/api/v1/playlists/{playlistId}/copy",
+            post(handlers_playlists::copy_playlist),
         )
         .route(
             "/api/v1/playlists/{playlistId}/tracks",

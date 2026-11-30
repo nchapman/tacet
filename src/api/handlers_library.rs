@@ -839,7 +839,10 @@ async fn run_sync_for_provider(st: &AppState, prov: &str) -> ApiResult<()> {
             }
             if st.qobuz.as_ref().is_some_and(|q| q.is_connected()) {
                 match st.catalog.sync_remote(SOURCE_QOBUZ).await {
-                    Ok(_) => st.prewarm_artists(),
+                    Ok(_) => {
+                        let _ = super::handlers_playlists::sync_qobuz_playlists_inner(st).await;
+                        st.prewarm_artists();
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "qobuz sync failed during library sync");
                         if st.catalog.roots().is_empty() {
@@ -856,6 +859,9 @@ async fn run_sync_for_provider(st: &AppState, prov: &str) -> ApiResult<()> {
         }
         other => {
             st.catalog.sync_remote(other).await?;
+            if other == SOURCE_QOBUZ {
+                let _ = super::handlers_playlists::sync_qobuz_playlists_inner(st).await;
+            }
             st.prewarm_artists();
         }
     }
@@ -1126,6 +1132,7 @@ pub async fn qobuz_oauth_callback(
     let st_bg = Arc::clone(&st);
     tokio::spawn(async move {
         let _ = st_bg.catalog.sync_remote(SOURCE_QOBUZ).await;
+        let _ = super::handlers_playlists::sync_qobuz_playlists_inner(&st_bg).await;
         st_bg.prewarm_artists();
     });
 
@@ -1196,6 +1203,12 @@ pub async fn qobuz_logout(State(st): State<Arc<AppState>>) -> ApiResult<Json<ser
     let status = qb.logout();
     let _ = st.catalog.delete_provider_credentials(SOURCE_QOBUZ);
     let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, false);
+    if st.catalog.clear_remote_playlists(SOURCE_QOBUZ).unwrap_or(0) > 0 {
+        st.manager.broadcast(
+            "playlists.updated",
+            &serde_json::json!({ "playlistId": "" }),
+        );
+    }
     st.manager.broadcast("qobuz.status", &status);
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }

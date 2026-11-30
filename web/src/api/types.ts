@@ -319,6 +319,13 @@ export interface PlaylistAddTracksResponse {
   playlist: PlaylistDetail;
   added: number;
   skipped: number;
+  unmatched?: number;
+}
+
+export interface SyncPlaylistsResponse {
+  synced: number;
+  playlists: PlaylistSummary[];
+  total: number;
 }
 
 export interface PlaylistsUpdatedEvent {

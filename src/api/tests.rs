@@ -1227,3 +1227,214 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
 
     ack_handle.abort();
 }
+
+async fn start_mock_qobuz_playlists_server() -> (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::extract::Query;
+    use std::sync::Mutex;
+
+    let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tracks_state: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(vec![
+        serde_json::json!({
+            "playlist_track_id": 501,
+            "id": 1001,
+            "title": "Blue in Green",
+            "duration": 337,
+            "performer": { "id": 10, "name": "Miles Davis" },
+            "album": { "id": "alb1", "title": "Kind of Blue", "artist": { "id": 10, "name": "Miles Davis" } }
+        }),
+    ]));
+
+    let (c1, c2, c3, c4, c5) = (
+        Arc::clone(&calls),
+        Arc::clone(&calls),
+        Arc::clone(&calls),
+        Arc::clone(&calls),
+        Arc::clone(&calls),
+    );
+    let (t_get, t_add) = (Arc::clone(&tracks_state), Arc::clone(&tracks_state));
+
+    let mock_qobuz = Router::new()
+        .route(
+            "/playlist/getUserPlaylists",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let filter = q.get("filter").cloned().unwrap_or_default();
+                async move {
+                    let items = if filter == "owner" {
+                        vec![serde_json::json!({ "id": 100, "name": "Qobuz Mix", "description": "Owned", "created_at": 1_700_000_000, "updated_at": 1_700_000_001 })]
+                    } else {
+                        vec![serde_json::json!({ "id": 200, "name": "Editorial Jazz", "description": "Curated", "created_at": 1_700_000_000, "updated_at": 1_700_000_001 })]
+                    };
+                    Json(serde_json::json!({ "playlists": { "total": items.len(), "items": items } }))
+                }
+            }),
+        )
+        .route(
+            "/playlist/get",
+            get(move || {
+                let t = Arc::clone(&t_get);
+                async move {
+                    let items = t.lock().unwrap().clone();
+                    Json(serde_json::json!({ "tracks": { "total": items.len(), "items": items } }))
+                }
+            }),
+        )
+        .route(
+            "/playlist/update",
+            post(move || {
+                c1.lock().unwrap().push("update".into());
+                async { Json(serde_json::json!({ "status": "success" })) }
+            }),
+        )
+        .route(
+            "/playlist/addTracks",
+            post(move || {
+                c2.lock().unwrap().push("addTracks".into());
+                t_add.lock().unwrap().push(serde_json::json!({
+                    "playlist_track_id": 502,
+                    "id": 1002,
+                    "title": "So What",
+                    "duration": 562,
+                    "performer": { "id": 10, "name": "Miles Davis" },
+                    "album": { "id": "alb1", "title": "Kind of Blue", "artist": { "id": 10, "name": "Miles Davis" } }
+                }));
+                async { Json(serde_json::json!({ "status": "success" })) }
+            }),
+        )
+        .route(
+            "/playlist/updateTracksPosition",
+            post(move || {
+                c3.lock().unwrap().push("move".into());
+                async { Json(serde_json::json!({ "status": "success" })) }
+            }),
+        )
+        .route(
+            "/playlist/deleteTracks",
+            post(move || {
+                c4.lock().unwrap().push("deleteTracks".into());
+                async { Json(serde_json::json!({ "status": "success" })) }
+            }),
+        )
+        .route(
+            "/playlist/delete",
+            post(move || {
+                c5.lock().unwrap().push("delete".into());
+                async { Json(serde_json::json!({ "status": "success" })) }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, mock_qobuz).await.unwrap();
+    });
+    (format!("http://{addr}"), calls, srv)
+}
+
+#[tokio::test]
+async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
+    let (base_url, calls, srv) = start_mock_qobuz_playlists_server().await;
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url,
+        app_id: "test_app".into(),
+        app_secret: "test_secret".into(),
+        auth_token: "test_token".into(),
+        ..Default::default()
+    });
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(
+        Arc::clone(&cat),
+        Some(Arc::clone(&qb)),
+        4320,
+        StreamMode::Relay,
+    );
+    let state = AppState::new(Arc::clone(&cat), Some(qb), mgr, None, String::new());
+    let app = build_router(state);
+
+    let synced = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    assert_eq!(synced["synced"], 2);
+    assert_eq!(synced["total"], 2);
+
+    let ro_err = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/playlists/qobuz:200",
+        r#"{"name":"Nope"}"#,
+    )
+    .await;
+    assert_eq!(ro_err.status(), StatusCode::BAD_REQUEST);
+
+    let copy = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists/qobuz:200/copy",
+            r#"{"name":"My Jazz"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert!(copy["id"].as_str().unwrap().starts_with("local:"));
+    assert_eq!(copy["isReadOnly"], false);
+    assert_eq!(copy["trackCount"], 1);
+
+    let _ = json_body(
+        send(
+            &app,
+            Method::PATCH,
+            "/api/v1/playlists/qobuz:100",
+            r#"{"name":"Qobuz Renamed"}"#,
+        )
+        .await,
+    )
+    .await;
+    let added = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists/qobuz:100/tracks",
+            r#"{"trackIds":["qobuz:1002"]}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(added["added"], 1);
+    let second_item_id = added["playlist"]["items"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let moved = json_body(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/playlists/qobuz:100/tracks/{second_item_id}/move"),
+            r#"{"toPosition":0}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(moved["items"][0]["trackId"], "qobuz:1002");
+
+    let _ = json_body(
+        send(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/playlists/qobuz:100/tracks/{second_item_id}"),
+            "",
+        )
+        .await,
+    )
+    .await;
+    let del = send(&app, Method::DELETE, "/api/v1/playlists/qobuz:100", "").await;
+    assert_eq!(del.status(), StatusCode::OK);
+
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["update", "addTracks", "move", "deleteTracks", "delete"]
+    );
+    srv.abort();
+}

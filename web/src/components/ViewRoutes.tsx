@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import type { useTacet } from "@/hooks/useTacet";
 import { albumDetailQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
-import { albumPath, decodeAlbumKey, decodePlaylistKey } from "@/routes";
+import { albumPath, decodeAlbumKey, decodePlaylistKey, playlistPath } from "@/routes";
 
 export interface AlbumLocationState {
   album?: Album;
@@ -298,6 +298,7 @@ export function PlaylistRoute({
       playlistId={playlistId}
       currentTrackId={currentTrackId}
       onBack={() => void routerNavigate("/playlists")}
+      onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
       onOpenAlbumId={onOpenAlbumId}
       onOpenArtist={onOpenArtist}
       onPlay={onPlay}

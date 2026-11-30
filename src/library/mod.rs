@@ -12,8 +12,8 @@ pub use store::{
     AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, ListeningStats, PlayContext,
     PlayEventRecord, PlayHistoryEntry, PlayOutcome, PlaylistDetail, PlaylistItem, PlaylistSummary,
     PlaylistTrackInput, RecQobuzMapEntry, RecentCooldowns, RecentPlayRecency, SonicStats,
-    SonicTagEntry, StoredSonicEmbedding, TopArtistEntry, TrackEnrichmentPatch, TrackFeedback,
-    TrackSonicHeadsWrite, TrackSonicWrite,
+    SonicTagEntry, StoredSonicEmbedding, SyncedRemotePlaylist, SyncedRemotePlaylistItem,
+    TopArtistEntry, TrackEnrichmentPatch, TrackFeedback, TrackSonicHeadsWrite, TrackSonicWrite,
 };
 pub use types::*;
 

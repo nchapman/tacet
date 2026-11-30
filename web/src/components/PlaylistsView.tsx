@@ -1,5 +1,6 @@
-import { useQuery } from "@tanstack/react-query";
-import { ListMusic, Loader2, Play, Plus } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ListMusic, Loader2, Play, Plus, RefreshCw } from "lucide-react";
+import { useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtTotalDuration } from "@/api/format";
 import type { PlaylistSummary, QueueSource } from "@/api/types";
@@ -8,21 +9,54 @@ import { useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { Tip } from "@/components/ui/tooltip";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { cn } from "@/lib/utils";
+
+type PlaylistSourceFilter = "all" | "local" | "qobuz";
 
 interface PlaylistsViewProps {
+  qobuzConnected?: boolean;
   onOpenPlaylist: (playlistId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
+  onNotify?: (title: string, detail?: string) => void;
 }
 
-export function PlaylistsView({ onOpenPlaylist, onPlay }: PlaylistsViewProps) {
+export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay, onNotify }: PlaylistsViewProps) {
+  const qc = useQueryClient();
   const addToPlaylist = useAddToPlaylist();
+  const [sourceFilter, setSourceFilter] = useState<PlaylistSourceFilter>("all");
+  const [syncing, setSyncing] = useState(false);
   const { data, isLoading, error } = useQuery({
     queryKey: queryKeys.playlists.list(),
     queryFn: ({ signal }) => tacetClient.listPlaylists({ signal }),
   });
 
-  const playlists = data?.playlists ?? [];
+  const allPlaylists = data?.playlists ?? [];
+  const hasQobuz = allPlaylists.some((p) => p.source === "qobuz");
+  const effectiveFilter = hasQobuz ? sourceFilter : "all";
+  const playlists =
+    effectiveFilter === "all"
+      ? allPlaylists
+      : allPlaylists.filter((p) => p.source === effectiveFilter);
+
+  const handleSyncQobuz = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const res = await tacetClient.syncPlaylists();
+      qc.setQueryData(queryKeys.playlists.list(), { playlists: res.playlists, total: res.total });
+      void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
+      onNotify?.(
+        "Qobuz Playlists Synced",
+        `${fmtCount(res.synced)} ${res.synced === 1 ? "playlist" : "playlists"}`,
+      );
+    } catch (err) {
+      onNotify?.("Sync Failed", queryErrorMessage(err));
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleNewPlaylist = () => {
     addToPlaylist?.openAddToPlaylist({
@@ -42,14 +76,48 @@ export function PlaylistsView({ onOpenPlaylist, onPlay }: PlaylistsViewProps) {
               <span className="text-xs font-mono text-muted-foreground">{fmtCount(playlists.length)}</span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={handleNewPlaylist}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.06] px-3.5 text-xs font-medium text-foreground/85 transition-colors hover:border-white hover:bg-white hover:text-black cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            New Playlist
-          </button>
+          <div className="flex items-center gap-2.5">
+            {hasQobuz && (
+              <div className="inline-flex rounded-full border border-white/[0.08] bg-white/[0.03] p-0.5">
+                {(["all", "local", "qobuz"] as PlaylistSourceFilter[]).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setSourceFilter(f)}
+                    className={cn(
+                      "rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer",
+                      effectiveFilter === f
+                        ? "bg-white/[0.14] text-white"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {f === "all" ? "All" : f === "local" ? "Local" : "Qobuz"}
+                  </button>
+                ))}
+              </div>
+            )}
+            {qobuzConnected && (
+              <Tip label="Sync Qobuz Playlists">
+                <button
+                  type="button"
+                  disabled={syncing}
+                  aria-label="Sync Qobuz playlists"
+                  onClick={() => void handleSyncQobuz()}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-muted-foreground transition-colors hover:border-white/25 hover:bg-white/[0.12] hover:text-foreground disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
+                </button>
+              </Tip>
+            )}
+            <button
+              type="button"
+              onClick={handleNewPlaylist}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.06] px-3.5 text-xs font-medium text-foreground/85 transition-colors hover:border-white hover:bg-white hover:text-black cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Playlist
+            </button>
+          </div>
         </div>
       </PageHeader>
 
@@ -148,6 +216,7 @@ function PlaylistCard({
           {playlist.name}
         </div>
         <div className="truncate text-xs text-muted-foreground">
+          {playlist.source === "qobuz" ? "Qobuz · " : ""}
           {fmtCount(playlist.trackCount)} {playlist.trackCount === 1 ? "track" : "tracks"}
           {durationLabel ? ` · ${durationLabel}` : ""}
         </div>

@@ -24,7 +24,10 @@ pub use history::{
     ListeningStats, PlayContext, PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecentCooldowns,
     RecentPlayRecency, TopArtistEntry, TrackFeedback,
 };
-pub use playlists::{PlaylistDetail, PlaylistItem, PlaylistSummary, PlaylistTrackInput};
+pub use playlists::{
+    PlaylistDetail, PlaylistItem, PlaylistSummary, PlaylistTrackInput, SyncedRemotePlaylist,
+    SyncedRemotePlaylistItem,
+};
 pub use prefs::RecQobuzMapEntry;
 pub use query::build_fts_query;
 pub use sonic::{

@@ -407,8 +407,10 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               path="/playlists"
               element={
                 <PlaylistsView
+                  qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
                   onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
                   onPlay={handlePlay}
+                  onNotify={handleNotify}
                 />
               }
             />

@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Check,
+  Copy,
   GripVertical,
   ListMusic,
   ListPlus,
@@ -29,6 +30,7 @@ interface PlaylistViewProps {
   playlistId: string;
   currentTrackId?: string;
   onBack: () => void;
+  onOpenPlaylist?: (playlistId: string) => void;
   onOpenAlbumId: (albumId: string) => void;
   onOpenArtist: (artistName: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
@@ -42,6 +44,7 @@ export function PlaylistView({
   playlistId,
   currentTrackId,
   onBack,
+  onOpenPlaylist,
   onOpenAlbumId,
   onOpenArtist,
   onPlay,
@@ -91,6 +94,21 @@ export function PlaylistView({
       onNotify?.("Playlist Updated", updated.name);
     } catch (err) {
       onNotify?.("Update Failed", queryErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyToLocal = async () => {
+    if (!playlist || saving) return;
+    setSaving(true);
+    try {
+      const copy = await tacetClient.copyPlaylist(playlist.id);
+      void qc.invalidateQueries({ queryKey: queryKeys.playlists.list() });
+      onNotify?.("Copied to Local Playlist", copy.name);
+      onOpenPlaylist?.(copy.id);
+    } catch (err) {
+      onNotify?.("Copy Failed", queryErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -190,7 +208,11 @@ export function PlaylistView({
 
         <div className="min-w-0 flex-1 space-y-3 text-center sm:text-left w-full">
           <div className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground/70">
-            Playlist
+            {playlist.source === "qobuz"
+              ? playlist.isReadOnly
+                ? "Qobuz Playlist · Read-only"
+                : "Qobuz Playlist"
+              : "Playlist"}
           </div>
 
           {editing ? (
@@ -281,6 +303,22 @@ export function PlaylistView({
                   <ListPlus className="h-4 w-4" />
                 </Button>
               </Tip>
+
+              {playlist.source === "qobuz" && (
+                <Tip label="Copy to Local Playlist">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    disabled={saving}
+                    aria-label="Copy to local playlist"
+                    className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
+                    onClick={() => void handleCopyToLocal()}
+                  >
+                    <Copy className="h-4 w-4" />
+                  </Button>
+                </Tip>
+              )}
 
               {!playlist.isReadOnly && (
                 <>

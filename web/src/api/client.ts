@@ -51,6 +51,7 @@ import type {
   StartRadioRequest,
   StartRadioResponse,
   StreamMode,
+  SyncPlaylistsResponse,
   Track,
   TransportAction,
   UnifiedAlbumsResponse,
@@ -902,6 +903,20 @@ export class TacetClient {
 
   listPlaylists(opts?: RequestOptions): Promise<PlaylistsResponse> {
     return this.request("/api/v1/playlists", {}, undefined, opts);
+  }
+
+  syncPlaylists(opts?: RequestOptions): Promise<SyncPlaylistsResponse> {
+    return this.request("/api/v1/playlists/sync", { method: "POST" }, undefined, opts);
+  }
+
+  copyPlaylist(playlistId: string, name?: string, opts?: RequestOptions): Promise<PlaylistDetail> {
+    const body = name ? JSON.stringify({ name }) : "{}";
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}/copy`,
+      { method: "POST", body },
+      undefined,
+      opts,
+    );
   }
 
   getPlaylist(playlistId: string, opts?: RequestOptions): Promise<PlaylistDetail> {
