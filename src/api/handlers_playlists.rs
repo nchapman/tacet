@@ -33,6 +33,13 @@ fn broadcast_playlists_updated(st: &AppState, playlist_id: &str) {
     );
 }
 
+fn broadcast_playlist_deleted(st: &AppState, playlist_id: &str) {
+    st.manager.broadcast(
+        "playlists.updated",
+        &serde_json::json!({ "playlistId": playlist_id, "deleted": true }),
+    );
+}
+
 fn parse_qobuz_playlist_id(playlist_id: &str) -> Option<i64> {
     playlist_id
         .strip_prefix("qobuz:")
@@ -341,7 +348,7 @@ pub async fn delete_playlist(
                 format!("playlist {playlist_id:?} not found"),
             ));
         }
-        broadcast_playlists_updated(&st, &playlist_id);
+        broadcast_playlist_deleted(&st, &playlist_id);
         return Ok(Json(serde_json::json!({
             "removed": true,
             "id": playlist_id,
@@ -357,7 +364,7 @@ pub async fn delete_playlist(
             format!("playlist {playlist_id:?} not found"),
         ));
     }
-    broadcast_playlists_updated(&st, &playlist_id);
+    broadcast_playlist_deleted(&st, &playlist_id);
     Ok(Json(serde_json::json!({
         "removed": true,
         "id": playlist_id,

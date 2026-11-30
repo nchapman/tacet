@@ -330,6 +330,7 @@ export interface SyncPlaylistsResponse {
 
 export interface PlaylistsUpdatedEvent {
   playlistId: string;
+  deleted?: boolean;
 }
 
 export interface ZonesResponse {

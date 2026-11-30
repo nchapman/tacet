@@ -274,7 +274,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onPlaylistsUpdated: (ev) => {
         void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.list() });
-        if (ev?.playlistId) {
+        if (ev?.playlistId && ev.deleted) {
+          queryClient.removeQueries({ queryKey: queryKeys.playlists.detail(ev.playlistId) });
+        } else if (ev?.playlistId) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.detail(ev.playlistId) });
         } else {
           void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.all });
