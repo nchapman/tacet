@@ -1,4 +1,4 @@
-import { ListMusic, ListPlus, Play, Trash2, X } from "lucide-react";
+import { ListMusic, ListOrdered, Play, Trash2, X } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
 import type { QueueItem, QueuePosition, QueueSource } from "@/api/types";
@@ -47,7 +47,7 @@ export function QueueContent({
       <div className="border-b border-white/[0.06] shrink-0">
         <div data-tauri-drag-region={windowChrome ? "deep" : undefined} className="flex items-center justify-between px-4 pt-3 pb-2">
           <div className="flex items-center gap-2">
-            <ListMusic className="h-4 w-4 text-muted-foreground" />
+            <ListOrdered className="h-4 w-4 text-muted-foreground" />
             <h2 className="text-sm font-semibold tracking-tight">Queue</h2>
             {items.length > 0 && (
               <span className="rounded-full bg-white/[0.07] px-2 py-0.5 text-[11px] font-mono text-muted-foreground">
@@ -57,7 +57,7 @@ export function QueueContent({
           </div>
           <div className="flex items-center gap-1">
             {tab === "up-next" && items.length > 0 && addToPlaylist && (
-              <Tip label="Save Queue as Playlist">
+              <Tip label="Save Entire Queue as Playlist">
                 <Button
                   type="button"
                   variant="ghost"
@@ -71,7 +71,7 @@ export function QueueContent({
                     })
                   }
                 >
-                  <ListPlus className="h-3.5 w-3.5" />
+                  <ListMusic className="h-3.5 w-3.5" />
                   Save
                 </Button>
               </Tip>
