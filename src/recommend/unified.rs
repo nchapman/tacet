@@ -15,6 +15,7 @@ use tacet_rec::{
 };
 
 use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
+use crate::qobuz::client::strip_bracketed_suffix;
 use crate::sonic::{MODEL_VERSION, SonicIndex};
 
 use super::RecommendService;
@@ -262,11 +263,43 @@ pub(crate) fn build_track_rec_query(
 }
 
 fn album_dedupe_key(a: &Album) -> String {
-    format!("{}|{}", norm_key(&a.artist), norm_key(&a.title))
+    format!(
+        "{}|{}",
+        norm_key(&a.artist),
+        norm_key(strip_bracketed_suffix(&a.title))
+    )
 }
 
 fn track_dedupe_key(t: &Track) -> String {
-    format!("{}|{}", norm_key(&t.artist), norm_key(&t.title))
+    format!(
+        "{}|{}",
+        norm_key(&t.artist),
+        norm_key(strip_bracketed_suffix(&t.title))
+    )
+}
+
+/// Returns true when `cand` is the same album (or another edition/remaster/ensemble-credit
+/// variant) as `seed`, so an album never recommends itself.
+fn is_same_album(seed: &Album, cand: &Album) -> bool {
+    if cand.id == seed.id {
+        return true;
+    }
+    if !seed.mb_release_group_id.is_empty() && seed.mb_release_group_id == cand.mb_release_group_id
+    {
+        return true;
+    }
+    let st = norm_key(strip_bracketed_suffix(&seed.title));
+    let ct = norm_key(strip_bracketed_suffix(&cand.title));
+    if st.is_empty() || st != ct {
+        return false;
+    }
+    let sa = norm_key(&seed.artist);
+    let ca = norm_key(&cand.artist);
+    if sa == ca {
+        return true;
+    }
+    let min_len = sa.len().min(ca.len());
+    min_len >= 4 && (sa.starts_with(&ca) || ca.starts_with(&sa))
 }
 
 fn is_self_artist(
@@ -311,7 +344,6 @@ pub async fn similar_albums(
         }
     };
 
-    let seed_key = album_dedupe_key(&seed);
     let has_qobuz = svc.connected_qobuz().is_some();
     let has_sonic = !svc.sonic.is_empty()
         && seed.source == SOURCE_LOCAL
@@ -324,7 +356,7 @@ pub async fn similar_albums(
     let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
 
     if mode == SimilarMode::Qobuz {
-        return similar_albums_qobuz(svc, &seed, &seed_key, limit, available_modes).await;
+        return similar_albums_qobuz(svc, &seed, limit, available_modes).await;
     }
 
     let mut signals_used: Vec<&'static str> = Vec::new();
@@ -337,14 +369,7 @@ pub async fn similar_albums(
         signals_used.push("recommender");
     }
 
-    if collect_sonic_albums(
-        &svc.catalog,
-        &svc.sonic,
-        &seed.id,
-        &seed_key,
-        limit * 3,
-        &mut cands,
-    ) {
+    if collect_sonic_albums(&svc.catalog, &svc.sonic, &seed, limit * 3, &mut cands) {
         signals_used.push("sonic");
     }
     if mode.uses_recommender()
@@ -353,7 +378,7 @@ pub async fn similar_albums(
         let qobuz_items = fetch_qobuz_similar_albums(&svc.catalog, qb, &seed, limit * 2).await;
         if !qobuz_items.is_empty() {
             signals_used.push("qobuz");
-            merge_qobuz_albums(qobuz_items, &seed.id, &seed_key, &mut cands);
+            merge_qobuz_albums(qobuz_items, &seed, &mut cands);
         }
     }
 
@@ -378,7 +403,6 @@ pub async fn similar_albums(
 async fn similar_albums_qobuz(
     svc: &RecommendService,
     seed: &Album,
-    seed_key: &str,
     limit: usize,
     available_modes: Vec<&'static str>,
 ) -> UnifiedAlbumsResponse {
@@ -390,11 +414,11 @@ async fn similar_albums_qobuz(
             signals.push("qobuz");
             let mut seen = HashSet::new();
             for alb in qobuz_items {
-                if alb.id == seed.id {
+                if is_same_album(seed, &alb) {
                     continue;
                 }
                 let key = album_dedupe_key(&alb);
-                if key == seed_key || key == "|" || !seen.insert(key) {
+                if key == "|" || !seen.insert(key) {
                     continue;
                 }
                 items.push(alb);
@@ -448,8 +472,7 @@ fn group_centroid_stats(matches: &[(String, f32)]) -> (f32, f32) {
 fn collect_sonic_albums(
     catalog: &Catalog,
     sonic: &SonicIndex,
-    seed_id: &str,
-    seed_key: &str,
+    seed: &Album,
     top_k: usize,
     cands: &mut HashMap<String, AlbumCand>,
 ) -> bool {
@@ -466,25 +489,28 @@ fn collect_sonic_albums(
         }
     }
     let group_count = by_album.len();
-    if !by_album.contains_key(seed_id) {
+    if !by_album.contains_key(&seed.id) {
         return false;
     }
     // Score against all local album centroids so background stats match centroid-vs-centroid scale
-    let all_matches = sonic.similar_groups(&seed_id.to_string(), by_album, group_count.max(1));
+    let all_matches = sonic.similar_groups(&seed.id, by_album, group_count.max(1));
     if all_matches.is_empty() {
         return false;
     }
     let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
 
     for (alb_id, sim) in all_matches.into_iter().take(top_k.max(24)) {
-        if alb_id == seed_id {
+        if alb_id == seed.id {
             continue;
         }
         let Some(alb) = catalog.album(&alb_id) else {
             continue;
         };
+        if is_same_album(seed, &alb) {
+            continue;
+        }
         let key = album_dedupe_key(&alb);
-        if key == seed_key || key == "|" {
+        if key == "|" {
             continue;
         }
         let z = z_score(sim, bg_mean, bg_std);
@@ -523,21 +549,16 @@ async fn fetch_qobuz_similar_albums(
     }
 }
 
-fn merge_qobuz_albums(
-    items: Vec<Album>,
-    seed_id: &str,
-    seed_key: &str,
-    cands: &mut HashMap<String, AlbumCand>,
-) {
+fn merge_qobuz_albums(items: Vec<Album>, seed: &Album, cands: &mut HashMap<String, AlbumCand>) {
     for (rank, alb) in items.into_iter().enumerate() {
-        if alb.id == seed_id {
+        if is_same_album(seed, &alb) {
             continue;
         }
         if alb.track_count > 0 && alb.track_count < MIN_SIMILAR_ALBUM_TRACKS {
             continue;
         }
         let key = album_dedupe_key(&alb);
-        if key == seed_key || key == "|" {
+        if key == "|" {
             continue;
         }
         cands
@@ -1231,4 +1252,32 @@ fn rerank_and_cap_tracks(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_album(id: &str, artist: &str, title: &str) -> Album {
+        Album {
+            id: id.into(),
+            artist: artist.into(),
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn excludes_other_editions_and_ensemble_variants_of_seed_album() {
+        let seed = mk_album(
+            "local:1",
+            "Bill Evans Trio",
+            "Waltz For Debby [Original Jazz Classics Remasters]",
+        );
+        let qobuz_edition = mk_album("qobuz:0088807232326", "Bill Evans", "Waltz For Debby");
+        let different_album = mk_album("qobuz:123", "Bill Evans", "Sunday at the Village Vanguard");
+
+        assert!(is_same_album(&seed, &qobuz_edition));
+        assert!(!is_same_album(&seed, &different_album));
+    }
 }
