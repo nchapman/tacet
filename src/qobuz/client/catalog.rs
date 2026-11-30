@@ -326,19 +326,32 @@ impl Client {
         }
 
         let want_artist = norm_match_key(artist);
-        let want_title = norm_match_key(title);
+        let want_title_exact = norm_match_key(title);
+        let clean_title = strip_bracketed_suffix(title);
+        let want_title_base = norm_match_key(clean_title);
 
         if let Ok(detail) = self.get_artist_by_name(artist, 50).await
-            && let Some(id) =
-                pick_matching_album_id(&detail.albums, &want_artist, &want_title, false)
+            && let Some(id) = pick_matching_album_id(
+                &detail.albums,
+                &want_artist,
+                &want_title_exact,
+                &want_title_base,
+                false,
+            )
         {
             self.put_cached_album_match(artist, title, &id);
             return self.get_album(&id).await;
         }
 
-        let query = format!("{artist} {title}");
+        let query = format!("{artist} {clean_title}");
         let res = self.search(&query, 10, 0).await?;
-        let matched = pick_matching_album_id(&res.albums, &want_artist, &want_title, true);
+        let matched = pick_matching_album_id(
+            &res.albums,
+            &want_artist,
+            &want_title_exact,
+            &want_title_base,
+            true,
+        );
         let Some(id) = matched else {
             self.put_cached_album_match(artist, title, "");
             return Err(QobuzError::NotFound);
@@ -750,34 +763,123 @@ fn put_url_cache_locked(cache: &mut HashMap<i64, StreamInfo>, track_id: i64, inf
     cache.insert(track_id, info);
 }
 
+fn strip_bracketed_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(idx) = trimmed.find(['(', '['])
+        && idx > 0
+    {
+        let base = trimmed[..idx].trim();
+        if !base.is_empty() {
+            return base;
+        }
+    }
+    trimmed
+}
+
+fn artist_match_tier(
+    cand_artist: &str,
+    want_artist: &str,
+    require_artist_match: bool,
+) -> Option<u8> {
+    if !require_artist_match || want_artist.is_empty() {
+        return Some(2);
+    }
+    let cand_key = norm_match_key(cand_artist);
+    if cand_key == want_artist {
+        return Some(2);
+    }
+    // Allow ensemble/solo prefix variants like "Bill Evans" <-> "Bill Evans Trio" when
+    // the shorter normalized name is at least 4 characters.
+    let min_len = cand_key.len().min(want_artist.len());
+    if min_len >= 4 && (cand_key.starts_with(want_artist) || want_artist.starts_with(&cand_key)) {
+        return Some(1);
+    }
+    None
+}
+
 fn pick_matching_album_id(
     albums: &[Album],
     want_artist: &str,
-    want_title: &str,
+    want_title_exact: &str,
+    want_title_base: &str,
     require_artist_match: bool,
 ) -> Option<String> {
-    let mut fallback: Option<String> = None;
+    let mut best: Option<((u8, u8), String)> = None;
     for a in albums {
-        if require_artist_match
-            && !want_artist.is_empty()
-            && norm_match_key(&a.artist) != want_artist
-        {
+        let Some(artist_tier) = artist_match_tier(&a.artist, want_artist, require_artist_match)
+        else {
             continue;
-        }
+        };
         let raw_id = a.id.trim().strip_prefix("qobuz:").unwrap_or(a.id.trim());
         if raw_id.is_empty() {
             continue;
         }
-        if norm_match_key(&a.title) == want_title {
+        let cand_exact = norm_match_key(&a.title);
+        let cand_base = norm_match_key(strip_bracketed_suffix(&a.title));
+        let title_tier = if cand_exact == want_title_exact {
+            2
+        } else if !want_title_base.is_empty() && cand_base == want_title_base {
+            1
+        } else {
+            continue;
+        };
+        let rank = (artist_tier, title_tier);
+        if rank == (2, 2) {
             return Some(raw_id.to_string());
         }
-        if fallback.is_none()
-            && let Some(idx) = a.title.find(['(', '['])
-            && idx > 0
-            && norm_match_key(&a.title[..idx]) == want_title
-        {
-            fallback = Some(raw_id.to_string());
+        if best.as_ref().is_none_or(|(b, _)| rank > *b) {
+            best = Some((rank, raw_id.to_string()));
         }
     }
-    fallback
+    best.map(|(_, id)| id)
+}
+
+#[cfg(test)]
+mod match_tests {
+    use super::*;
+
+    fn mk_album(id: &str, artist: &str, title: &str) -> Album {
+        Album {
+            id: id.into(),
+            artist: artist.into(),
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn matches_local_bracketed_edition_against_clean_qobuz_title_and_prefers_exact_artist() {
+        let local_artist = "Bill Evans Trio";
+        let local_title = "Waltz For Debby [Original Jazz Classics Remasters]";
+        let want_artist = norm_match_key(local_artist);
+        let want_exact = norm_match_key(local_title);
+        let want_base = norm_match_key(strip_bracketed_suffix(local_title));
+
+        let albums = vec![
+            mk_album("qobuz:0088807232326", "Bill Evans", "Waltz For Debby"),
+            mk_album("qobuz:jw1i54aecp4pa", "Bill Evans Trio", "Waltz For Debby"),
+        ];
+        assert_eq!(
+            pick_matching_album_id(&albums, &want_artist, &want_exact, &want_base, true).as_deref(),
+            Some("jw1i54aecp4pa")
+        );
+
+        // Falls back to solo/ensemble prefix match ("Bill Evans") when exact artist isn't present.
+        let solo_only = vec![mk_album(
+            "qobuz:0088807232326",
+            "Bill Evans",
+            "Waltz For Debby (Remastered)",
+        )];
+        assert_eq!(
+            pick_matching_album_id(&solo_only, &want_artist, &want_exact, &want_base, true)
+                .as_deref(),
+            Some("0088807232326")
+        );
+
+        // Leading parenthetical title is not stripped to empty.
+        assert_eq!(
+            strip_bracketed_suffix("(What's the Story) Morning Glory?"),
+            "(What's the Story) Morning Glory?"
+        );
+    }
 }

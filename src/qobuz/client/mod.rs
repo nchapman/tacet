@@ -376,7 +376,7 @@ impl Client {
     pub(super) fn put_cached_album_match(&self, artist: &str, title: &str, album_id: &str) {
         let Some(kv) = &self.kv else { return };
         let k = format!(
-            "amatch:{}|{}",
+            "amatch2:{}|{}",
             norm_match_key(artist),
             norm_match_key(title)
         );
@@ -391,7 +391,7 @@ impl Client {
     pub(super) fn get_cached_album_match(&self, artist: &str, title: &str) -> Option<String> {
         let kv = self.kv.as_ref()?;
         let k = format!(
-            "amatch:{}|{}",
+            "amatch2:{}|{}",
             norm_match_key(artist),
             norm_match_key(title)
         );
