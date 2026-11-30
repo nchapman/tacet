@@ -313,7 +313,7 @@ fn space_and_select(
     let mut recent_raw_artists: Vec<String> = Vec::new();
 
     if let Some(seed) = seed_track {
-        let key = normalize_artist_key(&seed.artist);
+        let key = artist_spacing_key(&seed.artist);
         if !key.is_empty() {
             *artist_counts.entry(key.clone()).or_insert(0) += 1;
             recent_artists.push(key);
@@ -323,7 +323,7 @@ fn space_and_select(
 
     let has_transition = sonic_index.is_some() || rec_engine.is_some();
 
-    // Pass 1: strict artist window (including artist-graph family) + per-artist cap + smooth transitions
+    // Pass 1: strict artist window (including artist-graph family & ensemble variants) + per-artist cap + smooth transitions
     while chosen.len() < limit && !pool.is_empty() {
         let prev_track = chosen.last().map(|c| &c.track).or(seed_track);
 
@@ -336,7 +336,7 @@ fn space_and_select(
         let mut eligible_seen = 0usize;
 
         for (i, c) in pool.iter().enumerate() {
-            let ak = normalize_artist_key(&c.track.artist);
+            let ak = artist_spacing_key(&c.track.artist);
             let prior_count = if ak.is_empty() {
                 0
             } else {
@@ -380,7 +380,7 @@ fn space_and_select(
             break;
         };
         let cand = pool.remove(idx);
-        let ak = normalize_artist_key(&cand.track.artist);
+        let ak = artist_spacing_key(&cand.track.artist);
         if !ak.is_empty() {
             *artist_counts.entry(ak.clone()).or_insert(0) += 1;
             recent_artists.push(ak);
@@ -433,6 +433,47 @@ fn transition_similarity(
 
 pub(crate) fn normalize_artist_key(artist: &str) -> String {
     artist.trim().to_lowercase()
+}
+
+/// Normalizes an artist name for radio spacing and per-artist caps so ensemble
+/// credits ("Bill Evans Trio", "The Dave Brubeck Quartet", "Brad Mehldau Trio")
+/// share a spacing window and repeat budget with the leader's solo credit.
+fn artist_spacing_key(artist: &str) -> String {
+    const ENSEMBLE_SUFFIXES: &[&str] = &[
+        " jazz orchestra",
+        " big band",
+        " all stars",
+        " allstars",
+        " orchestra",
+        " collective",
+        " experience",
+        " ensemble",
+        " swingtet",
+        " quartet",
+        " quintet",
+        " project",
+        " sextet",
+        " septet",
+        " octet",
+        " group",
+        " trio",
+        " band",
+    ];
+    let mut s = artist.trim().to_lowercase();
+    if let Some(rest) = s.strip_prefix("the ")
+        && !rest.is_empty()
+    {
+        s = rest.to_string();
+    }
+    for suffix in ENSEMBLE_SUFFIXES {
+        if let Some(prefix) = s.strip_suffix(suffix) {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    s
 }
 
 fn canonical_track_key(track: &Track) -> String {
@@ -778,5 +819,68 @@ mod tests {
             "expected 6 distinct artists in first 6 slots, got {:?}",
             res.tracks.iter().map(|t| &t.artist).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn ensemble_variants_share_spacing_window_and_repeat_cap() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let cooldowns = RecentCooldowns::default();
+        let feedback = HashMap::new();
+        let exclude = HashSet::new();
+
+        let candidates = vec![
+            Candidate {
+                track: mk_track("local:1", "Bill Evans Trio", "Waltz for Debby", "", true),
+                score: 0.95,
+                source: CandidateSource::Shelf,
+            },
+            Candidate {
+                track: mk_track("local:2", "Bill Evans", "Peace Piece", "", true),
+                score: 0.94,
+                source: CandidateSource::Shelf,
+            },
+            Candidate {
+                track: mk_track("local:3", "Thelonious Monk", "Ruby, My Dear", "", true),
+                score: 0.85,
+                source: CandidateSource::Shelf,
+            },
+            Candidate {
+                track: mk_track("local:4", "Thelonious Monk Quartet", "Blue Monk", "", true),
+                score: 0.84,
+                source: CandidateSource::Shelf,
+            },
+            Candidate {
+                track: mk_track("local:5", "Oscar Peterson", "Night Train", "", true),
+                score: 0.83,
+                source: CandidateSource::Shelf,
+            },
+            Candidate {
+                track: mk_track("local:6", "Chick Corea", "Spain", "", true),
+                score: 0.82,
+                source: CandidateSource::Shelf,
+            },
+        ];
+
+        let res = rank_candidates(
+            candidates,
+            &RankContext {
+                seed_track: None,
+                opener_rule: OpenerRule::None,
+                exclude_track_ids: &exclude,
+                scope: RadioScope::All,
+                limit: 6,
+                cooldowns: &cooldowns,
+                feedback: &feedback,
+                now_unix: 1_700_000_000,
+                jitter: 0.0,
+            },
+            &mut rng,
+        );
+        // First 4 tracks must be 4 distinct artist families (Bill Evans Trio, Monk, Oscar, Chick)
+        // — Bill Evans and Thelonious Monk Quartet must be spaced past the window.
+        assert_eq!(res.tracks[0].artist, "Bill Evans Trio");
+        assert_eq!(res.tracks[1].artist, "Thelonious Monk");
+        assert_eq!(res.tracks[2].artist, "Oscar Peterson");
+        assert_eq!(res.tracks[3].artist, "Chick Corea");
     }
 }
