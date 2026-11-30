@@ -7,6 +7,7 @@ import { ALBUM_GRID_CLASS } from "@/components/AlbumShelf";
 import { useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { Button } from "@/components/ui/button";
+import { PageHeader } from "@/components/ui/PageHeader";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 
 interface PlaylistsViewProps {
@@ -32,25 +33,28 @@ export function PlaylistsView({ onOpenPlaylist, onPlay }: PlaylistsViewProps) {
   };
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-7xl px-4 sm:px-8 py-6 sm:py-8 space-y-6">
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex items-baseline gap-3">
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">Playlists</h1>
-          {!isLoading && (
-            <span className="text-xs font-mono text-muted-foreground/70">{fmtCount(playlists.length)}</span>
-          )}
+    <div className="flex h-full min-h-0 flex-col">
+      <PageHeader className="py-2.5">
+        <div className="mx-auto w-full max-w-7xl flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">Playlists</h1>
+            {!isLoading && (
+              <span className="text-xs font-mono text-muted-foreground">{fmtCount(playlists.length)}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleNewPlaylist}
+            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.06] px-3.5 text-xs font-medium text-foreground/85 transition-colors hover:border-white hover:bg-white hover:text-black cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New Playlist
+          </button>
         </div>
-        <Button
-          type="button"
-          size="sm"
-          className="h-9 rounded-full px-4"
-          onClick={handleNewPlaylist}
-        >
-          <Plus className="h-4 w-4" />
-          New Playlist
-        </Button>
-      </div>
+      </PageHeader>
+
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className="mx-auto max-w-7xl px-4 sm:px-8 pt-6 pb-10 space-y-6">
 
       {error && (
         <div className="rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200">
@@ -92,6 +96,7 @@ export function PlaylistsView({ onOpenPlaylist, onPlay }: PlaylistsViewProps) {
           ))}
         </div>
       )}
+        </div>
       </div>
     </div>
   );
