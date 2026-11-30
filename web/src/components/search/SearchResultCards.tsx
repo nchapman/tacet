@@ -6,13 +6,16 @@ import type {
   LibrarySearchResult,
   QueuePosition,
   QueueSource,
+  RadioSeedKind,
   Track,
 } from "@/api/types";
+import { RadioIconButton } from "@/components/RadioButton";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ExplicitBadge } from "@/components/ui/ExplicitBadge";
+import { Tip } from "@/components/ui/tooltip";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 
@@ -23,6 +26,8 @@ export function TopResultCard({
   onOpenArtist,
   onPlay,
   onAdd,
+  onStartRadio,
+  radioLoadingKey,
 }: {
   result: NonNullable<LibrarySearchResult["topResult"]>;
   onOpenAlbum: (album: Album) => void;
@@ -30,6 +35,8 @@ export function TopResultCard({
   onOpenArtist: (name: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  radioLoadingKey?: string | null;
 }) {
   const artistName =
     result.type === "artist"
@@ -60,14 +67,26 @@ export function TopResultCard({
         }}
         className="group relative flex h-[216px] flex-col justify-between rounded-2xl border border-white/[0.08] bg-white/[0.04] p-5 transition-colors hover:bg-white/[0.07] cursor-pointer"
       >
-        <div className="h-20 w-20 overflow-hidden rounded-full border border-white/10 bg-white/[0.06] shadow-lg">
-          {a.artworkUrl ? (
-            <AlbumArt artworkUrl={a.artworkUrl} alt={a.name} className="h-full w-full" />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center text-muted-foreground">
-              <UserRound className="h-8 w-8" />
-            </div>
-          )}
+        <div className="flex items-start justify-between gap-3">
+          <div className="h-20 w-20 overflow-hidden rounded-full border border-white/10 bg-white/[0.06] shadow-lg">
+            {a.artworkUrl ? (
+              <AlbumArt artworkUrl={a.artworkUrl} alt={a.name} className="h-full w-full" />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-muted-foreground">
+                <UserRound className="h-8 w-8" />
+              </div>
+            )}
+          </div>
+          <RadioIconButton
+            kind="artist"
+            seedId={a.name}
+            label={`Start ${a.name} Radio`}
+            onStartRadio={onStartRadio}
+            radioLoadingKey={radioLoadingKey}
+            variant="circle"
+            size="md"
+            stopPropagation
+          />
         </div>
         <div className="min-w-0">
           <div className="truncate text-2xl font-bold tracking-tight text-white">{a.name}</div>
@@ -120,28 +139,57 @@ export function TopResultCard({
             )}
           </div>
           <div className="flex items-center gap-1.5">
-            <Button
-              size="icon"
-              variant="secondary"
-              aria-label={`Queue ${alb.title}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onAdd({ type: "album", albumId: alb.id }, "end");
-              }}
-            >
-              <ListPlus className="h-4 w-4" />
-            </Button>
-            <Button
-              size="icon"
-              aria-label={`Play ${alb.title}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onPlay({ type: "album", albumId: alb.id }, 0);
-              }}
-              className="rounded-full bg-white text-black hover:bg-white/90"
-            >
-              <Play className="h-4 w-4 fill-current ml-0.5" />
-            </Button>
+            <Tip label="Play">
+              <Button
+                size="icon"
+                aria-label={`Play ${alb.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlay({ type: "album", albumId: alb.id }, 0);
+                }}
+                className="h-9 w-9 rounded-full bg-white text-black hover:bg-white/90"
+              >
+                <Play className="h-4 w-4 fill-current ml-0.5" />
+              </Button>
+            </Tip>
+            <Tip label="Play Next">
+              <Button
+                size="icon"
+                variant="secondary"
+                aria-label={`Play ${alb.title} next`}
+                className="h-9 w-9 rounded-full"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAdd({ type: "album", albumId: alb.id }, "next");
+                }}
+              >
+                <SkipForward className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <Tip label="Add to Queue">
+              <Button
+                size="icon"
+                variant="secondary"
+                aria-label={`Add ${alb.title} to queue`}
+                className="h-9 w-9 rounded-full"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAdd({ type: "album", albumId: alb.id }, "end");
+                }}
+              >
+                <ListPlus className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <RadioIconButton
+              kind="album"
+              seedId={alb.id}
+              label={`Start Radio from ${alb.title}`}
+              onStartRadio={onStartRadio}
+              radioLoadingKey={radioLoadingKey}
+              variant="circle"
+              size="md"
+              stopPropagation
+            />
           </div>
         </div>
         <div className="min-w-0">
@@ -179,23 +227,47 @@ export function TopResultCard({
         <div className="flex items-start justify-between gap-3">
           <AlbumArt artworkUrl={tr.artworkUrl} alt={tr.album || tr.title} className="h-20 w-20 rounded-xl shadow-lg" />
           <div className="flex items-center gap-1.5">
-            <Button
-              size="icon"
-              variant="secondary"
-              title="Play Next"
-              aria-label={`Play ${tr.title} next`}
-              onClick={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "next")}
-            >
-              <SkipForward className="h-4 w-4" />
-            </Button>
-            <Button
-              size="icon"
-              aria-label={`Play ${tr.title}`}
-              onClick={() => onPlay({ type: "tracks", trackIds: [tr.id] }, 0)}
-              className="rounded-full bg-white text-black hover:bg-white/90"
-            >
-              <Play className="h-4 w-4 fill-current ml-0.5" />
-            </Button>
+            <Tip label="Play">
+              <Button
+                size="icon"
+                aria-label={`Play ${tr.title}`}
+                onClick={() => onPlay({ type: "tracks", trackIds: [tr.id] }, 0)}
+                className="h-9 w-9 rounded-full bg-white text-black hover:bg-white/90"
+              >
+                <Play className="h-4 w-4 fill-current ml-0.5" />
+              </Button>
+            </Tip>
+            <Tip label="Play Next">
+              <Button
+                size="icon"
+                variant="secondary"
+                aria-label={`Play ${tr.title} next`}
+                className="h-9 w-9 rounded-full"
+                onClick={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "next")}
+              >
+                <SkipForward className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <Tip label="Add to Queue">
+              <Button
+                size="icon"
+                variant="secondary"
+                aria-label={`Add ${tr.title} to queue`}
+                className="h-9 w-9 rounded-full"
+                onClick={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
+              >
+                <ListPlus className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <RadioIconButton
+              kind="track"
+              seedId={tr.id}
+              label={`Start Radio from ${tr.title}`}
+              onStartRadio={onStartRadio}
+              radioLoadingKey={radioLoadingKey}
+              variant="circle"
+              size="md"
+            />
           </div>
         </div>
         <div className="min-w-0">
@@ -287,6 +359,8 @@ export function TrackResultRow({
   onQueue,
   onOpenArtist,
   onOpenAlbumId,
+  onStartRadio,
+  radioLoadingKey,
 }: {
   track: Track;
   active: boolean;
@@ -295,6 +369,8 @@ export function TrackResultRow({
   onQueue: () => void;
   onOpenArtist: () => void;
   onOpenAlbumId?: (albumId: string) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  radioLoadingKey?: string | null;
 }) {
   const qual = fmtQuality(track);
   const artistPrefetch = useArtistHoverPrefetch(track.albumArtist || track.artist);
@@ -314,7 +390,7 @@ export function TrackResultRow({
         className="relative h-10 w-10 shrink-0 overflow-hidden rounded-md ring-1 ring-white/10 cursor-pointer"
       >
         <AlbumArt artworkUrl={track.artworkUrl} alt={track.album || track.title} className="h-full w-full" />
-        <span className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 transition-opacity group-hover:opacity-100">
+        <span className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100">
           <Play className="h-4 w-4 fill-white text-white ml-0.5" />
         </span>
       </button>
@@ -365,18 +441,19 @@ export function TrackResultRow({
         </span>
       )}
 
+      <span className="w-10 text-right font-mono text-xs tabular-nums text-muted-foreground">
+        {fmtDuration(track.durationSec)}
+      </span>
+
       <TrackRowActions
         trackId={track.id}
         trackTitle={track.title}
         onPlayNext={onPlayNext}
         onAddToQueue={onQueue}
-        hoverReveal="none"
-        className="opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+        onStartRadio={onStartRadio}
+        radioLoadingKey={radioLoadingKey}
+        hoverReveal="sm"
       />
-
-      <span className="w-10 text-right font-mono text-xs tabular-nums text-muted-foreground">
-        {fmtDuration(track.durationSec)}
-      </span>
     </div>
   );
 }

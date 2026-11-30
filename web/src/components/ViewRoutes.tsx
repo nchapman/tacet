@@ -57,6 +57,8 @@ export function SearchRoute({
   onOpenArtist,
   onPlay,
   onAdd,
+  onStartRadio,
+  radioLoadingKey,
 }: {
   focusNonce: number;
   qobuzStatus: ReturnType<typeof useTacet>["qobuzStatus"];
@@ -66,6 +68,8 @@ export function SearchRoute({
   onOpenArtist: (artistName: string, qobuzArtistId?: number) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  radioLoadingKey?: string | null;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const query = searchParams.get("q") ?? "";
@@ -93,6 +97,8 @@ export function SearchRoute({
       onOpenArtist={onOpenArtist}
       onPlay={onPlay}
       onAdd={onAdd}
+      onStartRadio={onStartRadio}
+      radioLoadingKey={radioLoadingKey}
     />
   );
 }

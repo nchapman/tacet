@@ -357,6 +357,8 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   onOpenArtist={openArtist}
                   onPlay={handlePlay}
                   onAdd={handleAdd}
+                  onStartRadio={handleStartRadio}
+                  radioLoadingKey={tacet.radioLoadingKey}
                 />
               }
             />

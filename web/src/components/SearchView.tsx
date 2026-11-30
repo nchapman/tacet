@@ -1,7 +1,7 @@
 import { Loader2, Search, Sparkles, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { fmtCount } from "@/api/format";
-import type { Album, QobuzArtist, QobuzStatus, QueuePosition, QueueSource } from "@/api/types";
+import type { Album, QobuzArtist, QobuzStatus, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
 import { ArtistResultCard, TopResultCard, TrackResultRow } from "@/components/search/SearchResultCards";
 import { useUnifiedSearch } from "@/components/search/useUnifiedSearch";
@@ -19,6 +19,8 @@ interface SearchViewProps {
   onOpenArtist: (name: string, qobuzArtistId?: number) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string) => void;
+  radioLoadingKey?: string | null;
 }
 
 export function SearchView({
@@ -32,6 +34,8 @@ export function SearchView({
   onOpenArtist,
   onPlay,
   onAdd,
+  onStartRadio,
+  radioLoadingKey,
 }: SearchViewProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const trimmed = query.trim();
@@ -156,6 +160,8 @@ export function SearchView({
                           onOpenArtist={(name) => onOpenArtist(name)}
                           onPlay={onPlay}
                           onAdd={onAdd}
+                          onStartRadio={onStartRadio}
+                          radioLoadingKey={radioLoadingKey}
                         />
                       </div>
                     )}
@@ -174,6 +180,8 @@ export function SearchView({
                               onQueue={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
                               onOpenArtist={() => onOpenArtist(tr.albumArtist || tr.artist)}
                               onOpenAlbumId={onOpenAlbumId}
+                              onStartRadio={onStartRadio}
+                              radioLoadingKey={radioLoadingKey}
                             />
                           ))}
                         </div>
@@ -297,6 +305,8 @@ export function SearchView({
                               onQueue={() => onAdd({ type: "tracks", trackIds: [tr.id] }, "end")}
                               onOpenArtist={() => onOpenArtist(tr.albumArtist || tr.artist)}
                               onOpenAlbumId={onOpenAlbumId}
+                              onStartRadio={onStartRadio}
+                              radioLoadingKey={radioLoadingKey}
                             />
                           ))}
                         </div>
