@@ -12,6 +12,7 @@ const ARTIST_WINDOW: usize = 4;
 const MAX_TRACKS_PER_ARTIST: usize = 3;
 const TRANSITION_LOOKAHEAD: usize = 16;
 const TRANSITION_WEIGHT: f32 = 0.12;
+const ARTIST_REPEAT_PENALTY: f32 = 0.14;
 
 /// Optional rule to hoist a matching opener track to index 0 when no exact `seed_track`
 /// is pinned (Album Radio hoists a track from the album; Artist Radio hoists the top
@@ -336,8 +337,11 @@ fn space_and_select(
 
         for (i, c) in pool.iter().enumerate() {
             let ak = normalize_artist_key(&c.track.artist);
-            if !ak.is_empty() {
-                if artist_counts.get(&ak).copied().unwrap_or(0) >= MAX_TRACKS_PER_ARTIST {
+            let prior_count = if ak.is_empty() {
+                0
+            } else {
+                let count = artist_counts.get(&ak).copied().unwrap_or(0);
+                if count >= MAX_TRACKS_PER_ARTIST {
                     continue;
                 }
                 if window_keys.iter().any(|r| r == &ak) {
@@ -350,17 +354,18 @@ fn space_and_select(
                 {
                     continue;
                 }
-            }
+                count
+            };
 
-            if !has_transition {
-                best_idx = Some(i);
-                break;
-            }
-
-            let trans = prev_track
-                .map(|p| transition_similarity(p, &c.track, sonic_index, rec_engine))
-                .unwrap_or(0.0);
-            let eff = c.score + TRANSITION_WEIGHT * trans.max(0.0);
+            let trans = if has_transition {
+                prev_track
+                    .map(|p| transition_similarity(p, &c.track, sonic_index, rec_engine))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let repeat_penalty = prior_count as f32 * ARTIST_REPEAT_PENALTY;
+            let eff = c.score + TRANSITION_WEIGHT * trans.max(0.0) - repeat_penalty;
             if eff > best_eff {
                 best_eff = eff;
                 best_idx = Some(i);
@@ -717,5 +722,61 @@ mod tests {
         );
         assert_eq!(art_res.tracks[0].id, "local:alb2");
         assert_eq!(art_res.tracks[1].id, "local:other1");
+    }
+
+    #[test]
+    fn repeat_penalty_spreads_fresh_artists_before_repeating() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let cooldowns = RecentCooldowns::default();
+        let feedback = HashMap::new();
+        let exclude = HashSet::new();
+
+        // 6 artists with close scores, 2 tracks each: first 6 slots should visit all 6 artists
+        // instead of cycling the top 4 artists twice before reaching artists 5 and 6.
+        let mut candidates = Vec::new();
+        for (i, artist) in [
+            "Artist A", "Artist B", "Artist C", "Artist D", "Artist E", "Artist F",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let score = 0.90 - i as f32 * 0.015;
+            for t in 1..=2 {
+                candidates.push(Candidate {
+                    track: mk_track(
+                        &format!("local:{i}_{t}"),
+                        artist,
+                        &format!("Track {t}"),
+                        "",
+                        true,
+                    ),
+                    score,
+                    source: CandidateSource::Shelf,
+                });
+            }
+        }
+
+        let res = rank_candidates(
+            candidates,
+            &RankContext {
+                seed_track: None,
+                opener_rule: OpenerRule::None,
+                exclude_track_ids: &exclude,
+                scope: RadioScope::All,
+                limit: 8,
+                cooldowns: &cooldowns,
+                feedback: &feedback,
+                now_unix: 1_700_000_000,
+                jitter: 0.0,
+            },
+            &mut rng,
+        );
+        let first_six: HashSet<&str> = res.tracks[..6].iter().map(|t| t.artist.as_str()).collect();
+        assert_eq!(
+            first_six.len(),
+            6,
+            "expected 6 distinct artists in first 6 slots, got {:?}",
+            res.tracks.iter().map(|t| &t.artist).collect::<Vec<_>>()
+        );
     }
 }
