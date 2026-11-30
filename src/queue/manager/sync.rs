@@ -262,16 +262,16 @@ impl Manager {
             let prev_dur = zi.status.duration;
             let foreign = !st.track_uri.is_empty() && is_foreign_track_uri(&zi, &st.track_uri);
             let repeat_one_via_manager = is_manager_repeat_one(&zi, &ctrl);
-            let native_repeat_one_moved =
-                !foreign && repeat_one_via_manager && device_advanced_index(&zi, &st);
+            let suppress_device_index =
+                should_suppress_device_index(&zi, &st, foreign, repeat_one_via_manager);
 
             let (vol_changed, mut pb_changed) =
-                apply_poll_status(&mut zi, &st, !native_repeat_one_moved);
+                apply_poll_status(&mut zi, &st, !suppress_device_index);
             let new_state = PlaybackState::normalize(&zi.status.state);
 
             if foreign {
                 recorded_event = flush_active_listen(&mut zi, &zone_id, FlushReason::Interrupted);
-            } else if native_repeat_one_moved {
+            } else if suppress_device_index {
                 recorded_event = flush_active_listen(&mut zi, &zone_id, FlushReason::NaturalEnd);
                 need_advance = true;
             }
@@ -401,6 +401,15 @@ fn is_foreign_track_uri(zi: &ZoneInner, uri: &str) -> bool {
         return false;
     }
     !uri.contains("/media/local/") && !uri.contains("/media/qobuz/")
+}
+
+fn should_suppress_device_index(
+    zi: &ZoneInner,
+    st: &crate::upnp::TransportStatus,
+    foreign: bool,
+    repeat_one_via_manager: bool,
+) -> bool {
+    !foreign && (repeat_one_via_manager || zi.native_queue_dirty) && device_advanced_index(zi, st)
 }
 
 fn is_manager_repeat_one(zi: &ZoneInner, ctrl: &Arc<dyn Controller>) -> bool {

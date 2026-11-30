@@ -153,6 +153,24 @@ pub trait Controller: Send + Sync {
 pub trait QueueController: Send + Sync {
     async fn replace_queue(&self, items: &[MediaItem], start_index: usize) -> Result<()>;
     async fn append_queue(&self, items: &[MediaItem]) -> Result<()>;
+    /// Inserts `items` at 0-based `insert_at` in a queue that currently has `prev_len` items.
+    /// Default appends to the end and moves each item into place; renderers with native
+    /// positional insert (e.g. LinkPlay's `AppendTracksInQueueEx`) override this.
+    async fn insert_queue_at(
+        &self,
+        prev_len: usize,
+        insert_at: usize,
+        items: &[MediaItem],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.append_queue(items).await?;
+        for i in 0..items.len() {
+            self.move_queue_item(prev_len + i, insert_at + i).await?;
+        }
+        Ok(())
+    }
     async fn remove_queue_range(&self, start: usize, end: usize) -> Result<()>;
     async fn move_queue_item(&self, from: usize, to: usize) -> Result<()>;
     async fn play_index(&self, index: usize) -> Result<()>;

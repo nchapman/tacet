@@ -400,6 +400,148 @@ mod tests {
         mgr.close();
     }
 
+    struct RecordingNative {
+        info: crate::upnp::RendererInfo,
+        replaced: std::sync::Mutex<Vec<(Vec<String>, usize)>>,
+        played_indices: std::sync::Mutex<Vec<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::upnp::Controller for RecordingNative {
+        fn info(&self) -> crate::upnp::RendererInfo {
+            self.info.clone()
+        }
+        fn local_ip(&self) -> String {
+            "127.0.0.1".into()
+        }
+        async fn set_uri(&self, _item: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_next_uri(&self, _item: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn play(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn pause(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn seek(&self, _pos: std::time::Duration) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn status(&self) -> crate::upnp::Result<crate::upnp::TransportStatus> {
+            Ok(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                ..Default::default()
+            })
+        }
+        async fn set_volume(&self, _vol: i32) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_mute(&self, _muted: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        fn as_queue_controller(&self) -> Option<&dyn crate::upnp::QueueController> {
+            Some(self)
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::upnp::QueueController for RecordingNative {
+        async fn replace_queue(
+            &self,
+            items: &[crate::upnp::MediaItem],
+            start_index: usize,
+        ) -> crate::upnp::Result<()> {
+            self.replaced
+                .lock()
+                .unwrap()
+                .push((items.iter().map(|m| m.id.clone()).collect(), start_index));
+            Ok(())
+        }
+        async fn append_queue(&self, _items: &[crate::upnp::MediaItem]) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn remove_queue_range(&self, _s: usize, _e: usize) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn move_queue_item(&self, _from: usize, _to: usize) -> crate::upnp::Result<()> {
+            Err(crate::upnp::UpnpError::ActionUnsupported)
+        }
+        async fn play_index(&self, idx: usize) -> crate::upnp::Result<()> {
+            self.played_indices.lock().unwrap().push(idx);
+            Ok(())
+        }
+        async fn next(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn previous(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_loop_mode(&self, _repeat: &str, _shuffle: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn play_next_reloads_native_queue_on_next_when_move_fails() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let mock = Arc::new(RecordingNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:wiim".into(),
+                name: "Living Room Wiim".into(),
+                kind: "linkplay".into(),
+                ..Default::default()
+            },
+            replaced: std::sync::Mutex::new(Vec::new()),
+            played_indices: std::sync::Mutex::new(Vec::new()),
+        });
+        mgr.register_renderer(mock.clone());
+
+        // Start a 3-track album, insert track 99 as Play Next (native move_queue_item fails), then press Next.
+        mgr.set_queue(
+            "upnp:wiim",
+            vec![test_track(1), test_track(2), test_track(3)],
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+        mgr.play_next("upnp:wiim", vec![test_track(99)])
+            .await
+            .unwrap();
+        let snap = mgr.next("upnp:wiim").await.unwrap();
+
+        assert_eq!(snap.current_index, 1);
+        assert_eq!(snap.current_track.unwrap().id, "local:99");
+        // Must NOT call play_index(1) on the stale device queue; must reload via replace_queue starting at index 1.
+        assert!(mock.played_indices.lock().unwrap().is_empty());
+        {
+            let replaced = mock.replaced.lock().unwrap();
+            assert_eq!(replaced.len(), 2);
+            assert_eq!(
+                replaced[1],
+                (
+                    vec![
+                        "local:1".to_string(),
+                        "local:99".to_string(),
+                        "local:2".to_string(),
+                        "local:3".to_string(),
+                    ],
+                    1,
+                )
+            );
+        }
+
+        // Once reloaded, subsequent next() uses native play_index cleanly.
+        mgr.next("upnp:wiim").await.unwrap();
+        assert_eq!(*mock.played_indices.lock().unwrap(), vec![2]);
+
+        mgr.close();
+    }
+
     #[tokio::test]
     async fn event_log_writes_jsonl_for_sse_and_gena() {
         struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);

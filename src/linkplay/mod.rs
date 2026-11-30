@@ -201,7 +201,42 @@ impl QueueController for LinkplayRenderer {
     }
 
     async fn append_queue(&self, items: &[MediaItem]) -> Result<()> {
-        self.append_queue_named(CURRENT_QUEUE, items).await
+        self.append_queue_named(TACET_LIST_NAME, items).await
+    }
+
+    async fn insert_queue_at(
+        &self,
+        prev_len: usize,
+        insert_at: usize,
+        items: &[MediaItem],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if insert_at >= prev_len {
+            return self.append_queue(items).await;
+        }
+        // Linkplay's AppendTracksInQueueEx with Direction=1 inserts after 1-based StartIndex
+        // (so StartIndex = insert_at inserts at 0-based insert_at for insert_at >= 1).
+        // StartIndex=0 appends to the end on Linkplay firmware, so head-insert is unsupported.
+        if insert_at == 0 {
+            return Err(UpnpError::ActionUnsupported);
+        }
+        let sinks = self.base.info().sink_protocols;
+        let mut offset = 0;
+        while offset < items.len() {
+            let end = (offset + LINKPLAY_BATCH_SIZE).min(items.len());
+            let qctx = build_queue_context_xml(TACET_LIST_NAME, &items[offset..end], &sinks);
+            let body = format!(
+                "<QueueContext>{}</QueueContext><Direction>1</Direction><StartIndex>{}</StartIndex><Play>0</Play><Action>0</Action>",
+                escape_xml_text(&qctx),
+                insert_at + offset,
+            );
+            self.soap_call_no_retry("AppendTracksInQueueEx", &body)
+                .await?;
+            offset = end;
+        }
+        Ok(())
     }
 
     async fn remove_queue_range(&self, start: usize, end: usize) -> Result<()> {
@@ -210,7 +245,7 @@ impl QueueController for LinkplayRenderer {
         }
         // Note: Linkplay firmware literally spells the tag "RangStart" / "RangEnd".
         let body = format!(
-            "<QueueName>{CURRENT_QUEUE}</QueueName><RangStart>{}</RangStart><RangEnd>{}</RangEnd><Action>0</Action>",
+            "<QueueName>{TACET_LIST_NAME}</QueueName><RangStart>{}</RangStart><RangEnd>{}</RangEnd><Action>0</Action>",
             start + 1,
             end + 1
         );
@@ -223,7 +258,7 @@ impl QueueController for LinkplayRenderer {
             return Ok(());
         }
         let body = format!(
-            "<QueueName>{CURRENT_QUEUE}</QueueName><IndexList>{}</IndexList><ToIndex>{}</ToIndex>",
+            "<QueueName>{TACET_LIST_NAME}</QueueName><IndexList>{}</IndexList><ToIndex>{}</ToIndex>",
             from + 1,
             to + 1
         );
@@ -233,7 +268,7 @@ impl QueueController for LinkplayRenderer {
 
     async fn play_index(&self, index: usize) -> Result<()> {
         let body = format!(
-            "<QueueName>{CURRENT_QUEUE}</QueueName><Index>{}</Index>",
+            "<QueueName>{TACET_LIST_NAME}</QueueName><Index>{}</Index>",
             index + 1
         );
         self.soap_call("PlayQueueWithIndex", &body).await?;
@@ -395,26 +430,63 @@ mod tests {
         let err = lp.replace_queue(&items, 0).await.unwrap_err();
         assert!(matches!(err, UpnpError::SoapFault { code: 701, .. }));
 
-        let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 3);
-        assert!(recorded[0].0.contains("CreateQueue"));
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert!(recorded[0].0.contains("CreateQueue"));
+            assert!(
+                recorded[0]
+                    .1
+                    .contains("&lt;TrackNumber&gt;50&lt;/TrackNumber&gt;")
+            );
+            assert!(recorded[1].0.contains("AppendTracksInQueue"));
+            assert!(
+                recorded[1]
+                    .1
+                    .contains("&lt;ListName&gt;tacet&lt;/ListName&gt;")
+            );
+            assert!(
+                recorded[1]
+                    .1
+                    .contains("&lt;TrackNumber&gt;5&lt;/TrackNumber&gt;")
+            );
+        }
+
+        // append_queue, insert_queue_at, move_queue_item, remove_queue_range, and play_index
+        // must all target "tacet" (matching CreateQueue), not "CurrentQueue".
+        calls.lock().unwrap().clear();
+        lp.append_queue(&items[..1]).await.unwrap();
+        lp.insert_queue_at(13, 1, &items[1..2]).await.unwrap();
+        lp.move_queue_item(13, 1).await.unwrap();
+        lp.remove_queue_range(2, 2).await.unwrap();
+        let _ = lp.play_index(1).await;
+        assert_linkplay_queue_mutations(&calls.lock().unwrap());
+
+        srv.abort();
+    }
+
+    fn assert_linkplay_queue_mutations(recorded: &[(String, String)]) {
+        assert_eq!(recorded.len(), 5);
+        assert!(recorded[0].0.contains("AppendTracksInQueue\""));
         assert!(
             recorded[0]
                 .1
-                .contains("&lt;TrackNumber&gt;50&lt;/TrackNumber&gt;")
+                .contains("&lt;ListName&gt;tacet&lt;/ListName&gt;")
         );
-        assert!(recorded[1].0.contains("AppendTracksInQueue"));
+        assert!(recorded[1].0.contains("AppendTracksInQueueEx"));
         assert!(
             recorded[1]
                 .1
                 .contains("&lt;ListName&gt;tacet&lt;/ListName&gt;")
         );
-        assert!(
-            recorded[1]
-                .1
-                .contains("&lt;TrackNumber&gt;5&lt;/TrackNumber&gt;")
-        );
-
-        srv.abort();
+        assert!(recorded[1].1.contains(
+            "<Direction>1</Direction><StartIndex>1</StartIndex><Play>0</Play><Action>0</Action>"
+        ));
+        assert!(recorded[2].0.contains("MoveTracksInQueue"));
+        assert!(recorded[2].1.contains("<QueueName>tacet</QueueName>"));
+        assert!(recorded[3].0.contains("RemoveTracksInQueue"));
+        assert!(recorded[3].1.contains("<QueueName>tacet</QueueName>"));
+        assert!(recorded[4].0.contains("PlayQueueWithIndex"));
+        assert!(recorded[4].1.contains("<QueueName>tacet</QueueName>"));
     }
 }

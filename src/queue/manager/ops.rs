@@ -261,14 +261,27 @@ impl Manager {
                 self.start_current_locked(zone_id, &z, &ctrl, true).await?;
             }
         } else if let Some(qc) = ctrl.as_queue_controller() {
-            let mut media_items = Vec::with_capacity(new_items.len());
-            for it in &new_items {
-                if let Ok((mi, _)) = self.build_media_item(&it.track, &ctrl, requested_q).await {
-                    media_items.push(mi);
+            let already_dirty = z
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .native_queue_dirty;
+            if !already_dirty {
+                let mut media_items = Vec::with_capacity(new_items.len());
+                for it in &new_items {
+                    if let Ok((mi, _)) = self.build_media_item(&it.track, &ctrl, requested_q).await
+                    {
+                        media_items.push(mi);
+                    }
                 }
-            }
-            if !media_items.is_empty() {
-                let _ = qc.append_queue(&media_items).await;
+                if media_items.len() != new_items.len()
+                    || qc.append_queue(&media_items).await.is_err()
+                {
+                    z.inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .native_queue_dirty = true;
+                }
             }
         }
 
@@ -348,10 +361,17 @@ impl Manager {
         prev_len: usize,
         insert_at: usize,
     ) {
-        let (ctrl, req_q) = {
+        let (ctrl, req_q, already_dirty) = {
             let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&zi.ctrl), zi.audio_quality)
+            (
+                Arc::clone(&zi.ctrl),
+                zi.audio_quality,
+                zi.native_queue_dirty,
+            )
         };
+        if already_dirty {
+            return;
+        }
         let Some(qc) = ctrl.as_queue_controller() else {
             return;
         };
@@ -361,18 +381,19 @@ impl Manager {
                 media_items.push(mi);
             }
         }
-        if media_items.is_empty() {
+        if media_items.len() != added_tracks.len() {
+            z.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .native_queue_dirty = true;
             return;
         }
-        if let Err(e) = qc.append_queue(&media_items).await {
-            tracing::warn!(zone = %zone_id, error = %e, "native append_queue failed during play_next");
-            return;
-        }
-        for i in 0..media_items.len() {
-            if let Err(e) = qc.move_queue_item(prev_len + i, insert_at + i).await {
-                tracing::warn!(zone = %zone_id, error = %e, "native move_queue_item failed during play_next");
-                break;
-            }
+        if let Err(e) = qc.insert_queue_at(prev_len, insert_at, &media_items).await {
+            tracing::warn!(zone = %zone_id, error = %e, "native insert_queue_at failed during play_next");
+            z.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .native_queue_dirty = true;
         }
     }
 
@@ -443,6 +464,10 @@ impl Manager {
             && let Err(e) = qc.remove_queue_range(index, index).await
         {
             tracing::warn!(zone = %zone_id, index, error = %e, "native remove_queue_range failed");
+            z.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .native_queue_dirty = true;
         }
         if removed_current {
             let has_items = !z
@@ -532,6 +557,10 @@ impl Manager {
             && let Err(e) = qc.move_queue_item(from, to).await
         {
             tracing::warn!(zone = %zone_id, from, to, error = %e, "native move_queue_item failed");
+            z.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .native_queue_dirty = true;
         }
 
         Ok(self.snapshot_zone(zone_id, z))
@@ -553,6 +582,7 @@ impl Manager {
             zi.next_preloaded = false;
             zi.next_uri.clear();
             zi.next_index = -1;
+            zi.native_queue_dirty = false;
             zi.status.state = "STOPPED".into();
             zi.status.position = Duration::ZERO;
             zi.status.duration = Duration::ZERO;
@@ -641,7 +671,12 @@ impl Manager {
         index: usize,
     ) -> Result<()> {
         if let Some(qc) = ctrl.as_queue_controller() {
-            if qc.play_index(index).await.is_ok() {
+            let native_dirty = z
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .native_queue_dirty;
+            if !native_dirty && qc.play_index(index).await.is_ok() {
                 let (flushed, pb_ev) = {
                     let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let tr = zi.queue.get(index).map(|it| it.track.clone());
@@ -1253,6 +1288,10 @@ impl Manager {
             if !all_media.is_empty() && qc.replace_queue(&all_media, native_cur_idx).await.is_ok() {
                 // Ensure persisted repeat mode is synced and device-side shuffle is off.
                 let _ = qc.set_loop_mode(repeat_mode.as_str(), false).await;
+                z.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .native_queue_dirty = false;
                 self.finish_start_locked(zone_id, z, cur_item, &media_item, eff_q, false);
                 return Ok(());
             }
