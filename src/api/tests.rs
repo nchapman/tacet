@@ -1538,3 +1538,215 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     assert_eq!(recorded[5], "delete");
     srv.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
+    use axum::{Router, routing::get};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    // Mock Qobuz server supporting playlist create, addTracks, get (including ptid=0 case),
+    // and simulating remote deletion.
+    #[derive(Clone)]
+    struct MockState {
+        remote_tracks: Arc<Mutex<Vec<serde_json::Value>>>,
+        include_playlist: Arc<Mutex<bool>>,
+    }
+    let ms = MockState {
+        remote_tracks: Arc::new(Mutex::new(vec![])),
+        include_playlist: Arc::new(Mutex::new(true)),
+    };
+
+    let ms_user = ms.clone();
+    let ms_get = ms.clone();
+    let ms_add = ms.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/playlist/getUserPlaylists",
+            get(move || {
+                let inc = *ms_user.include_playlist.lock().unwrap();
+                let items = if inc {
+                    vec![serde_json::json!({
+                        "id": 500,
+                        "name": "Hybrid Set",
+                        "description": "",
+                        "owner": { "id": 77 },
+                        "tracks_count": ms_user.remote_tracks.lock().unwrap().len(),
+                        "created_at": 1_700_000_000,
+                        "updated_at": 1_700_000_000
+                    })]
+                } else {
+                    vec![]
+                };
+                async move {
+                    Json(serde_json::json!({
+                        "playlists": { "total": items.len(), "items": items }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/playlist/get",
+            get(move || {
+                let items = ms_get.remote_tracks.lock().unwrap().clone();
+                async move {
+                    Json(serde_json::json!({
+                        "id": 500,
+                        "name": "Hybrid Set",
+                        "tracks": { "total": items.len(), "items": items }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/playlist/create",
+            axum::routing::post(|| async {
+                Json(serde_json::json!({ "id": 500, "name": "Hybrid Set" }))
+            }),
+        )
+        .route(
+            "/playlist/addTracks",
+            axum::routing::post(
+                move |axum::Form(q): axum::Form<HashMap<String, String>>| {
+                    let tids = q.get("track_ids").cloned().unwrap_or_default();
+                    let no_dup = q.get("no_duplicate").map(String::as_str) == Some("true");
+                    let mut tracks = ms_add.remote_tracks.lock().unwrap();
+                    for part in tids.split(',').filter(|s| !s.is_empty()) {
+                        let tid: i64 = part.parse().unwrap_or(0);
+                        if no_dup && tracks.iter().any(|t| t["id"].as_i64() == Some(tid)) {
+                            continue;
+                        }
+                        let ptid = 9000 + tracks.len() as i64 + 1;
+                        tracks.push(serde_json::json!({
+                            "id": tid,
+                            "playlist_track_id": ptid,
+                            "title": format!("QTrack {tid}"),
+                            "duration": 200,
+                            "streamable": true,
+                            "performer": { "id": 1, "name": "Artist" },
+                            "album": { "id": "a1", "title": "Album", "artist": { "id": 1, "name": "Artist" } }
+                        }));
+                    }
+                    async { Json(serde_json::json!({ "id": 500 })) }
+                },
+            ),
+        )
+        .route(
+            "/track/search",
+            get(|| async { Json(serde_json::json!({ "tracks": { "items": [] } })) }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url: format!("http://{addr}"),
+        app_id: "test_app".into(),
+        app_secret: "test_secret".into(),
+        auth_token: "test_token".into(),
+        ..Default::default()
+    });
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(
+        Arc::clone(&cat),
+        Some(Arc::clone(&qb)),
+        4320,
+        StreamMode::Relay,
+    );
+    let state = AppState::new(Arc::clone(&cat), Some(qb), mgr, None, String::new());
+    let app = build_router(state);
+
+    // 1. Create hybrid playlist [qobuz:101, local:bootleg, qobuz:102] with syncToQobuz=true.
+    let created = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists",
+            r#"{"name":"Hybrid Set","syncToQobuz":true,"tracks":[
+                {"trackId":"qobuz:101","title":"First","artist":"Artist"},
+                {"trackId":"local:bootleg","title":"Bootleg","artist":"Unknown"},
+                {"trackId":"qobuz:102","title":"Second","artist":"Artist"}
+            ]}"#,
+        )
+        .await,
+    )
+    .await;
+    let pl_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["source"], "qobuz");
+    assert_eq!(created["items"][1]["trackId"], "local:bootleg");
+    assert_eq!(created["items"][1]["notSynced"], true);
+
+    // 2. Add duplicate (qobuz:101) + new (qobuz:103): verify exact added=1, skipped=1!
+    let add_res = json_body(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/playlists/{pl_id}/tracks"),
+            r#"{"trackIds":["qobuz:101","qobuz:103"]}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(add_res["added"], 1);
+    assert_eq!(add_res["skipped"], 1);
+
+    // 3. Interleaved local-only track stays anchored right after qobuz:101 across sync!
+    let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let after_sync =
+        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+    let tids: Vec<&str> = after_sync["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["trackId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tids,
+        vec!["qobuz:101", "local:bootleg", "qobuz:102", "qobuz:103"]
+    );
+
+    // 4. Upfront validation rejects empty trackId without mutating Qobuz.
+    let bad_add = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/playlists/{pl_id}/tracks"),
+        r#"{"trackIds":["qobuz:999",""]}"#,
+    )
+    .await;
+    assert_eq!(bad_add.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Remote track with playlist_track_id == 0 does NOT duplicate on repeated syncs!
+    {
+        let mut rt = ms.remote_tracks.lock().unwrap();
+        rt.push(serde_json::json!({
+            "id": 204,
+            "playlist_track_id": 0,
+            "title": "Zero Ptid",
+            "duration": 180,
+            "streamable": true,
+            "performer": { "id": 1, "name": "Artist" },
+            "album": { "id": "a1", "title": "Album", "artist": { "id": 1, "name": "Artist" } }
+        }));
+    }
+    let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let after_zero =
+        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+    assert_eq!(after_zero["items"].as_array().unwrap().len(), 5);
+
+    // 6. Logout demotes hybrid playlist to local & preserves local:bootleg!
+    let logout_res = send(&app, Method::DELETE, "/api/v1/qobuz/session", "").await;
+    assert_eq!(logout_res.status(), StatusCode::OK);
+    let after_logout =
+        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+    assert_eq!(after_logout["source"], "local");
+    assert_eq!(after_logout["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after_logout["items"][0]["trackId"], "local:bootleg");
+
+    srv.abort();
+}

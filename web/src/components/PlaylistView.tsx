@@ -114,7 +114,9 @@ export function PlaylistView({
 
   const openDuplicate = () => {
     if (!playlist) return;
-    setDupName(`${playlist.name} (Copy)`);
+    const suffix = " (Copy)";
+    const base = playlist.name.slice(0, Math.max(1, 160 - suffix.length));
+    setDupName(`${base}${suffix}`);
     setDupSyncToQobuz(qobuzConnected && (playlist.source === "qobuz" || defaultSyncToQobuz));
     setDupOpen(true);
   };
@@ -443,6 +445,7 @@ export function PlaylistView({
                       type="button"
                       variant="ghost"
                       size="icon"
+                      disabled={saving}
                       aria-label="Edit playlist"
                       className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
                       onClick={startEditing}

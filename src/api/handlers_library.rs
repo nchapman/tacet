@@ -1186,7 +1186,10 @@ pub async fn qobuz_login(
         .catalog
         .set_provider_credentials(SOURCE_QOBUZ, &qb.export_credentials());
     let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, true);
-    let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
+    {
+        let _guard = st.qobuz_playlist_lock.lock().await;
+        let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
+    }
     st.manager.broadcast("qobuz.status", &status);
     st.manager.broadcast(
         "playlists.updated",
@@ -1213,7 +1216,10 @@ pub async fn qobuz_logout(State(st): State<Arc<AppState>>) -> ApiResult<Json<ser
     let status = qb.logout();
     let _ = st.catalog.delete_provider_credentials(SOURCE_QOBUZ);
     let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, false);
-    let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
+    {
+        let _guard = st.qobuz_playlist_lock.lock().await;
+        let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
+    }
     st.manager.broadcast(
         "playlists.updated",
         &serde_json::json!({ "playlistId": "" }),

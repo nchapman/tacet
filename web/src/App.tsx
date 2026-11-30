@@ -304,7 +304,9 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
       <AddToPlaylistProvider
       qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
       defaultSyncToQobuz={
-        Boolean(tacet.qobuzStatus?.authenticated) && (tacet.libraryStatus?.localTracks ?? 0) === 0
+        Boolean(tacet.qobuzStatus?.authenticated) &&
+        tacet.libraryStatus != null &&
+        tacet.libraryStatus.localTracks === 0
       }
       onNotify={handleNotify}
     >
@@ -428,7 +430,8 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
                   defaultSyncToQobuz={
                     Boolean(tacet.qobuzStatus?.authenticated) &&
-                    (tacet.libraryStatus?.localTracks ?? 0) === 0
+                    tacet.libraryStatus != null &&
+                    tacet.libraryStatus.localTracks === 0
                   }
                   onOpenAlbumId={handleOpenAlbumId}
                   onOpenArtist={openArtist}

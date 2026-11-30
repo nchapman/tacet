@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use axum::Json;
@@ -77,14 +77,29 @@ fn check_editable(st: &AppState, playlist_id: &str) -> ApiResult<PlaylistDetail>
     Ok(detail)
 }
 
+fn check_qobuz_auth_gen(qb: &QobuzClient, start_gen: u64) -> ApiResult<()> {
+    if !qb.is_connected() || qb.auth_gen() != start_gen {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "QOBUZ_OFFLINE",
+            "qobuz session changed during playlist operation",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn convert_qobuz_tracks(tracks: Vec<QobuzSyncedPlaylistTrack>) -> Vec<SyncedRemotePlaylistItem> {
     tracks
         .into_iter()
-        .map(|t| SyncedRemotePlaylistItem {
+        .enumerate()
+        .map(|(idx, t)| SyncedRemotePlaylistItem {
             external_item_id: if t.playlist_track_id > 0 {
                 t.playlist_track_id.to_string()
             } else {
-                String::new()
+                // Non-empty synthetic key prevents repeated syncs from duplicating rows
+                // if Qobuz ever omits `playlist_track_id`.
+                format!("remote:{idx}:{}", t.track.id)
             },
             track: t.track,
         })
@@ -273,7 +288,10 @@ async fn publish_local_playlist_to_qobuz(
     st: &AppState,
     qb: &QobuzClient,
     playlist_id: &str,
+    name_override: Option<&str>,
+    desc_override: Option<&str>,
 ) -> ApiResult<PlaylistDetail> {
+    let start_gen = qb.auth_gen();
     let detail = check_editable(st, playlist_id)?;
     let mut matched_pairs: Vec<(String, i64)> = Vec::new();
     for item in &detail.items {
@@ -295,8 +313,11 @@ async fn publish_local_playlist_to_qobuz(
         }
     }
 
+    check_qobuz_auth_gen(qb, start_gen)?;
+    let effective_name = name_override.unwrap_or(detail.summary.name.as_str());
+    let effective_desc = desc_override.unwrap_or(detail.summary.description.as_str());
     let qobuz_id = qb
-        .create_qobuz_playlist(&detail.summary.name, &detail.summary.description)
+        .create_qobuz_playlist(effective_name, effective_desc)
         .await?;
 
     let publish_res: ApiResult<PlaylistDetail> = async {
@@ -321,9 +342,10 @@ async fn publish_local_playlist_to_qobuz(
                 }
             }
         }
+        check_qobuz_auth_gen(qb, start_gen)?;
         let mut linked = st
             .catalog
-            .link_playlist_to_qobuz(playlist_id, qobuz_id, &links)
+            .link_playlist_to_qobuz(playlist_id, qobuz_id, &links, name_override, desc_override)
             .map_err(map_playlist_err)?;
         apply_provider_availability(st, &mut linked);
         Ok(linked)
@@ -385,13 +407,14 @@ pub async fn create_playlist(
             .catalog
             .create_playlist(&req.name, &req.description, &inputs)
             .map_err(map_playlist_err)?;
-        let detail = match publish_local_playlist_to_qobuz(&st, qb, &created.summary.id).await {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = st.catalog.delete_playlist(&created.summary.id);
-                return Err(e);
-            }
-        };
+        let detail =
+            match publish_local_playlist_to_qobuz(&st, qb, &created.summary.id, None, None).await {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = st.catalog.delete_playlist(&created.summary.id);
+                    return Err(e);
+                }
+            };
         broadcast_playlists_updated(&st, &detail.summary.id);
         return Ok((
             StatusCode::CREATED,
@@ -428,13 +451,14 @@ pub async fn copy_playlist(
             .catalog
             .copy_playlist_to_local(&playlist_id, req.name.as_deref())
             .map_err(map_playlist_err)?;
-        let detail = match publish_local_playlist_to_qobuz(&st, qb, &copied.summary.id).await {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = st.catalog.delete_playlist(&copied.summary.id);
-                return Err(e);
-            }
-        };
+        let detail =
+            match publish_local_playlist_to_qobuz(&st, qb, &copied.summary.id, None, None).await {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = st.catalog.delete_playlist(&copied.summary.id);
+                    return Err(e);
+                }
+            };
         broadcast_playlists_updated(&st, &detail.summary.id);
         return Ok((
             StatusCode::CREATED,
@@ -462,17 +486,12 @@ async fn toggle_playlist_qobuz_sync(
     clean_name: Option<&str>,
     clean_desc: Option<&str>,
 ) -> ApiResult<Option<PlaylistDetail>> {
-    let _guard = st.qobuz_playlist_lock.lock().await;
     match (qobuz_info, want_sync) {
         (None, true) => {
             let qb = require_qobuz_connected(st)?;
-            if clean_name.is_some() || clean_desc.is_some() {
-                let _ = st
-                    .catalog
-                    .update_playlist(playlist_id, clean_name, clean_desc)
-                    .map_err(map_playlist_err)?;
-            }
-            let detail = publish_local_playlist_to_qobuz(st, qb, playlist_id).await?;
+            let detail =
+                publish_local_playlist_to_qobuz(st, qb, playlist_id, clean_name, clean_desc)
+                    .await?;
             broadcast_playlists_updated(st, playlist_id);
             Ok(Some(detail))
         }
@@ -483,17 +502,13 @@ async fn toggle_playlist_qobuz_sync(
                 ));
             }
             let qb = require_qobuz_connected(st)?;
+            let start_gen = qb.auth_gen();
             qb.delete_qobuz_playlist(qobuz_id).await?;
+            check_qobuz_auth_gen(qb, start_gen)?;
             let mut detail = st
                 .catalog
-                .unlink_playlist_from_qobuz(playlist_id)
+                .unlink_playlist_from_qobuz(playlist_id, clean_name, clean_desc)
                 .map_err(map_playlist_err)?;
-            if clean_name.is_some() || clean_desc.is_some() {
-                detail = st
-                    .catalog
-                    .update_playlist(playlist_id, clean_name, clean_desc)
-                    .map_err(map_playlist_err)?;
-            }
             apply_provider_availability(st, &mut detail);
             broadcast_playlists_updated(st, playlist_id);
             Ok(Some(detail))
@@ -526,6 +541,7 @@ pub async fn update_playlist(
         .transpose()
         .map_err(map_playlist_err)?;
 
+    let _guard = st.qobuz_playlist_lock.lock().await;
     let qobuz_info = st
         .catalog
         .get_playlist_qobuz_id(&playlist_id)
@@ -561,14 +577,15 @@ pub async fn update_playlist(
     }
 
     if let Some((qobuz_id, _)) = qobuz_info {
-        let _guard = st.qobuz_playlist_lock.lock().await;
         let existing = check_editable(&st, &playlist_id)?;
         let qb = require_qobuz_connected(&st)?;
+        let start_gen = qb.auth_gen();
         let effective_name = clean_name
             .as_deref()
             .unwrap_or(existing.summary.name.as_str());
         qb.update_qobuz_playlist(qobuz_id, Some(effective_name), clean_desc.as_deref())
             .await?;
+        check_qobuz_auth_gen(qb, start_gen)?;
         let mut detail = st
             .catalog
             .update_playlist(&playlist_id, clean_name.as_deref(), clean_desc.as_deref())
@@ -591,30 +608,17 @@ pub async fn delete_playlist(
     State(st): State<Arc<AppState>>,
     Path(playlist_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = st.qobuz_playlist_lock.lock().await;
     let qobuz_info = st
         .catalog
         .get_playlist_qobuz_id(&playlist_id)
         .map_err(map_playlist_err)?;
     if let Some((qobuz_id, _)) = qobuz_info {
-        let _guard = st.qobuz_playlist_lock.lock().await;
         check_editable(&st, &playlist_id)?;
         let qb = require_qobuz_connected(&st)?;
+        let start_gen = qb.auth_gen();
         qb.delete_qobuz_playlist(qobuz_id).await?;
-        let removed = st
-            .catalog
-            .delete_playlist(&playlist_id)
-            .map_err(map_playlist_err)?;
-        if !removed {
-            return Err(ApiError::not_found(
-                "PLAYLIST_NOT_FOUND",
-                format!("playlist {playlist_id:?} not found"),
-            ));
-        }
-        broadcast_playlist_deleted(&st, &playlist_id);
-        return Ok(Json(serde_json::json!({
-            "removed": true,
-            "id": playlist_id,
-        })));
+        check_qobuz_auth_gen(qb, start_gen)?;
     }
     let removed = st
         .catalog
@@ -644,17 +648,24 @@ pub async fn add_playlist_tracks(
     if inputs.is_empty() {
         return Err(ApiError::bad_request("tracks must not be empty"));
     }
+    if inputs.iter().any(|inp| inp.track_id.trim().is_empty()) {
+        return Err(ApiError::bad_request("trackId must not be empty"));
+    }
 
+    let _guard = st.qobuz_playlist_lock.lock().await;
     let qobuz_info = st
         .catalog
         .get_playlist_qobuz_id(&playlist_id)
         .map_err(map_playlist_err)?;
 
     if let Some((qobuz_id, _)) = qobuz_info {
-        let _guard = st.qobuz_playlist_lock.lock().await;
         let before = check_editable(&st, &playlist_id)?;
-        let before_ids: HashSet<String> = before.items.iter().map(|i| i.id.clone()).collect();
+        let before_ext_ids = st
+            .catalog
+            .get_playlist_synced_external_ids(&playlist_id)
+            .map_err(map_playlist_err)?;
         let qb = require_qobuz_connected(&st)?;
+        let start_gen = qb.auth_gen();
 
         let mut qobuz_track_ids = Vec::new();
         let mut local_only_inputs = Vec::new();
@@ -682,11 +693,13 @@ pub async fn add_playlist_tracks(
         let mut detail = before;
         let mut synced_added = 0usize;
         if !qobuz_track_ids.is_empty() {
+            check_qobuz_auth_gen(qb, start_gen)?;
             let add_res = qb
                 .add_qobuz_playlist_tracks(qobuz_id, &qobuz_track_ids, !req.allow_duplicates)
                 .await;
             if let Err(err) = add_res {
                 if qobuz_track_ids.len() > 100
+                    && check_qobuz_auth_gen(qb, start_gen).is_ok()
                     && let Ok(fresh) = qb.get_qobuz_playlist_tracks(qobuz_id).await
                 {
                     let _ = st
@@ -697,19 +710,16 @@ pub async fn add_playlist_tracks(
                 return Err(err.into());
             }
             let fresh = qb.get_qobuz_playlist_tracks(qobuz_id).await?;
+            check_qobuz_auth_gen(qb, start_gen)?;
             detail = st
                 .catalog
                 .replace_remote_playlist_items(&playlist_id, &convert_qobuz_tracks(fresh))
                 .map_err(map_playlist_err)?;
-            let requested_tids: HashSet<String> = qobuz_track_ids
-                .iter()
-                .map(|n| format!("qobuz:{n}"))
-                .collect();
-            synced_added = detail
-                .items
-                .iter()
-                .filter(|i| !before_ids.contains(&i.id) && requested_tids.contains(&i.track_id))
-                .count();
+            let after_ext_ids = st
+                .catalog
+                .get_playlist_synced_external_ids(&playlist_id)
+                .map_err(map_playlist_err)?;
+            synced_added = after_ext_ids.difference(&before_ext_ids).count();
         }
 
         // Unmatched local-only tracks are kept cleanly in Tacet with `notSynced: true`.
@@ -756,12 +766,12 @@ pub async fn remove_playlist_track(
     State(st): State<Arc<AppState>>,
     Path((playlist_id, item_id)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = st.qobuz_playlist_lock.lock().await;
     let qobuz_info = st
         .catalog
         .get_playlist_qobuz_id(&playlist_id)
         .map_err(map_playlist_err)?;
     if let Some((qobuz_id, _)) = qobuz_info {
-        let _guard = st.qobuz_playlist_lock.lock().await;
         check_editable(&st, &playlist_id)?;
         let (ext_id, _) = st
             .catalog
@@ -772,15 +782,10 @@ pub async fn remove_playlist_track(
             && ptid > 0
         {
             let qb = require_qobuz_connected(&st)?;
+            let start_gen = qb.auth_gen();
             qb.delete_qobuz_playlist_tracks(qobuz_id, &[ptid]).await?;
+            check_qobuz_auth_gen(qb, start_gen)?;
         }
-        let mut detail = st
-            .catalog
-            .remove_playlist_item(&playlist_id, &item_id)
-            .map_err(map_playlist_err)?;
-        apply_provider_availability(&st, &mut detail);
-        broadcast_playlists_updated(&st, &playlist_id);
-        return Ok(Json(serde_json::to_value(detail).unwrap_or_default()));
     }
     let mut detail = st
         .catalog
@@ -797,12 +802,12 @@ pub async fn move_playlist_track(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: MovePlaylistTrackReq = parse_strict_json(&body)?;
+    let _guard = st.qobuz_playlist_lock.lock().await;
     let qobuz_info = st
         .catalog
         .get_playlist_qobuz_id(&playlist_id)
         .map_err(map_playlist_err)?;
     if let Some((qobuz_id, _)) = qobuz_info {
-        let _guard = st.qobuz_playlist_lock.lock().await;
         check_editable(&st, &playlist_id)?;
         if let Some((ptid, insert_before)) = st
             .catalog
@@ -810,16 +815,11 @@ pub async fn move_playlist_track(
             .map_err(map_playlist_err)?
         {
             let qb = require_qobuz_connected(&st)?;
+            let start_gen = qb.auth_gen();
             qb.move_qobuz_playlist_track(qobuz_id, ptid, insert_before)
                 .await?;
+            check_qobuz_auth_gen(qb, start_gen)?;
         }
-        let mut detail = st
-            .catalog
-            .reorder_playlist_item(&playlist_id, &item_id, req.to_position)
-            .map_err(map_playlist_err)?;
-        apply_provider_availability(&st, &mut detail);
-        broadcast_playlists_updated(&st, &playlist_id);
-        return Ok(Json(serde_json::to_value(detail).unwrap_or_default()));
     }
     let mut detail = st
         .catalog
