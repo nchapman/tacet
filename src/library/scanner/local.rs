@@ -218,6 +218,8 @@ fn collect_audio_files(
     let mut to_probe = Vec::new();
     let mut seen_paths = HashSet::new();
 
+    let initial_scan = file_cache.is_empty();
+    let scan_now = Utc::now();
     for root in roots {
         if !root.exists() {
             continue;
@@ -272,11 +274,21 @@ fn collect_audio_files(
                 reused.push(cached.track.clone());
                 continue;
             }
+            let added_at = if let Some(cached) = file_cache.get(&path_str) {
+                // Re-probing a modified/re-tagged file: preserve original added_at.
+                cached.track.added_at.unwrap_or(scan_now)
+            } else if initial_scan {
+                // First-ever scan of an existing library: use file mtime for initial sort order.
+                mtime.into()
+            } else {
+                // Newly added file in an existing library: record actual time added.
+                scan_now
+            };
             to_probe.push(PendingFile {
                 path: path.to_path_buf(),
                 size,
                 mtime_ns,
-                added_at: mtime.into(),
+                added_at,
             });
         }
     }

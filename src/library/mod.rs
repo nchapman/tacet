@@ -115,6 +115,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incremental_scan_uses_now_for_new_files_with_old_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_wav = |path: &std::path::Path| {
+            let mut wav = Vec::new();
+            let data_size: u32 = 44100 * 4;
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&44100u32.to_le_bytes());
+            wav.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_size.to_le_bytes());
+            wav.resize(wav.len() + data_size as usize, 0);
+            std::fs::write(path, wav).unwrap();
+        };
+
+        let first_dir = dir.path().join("Kind of Blue");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        make_wav(&first_dir.join("So What.wav"));
+
+        let cat = Catalog::new_in_memory(vec![dir.path().to_path_buf()]);
+        assert_eq!(cat.scan().await.unwrap(), 1);
+
+        // Add a brand-new album whose file mtime is backdated to 2020 (like a copied folder).
+        let second_dir = dir.path().join("Waltz For Debby");
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let second_path = second_dir.join("My Foolish Heart.wav");
+        make_wav(&second_path);
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_583_120_811);
+        std::fs::File::options()
+            .write(true)
+            .open(&second_path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let before_scan = chrono::Utc::now().timestamp() - 2;
+        assert_eq!(cat.scan().await.unwrap(), 2);
+
+        let (albums, _) = cat
+            .query_albums(&AlbumFilter {
+                sort: "added".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let waltz = albums
+            .iter()
+            .find(|a| a.title == "Waltz For Debby")
+            .expect("new album scanned");
+        assert!(
+            waltz.added_at.unwrap().timestamp() >= before_scan,
+            "newly added album should use scan time, not 2020 mtime (got {:?})",
+            waltz.added_at
+        );
+    }
+
+    #[tokio::test]
     async fn unmounted_root_preserves_library_and_prefer_local_uses_etag_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::new_in_memory(vec![dir.path().to_path_buf()]);
