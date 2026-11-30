@@ -113,6 +113,8 @@ export function AlbumView({
     try {
       await tacetClient.addRemoteTrack(provider, trackExtId || trackId.replace(`${provider}:`, ""));
       setAddedTrackIds((prev) => ({ ...prev, [trackId]: true }));
+      const title = album.tracks?.find((t) => t.id === trackId)?.title;
+      onNotify?.("Added to Library", title);
       void queryClient.invalidateQueries({ queryKey: queryKeys.library.all });
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err));
