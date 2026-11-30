@@ -224,6 +224,17 @@ export function RecommendationsSettingsSection({
   const sonicActive = Boolean(sonic?.running || sonic?.downloading);
   const showPendingSonic =
     localConfigured && Boolean(sonic?.enabled) && !sonicActive && (sonic?.pendingTracks ?? 0) > 0;
+  const tasteProfile = rec?.loaded && (rec.tasteProfile?.clusters.length ?? 0) > 0 ? rec.tasteProfile : null;
+  const tasteGenres = tasteProfile
+    ? Array.from(
+        new Set(
+          tasteProfile.clusters
+            .flatMap((c) => c.topGenres)
+            .map((g) => g.trim())
+            .filter(Boolean),
+        ),
+      ).slice(0, 8)
+    : [];
 
   return (
     <SettingsCard>
@@ -349,6 +360,32 @@ export function RecommendationsSettingsSection({
             disabled={sonicBusy || sonicQuery.isLoading || sonic?.ffmpegAvailable === false}
             onCheckedChange={(checked) => void handleToggleSonic(checked)}
           />
+        </div>
+      )}
+
+      {/* Personal Taste Profile */}
+      {tasteProfile && (
+        <div className="border-t border-white/[0.06] pt-4 space-y-2.5">
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-white">Taste profile</div>
+            <p className="text-xs text-muted-foreground">
+              {fmtCount(tasteProfile.itemCount)} matched{" "}
+              {tasteProfile.itemCount === 1 ? "item" : "items"} across {tasteProfile.clusters.length}{" "}
+              {tasteProfile.clusters.length === 1 ? "cluster" : "clusters"}
+            </p>
+          </div>
+          {tasteGenres.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {tasteGenres.map((genre) => (
+                <span
+                  key={genre}
+                  className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 text-[11px] text-white/70"
+                >
+                  {genre}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </SettingsCard>

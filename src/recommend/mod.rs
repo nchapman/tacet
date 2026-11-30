@@ -259,6 +259,39 @@ impl RecommendService {
         out
     }
 
+    /// Rebuilds the cached whole-library `TasteProfile` on a blocking thread when the
+    /// engine is loaded and no non-empty profile is cached (e.g. after a manual library scan).
+    pub fn refresh_taste_profile_if_missing(self: &Arc<Self>) {
+        let Some(eng) = self.engine() else {
+            return;
+        };
+        let has_profile = self
+            .taste_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.built.as_ref())
+            .is_some_and(|b| !b.summary.clusters.is_empty());
+        if has_profile {
+            return;
+        }
+        let svc = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let cur_gen = svc.catalog.catalog_generation();
+            let rebuilt = profile::build_library_taste_profile(&svc.catalog, &eng);
+            let built_clusters = rebuilt.as_ref().map_or(0, |b| b.summary.clusters.len());
+            *svc.taste_profile.write().unwrap_or_else(|e| e.into_inner()) =
+                Some(CachedProfileState {
+                    generation: cur_gen,
+                    model_version: eng.model_version.clone(),
+                    built: rebuilt,
+                });
+            if built_clusters > 0 {
+                svc.emit_status();
+            }
+        });
+    }
+
     pub(crate) fn connected_qobuz(&self) -> Option<&QobuzClient> {
         self.qobuz.as_deref().filter(|q| q.is_connected())
     }

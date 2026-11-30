@@ -416,6 +416,9 @@ pub async fn library_rescan(
         st.prewarm_artists();
         st.trigger_enrichment();
         st.trigger_sonic();
+        if let Some(rec) = st.recommend() {
+            rec.refresh_taste_profile_if_missing();
+        }
         return Ok((
             StatusCode::OK,
             Json(serde_json::to_value(st.catalog.status()).unwrap_or_default()),
@@ -429,6 +432,9 @@ pub async fn library_rescan(
             st_bg.prewarm_artists();
             st_bg.trigger_enrichment();
             st_bg.trigger_sonic();
+            if let Some(rec) = st_bg.recommend() {
+                rec.refresh_taste_profile_if_missing();
+            }
         }
     });
     Ok((
