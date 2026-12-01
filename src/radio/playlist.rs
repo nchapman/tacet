@@ -1,9 +1,10 @@
 //! Model-assisted playlist continuation.
 //!
-//! `suggest_for_playlist` gathers candidates from `SonicIndex` (multi-track acoustic
-//! centroid), Qobuz (multi-track `dynamic_suggest` + bounded `/radio/track` anchors),
-//! and local metadata fallback, then reranks the unified pool with `tacet-rec`'s
-//! multi-seed neural query + whole-library `TasteProfile` while strictly excluding
+//! `suggest_for_playlist` gathers local candidates by scoring the local library directly
+//! against `tacet-rec`'s multi-seed playlist embedding (falling back to artist/genre
+//! metadata when `tacet-rec` is unavailable), merges Qobuz suggestions (multi-track
+//! `dynamic_suggest` + bounded `/radio/track` anchors) when `scope=all`, and ranks the
+//! unified pool with `tacet-rec` + whole-library `TasteProfile` while strictly excluding
 //! tracks already in the playlist (by ID, ISRC, and normalized artist+title).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,7 +26,6 @@ use crate::recommend::local_index::{
     resolve_artist_row, resolve_genre_fallback, resolve_track_row,
 };
 use crate::recommend::unified::RecQuerySeed;
-use crate::sonic::SonicIndex;
 
 use super::rank::{OpenerRule, RankContext, rank_candidates_with_signals, source_base_weight};
 use super::sources::recommender::rescore_candidates_with_recommender;
@@ -35,6 +35,7 @@ const PLAYLIST_SUGGEST_DEFAULT_LIMIT: usize = 12;
 const PLAYLIST_SUGGEST_MAX_LIMIT: usize = 30;
 const PLAYLIST_QOBUZ_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REC_SEED_TRACKS: usize = 40;
+const MAX_LOCAL_REC_POOL: i32 = 50_000;
 const MAX_QOBUZ_RADIO_ANCHORS: usize = 2;
 const MAX_QOBUZ_DYNAMIC_SEEDS: usize = 4;
 const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
@@ -90,37 +91,85 @@ fn build_playlist_rec_query(engine: &RecommenderEngine, tracks: &[Track]) -> Opt
         .map(|query| RecQuerySeed { query })
 }
 
-fn sonic_playlist_candidates(
-    tracks: &[Track],
+fn is_excluded_track(
+    tr: &Track,
     exclude_ids: &HashSet<String>,
+    exclude_isrcs: &HashSet<String>,
+    exclude_artist_title: &HashSet<(String, String)>,
+) -> bool {
+    if exclude_ids.contains(&tr.id) {
+        return true;
+    }
+    let isrc = normalize_isrc(&tr.isrc);
+    if !isrc.is_empty() && exclude_isrcs.contains(&isrc) {
+        return true;
+    }
+    let ak = norm_key(&tr.artist);
+    let tk = norm_key(&tr.title);
+    !ak.is_empty() && !tk.is_empty() && exclude_artist_title.contains(&(ak, tk))
+}
+
+/// Score local library tracks directly against the playlist's `tacet-rec` embedding and
+/// return the top `limit` candidates (excluding tracks already in the playlist).
+fn rec_local_playlist_candidates(
     catalog: &Catalog,
-    sonic_index: &SonicIndex,
+    recommend: &RecommendService,
+    rq: &RecQuerySeed,
+    exclude_ids: &HashSet<String>,
+    exclude_isrcs: &HashSet<String>,
+    exclude_artist_title: &HashSet<(String, String)>,
     limit: usize,
 ) -> Vec<Candidate> {
-    if sonic_index.is_empty() || limit == 0 {
+    if limit == 0 {
         return Vec::new();
     }
-    let seed_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-    let Some(centroid) = sonic_index.centroid_for_tracks(&seed_ids) else {
+    let Ok((local_tracks, _)) = catalog.query_tracks(&TrackFilter {
+        source_type: SOURCE_TYPE_LOCAL.to_string(),
+        limit: MAX_LOCAL_REC_POOL,
+        ..Default::default()
+    }) else {
         return Vec::new();
     };
-    let base = source_base_weight(CandidateSource::Sonic);
-    sonic_index
-        .similar_to_vector(&centroid, exclude_ids, limit)
+    let base = source_base_weight(CandidateSource::LocalFallback) * 0.85;
+    let mut cands: Vec<Candidate> = local_tracks
         .into_iter()
-        .filter(|(_, sim)| *sim > 0.25)
-        .filter_map(|(track_id, sim)| {
-            let track = catalog.track(&track_id)?;
-            if !track.available {
-                return None;
-            }
-            Some(Candidate {
-                track,
-                score: base * sim.clamp(0.0, 1.0),
-                source: CandidateSource::Sonic,
-            })
+        .filter(|tr| !is_excluded_track(tr, exclude_ids, exclude_isrcs, exclude_artist_title))
+        .map(|tr| Candidate {
+            track: tr,
+            score: base,
+            source: CandidateSource::LocalFallback,
         })
-        .collect()
+        .collect();
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    rescore_candidates_with_recommender(&mut cands, recommend, rq);
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    // Keep diverse local artists and drop duplicate song titles (e.g. EP + LP editions)
+    // before handing the pool to the final ranker.
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_titles: HashSet<(String, String)> = HashSet::new();
+    let mut diverse = Vec::with_capacity(limit.min(cands.len()));
+    for cand in cands {
+        let ak = norm_key(&cand.track.artist);
+        let tk = norm_key(&cand.track.title);
+        if !ak.is_empty() && !tk.is_empty() && !seen_titles.insert((ak.clone(), tk)) {
+            continue;
+        }
+        if !ak.is_empty() {
+            let cnt = artist_counts.entry(ak).or_insert(0);
+            if *cnt >= 3 {
+                continue;
+            }
+            *cnt += 1;
+        }
+        diverse.push(cand);
+        if diverse.len() >= limit {
+            break;
+        }
+    }
+    diverse
 }
 
 fn fallback_playlist_candidates(
@@ -294,7 +343,6 @@ async fn qobuz_playlist_candidates(
 pub async fn suggest_for_playlist(
     catalog: &Arc<Catalog>,
     qobuz: Option<&Arc<QobuzClient>>,
-    sonic_index: &Arc<SonicIndex>,
     recommend: Option<&Arc<RecommendService>>,
     playlist_tracks: &[Track],
     limit: usize,
@@ -347,23 +395,41 @@ pub async fn suggest_for_playlist(
     let fetch_limit = (limit * 3).max(36);
     let mut signals_used: Vec<String> = Vec::new();
 
-    let sonic_cands = sonic_playlist_candidates(
-        playlist_tracks,
-        &exclude_ids,
-        catalog,
-        sonic_index,
-        fetch_limit,
-    );
-    if !sonic_cands.is_empty() {
-        signals_used.push("sonic".to_string());
-    }
+    let rec_engine_opt = recommend.and_then(|svc| svc.engine());
+    let rec_query = rec_engine_opt
+        .as_ref()
+        .and_then(|engine| build_playlist_rec_query(engine, playlist_tracks));
 
-    let qobuz_cands = if scope == RadioScope::All
+    // When `tacet-rec` is ready, score the local library directly against the playlist's
+    // multi-seed neural embedding; otherwise fall back to artist/genre metadata matching.
+    let local_cands = if let (Some(svc), Some(rq)) = (recommend, rec_query.as_ref()) {
+        rec_local_playlist_candidates(
+            catalog,
+            svc,
+            rq,
+            &exclude_ids,
+            &exclude_isrcs,
+            &exclude_artist_title,
+            fetch_limit * 2,
+        )
+    } else {
+        fallback_playlist_candidates(playlist_tracks, catalog, scope, fetch_limit)
+    };
+
+    let mut qobuz_cands = if scope == RadioScope::All
         && let Some(qb) = qobuz
         && qb.is_connected()
     {
-        let c =
+        let mut c =
             qobuz_playlist_candidates(playlist_tracks, qb, &listened_qobuz_ids, fetch_limit).await;
+        c.retain(|cand| {
+            !is_excluded_track(
+                &cand.track,
+                &exclude_ids,
+                &exclude_isrcs,
+                &exclude_artist_title,
+            )
+        });
         if !c.is_empty() {
             signals_used.push("qobuz".to_string());
         }
@@ -372,55 +438,28 @@ pub async fn suggest_for_playlist(
         Vec::new()
     };
 
-    let fallback_cands = fallback_playlist_candidates(playlist_tracks, catalog, scope, fetch_limit);
-
-    let mut candidates =
-        Vec::with_capacity(sonic_cands.len() + qobuz_cands.len() + fallback_cands.len());
-    candidates.extend(sonic_cands);
-    candidates.extend(qobuz_cands);
-    candidates.extend(fallback_cands);
-
-    let rec_engine_opt = recommend.and_then(|svc| svc.engine());
-    let rec_query = rec_engine_opt
-        .as_ref()
-        .and_then(|engine| build_playlist_rec_query(engine, playlist_tracks));
-
-    // When the playlist has few/no direct Sonic or metadata matches in the local library
-    // (common for Qobuz playlists when viewing Local-only suggestions), pull a bounded pool
-    // of local library tracks so `tacet-rec` can rank them against the playlist's neural vibe.
-    if candidates.len() < limit
-        && rec_query.is_some()
-        && let Ok((local_pool, _)) = catalog.query_tracks(&TrackFilter {
-            source_type: SOURCE_TYPE_LOCAL.to_string(),
-            limit: 300,
-            ..Default::default()
-        })
-    {
-        let base = source_base_weight(CandidateSource::LocalFallback) * 0.85;
-        for tr in local_pool {
-            candidates.push(Candidate {
-                track: tr,
-                score: base,
-                source: CandidateSource::LocalFallback,
-            });
+    // Score Qobuz candidates on the exact same `tacet-rec` scale as local candidates.
+    if let (Some(svc), Some(rq)) = (recommend, rec_query.as_ref()) {
+        if !qobuz_cands.is_empty() {
+            rescore_candidates_with_recommender(&mut qobuz_cands, svc, rq);
+        }
+        if !local_cands.is_empty() || !qobuz_cands.is_empty() {
+            signals_used.insert(0, "recommender".to_string());
         }
     }
 
-    // Exclude cross-provider duplicates of tracks already in the playlist before reranking.
+    let mut candidates = Vec::with_capacity(local_cands.len() + qobuz_cands.len());
+    candidates.extend(local_cands);
+    candidates.extend(qobuz_cands);
+
+    // Exclude cross-provider duplicates of tracks already in the playlist (for fallback path).
     candidates.retain(|c| {
-        if exclude_ids.contains(&c.track.id) {
-            return false;
-        }
-        let isrc = normalize_isrc(&c.track.isrc);
-        if !isrc.is_empty() && exclude_isrcs.contains(&isrc) {
-            return false;
-        }
-        let ak = norm_key(&c.track.artist);
-        let tk = norm_key(&c.track.title);
-        if !ak.is_empty() && !tk.is_empty() && exclude_artist_title.contains(&(ak, tk)) {
-            return false;
-        }
-        true
+        !is_excluded_track(
+            &c.track,
+            &exclude_ids,
+            &exclude_isrcs,
+            &exclude_artist_title,
+        )
     });
 
     if candidates.is_empty() {
@@ -429,12 +468,6 @@ pub async fn suggest_for_playlist(
             source_counts: BTreeMap::new(),
             signals_used,
         };
-    }
-
-    // Uniform neural reranking using the playlist's multi-seed centroid in `tacet-rec`.
-    if let (Some(svc), Some(rq)) = (recommend, rec_query.as_ref()) {
-        rescore_candidates_with_recommender(&mut candidates, svc, rq);
-        signals_used.insert(0, "recommender".to_string());
     }
 
     let ctx = RankContext {
@@ -449,13 +482,8 @@ pub async fn suggest_for_playlist(
         jitter: 0.03,
     };
     let mut rng = rand::rngs::StdRng::from_os_rng();
-    let ranked = rank_candidates_with_signals(
-        candidates,
-        &ctx,
-        Some(sonic_index.as_ref()),
-        rec_engine_opt.as_deref(),
-        &mut rng,
-    );
+    let ranked =
+        rank_candidates_with_signals(candidates, &ctx, None, rec_engine_opt.as_deref(), &mut rng);
 
     PlaylistSuggestions {
         tracks: ranked.tracks,

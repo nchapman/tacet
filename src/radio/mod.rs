@@ -222,7 +222,6 @@ impl RadioEngine {
         playlist::suggest_for_playlist(
             &self.catalog,
             self.qobuz.as_ref(),
-            &self.sonic_index,
             self.recommend.as_ref(),
             playlist_tracks,
             limit,
