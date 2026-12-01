@@ -4148,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "tacet-desktop"
-version = "0.12.3"
+version = "0.13.0"
 dependencies = [
  "mdns-sd",
  "raw-window-handle",
