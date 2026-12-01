@@ -12,7 +12,7 @@ use crate::library::{
     SyncedRemotePlaylistItem, Track, validate_playlist_description, validate_playlist_name,
 };
 use crate::qobuz::{Client as QobuzClient, QobuzError, QobuzSyncedPlaylistTrack};
-use crate::radio::{RadioScope, suggest_playlist_names};
+use crate::radio::RadioScope;
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
@@ -887,65 +887,4 @@ pub async fn playlist_suggestions(
     let radio = st.radio.read().unwrap_or_else(|e| e.into_inner()).clone();
     let suggestions = radio.suggest_for_playlist(&tracks, q.limit, scope).await;
     Ok(Json(serde_json::to_value(suggestions).unwrap_or_default()))
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SuggestPlaylistNameReq {
-    #[serde(default)]
-    playlist_id: Option<String>,
-    #[serde(default)]
-    track_ids: Vec<String>,
-    #[serde(default)]
-    tracks: Vec<PlaylistTrackInput>,
-}
-
-pub async fn suggest_playlist_name(
-    State(st): State<Arc<AppState>>,
-    body: Bytes,
-) -> ApiResult<Json<serde_json::Value>> {
-    let req: SuggestPlaylistNameReq = if body.is_empty() {
-        SuggestPlaylistNameReq::default()
-    } else {
-        parse_strict_json(&body)?
-    };
-    let tracks: Vec<Track> = if let Some(pid) = req
-        .playlist_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let detail = st
-            .catalog
-            .get_playlist(pid)
-            .map_err(map_playlist_err)?
-            .ok_or_else(|| {
-                ApiError::not_found("PLAYLIST_NOT_FOUND", format!("playlist {pid:?} not found"))
-            })?;
-        resolve_item_tracks(&st, &detail)
-    } else {
-        let inputs = collect_track_inputs(req.track_ids, req.tracks)?;
-        inputs
-            .into_iter()
-            .map(|inp| {
-                if let Some(live) = st.catalog.track(inp.track_id.trim()) {
-                    return live;
-                }
-                Track {
-                    id: inp.track_id,
-                    title: inp.title,
-                    artist: inp.artist,
-                    album: inp.album,
-                    album_id: inp.album_id,
-                    duration_sec: inp.duration_sec,
-                    artwork_url: inp.artwork_url,
-                    isrc: inp.isrc,
-                    available: true,
-                    ..Default::default()
-                }
-            })
-            .collect()
-    };
-    let suggestion = suggest_playlist_names(&tracks);
-    Ok(Json(serde_json::to_value(suggestion).unwrap_or_default()))
 }

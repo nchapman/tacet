@@ -1752,7 +1752,7 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
 }
 
 #[tokio::test]
-async fn playlists_suggestions_and_auto_naming() {
+async fn playlists_suggestions_exclude_existing_and_validate_scope() {
     let cat = Catalog::new_in_memory(vec![]);
     seed_sonic_test_catalog(&cat);
 
@@ -1797,35 +1797,4 @@ async fn playlists_suggestions_and_auto_naming() {
     )
     .await;
     assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
-
-    // 2. Suggest name by playlistId and by trackIds.
-    let name_by_pl = json_body(
-        send(
-            &app,
-            Method::POST,
-            "/api/v1/playlists/suggest-name",
-            &serde_json::json!({ "playlistId": pl_id }).to_string(),
-        )
-        .await,
-    )
-    .await;
-    assert!(!name_by_pl["name"].as_str().unwrap_or_default().is_empty());
-    assert!(name_by_pl["alternatives"].is_array());
-
-    let name_by_tracks = json_body(
-        send(
-            &app,
-            Method::POST,
-            "/api/v1/playlists/suggest-name",
-            r#"{"trackIds":["local:t1","local:t2"]}"#,
-        )
-        .await,
-    )
-    .await;
-    assert!(
-        !name_by_tracks["name"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty()
-    );
 }

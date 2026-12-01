@@ -16,7 +16,6 @@ import {
   Plus,
   RefreshCw,
   SkipForward,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -70,14 +69,9 @@ export function PlaylistView({
   const [suggestScope, setSuggestScope] = useState<"all" | "local">("all");
   const [addingTrackId, setAddingTrackId] = useState<string | null>(null);
   const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<Set<string>>(() => new Set());
-  const [nameSuggestions, setNameSuggestions] = useState<string[]>([]);
-  const [nameSuggestionIdx, setNameSuggestionIdx] = useState(0);
-  const [suggestingName, setSuggestingName] = useState(false);
 
   useEffect(() => {
     setDismissedSuggestionIds(new Set());
-    setNameSuggestions([]);
-    setNameSuggestionIdx(0);
   }, [playlistId]);
 
   const { data: playlist, isLoading, error } = useQuery({
@@ -130,30 +124,6 @@ export function PlaylistView({
       onNotify?.("Add Failed", queryErrorMessage(err));
     } finally {
       setAddingTrackId(null);
-    }
-  };
-
-  const handleSuggestEditName = async () => {
-    if (!playlist || suggestingName) return;
-    if (nameSuggestions.length > 1) {
-      const nextIdx = (nameSuggestionIdx + 1) % nameSuggestions.length;
-      setNameSuggestionIdx(nextIdx);
-      setEditName(nameSuggestions[nextIdx]);
-      return;
-    }
-    setSuggestingName(true);
-    try {
-      const res = await tacetClient.suggestPlaylistName({ playlistId: playlist.id });
-      const all = [res.name, ...(res.alternatives ?? [])].filter(Boolean);
-      if (all.length > 0) {
-        setNameSuggestions(all);
-        setNameSuggestionIdx(0);
-        setEditName(all[0]);
-      }
-    } catch (err) {
-      onNotify?.("Name Suggestion Failed", queryErrorMessage(err));
-    } finally {
-      setSuggestingName(false);
     }
   };
 
@@ -368,36 +338,14 @@ export function PlaylistView({
 
           {editing ? (
             <form onSubmit={handleSaveMeta} className="space-y-2.5 max-w-lg mx-auto sm:mx-0">
-              <div className="relative">
-                <Input
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  placeholder="Playlist name"
-                  maxLength={160}
-                  autoFocus
-                  className={cn(
-                    "h-9 bg-white/[0.06] border-white/15 text-base font-semibold",
-                    playlist.items.length > 0 && "pr-9",
-                  )}
-                />
-                {playlist.items.length > 0 && (
-                  <Tip label="Suggest a name from tracks">
-                    <button
-                      type="button"
-                      disabled={saving || suggestingName}
-                      aria-label="Suggest playlist name"
-                      onClick={() => void handleSuggestEditName()}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/70 hover:text-foreground transition-colors cursor-pointer disabled:opacity-40"
-                    >
-                      {suggestingName ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-4 w-4" />
-                      )}
-                    </button>
-                  </Tip>
-                )}
-              </div>
+              <Input
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                placeholder="Playlist name"
+                maxLength={160}
+                autoFocus
+                className="h-9 bg-white/[0.06] border-white/15 text-base font-semibold"
+              />
               <Input
                 value={editDesc}
                 onChange={(e) => setEditDesc(e.target.value)}

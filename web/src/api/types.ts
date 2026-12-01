@@ -335,11 +335,6 @@ export interface PlaylistSuggestionsResponse {
   signalsUsed: string[];
 }
 
-export interface PlaylistNameSuggestion {
-  name: string;
-  alternatives: string[];
-}
-
 export interface PlaylistsUpdatedEvent {
   playlistId: string;
   deleted?: boolean;

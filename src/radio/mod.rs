@@ -22,7 +22,7 @@ use sources::recommender::{rescore_candidates_with_recommender, resolve_radio_re
 use sources::shelf::{candidates_from_shelf_albums, candidates_from_shelf_artists};
 use sources::sonic::candidates_from_sonic;
 
-pub use playlist::{PlaylistNameSuggestion, PlaylistSuggestions, suggest_playlist_names};
+pub use playlist::PlaylistSuggestions;
 pub use types::{
     Candidate, CandidateSource, DEFAULT_RADIO_LIMIT, MAX_RADIO_LIMIT, RadioError, RadioRequest,
     RadioScope, RadioSeed, RadioStation,
