@@ -69,10 +69,14 @@ export function PlaylistView({
   const [suggestScope, setSuggestScope] = useState<"all" | "local">("all");
   const [addingTrackId, setAddingTrackId] = useState<string | null>(null);
   const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<Set<string>>(() => new Set());
+  const [refreshExcludeIds, setRefreshExcludeIds] = useState<string[]>([]);
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
   useEffect(() => {
     setDismissedSuggestionIds(new Set());
-  }, [playlistId]);
+    setRefreshExcludeIds([]);
+    setRefreshNonce(0);
+  }, [playlistId, suggestScope]);
 
   const { data: playlist, isLoading, error } = useQuery({
     queryKey: queryKeys.playlists.detail(playlistId),
@@ -84,13 +88,20 @@ export function PlaylistView({
   const {
     data: suggestionsData,
     isFetching: suggestionsFetching,
-    refetch: refetchSuggestions,
+    isError: suggestionsError,
   } = useQuery({
-    queryKey: queryKeys.playlists.suggestions(playlistId, effectiveSuggestScope),
+    queryKey: [
+      ...queryKeys.playlists.suggestions(playlistId, effectiveSuggestScope),
+      refreshNonce,
+    ] as const,
     queryFn: ({ signal }) =>
       tacetClient.getPlaylistSuggestions(
         playlistId,
-        { limit: 12, scope: effectiveSuggestScope },
+        {
+          limit: 12,
+          scope: effectiveSuggestScope,
+          ...(refreshExcludeIds.length > 0 ? { exclude: refreshExcludeIds.join(",") } : {}),
+        },
         { signal },
       ),
     enabled: canSuggest,
@@ -101,6 +112,19 @@ export function PlaylistView({
   const suggestedTracks = (suggestionsData?.tracks ?? []).filter(
     (t) => !existingTrackIds.has(t.id) && !dismissedSuggestionIds.has(t.id),
   );
+
+  const handleRefreshSuggestions = () => {
+    const shownIds = (suggestionsData?.tracks ?? []).map((t) => t.id);
+    setDismissedSuggestionIds(new Set());
+    // Exclude previously displayed suggestions so Refresh surfaces a genuinely new batch;
+    // if a previous refresh exhausted the pool, cycle back to fresh recommendations.
+    if (shownIds.length === 0 && refreshExcludeIds.length > 0) {
+      setRefreshExcludeIds([]);
+    } else if (shownIds.length > 0) {
+      setRefreshExcludeIds((prev) => Array.from(new Set([...prev, ...shownIds])).slice(-60));
+    }
+    setRefreshNonce((n) => n + 1);
+  };
 
   const handleAddSuggestedTrack = async (track: Track) => {
     if (!playlist || addingTrackId !== null || busyItemId !== null || saving) return;
@@ -766,7 +790,7 @@ export function PlaylistView({
       )}
 
       {/* Model-Assisted Curation: Recommended Songs */}
-      {canSuggest && (suggestedTracks.length > 0 || suggestionsFetching || suggestScope === "local") && (
+      {canSuggest && (
         <section className="space-y-3 pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5">
@@ -801,10 +825,7 @@ export function PlaylistView({
                   disabled={suggestionsFetching}
                   aria-label="Refresh recommended songs"
                   className="h-8 w-8 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-muted-foreground hover:text-foreground"
-                  onClick={() => {
-                    setDismissedSuggestionIds(new Set());
-                    void refetchSuggestions();
-                  }}
+                  onClick={handleRefreshSuggestions}
                 >
                   <RefreshCw className={cn("h-3.5 w-3.5", suggestionsFetching && "animate-spin")} />
                 </Button>
@@ -819,10 +840,12 @@ export function PlaylistView({
                   <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
                   Finding songs that fit…
                 </>
+              ) : suggestionsError ? (
+                "Couldn't load recommendations — click Refresh to try again."
               ) : effectiveSuggestScope === "local" && qobuzConnected ? (
-                "No local matches found — switch to All to include Qobuz."
+                "No more local matches — click Refresh or switch to All for Qobuz."
               ) : (
-                "No recommendations available yet."
+                "No more recommendations in this batch — click Refresh for more."
               )}
             </div>
           ) : (

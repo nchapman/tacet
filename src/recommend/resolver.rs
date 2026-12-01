@@ -216,13 +216,18 @@ pub async fn resolve_cached_qobuz_track(
 
     let mut matched: Option<DynamicSuggestSeed> = None;
     let mut searched = false;
+    let mut any_transient_err = false;
 
     // 1. Try exact ISRC first when present.
     if !isrc.is_empty() {
         searched = true;
-        if let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&isrc, 5, 0)).await
-        {
-            matched = match_qobuz_seed_track(sr.tracks, &isrc, &ta, &tt_exact, &tt_base);
+        match tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&isrc, 5, 0)).await {
+            Ok(Ok(sr)) => {
+                matched = match_qobuz_seed_track(sr.tracks, &isrc, &ta, &tt_exact, &tt_base);
+            }
+            Ok(Err(_)) | Err(_) => {
+                any_transient_err = true;
+            }
         }
     }
 
@@ -231,9 +236,13 @@ pub async fn resolve_cached_qobuz_track(
     if matched.is_none() && !ta.is_empty() && !tt_base.is_empty() {
         searched = true;
         let query = format!("{} {}", track.artist.trim(), clean_title);
-        if let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0)).await
-        {
-            matched = match_qobuz_seed_track(sr.tracks, &isrc, &ta, &tt_exact, &tt_base);
+        match tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0)).await {
+            Ok(Ok(sr)) => {
+                matched = match_qobuz_seed_track(sr.tracks, &isrc, &ta, &tt_exact, &tt_base);
+            }
+            Ok(Err(_)) | Err(_) => {
+                any_transient_err = true;
+            }
         }
     }
 
@@ -254,7 +263,9 @@ pub async fn resolve_cached_qobuz_track(
             Some(seed)
         }
         None => {
-            let _ = catalog.put_rec_qobuz_map("seed_track", &track.id, "", "", false);
+            if !any_transient_err {
+                let _ = catalog.put_rec_qobuz_map("seed_track", &track.id, "", "", false);
+            }
             None
         }
     }

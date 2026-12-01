@@ -838,14 +838,16 @@ pub struct PlaylistSuggestionsQuery {
     limit: usize,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
 }
 
-fn resolve_item_tracks(st: &AppState, detail: &PlaylistDetail) -> Vec<Track> {
+fn resolve_item_tracks(catalog: &crate::library::Catalog, detail: &PlaylistDetail) -> Vec<Track> {
     detail
         .items
         .iter()
         .map(|item| {
-            if let Some(live) = st.catalog.track(&item.track_id) {
+            if let Some(live) = catalog.track(&item.track_id) {
                 return live;
             }
             let mut tr = item.track.clone();
@@ -873,9 +875,32 @@ pub async fn playlist_suggestions(
         Some("local") => RadioScope::Local,
         Some(_) => return Err(ApiError::bad_request("scope must be 'all' or 'local'")),
     };
-    let detail = st
-        .catalog
-        .get_playlist(&playlist_id)
+    let extra_exclude_ids: Vec<String> = q
+        .exclude
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(200)
+        .map(ToString::to_string)
+        .collect();
+    let cat = Arc::clone(&st.catalog);
+    let pid = playlist_id.clone();
+    let tracks =
+        tokio::task::spawn_blocking(move || -> Result<Option<Vec<Track>>, LibraryError> {
+            let Some(detail) = cat.get_playlist(&pid)? else {
+                return Ok(None);
+            };
+            Ok(Some(resolve_item_tracks(&cat, &detail)))
+        })
+        .await
+        .map_err(|e| {
+            ApiError::internal(
+                "INTERNAL_ERROR",
+                format!("playlist suggestions task failed: {e}"),
+            )
+        })?
         .map_err(map_playlist_err)?
         .ok_or_else(|| {
             ApiError::not_found(
@@ -883,8 +908,9 @@ pub async fn playlist_suggestions(
                 format!("playlist {playlist_id:?} not found"),
             )
         })?;
-    let tracks = resolve_item_tracks(&st, &detail);
     let radio = st.radio.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let suggestions = radio.suggest_for_playlist(&tracks, q.limit, scope).await;
+    let suggestions = radio
+        .suggest_for_playlist(&tracks, q.limit, scope, &extra_exclude_ids)
+        .await;
     Ok(Json(serde_json::to_value(suggestions).unwrap_or_default()))
 }

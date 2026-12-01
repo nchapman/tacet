@@ -25,22 +25,26 @@ use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
 use crate::recommend::RecommendService;
 use crate::recommend::fusion::{discount_artist_fallback_z, norm_key, z_score};
 use crate::recommend::local_index::{
-    resolve_artist_row, resolve_genre_fallback, resolve_track_row,
+    resolve_artist_row, resolve_genre_fallback, resolve_track_row, strip_edition_suffix,
 };
 use crate::recommend::resolver::resolve_cached_qobuz_track;
 use crate::recommend::unified::RecQuerySeed;
 
-use super::rank::{OpenerRule, RankContext, rank_candidates_with_signals, source_base_weight};
+use super::rank::{
+    OpenerRule, RankContext, artist_spacing_key, rank_candidates_with_signals, source_base_weight,
+};
 use super::sources::recommender::{rec_z_to_radio_score, rescore_candidates_with_options};
 use super::types::{Candidate, CandidateSource, RadioScope};
 
 const PLAYLIST_SUGGEST_DEFAULT_LIMIT: usize = 12;
 const PLAYLIST_SUGGEST_MAX_LIMIT: usize = 30;
-const PLAYLIST_QOBUZ_TIMEOUT: Duration = Duration::from_secs(5);
+const PLAYLIST_QOBUZ_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+const PLAYLIST_QOBUZ_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REC_SEED_TRACKS: usize = 120;
 const MAX_PLAYLIST_CLUSTERS: usize = 4;
 const MAX_QOBUZ_RADIO_ANCHORS: usize = 3;
 const MAX_QOBUZ_DYNAMIC_SEEDS: usize = 4;
+const MAX_LISTENED_QOBUZ_IDS: usize = 150;
 const PLAYLIST_PERSONALIZATION: f32 = 0.12;
 const PLAYLIST_NOVELTY: f32 = 0.20;
 const PLAYLIST_LSE_TEMP: f32 = 4.0;
@@ -68,7 +72,10 @@ fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
 
 /// Evenly sample up to `max_n` tracks across the full span of `tracks`.
 fn evenly_sample_tracks(tracks: &[Track], max_n: usize) -> Vec<&Track> {
-    if tracks.len() <= max_n || max_n == 0 {
+    if max_n == 0 || tracks.is_empty() {
+        return Vec::new();
+    }
+    if tracks.len() <= max_n {
         return tracks.iter().collect();
     }
     let step = (tracks.len() - 1) as f64 / (max_n - 1).max(1) as f64;
@@ -87,6 +94,7 @@ fn pick_cluster_medoids(
 ) -> Vec<Track> {
     let mut medoids: Vec<Track> = Vec::new();
     let mut used_artists: HashSet<String> = HashSet::new();
+    let mut used_track_ids: HashSet<String> = HashSet::new();
 
     if let Some(profile) = profile {
         let mut centers: Vec<_> = profile.centers.iter().collect();
@@ -105,6 +113,9 @@ fn pick_cluster_medoids(
                 let best = embedded_tracks
                     .iter()
                     .filter(|(tr, _)| {
+                        if used_track_ids.contains(&tr.id) {
+                            return false;
+                        }
                         let ak = norm_key(&tr.artist);
                         ak.is_empty() || !used_artists.contains(&ak)
                     })
@@ -116,6 +127,7 @@ fn pick_cluster_medoids(
                     if !ak.is_empty() {
                         used_artists.insert(ak);
                     }
+                    used_track_ids.insert(tr.id.clone());
                     medoids.push((*tr).clone());
                     progress = true;
                 }
@@ -125,6 +137,9 @@ fn pick_cluster_medoids(
 
     if medoids.is_empty() {
         for tr in evenly_sample_tracks(tracks, MAX_QOBUZ_DYNAMIC_SEEDS * 2) {
+            if !used_track_ids.insert(tr.id.clone()) {
+                continue;
+            }
             let ak = norm_key(&tr.artist);
             if !ak.is_empty() && !used_artists.insert(ak) {
                 continue;
@@ -186,10 +201,10 @@ fn analyze_playlist_clusters(
         return None;
     }
 
-    // For tiny playlists (<= 6 tracks), keep every distinct-artist track directly as a seed
-    // and use `resolve_query` so `lse_temp` scores against every track individually instead of
-    // collapsing a 2–4 track mix (e.g. Adele + 2Pac + Al Green) into a single cluster.
-    let profile_opt = if tracks.len() > 6 {
+    // For tiny playlists (<= 6 resolved seeds), keep every distinct-artist track directly as a
+    // seed and use `resolve_query` so `lse_temp` scores against every track individually instead
+    // of collapsing a 2–4 track mix (e.g. Adele + 2Pac + Al Green) into a single cluster.
+    let profile_opt = if seeds.len() > 6 {
         engine
             .build_profile(
                 &seeds,
@@ -245,7 +260,7 @@ impl PlaylistExclusions {
             return true;
         }
         let ak = norm_key(&tr.artist);
-        let tk = norm_key(&tr.title);
+        let tk = norm_key(strip_edition_suffix(&tr.title));
         !ak.is_empty() && !tk.is_empty() && self.artist_title.contains(&(ak, tk))
     }
 }
@@ -306,6 +321,12 @@ fn rec_local_playlist_candidates(
         .enumerate()
         .filter(|(_, s)| s.is_finite())
         .collect();
+    // Partial selection avoids an O(N log N) full sort on 50k–100k track libraries.
+    let top_k = (limit * 16).max(512);
+    if ranked_pos.len() > top_k {
+        ranked_pos.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
+        ranked_pos.truncate(top_k);
+    }
     ranked_pos.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     // Keep diverse local artists, drop tracks already in the playlist or duplicate song titles
@@ -348,7 +369,7 @@ fn rec_local_playlist_candidates(
         out.push(Candidate {
             track,
             score,
-            source: CandidateSource::LocalFallback,
+            source: CandidateSource::Recommender,
         });
         if out.len() >= limit {
             break;
@@ -427,6 +448,7 @@ fn fallback_playlist_candidates(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 async fn qobuz_playlist_candidates(
     seed_tracks: &[Track],
     catalog: &Arc<Catalog>,
@@ -438,110 +460,131 @@ async fn qobuz_playlist_candidates(
         return Vec::new();
     }
 
-    let fut = async {
-        // Resolve each representative cluster medoid to a Qobuz DynamicSuggestSeed in parallel.
-        // Tracks already carrying Qobuz IDs resolve immediately; local-only tracks are matched
-        // via the cached Qobuz resolver so local playlists still get remote discovery.
-        let mut resolve_handles =
-            Vec::with_capacity(seed_tracks.len().min(MAX_QOBUZ_DYNAMIC_SEEDS));
-        for tr in seed_tracks.iter().take(MAX_QOBUZ_DYNAMIC_SEEDS) {
-            if tr.qobuz_track_id > 0
-                && tr.qobuz_artist_id > 0
-                && tr.qobuz_genre_id > 0
-                && tr.qobuz_label_id > 0
-            {
-                let seed = DynamicSuggestSeed {
-                    track_id: tr.qobuz_track_id,
-                    artist_id: tr.qobuz_artist_id,
-                    genre_id: tr.qobuz_genre_id,
-                    label_id: tr.qobuz_label_id,
-                };
-                resolve_handles.push(tokio::spawn(async move { Some(seed) }));
-            } else {
-                let cat = Arc::clone(catalog);
-                let qb = Arc::clone(qobuz);
-                let track = tr.clone();
-                resolve_handles.push(tokio::spawn(async move {
-                    resolve_cached_qobuz_track(&cat, &qb, &track).await
-                }));
-            }
-        }
-
-        let mut dynamic_seeds: Vec<DynamicSuggestSeed> = Vec::new();
-        let mut radio_anchors: Vec<i64> = Vec::new();
-        let mut seen_tids: HashSet<i64> = HashSet::new();
-        for h in resolve_handles {
-            if let Ok(Some(ds)) = h.await
-                && ds.track_id > 0
-                && seen_tids.insert(ds.track_id)
-            {
-                if radio_anchors.len() < MAX_QOBUZ_RADIO_ANCHORS {
-                    radio_anchors.push(ds.track_id);
-                }
-                if ds.artist_id > 0 && ds.genre_id > 0 && ds.label_id > 0 {
-                    dynamic_seeds.push(ds);
-                }
-            }
-        }
-
-        if radio_anchors.is_empty() && dynamic_seeds.is_empty() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        let base_dyn = source_base_weight(CandidateSource::QobuzDynamic);
-
-        if !dynamic_seeds.is_empty()
-            && let Ok(found) = qobuz
-                .dynamic_suggest(&dynamic_seeds, listened_qobuz_ids, limit.min(30) as i32)
-                .await
+    // Stage 1: resolve each representative cluster medoid to a Qobuz seed in parallel,
+    // collecting partial results if any single lookup times out.
+    let mut resolve_set = tokio::task::JoinSet::new();
+    for tr in seed_tracks.iter().take(MAX_QOBUZ_DYNAMIC_SEEDS) {
+        if tr.qobuz_track_id > 0
+            && tr.qobuz_artist_id > 0
+            && tr.qobuz_genre_id > 0
+            && tr.qobuz_label_id > 0
         {
-            let n = found.len().max(1) as f32;
-            for (i, tr) in found.into_iter().enumerate() {
-                let decay = 1.0 - (i as f32 / (n * 3.0));
-                out.push(Candidate {
-                    track: tr,
-                    score: base_dyn * decay,
-                    source: CandidateSource::QobuzDynamic,
-                });
+            let seed = DynamicSuggestSeed {
+                track_id: tr.qobuz_track_id,
+                artist_id: tr.qobuz_artist_id,
+                genre_id: tr.qobuz_genre_id,
+                label_id: tr.qobuz_label_id,
+            };
+            resolve_set.spawn(async move { Some(seed) });
+        } else {
+            let cat = Arc::clone(catalog);
+            let qb = Arc::clone(qobuz);
+            let track = tr.clone();
+            resolve_set.spawn(async move { resolve_cached_qobuz_track(&cat, &qb, &track).await });
+        }
+    }
+
+    let mut dynamic_seeds: Vec<DynamicSuggestSeed> = Vec::new();
+    let mut radio_anchors: Vec<i64> = Vec::new();
+    let mut seen_tids: HashSet<i64> = HashSet::new();
+    let resolve_deadline = tokio::time::Instant::now() + PLAYLIST_QOBUZ_RESOLVE_TIMEOUT;
+    while let Ok(Some(res)) =
+        tokio::time::timeout_at(resolve_deadline, resolve_set.join_next()).await
+    {
+        if let Ok(Some(ds)) = res
+            && ds.track_id > 0
+            && seen_tids.insert(ds.track_id)
+        {
+            if radio_anchors.len() < MAX_QOBUZ_RADIO_ANCHORS {
+                radio_anchors.push(ds.track_id);
+            }
+            if ds.artist_id > 0 && ds.genre_id > 0 && ds.label_id > 0 {
+                dynamic_seeds.push(ds);
             }
         }
+    }
+    resolve_set.abort_all();
 
-        let mut handles = Vec::with_capacity(radio_anchors.len());
-        for tid in radio_anchors {
-            let qb = Arc::clone(qobuz);
-            handles.push(tokio::spawn(async move { qb.radio_track(tid).await }));
-        }
-        for h in handles {
-            if let Ok(Ok(found)) = h.await {
-                let n = found.len().max(1) as f32;
-                for (i, tr) in found.into_iter().take(limit).enumerate() {
+    if radio_anchors.is_empty() && dynamic_seeds.is_empty() {
+        return Vec::new();
+    }
+
+    // Stage 2: run `dynamic_suggest` and all `radio_track` calls concurrently, collecting
+    // partial results so a single slow call never discards the rest of the batch.
+    let base_dyn = source_base_weight(CandidateSource::QobuzDynamic);
+    let mut fetch_set: tokio::task::JoinSet<Vec<Candidate>> = tokio::task::JoinSet::new();
+
+    if !dynamic_seeds.is_empty() {
+        let qb = Arc::clone(qobuz);
+        let listened = listened_qobuz_ids.to_vec();
+        let req_limit = limit.min(30) as i32;
+        fetch_set.spawn(async move {
+            let Ok(found) = qb
+                .dynamic_suggest(&dynamic_seeds, &listened, req_limit)
+                .await
+            else {
+                return Vec::new();
+            };
+            let n = found.len().max(1) as f32;
+            found
+                .into_iter()
+                .enumerate()
+                .map(|(i, tr)| {
                     let decay = 1.0 - (i as f32 / (n * 3.0));
-                    out.push(Candidate {
+                    Candidate {
+                        track: tr,
+                        score: base_dyn * decay,
+                        source: CandidateSource::QobuzDynamic,
+                    }
+                })
+                .collect()
+        });
+    }
+
+    for tid in radio_anchors {
+        let qb = Arc::clone(qobuz);
+        fetch_set.spawn(async move {
+            let Ok(found) = qb.radio_track(tid).await else {
+                return Vec::new();
+            };
+            let n = found.len().max(1) as f32;
+            found
+                .into_iter()
+                .take(limit)
+                .enumerate()
+                .map(|(i, tr)| {
+                    let decay = 1.0 - (i as f32 / (n * 3.0));
+                    Candidate {
                         track: tr,
                         score: base_dyn * 0.96 * decay,
                         source: CandidateSource::QobuzDynamic,
-                    });
-                }
-            }
-        }
-        out
-    };
+                    }
+                })
+                .collect()
+        });
+    }
 
-    tokio::time::timeout(PLAYLIST_QOBUZ_TIMEOUT, fut)
-        .await
-        .unwrap_or_default()
+    let mut out = Vec::new();
+    let fetch_deadline = tokio::time::Instant::now() + PLAYLIST_QOBUZ_FETCH_TIMEOUT;
+    while let Ok(Some(res)) = tokio::time::timeout_at(fetch_deadline, fetch_set.join_next()).await {
+        if let Ok(batch) = res {
+            out.extend(batch);
+        }
+    }
+    fetch_set.abort_all();
+    out
 }
 
-/// Enforce at most 1 track per artist for the final suggestion drawer, falling back to a 2nd
-/// pass only if fewer than `limit` distinct artists exist in the ranked list.
+/// Enforce at most 1 track per artist (using `artist_spacing_key` so ensemble variants like
+/// "Bill Evans" and "Bill Evans Trio" share a slot), falling back to a 2nd pass only if fewer
+/// than `limit` distinct artists exist in the ranked list.
 fn curate_one_per_artist(tracks: Vec<Track>, limit: usize) -> Vec<Track> {
     let mut primary: Vec<Track> = Vec::with_capacity(limit.min(tracks.len()));
     let mut overflow: Vec<Track> = Vec::new();
     let mut seen_artists: HashSet<String> = HashSet::new();
 
     for tr in tracks {
-        let ak = norm_key(&tr.artist);
+        let ak = artist_spacing_key(&tr.artist);
         if ak.is_empty() || seen_artists.insert(ak) {
             primary.push(tr);
             if primary.len() >= limit {
@@ -561,6 +604,24 @@ fn curate_one_per_artist(tracks: Vec<Track>, limit: usize) -> Vec<Track> {
     primary
 }
 
+fn tally_source_counts(
+    tracks: &[Track],
+    source_by_id: &HashMap<String, CandidateSource>,
+) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for tr in tracks {
+        let key = source_by_id.get(&tr.id).map(|s| s.as_str()).unwrap_or(
+            if tr.source_type == SOURCE_TYPE_LOCAL {
+                "local_fallback"
+            } else {
+                "qobuz_dynamic"
+            },
+        );
+        *counts.entry(key.to_string()).or_insert(0) += 1;
+    }
+    counts
+}
+
 /// Generate model-assisted track suggestions to continue an existing playlist.
 #[allow(clippy::too_many_lines)]
 pub async fn suggest_for_playlist(
@@ -570,6 +631,7 @@ pub async fn suggest_for_playlist(
     playlist_tracks: &[Track],
     limit: usize,
     scope: RadioScope,
+    extra_exclude_ids: &[String],
 ) -> PlaylistSuggestions {
     let limit = if limit == 0 {
         PLAYLIST_SUGGEST_DEFAULT_LIMIT
@@ -585,10 +647,18 @@ pub async fn suggest_for_playlist(
     }
 
     // Build strict exclusion sets so tracks already in the playlist (even under a different
-    // provider edition) are never suggested again.
-    let mut exclude_ids: HashSet<String> = HashSet::with_capacity(playlist_tracks.len());
+    // provider edition/remaster) and Refresh-excluded tracks are never suggested again.
+    let mut exclude_ids: HashSet<String> =
+        HashSet::with_capacity(playlist_tracks.len() + extra_exclude_ids.len());
+    for id in extra_exclude_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            exclude_ids.insert(trimmed.to_string());
+        }
+    }
     let mut exclude_isrcs: HashSet<String> = HashSet::new();
     let mut exclude_artist_title: HashSet<(String, String)> = HashSet::new();
+    let mut listened_qobuz_seen: HashSet<i64> = HashSet::new();
     let mut listened_qobuz_ids: Vec<i64> = Vec::new();
     for tr in playlist_tracks {
         exclude_ids.insert(tr.id.clone());
@@ -597,47 +667,87 @@ pub async fn suggest_for_playlist(
             exclude_isrcs.insert(isrc);
         }
         let ak = norm_key(&tr.artist);
-        let tk = norm_key(&tr.title);
+        let tk = norm_key(strip_edition_suffix(&tr.title));
         if !ak.is_empty() && !tk.is_empty() {
             exclude_artist_title.insert((ak, tk));
         }
-        if tr.qobuz_track_id > 0 {
+    }
+
+    let exclude = Arc::new(PlaylistExclusions {
+        ids: exclude_ids,
+        isrcs: exclude_isrcs,
+        artist_title: exclude_artist_title,
+    });
+
+    let now = Utc::now().timestamp();
+    let fetch_limit = (limit * 3).max(36);
+
+    // Offload synchronous SQLite + `tacet-rec` clustering/local-scoring to the blocking pool
+    // so Tokio async worker threads are never stalled on large libraries.
+    let cat_for_prep = Arc::clone(catalog);
+    let rec_for_prep = recommend.cloned();
+    let pl_tracks_owned = playlist_tracks.to_vec();
+    let exclude_for_prep = Arc::clone(&exclude);
+    let prep = tokio::task::spawn_blocking(move || {
+        let cooldowns: RecentCooldowns = cat_for_prep
+            .recent_cooldowns(now - COOLDOWN_WINDOW_SECS)
+            .unwrap_or_default();
+        let feedback = cat_for_prep
+            .track_feedback_since(now - FEEDBACK_WINDOW_SECS)
+            .unwrap_or_else(|_| HashMap::new());
+        let rec_engine_opt = rec_for_prep.as_ref().and_then(|svc| svc.engine());
+        let analysis = rec_engine_opt
+            .as_ref()
+            .and_then(|engine| analyze_playlist_clusters(engine, &pl_tracks_owned));
+        let rerank_opts = rec_for_prep.as_deref().map(playlist_rerank_options);
+
+        let local_cands = if let (Some(svc), Some(an), Some(opts)) =
+            (rec_for_prep.as_deref(), &analysis, &rerank_opts)
+        {
+            rec_local_playlist_candidates(
+                &cat_for_prep,
+                svc,
+                &an.query,
+                opts,
+                &exclude_for_prep,
+                fetch_limit * 2,
+            )
+        } else {
+            fallback_playlist_candidates(&pl_tracks_owned, &cat_for_prep, scope, fetch_limit)
+        };
+
+        (cooldowns, feedback, analysis, rerank_opts, local_cands)
+    })
+    .await;
+
+    let Ok((cooldowns, feedback, analysis, rerank_opts, local_cands)) = prep else {
+        return PlaylistSuggestions {
+            tracks: Vec::new(),
+            source_counts: BTreeMap::new(),
+            signals_used: Vec::new(),
+        };
+    };
+
+    // Prioritize recent cooldowns + sampled playlist Qobuz IDs, deduplicated and capped so
+    // huge playlists never send an oversized `listened_tracks_ids` array to Qobuz.
+    for &qid in &cooldowns.qobuz_track_ids {
+        if qid > 0
+            && listened_qobuz_seen.insert(qid)
+            && listened_qobuz_ids.len() < MAX_LISTENED_QOBUZ_IDS
+        {
+            listened_qobuz_ids.push(qid);
+        }
+    }
+    for tr in evenly_sample_tracks(playlist_tracks, MAX_LISTENED_QOBUZ_IDS) {
+        if tr.qobuz_track_id > 0
+            && listened_qobuz_seen.insert(tr.qobuz_track_id)
+            && listened_qobuz_ids.len() < MAX_LISTENED_QOBUZ_IDS
+        {
             listened_qobuz_ids.push(tr.qobuz_track_id);
         }
     }
 
-    let exclude = PlaylistExclusions {
-        ids: exclude_ids,
-        isrcs: exclude_isrcs,
-        artist_title: exclude_artist_title,
-    };
-
-    let now = Utc::now().timestamp();
-    let cooldowns: RecentCooldowns = catalog
-        .recent_cooldowns(now - COOLDOWN_WINDOW_SECS)
-        .unwrap_or_default();
-    let feedback = catalog
-        .track_feedback_since(now - FEEDBACK_WINDOW_SECS)
-        .unwrap_or_else(|_| HashMap::new());
-    listened_qobuz_ids.extend(cooldowns.qobuz_track_ids.iter().copied());
-
-    let fetch_limit = (limit * 3).max(36);
     let mut signals_used: Vec<String> = Vec::new();
-
-    let rec_engine_opt = recommend.and_then(|svc| svc.engine());
-    let analysis = rec_engine_opt
-        .as_ref()
-        .and_then(|engine| analyze_playlist_clusters(engine, playlist_tracks));
-    let rerank_opts = recommend.map(|svc| playlist_rerank_options(svc));
-
-    // When `tacet-rec` is ready, score the local library directly against the playlist's
-    // multi-cluster embedding; otherwise fall back to artist/genre metadata matching.
-    let local_cands =
-        if let (Some(svc), Some(an), Some(opts)) = (recommend, &analysis, &rerank_opts) {
-            rec_local_playlist_candidates(catalog, svc, &an.query, opts, &exclude, fetch_limit * 2)
-        } else {
-            fallback_playlist_candidates(playlist_tracks, catalog, scope, fetch_limit)
-        };
 
     // Seed Qobuz discovery from the cluster medoids (one representative track per sub-vibe),
     // falling back to evenly sampled tracks across the playlist if `tacet-rec` is unavailable.
@@ -671,49 +781,71 @@ pub async fn suggest_for_playlist(
         Vec::new()
     };
 
-    // Score Qobuz candidates on the exact same `tacet-rec` multi-cluster scale as local candidates.
-    if let (Some(svc), Some(an), Some(opts)) = (recommend, &analysis, &rerank_opts) {
-        if !qobuz_cands.is_empty() {
-            rescore_candidates_with_options(&mut qobuz_cands, svc, &an.query, opts);
+    // Offload Qobuz rescoring + final ranking to the blocking pool as well.
+    let rec_for_rank = recommend.cloned();
+    let exclude_for_rank = Arc::clone(&exclude);
+    let ranked_res = tokio::task::spawn_blocking(move || {
+        let mut rec_active = false;
+        if let (Some(svc), Some(an), Some(opts)) =
+            (rec_for_rank.as_deref(), &analysis, &rerank_opts)
+        {
+            if !qobuz_cands.is_empty() {
+                rescore_candidates_with_options(&mut qobuz_cands, svc, &an.query, opts);
+            }
+            if !local_cands.is_empty() || !qobuz_cands.is_empty() {
+                rec_active = true;
+            }
         }
-        if !local_cands.is_empty() || !qobuz_cands.is_empty() {
-            signals_used.insert(0, "recommender".to_string());
+
+        let mut candidates = Vec::with_capacity(local_cands.len() + qobuz_cands.len());
+        candidates.extend(local_cands);
+        candidates.extend(qobuz_cands);
+        candidates.retain(|c| !exclude_for_rank.contains_track(&c.track));
+
+        if candidates.is_empty() {
+            return (Vec::new(), BTreeMap::new(), rec_active);
         }
-    }
 
-    let mut candidates = Vec::with_capacity(local_cands.len() + qobuz_cands.len());
-    candidates.extend(local_cands);
-    candidates.extend(qobuz_cands);
+        let source_by_id: HashMap<String, CandidateSource> = candidates
+            .iter()
+            .map(|c| (c.track.id.clone(), c.source))
+            .collect();
 
-    // Exclude cross-provider duplicates of tracks already in the playlist (for fallback path).
-    candidates.retain(|c| !exclude.contains_track(&c.track));
+        let ctx = RankContext {
+            seed_track: None,
+            opener_rule: OpenerRule::None,
+            exclude_track_ids: &exclude_for_rank.ids,
+            scope,
+            limit: limit * 2,
+            cooldowns: &cooldowns,
+            feedback: &feedback,
+            now_unix: now,
+            jitter: 0.03,
+        };
+        let mut rng = rand::rngs::StdRng::from_os_rng();
+        // Pass `None` for both sonic and rec_engine so playlist suggestions don't apply Radio's
+        // track-to-track transition chaining (which locks onto a single sub-vibe cluster).
+        let ranked = rank_candidates_with_signals(candidates, &ctx, None, None, &mut rng);
+        let curated = curate_one_per_artist(ranked.tracks, limit);
+        let source_counts = tally_source_counts(&curated, &source_by_id);
+        (curated, source_counts, rec_active)
+    })
+    .await;
 
-    if candidates.is_empty() {
+    let Ok((tracks, source_counts, rec_active)) = ranked_res else {
         return PlaylistSuggestions {
             tracks: Vec::new(),
             source_counts: BTreeMap::new(),
             signals_used,
         };
+    };
+    if rec_active {
+        signals_used.insert(0, "recommender".to_string());
     }
 
-    let ctx = RankContext {
-        seed_track: None,
-        opener_rule: OpenerRule::None,
-        exclude_track_ids: &exclude.ids,
-        scope,
-        limit: limit * 2,
-        cooldowns: &cooldowns,
-        feedback: &feedback,
-        now_unix: now,
-        jitter: 0.03,
-    };
-    let mut rng = rand::rngs::StdRng::from_os_rng();
-    let ranked =
-        rank_candidates_with_signals(candidates, &ctx, None, rec_engine_opt.as_deref(), &mut rng);
-
     PlaylistSuggestions {
-        tracks: curate_one_per_artist(ranked.tracks, limit),
-        source_counts: ranked.source_counts,
+        tracks,
+        source_counts,
         signals_used,
     }
 }

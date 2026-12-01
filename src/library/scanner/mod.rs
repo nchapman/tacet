@@ -240,6 +240,13 @@ impl Catalog {
         self.store.query_tracks(f)
     }
 
+    pub fn list_local_rec_index_rows(
+        &self,
+        limit: i32,
+    ) -> Result<Vec<crate::library::store::LocalRecIndexRow>> {
+        self.store.list_local_rec_index_rows(limit)
+    }
+
     pub fn artist_name_by_qobuz_id(&self, qobuz_artist_id: i64) -> Option<String> {
         self.store.artist_name_by_qobuz_id(qobuz_artist_id)
     }

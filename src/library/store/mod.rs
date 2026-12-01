@@ -4,6 +4,7 @@ mod ingest;
 mod playlists;
 mod prefs;
 mod query;
+pub use query::LocalRecIndexRow;
 mod sonic;
 mod versions;
 

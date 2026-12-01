@@ -89,6 +89,7 @@ pub struct RecommendService {
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     taste_profile: RwLock<Option<CachedProfileState>>,
     local_track_index: RwLock<Option<CachedLocalTrackIndex>>,
+    local_track_index_build_lock: Mutex<()>,
     enabled: AtomicBool,
     loading: AtomicBool,
     downloading: AtomicBool,
@@ -131,6 +132,7 @@ impl RecommendService {
             engine: RwLock::new(None),
             taste_profile: RwLock::new(None),
             local_track_index: RwLock::new(None),
+            local_track_index_build_lock: Mutex::new(()),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
@@ -227,6 +229,7 @@ impl RecommendService {
 
     /// Returns the cached compact local-track row index for fast whole-library `tacet-rec`
     /// scoring, rebuilding lazily when the library generation or model version changes.
+    /// Serialized via `local_track_index_build_lock` to prevent concurrent cold-cache stampedes.
     pub fn local_track_index(&self) -> Option<Arc<LocalTrackRowIndex>> {
         let eng = self.engine()?;
         let cur_gen = self.catalog.catalog_generation();
@@ -240,6 +243,23 @@ impl RecommendService {
         {
             return Some(Arc::clone(&existing.index));
         }
+
+        let _build_guard = self
+            .local_track_index_build_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur_gen = self.catalog.catalog_generation();
+        if let Some(existing) = self
+            .local_track_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && existing.generation == cur_gen
+            && existing.model_version == eng.model_version
+        {
+            return Some(Arc::clone(&existing.index));
+        }
+
         let built = Arc::new(local_index::build_local_track_row_index(
             &self.catalog,
             &eng,

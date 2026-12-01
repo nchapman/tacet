@@ -218,6 +218,7 @@ impl RadioEngine {
         playlist_tracks: &[crate::library::Track],
         limit: usize,
         scope: RadioScope,
+        extra_exclude_ids: &[String],
     ) -> PlaylistSuggestions {
         playlist::suggest_for_playlist(
             &self.catalog,
@@ -226,6 +227,7 @@ impl RadioEngine {
             playlist_tracks,
             limit,
             scope,
+            extra_exclude_ids,
         )
         .await
     }

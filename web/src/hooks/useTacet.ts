@@ -294,6 +294,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
             queryKey: queryKeys.recommendations.all,
             predicate: (q) => q.queryKey[1] !== "status",
           });
+          void queryClient.invalidateQueries({ queryKey: ["playlists", "suggestions"] });
         }
         recEngineKeyRef.current = key;
       },

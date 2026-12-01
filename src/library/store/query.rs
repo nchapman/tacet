@@ -13,6 +13,17 @@ use crate::library::types::{
     Result, SOURCE_LOCAL, TopSearchResult, Track, TrackFilter, UnifiedSearchResult,
 };
 
+/// Lightweight 6-column projection for building the in-memory `tacet-rec` local track row index.
+#[derive(Debug, Clone)]
+pub struct LocalRecIndexRow {
+    pub id: String,
+    pub isrc: String,
+    pub artist: String,
+    pub title: String,
+    pub mb_recording_id: String,
+    pub mb_artist_id: String,
+}
+
 impl LibraryStore {
     pub fn query_albums(&self, f: &AlbumFilter) -> Result<(Vec<Album>, i32)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,6 +118,35 @@ impl LibraryStore {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
         query_tracks_conn(conn, f)
+    }
+
+    /// Lightweight 6-column projection for building the in-memory `tacet-rec` local track row
+    /// index without `COUNT(*)`, `ORDER BY`, or hydrating full `Track` structs.
+    pub fn list_local_rec_index_rows(&self, limit: i32) -> Result<Vec<LocalRecIndexRow>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let cap = limit.clamp(1, 200_000);
+        let mut stmt = conn.prepare(
+            "SELECT id, isrc, artist, title, mb_recording_id, mb_artist_id
+             FROM tracks
+             WHERE source_type = 'local' AND available = 1
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            Ok(LocalRecIndexRow {
+                id: r.get(0)?,
+                isrc: r.get(1)?,
+                artist: r.get(2)?,
+                title: r.get(3)?,
+                mb_recording_id: r.get(4)?,
+                mb_artist_id: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Resolves a Qobuz artist ID to an artist name present in the local catalog

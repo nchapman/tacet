@@ -438,7 +438,7 @@ pub(crate) fn normalize_artist_key(artist: &str) -> String {
 /// Normalizes an artist name for radio spacing and per-artist caps so ensemble
 /// credits ("Bill Evans Trio", "The Dave Brubeck Quartet", "Brad Mehldau Trio")
 /// share a spacing window and repeat budget with the leader's solo credit.
-fn artist_spacing_key(artist: &str) -> String {
+pub(crate) fn artist_spacing_key(artist: &str) -> String {
     const ENSEMBLE_SUFFIXES: &[&str] = &[
         " jazz orchestra",
         " big band",

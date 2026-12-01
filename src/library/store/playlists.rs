@@ -540,7 +540,14 @@ fn sync_remote_items_preserving_local(
         }
     }
 
+    let mut seen_ext_ids: HashSet<&str> = HashSet::with_capacity(remote_items.len());
     for item in remote_items {
+        // Deduplicate canonical external_item_id values so a duplicate remote entry never
+        // violates playlist_items.id PRIMARY KEY and aborts the sync transaction.
+        if !item.external_item_id.is_empty() && !seen_ext_ids.insert(item.external_item_id.as_str())
+        {
+            continue;
+        }
         let item_id = if !item.external_item_id.is_empty() {
             format!("pli:{pid}:{}", item.external_item_id)
         } else {
@@ -1184,7 +1191,11 @@ impl LibraryStore {
             "UPDATE playlist_items SET external_item_id = '' WHERE playlist_id = ?1",
             params![playlist_id],
         )?;
+        let mut seen_ext_ids: HashSet<&str> = HashSet::with_capacity(item_ext_links.len());
         for (item_id, ext_item_id) in item_ext_links {
+            if ext_item_id.is_empty() || !seen_ext_ids.insert(ext_item_id.as_str()) {
+                continue;
+            }
             let canonical_id = format!("pli:{playlist_id}:{ext_item_id}");
             tx.execute(
                 "UPDATE playlist_items SET id = ?1, external_item_id = ?2

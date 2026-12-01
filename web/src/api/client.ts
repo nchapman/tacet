@@ -1000,7 +1000,7 @@ export class TacetClient {
 
   getPlaylistSuggestions(
     playlistId: string,
-    params?: { limit?: number; scope?: "all" | "local" },
+    params?: { limit?: number; scope?: "all" | "local"; exclude?: string },
     opts?: RequestOptions,
   ): Promise<PlaylistSuggestionsResponse> {
     return this.request(
