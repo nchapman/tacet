@@ -818,7 +818,7 @@ export function PlaylistView({
       )}
 
       {/* Model-Assisted Curation: Recommended Songs */}
-      {canSuggest && (suggestedTracks.length > 0 || suggestionsFetching) && (
+      {canSuggest && (suggestedTracks.length > 0 || suggestionsFetching || suggestScope === "local") && (
         <section className="space-y-3 pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5">
@@ -866,8 +866,16 @@ export function PlaylistView({
 
           {suggestedTracks.length === 0 ? (
             <div className="flex items-center justify-center rounded-2xl border border-white/[0.06] bg-white/[0.02] py-8 text-xs text-muted-foreground">
-              <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
-              Finding songs that fit…
+              {suggestionsFetching ? (
+                <>
+                  <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                  Finding songs that fit…
+                </>
+              ) : effectiveSuggestScope === "local" && qobuzConnected ? (
+                "No local matches found — switch to All to include Qobuz."
+              ) : (
+                "No recommendations available yet."
+              )}
             </div>
           ) : (
             <div className="rounded-2xl border border-white/[0.06] bg-white/[0.02] divide-y divide-white/[0.04] overflow-hidden">

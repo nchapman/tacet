@@ -390,6 +390,32 @@ pub async fn suggest_for_playlist(
     candidates.extend(qobuz_cands);
     candidates.extend(fallback_cands);
 
+    let rec_engine_opt = recommend.and_then(|svc| svc.engine());
+    let rec_query = rec_engine_opt
+        .as_ref()
+        .and_then(|engine| build_playlist_rec_query(engine, playlist_tracks));
+
+    // When the playlist has few/no direct Sonic or metadata matches in the local library
+    // (common for Qobuz playlists when viewing Local-only suggestions), pull a bounded pool
+    // of local library tracks so `tacet-rec` can rank them against the playlist's neural vibe.
+    if candidates.len() < limit
+        && rec_query.is_some()
+        && let Ok((local_pool, _)) = catalog.query_tracks(&TrackFilter {
+            source_type: SOURCE_TYPE_LOCAL.to_string(),
+            limit: 300,
+            ..Default::default()
+        })
+    {
+        let base = source_base_weight(CandidateSource::LocalFallback) * 0.85;
+        for tr in local_pool {
+            candidates.push(Candidate {
+                track: tr,
+                score: base,
+                source: CandidateSource::LocalFallback,
+            });
+        }
+    }
+
     // Exclude cross-provider duplicates of tracks already in the playlist before reranking.
     candidates.retain(|c| {
         if exclude_ids.contains(&c.track.id) {
@@ -416,11 +442,8 @@ pub async fn suggest_for_playlist(
     }
 
     // Uniform neural reranking using the playlist's multi-seed centroid in `tacet-rec`.
-    let rec_engine_opt = recommend.and_then(|svc| svc.engine());
-    if let (Some(svc), Some(engine)) = (recommend, rec_engine_opt.as_ref())
-        && let Some(rq) = build_playlist_rec_query(engine, playlist_tracks)
-    {
-        rescore_candidates_with_recommender(&mut candidates, svc, &rq);
+    if let (Some(svc), Some(rq)) = (recommend, rec_query.as_ref()) {
+        rescore_candidates_with_recommender(&mut candidates, svc, rq);
         signals_used.insert(0, "recommender".to_string());
     }
 
