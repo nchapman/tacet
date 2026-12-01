@@ -3,7 +3,7 @@
 
 use tacet_rec::RecommenderEngine;
 
-use crate::library::{Album, Track, normalize_isrc};
+use crate::library::{Album, Catalog, SOURCE_TYPE_LOCAL, Track, TrackFilter, normalize_isrc};
 
 use super::fusion::norm_key;
 
@@ -163,4 +163,74 @@ pub fn resolve_genre_fallback(engine: &RecommenderEngine, genre: &str) -> Option
     }
     let _ = norm_key(trimmed);
     None
+}
+
+/// Compact metadata for a single local track mapped into `tacet-rec`'s embedding tables.
+#[derive(Debug, Clone)]
+pub struct LocalTrackRowEntry {
+    pub track_id: String,
+    pub isrc: String,
+    pub norm_artist: String,
+    pub norm_title: String,
+}
+
+/// Pre-resolved in-memory row index for scoring all local library tracks against any
+/// `tacet-rec` query without touching SQLite or repeating MBID/ISRC lookups per request.
+#[derive(Debug, Default)]
+pub struct LocalTrackRowIndex {
+    pub entries: Vec<LocalTrackRowEntry>,
+    pub trk_pos: Vec<usize>,
+    pub trk_rows: Vec<usize>,
+    pub art_pos: Vec<usize>,
+    pub art_rows: Vec<usize>,
+}
+
+const MAX_LOCAL_ROW_INDEX_TRACKS: i32 = 100_000;
+
+/// Build a compact `LocalTrackRowIndex` for all currently available local tracks.
+pub fn build_local_track_row_index(
+    catalog: &Catalog,
+    engine: &RecommenderEngine,
+) -> LocalTrackRowIndex {
+    let Ok((local_tracks, _)) = catalog.query_tracks(&TrackFilter {
+        source_type: SOURCE_TYPE_LOCAL.to_string(),
+        limit: MAX_LOCAL_ROW_INDEX_TRACKS,
+        ..Default::default()
+    }) else {
+        return LocalTrackRowIndex::default();
+    };
+
+    let mut index = LocalTrackRowIndex {
+        entries: Vec::with_capacity(local_tracks.len()),
+        trk_pos: Vec::new(),
+        trk_rows: Vec::new(),
+        art_pos: Vec::new(),
+        art_rows: Vec::new(),
+    };
+
+    for tr in local_tracks {
+        if let Some((_, row, _)) = resolve_track_row(engine, &tr) {
+            let pos = index.entries.len();
+            index.entries.push(LocalTrackRowEntry {
+                track_id: tr.id,
+                isrc: normalize_isrc(&tr.isrc),
+                norm_artist: norm_key(&tr.artist),
+                norm_title: norm_key(&tr.title),
+            });
+            index.trk_pos.push(pos);
+            index.trk_rows.push(row);
+        } else if let Some((_, row, _)) = resolve_artist_row(engine, &tr.artist, &tr.mb_artist_id) {
+            let pos = index.entries.len();
+            index.entries.push(LocalTrackRowEntry {
+                track_id: tr.id,
+                isrc: normalize_isrc(&tr.isrc),
+                norm_artist: norm_key(&tr.artist),
+                norm_title: norm_key(&tr.title),
+            });
+            index.art_pos.push(pos);
+            index.art_rows.push(row);
+        }
+    }
+
+    index
 }

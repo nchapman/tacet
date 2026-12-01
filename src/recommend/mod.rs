@@ -27,6 +27,7 @@ use crate::qobuz::Client as QobuzClient;
 use crate::sonic::SonicIndex;
 
 pub use bundle::{BundleVariant, DownloadProgress};
+pub use local_index::LocalTrackRowIndex;
 pub use profile::{CachedTasteProfile, TasteClusterSummary, TasteProfileSummary};
 pub use unified::{
     SimilarMode, UnifiedAlbumsResponse, UnifiedArtistItem, UnifiedArtistsResponse,
@@ -74,6 +75,12 @@ struct CachedProfileState {
     built: Option<CachedTasteProfile>,
 }
 
+struct CachedLocalTrackIndex {
+    generation: u64,
+    model_version: String,
+    index: Arc<LocalTrackRowIndex>,
+}
+
 pub struct RecommendService {
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) qobuz: Option<Arc<QobuzClient>>,
@@ -81,6 +88,7 @@ pub struct RecommendService {
     models_dir: PathBuf,
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     taste_profile: RwLock<Option<CachedProfileState>>,
+    local_track_index: RwLock<Option<CachedLocalTrackIndex>>,
     enabled: AtomicBool,
     loading: AtomicBool,
     downloading: AtomicBool,
@@ -122,6 +130,7 @@ impl RecommendService {
             models_dir,
             engine: RwLock::new(None),
             taste_profile: RwLock::new(None),
+            local_track_index: RwLock::new(None),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
@@ -214,6 +223,36 @@ impl RecommendService {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Returns the cached compact local-track row index for fast whole-library `tacet-rec`
+    /// scoring, rebuilding lazily when the library generation or model version changes.
+    pub fn local_track_index(&self) -> Option<Arc<LocalTrackRowIndex>> {
+        let eng = self.engine()?;
+        let cur_gen = self.catalog.catalog_generation();
+        if let Some(existing) = self
+            .local_track_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && existing.generation == cur_gen
+            && existing.model_version == eng.model_version
+        {
+            return Some(Arc::clone(&existing.index));
+        }
+        let built = Arc::new(local_index::build_local_track_row_index(
+            &self.catalog,
+            &eng,
+        ));
+        *self
+            .local_track_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedLocalTrackIndex {
+            generation: cur_gen,
+            model_version: eng.model_version.clone(),
+            index: Arc::clone(&built),
+        });
+        Some(built)
     }
 
     /// Returns the cached whole-library `TasteProfile`, rebuilding lazily if the library
@@ -366,6 +405,10 @@ impl RecommendService {
                 .taste_profile
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .local_track_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             self.meta
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -498,6 +541,10 @@ impl RecommendService {
                     .taste_profile
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Some(taste);
+                *self
+                    .local_track_index
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 // Release old mmap/SQLite handles before pruning inactive bundle directories.
                 drop(prev_engine);
                 self.meta

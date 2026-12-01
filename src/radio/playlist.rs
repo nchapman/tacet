@@ -14,28 +14,28 @@ use std::time::Duration;
 use chrono::Utc;
 use rand::SeedableRng;
 use serde::Serialize;
-use tacet_rec::{RecommenderEngine, SeedSpec, SeedType};
+use tacet_rec::{EntityTable, RecommenderEngine, SeedSpec, SeedType};
 
 use crate::library::{
     Catalog, RecentCooldowns, SOURCE_TYPE_LOCAL, Track, TrackFilter, normalize_isrc,
 };
 use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
 use crate::recommend::RecommendService;
-use crate::recommend::fusion::norm_key;
+use crate::recommend::fusion::{discount_artist_fallback_z, norm_key, z_score};
 use crate::recommend::local_index::{
     resolve_artist_row, resolve_genre_fallback, resolve_track_row,
 };
+use crate::recommend::profile::rerank_options_with_profile;
 use crate::recommend::unified::RecQuerySeed;
 
 use super::rank::{OpenerRule, RankContext, rank_candidates_with_signals, source_base_weight};
-use super::sources::recommender::rescore_candidates_with_recommender;
+use super::sources::recommender::{rec_z_to_radio_score, rescore_candidates_with_recommender};
 use super::types::{Candidate, CandidateSource, RadioScope};
 
 const PLAYLIST_SUGGEST_DEFAULT_LIMIT: usize = 12;
 const PLAYLIST_SUGGEST_MAX_LIMIT: usize = 30;
 const PLAYLIST_QOBUZ_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REC_SEED_TRACKS: usize = 40;
-const MAX_LOCAL_REC_POOL: i32 = 50_000;
 const MAX_QOBUZ_RADIO_ANCHORS: usize = 2;
 const MAX_QOBUZ_DYNAMIC_SEEDS: usize = 4;
 const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
@@ -109,8 +109,9 @@ fn is_excluded_track(
     !ak.is_empty() && !tk.is_empty() && exclude_artist_title.contains(&(ak, tk))
 }
 
-/// Score local library tracks directly against the playlist's `tacet-rec` embedding and
-/// return the top `limit` candidates (excluding tracks already in the playlist).
+/// Score all mapped local library tracks against the playlist's `tacet-rec` embedding using
+/// the cached in-memory `LocalTrackRowIndex`, then hydrate only the top `limit` winning tracks
+/// from SQLite (excluding tracks already in the playlist).
 fn rec_local_playlist_candidates(
     catalog: &Catalog,
     recommend: &RecommendService,
@@ -123,53 +124,97 @@ fn rec_local_playlist_candidates(
     if limit == 0 {
         return Vec::new();
     }
-    let Ok((local_tracks, _)) = catalog.query_tracks(&TrackFilter {
-        source_type: SOURCE_TYPE_LOCAL.to_string(),
-        limit: MAX_LOCAL_REC_POOL,
-        ..Default::default()
-    }) else {
+    let Some(engine) = recommend.engine() else {
         return Vec::new();
     };
-    let base = source_base_weight(CandidateSource::LocalFallback) * 0.85;
-    let mut cands: Vec<Candidate> = local_tracks
-        .into_iter()
-        .filter(|tr| !is_excluded_track(tr, exclude_ids, exclude_isrcs, exclude_artist_title))
-        .map(|tr| Candidate {
-            track: tr,
-            score: base,
-            source: CandidateSource::LocalFallback,
-        })
-        .collect();
-    if cands.is_empty() {
+    let Some(row_index) = recommend.local_track_index() else {
+        return Vec::new();
+    };
+    if row_index.entries.is_empty() {
         return Vec::new();
     }
-    rescore_candidates_with_recommender(&mut cands, recommend, rq);
-    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-    // Keep diverse local artists and drop duplicate song titles (e.g. EP + LP editions)
-    // before handing the pool to the final ranker.
-    let mut artist_counts: HashMap<String, usize> = HashMap::new();
-    let mut seen_titles: HashSet<(String, String)> = HashSet::new();
-    let mut diverse = Vec::with_capacity(limit.min(cands.len()));
-    for cand in cands {
-        let ak = norm_key(&cand.track.artist);
-        let tk = norm_key(&cand.track.title);
-        if !ak.is_empty() && !tk.is_empty() && !seen_titles.insert((ak.clone(), tk)) {
+    let profile = recommend.taste_profile();
+    let rerank_opts = rerank_options_with_profile(profile.as_deref());
+    let mut scores = vec![f32::NEG_INFINITY; row_index.entries.len()];
+
+    if !row_index.trk_rows.is_empty() {
+        let batch = engine.score_table_rows(
+            EntityTable::Recording,
+            &row_index.trk_rows,
+            &rq.query,
+            &rerank_opts,
+        );
+        for (k, &pos) in row_index.trk_pos.iter().enumerate() {
+            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
+            scores[pos] = rec_z_to_radio_score(z);
+        }
+    }
+    if !row_index.art_rows.is_empty() {
+        let batch = engine.score_table_rows(
+            EntityTable::Artist,
+            &row_index.art_rows,
+            &rq.query,
+            &rerank_opts,
+        );
+        for (k, &pos) in row_index.art_pos.iter().enumerate() {
+            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
+            scores[pos] = rec_z_to_radio_score(discount_artist_fallback_z(z));
+        }
+    }
+
+    let mut ranked_pos: Vec<(usize, f32)> = scores
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_finite())
+        .collect();
+    ranked_pos.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Keep diverse local artists, drop tracks already in the playlist or duplicate song titles
+    // (e.g. EP + LP editions), and only hydrate the winning `limit` tracks from SQLite.
+    let mut artist_counts: HashMap<&str, usize> = HashMap::new();
+    let mut seen_titles: HashSet<(&str, &str)> = HashSet::new();
+    let mut out = Vec::with_capacity(limit.min(ranked_pos.len()));
+    for (pos, score) in ranked_pos {
+        let entry = &row_index.entries[pos];
+        if exclude_ids.contains(&entry.track_id) {
             continue;
         }
-        if !ak.is_empty() {
-            let cnt = artist_counts.entry(ak).or_insert(0);
+        if !entry.isrc.is_empty() && exclude_isrcs.contains(&entry.isrc) {
+            continue;
+        }
+        if !entry.norm_artist.is_empty() && !entry.norm_title.is_empty() {
+            if exclude_artist_title.contains(&(entry.norm_artist.clone(), entry.norm_title.clone()))
+            {
+                continue;
+            }
+            if !seen_titles.insert((entry.norm_artist.as_str(), entry.norm_title.as_str())) {
+                continue;
+            }
+        }
+        if !entry.norm_artist.is_empty() {
+            let cnt = artist_counts.entry(entry.norm_artist.as_str()).or_insert(0);
             if *cnt >= 3 {
                 continue;
             }
             *cnt += 1;
         }
-        diverse.push(cand);
-        if diverse.len() >= limit {
+        let Some(track) = catalog.track(&entry.track_id) else {
+            continue;
+        };
+        if !track.available {
+            continue;
+        }
+        out.push(Candidate {
+            track,
+            score,
+            source: CandidateSource::LocalFallback,
+        });
+        if out.len() >= limit {
             break;
         }
     }
-    diverse
+    out
 }
 
 fn fallback_playlist_candidates(

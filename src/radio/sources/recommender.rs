@@ -59,7 +59,7 @@ fn build_seed_query(
 
 /// Maps a fixed-background `tacet-rec` z-score onto Radio's relevance scale without
 /// clamping high-sigma matches (`z = 0 -> 0.45`, `z = 5 -> 0.85`, `z = 15 -> 1.65`).
-fn rec_z_to_radio_score(z: f32) -> f32 {
+pub(crate) fn rec_z_to_radio_score(z: f32) -> f32 {
     0.45 + 0.08 * z.max(-4.0)
 }
 
