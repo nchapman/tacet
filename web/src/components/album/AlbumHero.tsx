@@ -164,7 +164,7 @@ export function AlbumHero({
             <RadioIconButton
               kind="album"
               seedId={album.id}
-              label={`Start Radio from ${album.title}`}
+              label={`Start Album Radio from ${album.title}`}
               onStartRadio={onStartRadio}
               radioLoadingKey={radioLoadingKey}
               variant="circle"

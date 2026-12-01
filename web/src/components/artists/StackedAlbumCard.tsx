@@ -136,7 +136,7 @@ export function StackedAlbumCard({
           <RadioIconButton
             kind="album"
             seedId={alb.id}
-            label={`Start Radio from ${alb.title}`}
+            label={`Start Album Radio from ${alb.title}`}
             onStartRadio={onStartRadio}
             radioLoadingKey={radioLoadingKey}
             variant="circle"

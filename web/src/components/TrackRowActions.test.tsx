@@ -46,7 +46,7 @@ describe("TrackRowActions", () => {
     );
 
     await act(() => {
-      container.querySelector<HTMLButtonElement>('button[aria-label="Start Radio from Nardis"]')!.click();
+      container.querySelector<HTMLButtonElement>('button[aria-label="Start Song Radio from Nardis"]')!.click();
       container.querySelector<HTMLButtonElement>('button[aria-label="Play Nardis next"]')!.click();
       container.querySelector<HTMLButtonElement>('button[aria-label="Add Nardis to queue"]')!.click();
     });
@@ -67,7 +67,7 @@ describe("TrackRowActions", () => {
       />,
     );
 
-    expect(container.querySelector('button[aria-label^="Start Radio"]')).toBeNull();
+    expect(container.querySelector('button[aria-label^="Start Song Radio"]')).toBeNull();
     expect(container.querySelectorAll("button")).toHaveLength(2);
   });
 });

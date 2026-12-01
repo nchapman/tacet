@@ -55,8 +55,8 @@ export function SimilarAlbumsShelf({
             <RadioIconButton
               kind="album"
               seedId={albumId}
-              label="Start Suggested Albums Radio"
-              title="Start Radio from Suggested Albums"
+              label="Start Album Radio from Suggested Albums"
+              title="Start Album Radio from Suggested Albums"
               onStartRadio={onStartRadio}
               radioOptions={{
                 candidateAlbumIds: similarAlbums.map((a) => a.id),

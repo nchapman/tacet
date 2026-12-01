@@ -80,7 +80,7 @@ export function TopResultCard({
           <RadioIconButton
             kind="artist"
             seedId={a.name}
-            label={`Start ${a.name} Radio`}
+            label={`Start Artist Radio from ${a.name}`}
             onStartRadio={onStartRadio}
             radioLoadingKey={radioLoadingKey}
             variant="circle"
@@ -183,7 +183,7 @@ export function TopResultCard({
             <RadioIconButton
               kind="album"
               seedId={alb.id}
-              label={`Start Radio from ${alb.title}`}
+              label={`Start Album Radio from ${alb.title}`}
               onStartRadio={onStartRadio}
               radioLoadingKey={radioLoadingKey}
               variant="circle"
@@ -262,7 +262,7 @@ export function TopResultCard({
             <RadioIconButton
               kind="track"
               seedId={tr.id}
-              label={`Start Radio from ${tr.title}`}
+              label={`Start Song Radio from ${tr.title}`}
               onStartRadio={onStartRadio}
               radioLoadingKey={radioLoadingKey}
               variant="circle"

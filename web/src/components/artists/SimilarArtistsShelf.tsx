@@ -50,8 +50,8 @@ export function SimilarArtistsShelf({
             <RadioIconButton
               kind="artist"
               seedId={artistSeedId}
-              label="Start Suggested Artists Radio"
-              title="Start Radio from Suggested Artists"
+              label="Start Artist Radio from Suggested Artists"
+              title="Start Artist Radio from Suggested Artists"
               onStartRadio={onStartRadio}
               radioOptions={{
                 candidateArtistIds: similarArtists.map((a) => (a.qobuzId ? `qobuz:${a.qobuzId}` : a.name)),

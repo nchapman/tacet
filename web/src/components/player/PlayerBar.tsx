@@ -274,8 +274,7 @@ export const PlayerBar = memo(function PlayerBar({
             <RadioIconButton
               kind="track"
               seedId={track.id}
-              label={`Start Radio from ${track.title}`}
-              title="Start Track Radio"
+              label={`Start Song Radio from ${track.title}`}
               onStartRadio={onStartRadio}
               radioLoadingKey={radioLoadingKey}
               variant="toolbar"

@@ -22,7 +22,7 @@ interface TrackRowActionsProps {
 }
 
 /**
- * Shared hover-reveal action cluster (Play Next, Add to Queue, Start Radio, Add to Playlist) used by track rows
+ * Shared hover-reveal action cluster (Play Next, Add to Queue, Start Song Radio, Add to Playlist) used by track rows
  * across Album, Artist Popular Tracks, Songs, Search, and Playlist views.
  */
 export function TrackRowActions({
@@ -84,7 +84,7 @@ export function TrackRowActions({
         <RadioIconButton
           kind="track"
           seedId={trackId}
-          label={`Start Radio from ${trackTitle}`}
+          label={`Start Song Radio from ${trackTitle}`}
           onStartRadio={onStartRadio}
           radioLoadingKey={radioLoadingKey}
           hoverReveal={hoverReveal}

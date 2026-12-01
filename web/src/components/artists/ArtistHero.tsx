@@ -73,7 +73,7 @@ export function ArtistHero({
         <RadioIconButton
           kind="artist"
           seedId={remoteDetail?.artist.id ? String(remoteDetail.artist.id) : artist}
-          label={`Start ${artist} Radio`}
+          label={`Start Artist Radio from ${artist}`}
           onStartRadio={onStartRadio}
           radioLoadingKey={radioLoadingKey}
           variant="circle"

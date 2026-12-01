@@ -8,6 +8,11 @@ export function radioSeedKey(kind: RadioSeedKind, id: string, keySuffix?: string
   return keySuffix ? `${kind}:${id}:${keySuffix}` : `${kind}:${id}`;
 }
 
+/** Matches the top-level library labels: Artists, Albums, Songs. */
+export function radioKindLabel(kind: RadioSeedKind): string {
+  return kind === "album" ? "Album Radio" : kind === "artist" ? "Artist Radio" : "Song Radio";
+}
+
 interface RadioIconButtonProps {
   kind: RadioSeedKind;
   seedId: string;
@@ -35,7 +40,7 @@ export function RadioIconButton({
   kind,
   seedId,
   label,
-  title = "Start Radio",
+  title,
   onStartRadio,
   radioOptions,
   radioLoadingKey,
@@ -46,6 +51,7 @@ export function RadioIconButton({
   className,
 }: RadioIconButtonProps) {
   if (!onStartRadio || !seedId) return null;
+  const tooltip = title ?? `Start ${radioKindLabel(kind)}`;
   const spinning = radioLoadingKey === radioSeedKey(kind, seedId, radioOptions?.keySuffix);
 
   const trigger = (e: React.MouseEvent) => {
@@ -61,7 +67,7 @@ export function RadioIconButton({
     const dimClass = size === "sm" ? "h-8 w-8" : "h-9 w-9";
     const iconClass = size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4";
     return (
-      <Tip label={title}>
+      <Tip label={tooltip}>
         <Button
           type="button"
           variant="secondary"
@@ -79,7 +85,7 @@ export function RadioIconButton({
 
   if (variant === "toolbar") {
     return (
-      <Tip label={title}>
+      <Tip label={tooltip}>
         <Button
           type="button"
           variant="ghost"
@@ -104,7 +110,7 @@ export function RadioIconButton({
         : "";
 
   return (
-    <Tip label={title}>
+    <Tip label={tooltip}>
       <button
         type="button"
         disabled={Boolean(radioLoadingKey)}
