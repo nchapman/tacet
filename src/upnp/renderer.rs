@@ -737,6 +737,14 @@ pub fn extract_xml_text(xml: &str, local_name: &str) -> Option<String> {
     extract_element_text(xml, local_name)
 }
 
+fn clamp_didl_str(s: String, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
 /// Parses DIDL-Lite XML from UPnP `TrackMetaData` / `CurrentTrackMetaData` into
 /// [`TransportTrackMeta`]. Returns `None` if empty, `NOT_IMPLEMENTED`, or lacking a title.
 pub fn parse_didl_track_meta(raw: &str) -> Option<TransportTrackMeta> {
@@ -754,17 +762,25 @@ pub fn parse_didl_track_meta(raw: &str) -> Option<TransportTrackMeta> {
     }
     let title = extract_element_text(&unescaped, "title")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+        .map(|s| clamp_didl_str(s, 512))?;
     let artist = extract_element_text(&unescaped, "artist")
-        .or_else(|| extract_element_text(&unescaped, "creator"))
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            extract_element_text(&unescaped, "creator")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| clamp_didl_str(s, 512))
         .unwrap_or_default();
     let album = extract_element_text(&unescaped, "album")
-        .map(|s| s.trim().to_string())
+        .map(|s| clamp_didl_str(s.trim().to_string(), 512))
         .unwrap_or_default();
     let artwork_url = extract_element_text(&unescaped, "albumArtURI")
         .map(|s| s.trim().to_string())
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|s| clamp_didl_str(s, 2048))
         .unwrap_or_default();
     Some(TransportTrackMeta {
         title,

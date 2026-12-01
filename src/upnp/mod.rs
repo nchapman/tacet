@@ -470,8 +470,8 @@ LOCATION: http://192.168.1.1/rootDesc.xml\r\n\r\n";
         assert_eq!(meta.album, "We're All Alone");
         assert_eq!(meta.artwork_url, "https://192.168.68.58/data/cover.jpeg");
 
-        // Non-HTTP(S) albumArtURI is dropped; dc:creator fallback works for artist.
-        let escaped = "&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Song&lt;/dc:title&gt;&lt;dc:creator&gt;Creator&lt;/dc:creator&gt;&lt;upnp:albumArtURI&gt;file:///etc/passwd&lt;/upnp:albumArtURI&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;";
+        // Empty <upnp:artist/> falls back to <dc:creator>; non-HTTP(S) albumArtURI is dropped.
+        let escaped = "&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Song&lt;/dc:title&gt;&lt;upnp:artist/&gt;&lt;dc:creator&gt;Creator&lt;/dc:creator&gt;&lt;upnp:albumArtURI&gt;file:///etc/passwd&lt;/upnp:albumArtURI&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;";
         let meta2 = parse_didl_track_meta(escaped).expect("parse escaped DIDL");
         assert_eq!(meta2.title, "Song");
         assert_eq!(meta2.artist, "Creator");
@@ -484,5 +484,13 @@ LOCATION: http://192.168.1.1/rootDesc.xml\r\n\r\n";
         let gmeta = ev.track_meta.expect("GENA track_meta");
         assert_eq!(gmeta.title, "External Song");
         assert_eq!(gmeta.artist, "Other Artist");
+
+        // Direct <e:property><CurrentTrackMetaData> outside <LastChange> is also parsed.
+        let direct_body = br#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><CurrentTrackMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Direct Song&lt;/dc:title&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentTrackMetaData></e:property></e:propertyset>"#;
+        let dev = parse_notify_body(SERVICE_AV_TRANSPORT, direct_body);
+        assert_eq!(
+            dev.track_meta.as_ref().map(|m| m.title.as_str()),
+            Some("Direct Song")
+        );
     }
 }

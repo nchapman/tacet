@@ -72,7 +72,12 @@ pub fn parse_notify_body(service: &str, body: &[u8]) -> DeviceEvent {
                 let tag = local_name(e.name().as_ref());
                 if matches!(
                     tag.as_str(),
-                    "LastChange" | "TransportState" | "CurrentTrackURI" | "AVTransportURI"
+                    "LastChange"
+                        | "TransportState"
+                        | "CurrentTrackURI"
+                        | "AVTransportURI"
+                        | "CurrentTrackMetaData"
+                        | "AVTransportURIMetaData"
                 ) {
                     cur_tag = Some(tag);
                     cur_text.clear();

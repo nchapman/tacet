@@ -573,6 +573,15 @@ impl Manager {
         zi.external_artwork_url.clone()
     }
 
+    /// Returns `(upstream_url, renderer_host)` for proxying LAN HTTPS cover art,
+    /// allowing the HTTP handler to pin the upstream request to the zone's own renderer IP.
+    pub fn external_artwork_target(&self, zone_id: &str) -> Option<(String, String)> {
+        let z = self.get_zone(zone_id)?;
+        let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let url = zi.external_artwork_url.clone()?;
+        Some((url, zi.ctrl.info().host))
+    }
+
     pub fn list_zones(&self) -> Vec<ZoneSnapshot> {
         let zones: Vec<(String, Arc<Zone>)> = {
             let g = self.zones.read().unwrap_or_else(|e| e.into_inner());

@@ -1027,29 +1027,56 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 /// Proxies self-signed LAN HTTPS cover art reported by a renderer (e.g. WiiM's
 /// `https://192.168.x.x/data/lmp_cover_...jpeg`) so browsers can display external playback art.
 /// The upstream URL is read exclusively from server-side `ZoneManager` state (never from user input)
-/// and must resolve to an allowed LAN IP.
+/// and must resolve to the zone's own allowed LAN renderer IP.
 pub async fn get_external_art(
     State(st): State<Arc<AppState>>,
     Path(zone_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(raw_url) = st.manager.external_artwork_url(&zone_id) else {
+    let Some((raw_url, renderer_host)) = st.manager.external_artwork_target(&zone_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(parsed) = url::Url::parse(&raw_url) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let is_lan_ip = parsed.scheme() == "https"
-        && match parsed.host() {
-            Some(url::Host::Ipv4(ip)) => {
-                crate::upnp::is_allowed_renderer_ip(std::net::IpAddr::V4(ip))
-            }
-            Some(url::Host::Ipv6(ip)) => {
-                crate::upnp::is_allowed_renderer_ip(std::net::IpAddr::V6(ip))
-            }
-            _ => false,
-        };
-    if !is_lan_ip {
+    let Ok(renderer_ip) = renderer_host.trim().parse::<std::net::IpAddr>() else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let url_ip = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+        _ => None,
+    };
+    let pinned_lan_ip = parsed.scheme() == "https"
+        && url_ip.is_some_and(|ip| ip == renderer_ip && crate::upnp::is_allowed_renderer_ip(ip));
+    if !pinned_lan_ip {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let cache_ctrl = match q.get("v").map(String::as_str) {
+        Some(v) if !v.is_empty() => "public, max-age=300",
+        _ => "no-store",
+    };
+
+    // Per-zone single-entry cache so AlbumArt, UltraBlurBackdrop, and multiple tabs share one fetch.
+    type ArtCacheMap = std::sync::Mutex<HashMap<String, (String, &'static str, Bytes)>>;
+    static LAN_ART_CACHE: std::sync::OnceLock<ArtCacheMap> = std::sync::OnceLock::new();
+    let cache = LAN_ART_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some((cached_url, mime, cached_bytes)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&zone_id)
+        .cloned()
+        && cached_url == raw_url
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CONTENT_LENGTH, cached_bytes.len())
+            .header(header::CACHE_CONTROL, cache_ctrl)
+            .header("X-Content-Type-Options", "nosniff")
+            .body(axum::body::Body::from(cached_bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     static LAN_ART_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -1070,13 +1097,13 @@ pub async fn get_external_art(
     }
     if resp
         .content_length()
-        .is_some_and(|n| n as usize > MAX_EXTERNAL_ART_BYTES)
+        .is_some_and(|n| n > MAX_EXTERNAL_ART_BYTES as u64)
     {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let mut bytes = Vec::with_capacity(
         resp.content_length()
-            .map_or(0, |n| (n as usize).min(MAX_EXTERNAL_ART_BYTES)),
+            .map_or(0, |n| n.min(MAX_EXTERNAL_ART_BYTES as u64) as usize),
     );
     loop {
         match resp.chunk().await {
@@ -1093,11 +1120,19 @@ pub async fn get_external_art(
     let Some(mime) = sniff_image_mime(&bytes) else {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
+    let bytes = Bytes::from(bytes);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 32 && !guard.contains_key(&zone_id) {
+            guard.clear();
+        }
+        guard.insert(zone_id, (raw_url, mime, bytes.clone()));
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, bytes.len())
-        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::CACHE_CONTROL, cache_ctrl)
         .header("X-Content-Type-Options", "nosniff")
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

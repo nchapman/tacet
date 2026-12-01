@@ -90,6 +90,8 @@ impl Manager {
             let _ = ctrl.stop().await;
             let pb = {
                 let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+                zi.external_track = None;
+                zi.external_artwork_url = None;
                 zi.status.state = "STOPPED".into();
                 zi.status.position = Duration::ZERO;
                 zi.position_updated_at = Utc::now();
@@ -104,6 +106,7 @@ impl Manager {
 
     async fn sync_native_radio_tail(
         &self,
+        z: &Zone,
         ctrl: &Arc<dyn Controller>,
         cur_idx: usize,
         old_len: usize,
@@ -118,6 +121,17 @@ impl Manager {
             match self.build_media_item(&item.track, ctrl, requested_q).await {
                 Ok((mi, _)) => media_items.push(mi),
                 Err(_) => return false,
+            }
+        }
+        // Re-verify the device didn't advance or become dirty while we resolved Qobuz URLs.
+        {
+            let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if zi.current_index != cur_idx as i32
+                || zi.queue.len() != old_len
+                || zi.native_queue_dirty
+                || zi.external_track.is_some()
+            {
+                return false;
             }
         }
         if old_len > cur_idx + 1
@@ -153,7 +167,7 @@ impl Manager {
             let _op = z.op_mu.lock().await;
             let match_info = seed_track_id.and_then(|sid| {
                 let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if zi.external_track.is_some() {
+                if zi.external_track.is_some() || zi.native_queue_dirty {
                     return None;
                 }
                 let cur = usize::try_from(zi.current_index).ok()?;
@@ -192,7 +206,7 @@ impl Manager {
             let tail_items = self.wrap_tracks_with_context(tail_tracks, Some(source_context));
 
             if !self
-                .sync_native_radio_tail(&ctrl, cur_idx, old_len, &tail_items, requested_q)
+                .sync_native_radio_tail(&z, &ctrl, cur_idx, old_len, &tail_items, requested_q)
                 .await
             {
                 return self
@@ -743,13 +757,15 @@ impl Manager {
 
         let (ctrl, need_load) = {
             let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if zi.queue.is_empty() {
+            let st = PlaybackState::normalize(&zi.status.state);
+            let resuming_external = zi.external_track.is_some() && st == PlaybackState::Paused;
+            if !resuming_external && zi.queue.is_empty() {
                 return Err(QueueError::EmptyQueue);
             }
-            let st = PlaybackState::normalize(&zi.status.state);
-            let need_load = st == PlaybackState::Idle
-                || st == PlaybackState::Stopped
-                || (st != PlaybackState::Paused && zi.current_uri.is_empty());
+            let need_load = !resuming_external
+                && (st == PlaybackState::Idle
+                    || st == PlaybackState::Stopped
+                    || (st != PlaybackState::Paused && zi.current_uri.is_empty()));
             (Arc::clone(&zi.ctrl), need_load)
         };
 
@@ -768,7 +784,11 @@ impl Manager {
                 zi.position_updated_at = Utc::now();
                 zi.last_command_at = Instant::now();
                 zi.revision += 1;
-                let flushed = sync_active_listen(&mut zi, zone_id, PlaybackState::Playing);
+                let flushed = if zi.external_track.is_none() {
+                    sync_active_listen(&mut zi, zone_id, PlaybackState::Playing)
+                } else {
+                    None
+                };
                 (self.make_playback_event(zone_id, &zi), flushed)
             };
             if let Some(rec) = flushed {
@@ -826,6 +846,8 @@ impl Manager {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let flushed = flush_active_listen(&mut zi, zone_id, FlushReason::Interrupted);
             zi.user_stopped = true;
+            zi.external_track = None;
+            zi.external_artwork_url = None;
             zi.status.state = "STOPPED".into();
             zi.status.position = Duration::ZERO;
             zi.position_updated_at = Utc::now();
@@ -920,6 +942,9 @@ impl Manager {
                     let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
                     zi.status.position = Duration::ZERO;
                     zi.position_updated_at = Utc::now();
+                    let now = Instant::now();
+                    zi.last_command_at = now;
+                    zi.last_seek_at = now;
                     zi.revision += 1;
                     self.make_playback_event(zone_id, &zi)
                 };
@@ -1040,6 +1065,7 @@ impl Manager {
         Ok(self.snapshot_zone(zone_id, &z))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn set_shuffle(&self, zone_id: &str, enabled: bool) -> Result<ZoneSnapshot> {
         let z = self
             .get_zone(zone_id)
@@ -1054,7 +1080,11 @@ impl Manager {
             let changed = zi.shuffle != enabled;
             if changed {
                 zi.shuffle = enabled;
-                let cur_id = current_item_pair(&zi).0;
+                let cur_id = usize::try_from(zi.current_index)
+                    .ok()
+                    .and_then(|idx| zi.queue.get(idx))
+                    .map(|it| it.item_id.clone())
+                    .unwrap_or_default();
                 if enabled {
                     zi.original_queue = zi.queue.clone();
                     let cur_item = zi.queue.iter().find(|it| it.item_id == cur_id).cloned();
@@ -1096,17 +1126,19 @@ impl Manager {
                 zi.next_index = -1;
                 zi.revision += 1;
             }
-            let tail_tracks: Vec<Track> =
-                if changed && zi.current_index >= 0 && (zi.current_index as usize) < zi.queue.len()
-                {
-                    zi.queue
-                        .iter()
-                        .skip(zi.current_index as usize + 1)
-                        .map(|it| it.track.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            let tail_tracks: Vec<Track> = if changed
+                && zi.external_track.is_none()
+                && zi.current_index >= 0
+                && (zi.current_index as usize) < zi.queue.len()
+            {
+                zi.queue
+                    .iter()
+                    .skip(zi.current_index as usize + 1)
+                    .map(|it| it.track.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 Arc::clone(&zi.ctrl),
                 changed,
@@ -1245,6 +1277,7 @@ impl Manager {
             zi.next_index = -1;
             zi.revision += 1;
             let has_native_q = zi.ctrl.as_queue_controller().is_some()
+                && zi.external_track.is_none()
                 && !zi.queue.is_empty()
                 && zi.current_index >= 0;
             (
@@ -1367,7 +1400,7 @@ fn is_stream_seekable(zi: &super::ZoneInner) -> bool {
     if !info.supports_seek {
         return false;
     }
-    if info.kind == "player" {
+    if info.kind == "player" || zi.external_track.is_some() {
         return true;
     }
     let cur_track = current_item_pair(zi).1;

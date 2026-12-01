@@ -956,6 +956,7 @@ mod tests {
                 id: "upnp:wiim".into(),
                 kind: "upnp".into(),
                 name: "Office Wiim".into(),
+                host: "192.168.68.58".into(),
                 has_volume: true,
                 ..Default::default()
             },
@@ -995,7 +996,8 @@ mod tests {
             Some("https://192.168.68.58/data/lmp_cover.jpeg")
         );
 
-        // Renderer rewriting its cached cover filename for the same track must not thrash artworkUrl.
+        // Renderer rewriting its cached cover filename for the same track must not thrash
+        // display artworkUrl, while refreshing the upstream LAN URL in case the old file rotated.
         let prev_art = cur.artwork_url.clone();
         let prev_rev = snap.revision;
         {
@@ -1007,17 +1009,132 @@ mod tests {
         let snap_same = mgr.zone_snapshot("upnp:wiim").unwrap();
         assert_eq!(snap_same.current_track.unwrap().artwork_url, prev_art);
         assert_eq!(snap_same.revision, prev_rev);
+        assert_eq!(
+            mgr.external_artwork_url("upnp:wiim").as_deref(),
+            Some("https://192.168.68.58/data/lmp_cover_2.jpeg")
+        );
 
-        // When external playback stops, external_track clears cleanly.
-        {
-            let mut st = mock.status.lock().unwrap();
-            st.state = "STOPPED".into();
-        }
-        mgr.test_poll_zone("upnp:wiim").await;
+        // Pausing then resuming an external track works even with an empty Tacet queue,
+        // and stop() clears external_track immediately.
+        mgr.pause("upnp:wiim").await.unwrap();
+        mgr.play("upnp:wiim").await.unwrap();
+        assert_eq!(
+            mgr.zone_snapshot("upnp:wiim").unwrap().state,
+            PlaybackState::Playing
+        );
+        mgr.stop("upnp:wiim").await.unwrap();
         let snap2 = mgr.zone_snapshot("upnp:wiim").unwrap();
         assert_eq!(snap2.state, PlaybackState::Stopped);
         assert!(snap2.current_track.is_none());
         assert!(mgr.external_artwork_url("upnp:wiim").is_none());
+
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn native_queue_auto_advance_and_external_empty_uri_takeover() {
+        let mk = |id: &str, title: &str| crate::library::Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_sec: 180,
+            mime: "audio/flac".into(),
+            available: true,
+            ..Default::default()
+        };
+        let t0 = mk("local:t0", "Track Zero");
+        let t1 = mk("local:t1", "Track One");
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let mock = Arc::new(MockPollNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:native".into(),
+                kind: "upnp".into(),
+                name: "Office Wiim".into(),
+                host: "192.168.68.58".into(),
+                has_volume: true,
+                ..Default::default()
+            },
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                has_queue_index: true,
+                queue_index: 0,
+                track_uri: "http://192.168.68.10:4320/media/local/t0.flac".into(),
+                track_meta: Some(crate::upnp::TransportTrackMeta {
+                    title: "Track Zero".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    artwork_url: String::new(),
+                }),
+                position: std::time::Duration::from_secs(5),
+                duration: std::time::Duration::from_secs(180),
+                has_position: true,
+                ..Default::default()
+            }),
+        });
+        mgr.register_renderer(mock.clone());
+        mgr.set_queue("upnp:native", vec![t0, t1], 0, true)
+            .await
+            .unwrap();
+
+        // Simulate >3s elapsed since load/command, then device natively advances to Track One.
+        {
+            let z = mgr.get_zone("upnp:native").unwrap();
+            let mut zi = z.inner.lock().unwrap();
+            let old = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            zi.loaded_at = old;
+            zi.last_command_at = old;
+        }
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.queue_index = 1;
+            st.track_uri = "https://streaming-qobuz.cdn/track1.flac".into();
+            st.track_meta = Some(crate::upnp::TransportTrackMeta {
+                title: "Track One".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                artwork_url: String::new(),
+            });
+            st.position = std::time::Duration::from_secs(2);
+        }
+        mgr.test_poll_zone("upnp:native").await;
+        let snap = mgr.zone_snapshot("upnp:native").unwrap();
+        assert_eq!(snap.current_index, 1, "must advance to Track One");
+        assert_eq!(
+            snap.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("local:t1"),
+            "native auto-advance must keep Tacet's Track, not downgrade to external_track"
+        );
+
+        // Now an external source (e.g. Spotify Connect / AirPlay) takes over with empty TrackURI
+        // and reports queue_index = 0: must surface external_track WITHOUT mutating current_index.
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.queue_index = 0;
+            st.track_uri.clear();
+            st.track_meta = Some(crate::upnp::TransportTrackMeta {
+                title: "Spotify Song".into(),
+                artist: "Other Artist".into(),
+                album: "Other Album".into(),
+                artwork_url: "https://192.168.68.99/evil.jpg".into(),
+            });
+            st.position = std::time::Duration::from_secs(12);
+        }
+        mgr.test_poll_zone("upnp:native").await;
+        let snap_ext = mgr.zone_snapshot("upnp:native").unwrap();
+        assert_eq!(
+            snap_ext.current_index, 1,
+            "external playback must NOT overwrite Tacet's current_index"
+        );
+        let ext = snap_ext.current_track.expect("external track surfaced");
+        assert_eq!(ext.id, "");
+        assert_eq!(ext.title, "Spotify Song");
+        assert!(
+            mgr.external_artwork_url("upnp:native").is_none(),
+            "LAN HTTPS artwork from a different IP than the renderer must not be proxied"
+        );
 
         mgr.close();
     }

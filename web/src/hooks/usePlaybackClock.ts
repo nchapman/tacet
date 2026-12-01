@@ -26,7 +26,7 @@ export function usePlaybackClock(
       activeZone.currentItemId ||
       activeZone.currentTrack?.id ||
       (activeZone.currentTrack
-        ? `${activeZone.currentTrack.title}\0${activeZone.currentTrack.artist}`
+        ? `${activeZone.currentTrack.title}\0${activeZone.currentTrack.artist}\0${activeZone.currentTrack.album}`
         : String(activeZone.currentIndex));
     const durationSec = Math.max(0, activeZone.durationSec || activeZone.currentTrack?.durationSec || 0);
     const playing = activeZone.state === "playing";
