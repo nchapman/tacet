@@ -132,7 +132,7 @@ export function QueueContent({
           <QueueRelatedTab currentTrack={current?.track} onAdd={onAdd} onOpenArtist={onOpenArtist} />
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-16 text-center">
-            <ListMusic className="h-8 w-8 text-white/20 mb-3" />
+            <ListOrdered className="h-8 w-8 text-white/20 mb-3" />
             <p className="text-sm font-medium text-foreground/80">Queue is empty</p>
             <p className="mt-1 text-xs text-muted-foreground max-w-[200px]">
               Play an album or add tracks to build your listening session.

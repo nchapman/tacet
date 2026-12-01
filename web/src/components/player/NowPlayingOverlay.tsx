@@ -1,4 +1,4 @@
-import { ChevronDown, Laptop, ListMusic, Minimize2, Speaker } from "lucide-react";
+import { ChevronDown, Laptop, ListOrdered, Minimize2, Speaker } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
 import type { AudioQuality, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
@@ -165,7 +165,7 @@ export function NowPlayingOverlay({
             aria-label="Open queue"
             className="lg:hidden rounded-full text-muted-foreground hover:text-white"
           >
-            <ListMusic className="h-5 w-5" />
+            <ListOrdered className="h-5 w-5" />
           </Button>
 
           <Button
@@ -182,7 +182,7 @@ export function NowPlayingOverlay({
               showQueue ? "bg-white/[0.12] text-white" : "text-muted-foreground hover:text-white",
             )}
           >
-            <ListMusic className="h-4 w-4" />
+            <ListOrdered className="h-4 w-4" />
             <span>Up Next</span>
             {upcoming.length > 0 && (
               <span className="font-mono text-[10px] text-muted-foreground">({fmtCount(upcoming.length)})</span>

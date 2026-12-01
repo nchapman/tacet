@@ -1,4 +1,4 @@
-import { Laptop, ListMusic, Loader2, Maximize2, Pause, Play, Speaker } from "lucide-react";
+import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker } from "lucide-react";
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
@@ -290,7 +290,7 @@ export const PlayerBar = memo(function PlayerBar({
             aria-pressed={queueOpen}
             className={cn("relative", queueOpen && "text-emerald-400 bg-emerald-400/10")}
           >
-            <ListMusic className="h-4 w-4" />
+            <ListOrdered className="h-4 w-4" />
             {(activeZone?.queue?.length ?? 0) > 0 && (
               <span className="absolute -top-1 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full border border-white/15 bg-black/75 backdrop-blur-md px-1 text-[9px] font-mono text-foreground shadow">
                 {fmtCount(activeZone!.queue.length)}
