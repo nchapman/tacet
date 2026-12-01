@@ -120,7 +120,12 @@ impl Manager {
                 Err(_) => return false,
             }
         }
-        if old_len > cur_idx + 1 && qc.remove_queue_range(cur_idx + 1, old_len).await.is_err() {
+        if old_len > cur_idx + 1
+            && qc
+                .remove_queue_range(cur_idx + 1, old_len - 1)
+                .await
+                .is_err()
+        {
             return false;
         }
         if !media_items.is_empty() && qc.append_queue(&media_items).await.is_err() {
@@ -148,14 +153,18 @@ impl Manager {
             let _op = z.op_mu.lock().await;
             let match_info = seed_track_id.and_then(|sid| {
                 let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if zi.external_track.is_some() {
+                    return None;
+                }
                 let cur = usize::try_from(zi.current_index).ok()?;
-                let active_state = zi.status.state == "PLAYING" || zi.status.state == "PAUSED";
+                let norm = PlaybackState::normalize(&zi.status.state);
+                let active_state = matches!(norm, PlaybackState::Playing | PlaybackState::Paused);
                 let it = zi.queue.get(cur)?;
                 if active_state && it.track.id == sid {
                     Some((
                         cur,
                         zi.queue.len(),
-                        zi.status.state == "PAUSED",
+                        norm == PlaybackState::Paused,
                         Arc::clone(&zi.ctrl),
                         zi.audio_quality,
                     ))

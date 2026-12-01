@@ -1060,4 +1060,183 @@ mod tests {
 
         mgr.close();
     }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn start_radio_queue_trims_native_tail_with_inclusive_end_without_restarting() {
+        struct StrictRangeNative {
+            info: crate::upnp::RendererInfo,
+            replace_calls: std::sync::atomic::AtomicUsize,
+            removed_ranges: std::sync::Mutex<Vec<(usize, usize)>>,
+            queue_len: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl crate::upnp::Controller for StrictRangeNative {
+            fn info(&self) -> crate::upnp::RendererInfo {
+                self.info.clone()
+            }
+            fn local_ip(&self) -> String {
+                "127.0.0.1".into()
+            }
+            fn as_queue_controller(&self) -> Option<&dyn crate::upnp::QueueController> {
+                Some(self)
+            }
+            async fn set_uri(&self, _item: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn set_next_uri(
+                &self,
+                _item: &crate::upnp::MediaItem,
+            ) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn play(&self) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn pause(&self) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn stop(&self) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn seek(&self, _pos: std::time::Duration) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn status(&self) -> crate::upnp::Result<crate::upnp::TransportStatus> {
+                Ok(crate::upnp::TransportStatus {
+                    state: "PLAYING".into(),
+                    ..Default::default()
+                })
+            }
+            async fn set_volume(&self, _v: i32) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn set_mute(&self, _m: bool) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::upnp::QueueController for StrictRangeNative {
+            async fn replace_queue(
+                &self,
+                items: &[crate::upnp::MediaItem],
+                _start_index: usize,
+            ) -> crate::upnp::Result<()> {
+                self.replace_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.queue_len
+                    .store(items.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn append_queue(
+                &self,
+                items: &[crate::upnp::MediaItem],
+            ) -> crate::upnp::Result<()> {
+                self.queue_len
+                    .fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn remove_queue_range(
+                &self,
+                start: usize,
+                end: usize,
+            ) -> crate::upnp::Result<()> {
+                let len = self.queue_len.load(std::sync::atomic::Ordering::SeqCst);
+                if end >= len {
+                    return Err(crate::upnp::UpnpError::SoapFault {
+                        code: 701,
+                        desc: format!("end {end} out of bounds for len {len}"),
+                    });
+                }
+                self.removed_ranges.lock().unwrap().push((start, end));
+                self.queue_len
+                    .store(start, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn move_queue_item(&self, _from: usize, _to: usize) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn play_index(&self, _index: usize) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn next(&self) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn previous(&self) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+            async fn set_loop_mode(&self, _r: &str, _s: bool) -> crate::upnp::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mk = |id: &str, title: &str| crate::library::Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_sec: 180,
+            mime: "audio/flac".into(),
+            available: true,
+            ..Default::default()
+        };
+        let tracks = [
+            mk("local:1", "Seed Song"),
+            mk("local:2", "Old Upcoming"),
+            mk("local:3", "Radio Followup"),
+        ];
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let mock = Arc::new(StrictRangeNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:lp".into(),
+                kind: "upnp".into(),
+                name: "Office Wiim".into(),
+                has_volume: true,
+                ..Default::default()
+            },
+            replace_calls: std::sync::atomic::AtomicUsize::new(0),
+            removed_ranges: std::sync::Mutex::new(Vec::new()),
+            queue_len: std::sync::atomic::AtomicUsize::new(0),
+        });
+        mgr.register_renderer(mock.clone());
+
+        // Start playing a 2-track album queue on track 0 ("local:1").
+        mgr.set_queue(
+            "upnp:lp",
+            vec![tracks[0].clone(), tracks[1].clone()],
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.replace_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Starting radio seeded on the currently playing track must trim index 1..=1 (inclusive)
+        // and append the radio tail WITHOUT calling replace_queue again.
+        let snap = mgr
+            .start_radio_queue(
+                "upnp:lp",
+                Some("local:1"),
+                vec![tracks[0].clone(), tracks[2].clone()],
+                crate::library::PlayContext::Radio,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mock.replace_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "must keep current track playing instead of calling replace_queue"
+        );
+        assert_eq!(*mock.removed_ranges.lock().unwrap(), vec![(1, 1)]);
+        assert_eq!(snap.queue.len(), 2);
+        assert_eq!(snap.queue[0].track.id, "local:1");
+        assert_eq!(snap.queue[1].track.id, "local:3");
+
+        mgr.close();
+    }
 }
