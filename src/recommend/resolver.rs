@@ -129,6 +129,31 @@ pub async fn resolve_cached_qobuz_artist_id(
     }
 }
 
+fn match_qobuz_seed_track(
+    tracks: Vec<Track>,
+    isrc: &str,
+    ta: &str,
+    tt_exact: &str,
+    tt_base: &str,
+) -> Option<DynamicSuggestSeed> {
+    tracks
+        .into_iter()
+        .find(|t| {
+            t.qobuz_track_id > 0
+                && ((!isrc.is_empty() && normalize_isrc(&t.isrc) == isrc)
+                    || (!ta.is_empty()
+                        && norm_key(&t.artist) == ta
+                        && (norm_key(&t.title) == tt_exact
+                            || norm_key(strip_bracketed_suffix(&t.title)) == tt_base)))
+        })
+        .map(|t| DynamicSuggestSeed {
+            track_id: t.qobuz_track_id,
+            artist_id: t.qobuz_artist_id,
+            genre_id: t.qobuz_genre_id,
+            label_id: t.qobuz_label_id,
+        })
+}
+
 /// Resolves a track to its Qobuz track/artist/genre/label IDs using `rec_qobuz_map` first
 /// (0 HTTP calls warm), falling back to a single Qobuz search (ISRC first, else artist + title).
 pub async fn resolve_cached_qobuz_track(
@@ -188,34 +213,33 @@ pub async fn resolve_cached_qobuz_track(
     let clean_title = strip_bracketed_suffix(&track.title);
     let tt_exact = norm_key(&track.title);
     let tt_base = norm_key(clean_title);
-    let query = if !isrc.is_empty() {
-        isrc.clone()
-    } else if !ta.is_empty() && !tt_base.is_empty() {
-        format!("{} {}", track.artist.trim(), clean_title)
-    } else {
-        return None;
-    };
 
-    let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0)).await
-    else {
+    let mut matched: Option<DynamicSuggestSeed> = None;
+    let mut searched = false;
+
+    // 1. Try exact ISRC first when present.
+    if !isrc.is_empty() {
+        searched = true;
+        if let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&isrc, 5, 0)).await
+        {
+            matched = match_qobuz_seed_track(sr.tracks, &isrc, &ta, &tt_exact, &tt_base);
+        }
+    }
+
+    // 2. Fall back to `artist + clean title` when the local file's ISRC (e.g. a Greatest Hits
+    // compilation CD) isn't indexed on Qobuz under that exact ISRC.
+    if matched.is_none() && !ta.is_empty() && !tt_base.is_empty() {
+        searched = true;
+        let query = format!("{} {}", track.artist.trim(), clean_title);
+        if let Ok(Ok(sr)) = tokio::time::timeout(PER_CALL_TIMEOUT, qobuz.search(&query, 5, 0)).await
+        {
+            matched = match_qobuz_seed_track(sr.tracks, &isrc, &ta, &tt_exact, &tt_base);
+        }
+    }
+
+    if !searched {
         return None;
-    };
-    let matched = sr
-        .tracks
-        .into_iter()
-        .find(|t| {
-            t.qobuz_track_id > 0
-                && ((!isrc.is_empty() && normalize_isrc(&t.isrc) == isrc)
-                    || (norm_key(&t.artist) == ta
-                        && (norm_key(&t.title) == tt_exact
-                            || norm_key(strip_bracketed_suffix(&t.title)) == tt_base)))
-        })
-        .map(|t| DynamicSuggestSeed {
-            track_id: t.qobuz_track_id,
-            artist_id: t.qobuz_artist_id,
-            genre_id: t.qobuz_genre_id,
-            label_id: t.qobuz_label_id,
-        });
+    }
 
     match matched {
         Some(seed) => {

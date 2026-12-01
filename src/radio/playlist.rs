@@ -80,6 +80,64 @@ fn evenly_sample_tracks(tracks: &[Track], max_n: usize) -> Vec<&Track> {
         .collect()
 }
 
+fn pick_cluster_medoids(
+    profile: Option<&tacet_rec::TasteProfile>,
+    embedded_tracks: &[(&Track, Vec<f32>)],
+    tracks: &[Track],
+) -> Vec<Track> {
+    let mut medoids: Vec<Track> = Vec::new();
+    let mut used_artists: HashSet<String> = HashSet::new();
+
+    if let Some(profile) = profile {
+        let mut centers: Vec<_> = profile.centers.iter().collect();
+        centers.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+
+        // Round-robin across clusters (largest first) so we always pick the #1 medoid per
+        // cluster first, and if a cohesive playlist has fewer than MAX_QOBUZ_DYNAMIC_SEEDS
+        // clusters, top up with the next most representative distinct-artist tracks.
+        let mut progress = true;
+        while medoids.len() < MAX_QOBUZ_DYNAMIC_SEEDS && progress {
+            progress = false;
+            for center in &centers {
+                if medoids.len() >= MAX_QOBUZ_DYNAMIC_SEEDS {
+                    break;
+                }
+                let best = embedded_tracks
+                    .iter()
+                    .filter(|(tr, _)| {
+                        let ak = norm_key(&tr.artist);
+                        ak.is_empty() || !used_artists.contains(&ak)
+                    })
+                    .max_by(|(_, va), (_, vb)| {
+                        dot_slice(va, &center.vector).total_cmp(&dot_slice(vb, &center.vector))
+                    });
+                if let Some((tr, _)) = best {
+                    let ak = norm_key(&tr.artist);
+                    if !ak.is_empty() {
+                        used_artists.insert(ak);
+                    }
+                    medoids.push((*tr).clone());
+                    progress = true;
+                }
+            }
+        }
+    }
+
+    if medoids.is_empty() {
+        for tr in evenly_sample_tracks(tracks, MAX_QOBUZ_DYNAMIC_SEEDS * 2) {
+            let ak = norm_key(&tr.artist);
+            if !ak.is_empty() && !used_artists.insert(ak) {
+                continue;
+            }
+            medoids.push(tr.clone());
+            if medoids.len() >= MAX_QOBUZ_DYNAMIC_SEEDS {
+                break;
+            }
+        }
+    }
+    medoids
+}
+
 /// Cluster the playlist in `tacet-rec`'s embedding space using weighted spherical k-means,
 /// extract the most representative track (medoid) per cluster, and build a multi-cluster
 /// `ResolvedQuery` so candidates matching any sub-vibe of the playlist score strongly.
@@ -128,59 +186,27 @@ fn analyze_playlist_clusters(
         return None;
     }
 
-    // Attempt multi-cluster spherical k-means profile over the playlist.
-    let profile_opt = engine
-        .build_profile(
-            &seeds,
-            &BuildProfileOptions {
-                k: None,
-                max_clusters: MAX_PLAYLIST_CLUSTERS,
-            },
-        )
-        .ok()
-        .map(|resp| resp.profile)
-        .filter(|p| !p.centers.is_empty());
+    // For tiny playlists (<= 6 tracks), keep every distinct-artist track directly as a seed
+    // and use `resolve_query` so `lse_temp` scores against every track individually instead of
+    // collapsing a 2–4 track mix (e.g. Adele + 2Pac + Al Green) into a single cluster.
+    let profile_opt = if tracks.len() > 6 {
+        engine
+            .build_profile(
+                &seeds,
+                &BuildProfileOptions {
+                    k: None,
+                    max_clusters: MAX_PLAYLIST_CLUSTERS,
+                },
+            )
+            .ok()
+            .map(|resp| resp.profile)
+            .filter(|p| !p.centers.is_empty())
+    } else {
+        None
+    };
 
-    let mut medoids: Vec<Track> = Vec::new();
-    let mut used_artists: HashSet<String> = HashSet::new();
+    let medoids = pick_cluster_medoids(profile_opt.as_ref(), &embedded_tracks, tracks);
 
-    if let Some(ref profile) = profile_opt {
-        let mut centers: Vec<_> = profile.centers.iter().collect();
-        centers.sort_by(|a, b| b.weight.total_cmp(&a.weight));
-
-        for center in centers {
-            let best = embedded_tracks
-                .iter()
-                .filter(|(tr, _)| {
-                    let ak = norm_key(&tr.artist);
-                    ak.is_empty() || !used_artists.contains(&ak)
-                })
-                .max_by(|(_, va), (_, vb)| {
-                    dot_slice(va, &center.vector).total_cmp(&dot_slice(vb, &center.vector))
-                });
-            if let Some((tr, _)) = best {
-                let ak = norm_key(&tr.artist);
-                if !ak.is_empty() {
-                    used_artists.insert(ak);
-                }
-                medoids.push((*tr).clone());
-            }
-        }
-    }
-
-    // Fallback medoids for tiny playlists (e.g. 1–3 tracks) if clustering produced fewer centers.
-    if medoids.is_empty() {
-        for tr in evenly_sample_tracks(tracks, MAX_PLAYLIST_CLUSTERS) {
-            let ak = norm_key(&tr.artist);
-            if !ak.is_empty() && !used_artists.insert(ak) {
-                continue;
-            }
-            medoids.push(tr.clone());
-        }
-    }
-
-    // Prefer the multi-cluster profile query so eclectic playlists score candidates against
-    // their sub-vibes rather than a single averaged centroid.
     let query = profile_opt
         .as_ref()
         .and_then(|prof| engine.resolve_profile_query(prof, &[]).ok().flatten())
