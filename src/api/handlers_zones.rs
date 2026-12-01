@@ -1007,3 +1007,98 @@ pub async fn unregister_player(
     append_player_cookies(&mut resp, &zone_id, None);
     Ok(resp)
 }
+
+const MAX_EXTERNAL_ART_BYTES: usize = 4 * 1024 * 1024;
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// Proxies self-signed LAN HTTPS cover art reported by a renderer (e.g. WiiM's
+/// `https://192.168.x.x/data/lmp_cover_...jpeg`) so browsers can display external playback art.
+/// The upstream URL is read exclusively from server-side `ZoneManager` state (never from user input)
+/// and must resolve to an allowed LAN IP.
+pub async fn get_external_art(
+    State(st): State<Arc<AppState>>,
+    Path(zone_id): Path<String>,
+) -> Response {
+    let Some(raw_url) = st.manager.external_artwork_url(&zone_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(parsed) = url::Url::parse(&raw_url) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let is_lan_ip = parsed.scheme() == "https"
+        && match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => {
+                crate::upnp::is_allowed_renderer_ip(std::net::IpAddr::V4(ip))
+            }
+            Some(url::Host::Ipv6(ip)) => {
+                crate::upnp::is_allowed_renderer_ip(std::net::IpAddr::V6(ip))
+            }
+            _ => false,
+        };
+    if !is_lan_ip {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    static LAN_ART_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = LAN_ART_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build LAN external art reqwest client")
+    });
+
+    let Ok(mut resp) = client.get(parsed).send().await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !resp.status().is_success() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n as usize > MAX_EXTERNAL_ART_BYTES)
+    {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map_or(0, |n| (n as usize).min(MAX_EXTERNAL_ART_BYTES)),
+    );
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_EXTERNAL_ART_BYTES {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        }
+    }
+    let Some(mime) = sniff_image_mime(&bytes) else {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}

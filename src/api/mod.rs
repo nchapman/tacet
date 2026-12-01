@@ -372,6 +372,10 @@ fn zone_and_player_routes() -> Router<Arc<AppState>> {
             get(handlers_zones::get_zone).delete(handlers_zones::delete_zone),
         )
         .route(
+            "/api/v1/zones/{zoneId}/external-art",
+            get(handlers_zones::get_external_art),
+        )
+        .route(
             "/api/v1/zones/{zoneId}/queue",
             put(handlers_zones::replace_queue).delete(handlers_zones::clear_queue),
         )

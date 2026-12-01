@@ -12,6 +12,7 @@ use url::Url;
 
 use super::didl::parse_upnp_duration;
 use super::http::{format_host_header, send_raw_http_bytes, url_path_and_query};
+use super::renderer::{TransportTrackMeta, parse_didl_track_meta};
 use super::xml::{decode_xml_bytes, lenient_reader, local_name, sanitize_xml, unescape_lenient};
 
 pub const SERVICE_AV_TRANSPORT: &str = "AVTransport";
@@ -32,6 +33,7 @@ pub struct DeviceEvent {
     pub position: Duration,
     pub has_track_uri: bool,
     pub track_uri: String,
+    pub track_meta: Option<TransportTrackMeta>,
     pub has_duration: bool,
     pub duration: Duration,
     pub has_volume: bool,
@@ -45,6 +47,7 @@ impl DeviceEvent {
         self.has_state
             || self.has_position
             || self.has_track_uri
+            || self.track_meta.is_some()
             || self.has_duration
             || self.has_volume
             || self.has_mute
@@ -104,6 +107,16 @@ pub fn parse_notify_body(service: &str, body: &[u8]) -> DeviceEvent {
                                 ev.has_track_uri = true;
                                 ev.track_uri = val;
                             }
+                            "CurrentTrackMetaData" => {
+                                if let Some(meta) = parse_didl_track_meta(&val) {
+                                    ev.track_meta = Some(meta);
+                                }
+                            }
+                            "AVTransportURIMetaData" if ev.track_meta.is_none() => {
+                                if let Some(meta) = parse_didl_track_meta(&val) {
+                                    ev.track_meta = Some(meta);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -122,6 +135,7 @@ pub fn parse_notify_body(service: &str, body: &[u8]) -> DeviceEvent {
     ev
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn parse_last_change_xml(raw: &str, ev: &mut DeviceEvent) {
     let clean = sanitize_xml(raw);
     let mut reader = lenient_reader(&clean);
@@ -171,6 +185,21 @@ fn parse_last_change_xml(raw: &str, ev: &mut DeviceEvent) {
                 {
                     ev.has_track_uri = true;
                     ev.track_uri = v;
+                }
+            }
+            "CurrentTrackMetaData" if in_instance_zero => {
+                if let Some(v) = val_attr
+                    && let Some(meta) = parse_didl_track_meta(&v)
+                {
+                    ev.track_meta = Some(meta);
+                }
+            }
+            "AVTransportURIMetaData" if in_instance_zero => {
+                if ev.track_meta.is_none()
+                    && let Some(v) = val_attr
+                    && let Some(meta) = parse_didl_track_meta(&v)
+                {
+                    ev.track_meta = Some(meta);
                 }
             }
             "CurrentTrackDuration" if in_instance_zero => {

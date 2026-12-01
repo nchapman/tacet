@@ -98,6 +98,18 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Track metadata reported by a renderer (e.g. UPnP DIDL-Lite `TrackMetaData` or GENA
+/// `CurrentTrackMetaData`), used to display what is actually playing when playback was
+/// started externally (another Tacet instance, WiiM app, Qobuz/Spotify Connect, etc.).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportTrackMeta {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub artwork_url: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransportStatus {
@@ -105,6 +117,8 @@ pub struct TransportStatus {
     pub position: Duration,
     pub duration: Duration,
     pub track_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_meta: Option<TransportTrackMeta>,
     pub has_position: bool,
     pub queue_index: i32,
     pub has_queue_index: bool,
@@ -639,6 +653,9 @@ impl Controller for Renderer {
             if let Some(uri) = extract_xml_text(&pi_xml, "TrackURI") {
                 st.track_uri = uri;
             }
+            if let Some(meta_raw) = extract_xml_text(&pi_xml, "TrackMetaData") {
+                st.track_meta = parse_didl_track_meta(&meta_raw);
+            }
         }
 
         if !self.rc_control_url.is_empty() {
@@ -718,4 +735,41 @@ impl Controller for Renderer {
 
 pub fn extract_xml_text(xml: &str, local_name: &str) -> Option<String> {
     extract_element_text(xml, local_name)
+}
+
+/// Parses DIDL-Lite XML from UPnP `TrackMetaData` / `CurrentTrackMetaData` into
+/// [`TransportTrackMeta`]. Returns `None` if empty, `NOT_IMPLEMENTED`, or lacking a title.
+pub fn parse_didl_track_meta(raw: &str) -> Option<TransportTrackMeta> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NOT_IMPLEMENTED") {
+        return None;
+    }
+    let unescaped = if !trimmed.contains('<') && trimmed.contains("&lt;") {
+        crate::upnp::xml::unescape_lenient(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    if !unescaped.contains('<') {
+        return None;
+    }
+    let title = extract_element_text(&unescaped, "title")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let artist = extract_element_text(&unescaped, "artist")
+        .or_else(|| extract_element_text(&unescaped, "creator"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let album = extract_element_text(&unescaped, "album")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let artwork_url = extract_element_text(&unescaped, "albumArtURI")
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or_default();
+    Some(TransportTrackMeta {
+        title,
+        artist,
+        album,
+        artwork_url,
+    })
 }

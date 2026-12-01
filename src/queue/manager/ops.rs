@@ -579,6 +579,8 @@ impl Manager {
             zi.original_queue.clear();
             zi.current_index = -1;
             zi.current_uri.clear();
+            zi.external_track = None;
+            zi.external_artwork_url = None;
             zi.next_preloaded = false;
             zi.next_uri.clear();
             zi.next_index = -1;
@@ -688,6 +690,8 @@ impl Manager {
                         .map(|t| Duration::from_secs(t.duration_sec.max(0) as u64))
                         .unwrap_or(Duration::ZERO);
                     zi.current_uri.clear();
+                    zi.external_track = None;
+                    zi.external_artwork_url = None;
                     zi.next_preloaded = false;
                     zi.next_uri.clear();
                     zi.next_index = -1;
@@ -1320,6 +1324,8 @@ impl Manager {
         let (pb, flushed) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             zi.current_uri = media.url.clone();
+            zi.external_track = None;
+            zi.external_artwork_url = None;
             zi.active_quality = Some(eff_q);
             zi.user_stopped = false;
             zi.loaded_at = Instant::now();

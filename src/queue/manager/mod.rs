@@ -48,6 +48,14 @@ pub(super) struct ZoneInner {
     active_listen: Option<listen::ActiveListen>,
     pub(super) last_command_at: Instant,
     pub(super) last_poll: Instant,
+    /// Track metadata reported by the endpoint when playback was started externally
+    /// (e.g. another Tacet server, WiiM app, Qobuz/Spotify Connect) or was already active
+    /// when Tacet connected. Cleared as soon as Tacet loads a track or playback stops.
+    pub(super) external_track: Option<Track>,
+    /// Upstream LAN-HTTPS artwork URL for `external_track` when the renderer serves cover art
+    /// over a self-signed certificate (e.g. WiiM `https://192.168.x.x/data/lmp_cover_...`),
+    /// proxied by `/api/v1/zones/{zoneId}/external-art`.
+    pub(super) external_artwork_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +391,7 @@ impl Manager {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn register_renderer(&self, ctrl: Arc<dyn Controller>) {
         let info = ctrl.info();
         let zone_id = info.id.clone();
@@ -470,6 +479,8 @@ impl Manager {
                         active_listen: None,
                         last_command_at: Instant::now() - Duration::from_secs(60),
                         last_poll: Instant::now() - Duration::from_secs(60),
+                        external_track: None,
+                        external_artwork_url: None,
                     }),
                 });
                 g.insert(zone_id.clone(), z);
@@ -552,6 +563,12 @@ impl Manager {
             PlaybackState::normalize(&zi.status.state),
             PlaybackState::Playing | PlaybackState::Buffering
         )
+    }
+
+    pub fn external_artwork_url(&self, zone_id: &str) -> Option<String> {
+        let z = self.get_zone(zone_id)?;
+        let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+        zi.external_artwork_url.clone()
     }
 
     pub fn list_zones(&self) -> Vec<ZoneSnapshot> {
@@ -896,6 +913,9 @@ fn qobuz_track_id(track: &Track) -> i64 {
 }
 
 pub(super) fn current_item_pair(zi: &ZoneInner) -> (String, Option<Track>) {
+    if let Some(ref ext) = zi.external_track {
+        return (String::new(), Some(ext.clone()));
+    }
     if zi.current_index >= 0 && (zi.current_index as usize) < zi.queue.len() {
         let it = &zi.queue[zi.current_index as usize];
         (it.item_id.clone(), Some(it.track.clone()))

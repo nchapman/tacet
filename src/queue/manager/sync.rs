@@ -21,6 +21,7 @@ struct PreloadTarget {
 
 impl Manager {
     /// Handles push events from UPnP GENA or remote HTTP/SSE players.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_device_event(self: &Arc<Self>, ev: DeviceEvent) {
         self.log_event("gena", &ev.renderer_id, &ev);
         let Some(z) = self.get_zone(&ev.renderer_id) else {
@@ -36,8 +37,20 @@ impl Manager {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ctrl = Arc::clone(&zi.ctrl);
             let prev_state = PlaybackState::normalize(&zi.status.state);
-            let foreign = !ev.track_uri.is_empty() && is_foreign_track_uri(&zi, &ev.track_uri);
-            let (vol_changed, mut pb_changed) = apply_event_fields(&mut zi, &ev);
+            let had_external = zi.external_track.is_some();
+            let eff_state = if ev.has_state {
+                ev.state.as_str()
+            } else {
+                zi.status.state.as_str()
+            };
+            let eff_uri = if ev.has_track_uri && !ev.track_uri.is_empty() {
+                ev.track_uri.as_str()
+            } else {
+                zi.status.track_uri.as_str()
+            };
+            let foreign = is_external_playback(&zi, eff_state, eff_uri, ev.track_meta.as_ref());
+            let (vol_changed, mut pb_changed) =
+                apply_event_fields(&mut zi, &ev.renderer_id, &ev, foreign);
             let new_state = PlaybackState::normalize(&zi.status.state);
 
             if foreign {
@@ -58,6 +71,7 @@ impl Manager {
             // Ignore GENA initial snapshot (seq == 0 on AVTransport) to avoid spurious advances.
             let is_gena_initial = ev.service == "AVTransport" && ev.seq == 0;
             let natural_stop = !foreign
+                && !had_external
                 && !is_gena_initial
                 && !zi.user_stopped
                 && zi.loaded_at.elapsed() > Duration::from_secs(2)
@@ -72,7 +86,9 @@ impl Manager {
                         flush_active_listen(&mut zi, &ev.renderer_id, FlushReason::NaturalEnd);
                 }
             }
-            if let Some(ev_rec) = sync_active_listen(&mut zi, &ev.renderer_id, new_state)
+            if !foreign
+                && zi.external_track.is_none()
+                && let Some(ev_rec) = sync_active_listen(&mut zi, &ev.renderer_id, new_state)
                 && recorded_event.is_none()
             {
                 recorded_event = Some(ev_rec);
@@ -241,6 +257,7 @@ impl Manager {
         Some(Arc::clone(&zi.ctrl))
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn poll_one_zone(&self, zone_id: String, z: Arc<Zone>) {
         let Some(ctrl) = self.poll_controller_if_due(&zone_id, &z) else {
             return;
@@ -258,15 +275,17 @@ impl Manager {
         let (vol_ev, pb_ev) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_state = PlaybackState::normalize(&zi.status.state);
+            let had_external = zi.external_track.is_some();
             let prev_pos = zi.status.position;
             let prev_dur = zi.status.duration;
-            let foreign = !st.track_uri.is_empty() && is_foreign_track_uri(&zi, &st.track_uri);
+            let foreign =
+                is_external_playback(&zi, &st.state, &st.track_uri, st.track_meta.as_ref());
             let repeat_one_via_manager = is_manager_repeat_one(&zi, &ctrl);
             let suppress_device_index =
                 should_suppress_device_index(&zi, &st, foreign, repeat_one_via_manager);
 
             let (vol_changed, mut pb_changed) =
-                apply_poll_status(&mut zi, &st, !suppress_device_index);
+                apply_poll_status(&mut zi, &zone_id, &st, !suppress_device_index, foreign);
             let new_state = PlaybackState::normalize(&zi.status.state);
 
             if foreign {
@@ -302,6 +321,7 @@ impl Manager {
             }
 
             let natural_stop = !foreign
+                && !had_external
                 && !zi.user_stopped
                 && zi.loaded_at.elapsed() > Duration::from_secs(2)
                 && prev_state == PlaybackState::Playing
@@ -315,7 +335,9 @@ impl Manager {
                         flush_active_listen(&mut zi, &zone_id, FlushReason::NaturalEnd);
                 }
             }
-            if let Some(ev_rec) = sync_active_listen(&mut zi, &zone_id, new_state)
+            if !foreign
+                && zi.external_track.is_none()
+                && let Some(ev_rec) = sync_active_listen(&mut zi, &zone_id, new_state)
                 && recorded_event.is_none()
             {
                 recorded_event = Some(ev_rec);
@@ -355,7 +377,12 @@ impl Manager {
     }
 }
 
-fn apply_event_fields(zi: &mut ZoneInner, ev: &DeviceEvent) -> (bool, bool) {
+fn apply_event_fields(
+    zi: &mut ZoneInner,
+    zone_id: &str,
+    ev: &DeviceEvent,
+    foreign: bool,
+) -> (bool, bool) {
     let mut vol_changed = false;
     let mut pb_changed = false;
 
@@ -385,8 +412,29 @@ fn apply_event_fields(zi: &mut ZoneInner, ev: &DeviceEvent) -> (bool, bool) {
     }
     if ev.has_track_uri && !ev.track_uri.is_empty() {
         zi.status.track_uri = ev.track_uri.clone();
-        if is_foreign_track_uri(zi, &ev.track_uri) && zi.status.state != "STOPPED" {
+    }
+    if foreign {
+        if let Some(ref meta) = ev.track_meta {
+            if sync_external_track(zi, zone_id, meta, zi.status.duration) {
+                pb_changed = true;
+            }
+        } else if zi.external_track.is_none()
+            && ev.has_track_uri
+            && is_foreign_track_uri(zi, &ev.track_uri)
+            && zi.status.state != "STOPPED"
+        {
             zi.status.state = "STOPPED".into();
+            pb_changed = true;
+        }
+    } else if zi.external_track.is_some() {
+        let cur_state = PlaybackState::normalize(&zi.status.state);
+        let uri_is_ours = ev.has_track_uri
+            && !ev.track_uri.is_empty()
+            && (ev.track_uri == zi.current_uri
+                || (!zi.next_uri.is_empty() && ev.track_uri == zi.next_uri));
+        if matches!(cur_state, PlaybackState::Stopped | PlaybackState::Idle) || uri_is_ours {
+            zi.external_track = None;
+            zi.external_artwork_url = None;
             pb_changed = true;
         }
     }
@@ -401,6 +449,138 @@ fn is_foreign_track_uri(zi: &ZoneInner, uri: &str) -> bool {
         return false;
     }
     !uri.contains("/media/local/") && !uri.contains("/media/qobuz/")
+}
+
+fn matches_queued_track_title(zi: &ZoneInner, title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let matches_idx = |idx: i32| -> bool {
+        idx >= 0
+            && (idx as usize) < zi.queue.len()
+            && zi.queue[idx as usize]
+                .track
+                .title
+                .trim()
+                .eq_ignore_ascii_case(t)
+    };
+    matches_idx(zi.current_index) || matches_idx(zi.next_index)
+}
+
+/// Returns true when the renderer is playing a track that this Tacet instance did not load —
+/// either because another controller (another Tacet server, WiiM app, Qobuz/Spotify Connect)
+/// took over the speaker, or because Tacet just connected to a speaker that was already playing.
+fn is_external_playback(
+    zi: &ZoneInner,
+    state: &str,
+    track_uri: &str,
+    track_meta: Option<&crate::upnp::TransportTrackMeta>,
+) -> bool {
+    let norm_state = PlaybackState::normalize(state);
+    let active = matches!(
+        norm_state,
+        PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
+    );
+    if !active {
+        return false;
+    }
+    if !track_uri.is_empty()
+        && (track_uri == zi.current_uri || (!zi.next_uri.is_empty() && track_uri == zi.next_uri))
+    {
+        return false;
+    }
+    // Give our own SetAVTransportURI a brief grace window to settle on the hardware.
+    if !zi.current_uri.is_empty()
+        && zi.external_track.is_none()
+        && zi.loaded_at.elapsed() < Duration::from_secs(3)
+    {
+        return false;
+    }
+    if zi.current_uri.is_empty() {
+        return track_meta.is_some();
+    }
+    if is_foreign_track_uri(zi, track_uri) {
+        return true;
+    }
+    // Another Tacet server (or native queue) playing a different track on the same speaker:
+    // its URI may still contain `/media/local/` or `/media/qobuz/`, so compare track metadata.
+    if let Some(meta) = track_meta
+        && !track_uri.is_empty()
+        && !matches_queued_track_title(zi, &meta.title)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_lan_https_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => crate::upnp::is_allowed_renderer_ip(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => crate::upnp::is_allowed_renderer_ip(std::net::IpAddr::V6(ip)),
+        _ => false,
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn sync_external_track(
+    zi: &mut ZoneInner,
+    zone_id: &str,
+    meta: &crate::upnp::TransportTrackMeta,
+    duration: Duration,
+) -> bool {
+    let dur_sec = duration.as_secs_f64().round() as i32;
+    let (display_art, upstream_lan_art) = if is_lan_https_url(&meta.artwork_url) {
+        let enc =
+            percent_encoding::utf8_percent_encode(zone_id, percent_encoding::NON_ALPHANUMERIC);
+        let ver = fnv1a_64(meta.artwork_url.as_bytes());
+        (
+            format!("/api/v1/zones/{enc}/external-art?v={ver:x}"),
+            Some(meta.artwork_url.clone()),
+        )
+    } else {
+        (meta.artwork_url.clone(), None)
+    };
+    let changed = match zi.external_track {
+        Some(ref existing) => {
+            existing.title != meta.title
+                || existing.artist != meta.artist
+                || existing.album != meta.album
+                || existing.artwork_url != display_art
+                || (dur_sec > 0 && existing.duration_sec != dur_sec)
+        }
+        None => true,
+    };
+    if changed {
+        zi.external_track = Some(crate::library::Track {
+            title: meta.title.clone(),
+            artist: meta.artist.clone(),
+            album: meta.album.clone(),
+            artwork_url: display_art,
+            duration_sec: dur_sec.max(0),
+            available: true,
+            ..Default::default()
+        });
+        zi.external_artwork_url = upstream_lan_art;
+        zi.next_preloaded = false;
+        zi.next_uri.clear();
+        zi.next_index = -1;
+    }
+    changed
 }
 
 fn should_suppress_device_index(
@@ -428,8 +608,10 @@ fn device_advanced_index(zi: &ZoneInner, st: &crate::upnp::TransportStatus) -> b
 
 fn apply_poll_status(
     zi: &mut ZoneInner,
+    zone_id: &str,
     st: &crate::upnp::TransportStatus,
     accept_queue_index: bool,
+    foreign: bool,
 ) -> (bool, bool) {
     let mut vol_changed = false;
     let mut pb_changed = false;
@@ -442,14 +624,43 @@ fn apply_poll_status(
         zi.status.muted = st.muted;
         vol_changed = true;
     }
-    if !st.track_uri.is_empty() && is_foreign_track_uri(zi, &st.track_uri) {
-        if zi.status.state != "STOPPED" {
-            zi.status.state = "STOPPED".into();
+    if !st.track_uri.is_empty() {
+        zi.status.track_uri = st.track_uri.clone();
+    }
+    if foreign {
+        if let Some(ref meta) = st.track_meta {
+            if st.state != zi.status.state {
+                zi.status.state = st.state.clone();
+                pb_changed = true;
+            }
+            if sync_external_track(zi, zone_id, meta, st.duration) {
+                pb_changed = true;
+            }
+        } else if zi.external_track.is_none() && is_foreign_track_uri(zi, &st.track_uri) {
+            if zi.status.state != "STOPPED" {
+                zi.status.state = "STOPPED".into();
+                pb_changed = true;
+            }
+        } else if st.state != zi.status.state {
+            zi.status.state = st.state.clone();
             pb_changed = true;
         }
-    } else if st.state != zi.status.state {
-        zi.status.state = st.state.clone();
-        pb_changed = true;
+    } else {
+        if st.state != zi.status.state {
+            zi.status.state = st.state.clone();
+            pb_changed = true;
+        }
+        if zi.external_track.is_some() {
+            let cur_state = PlaybackState::normalize(&zi.status.state);
+            let uri_is_ours = !st.track_uri.is_empty()
+                && (st.track_uri == zi.current_uri
+                    || (!zi.next_uri.is_empty() && st.track_uri == zi.next_uri));
+            if matches!(cur_state, PlaybackState::Stopped | PlaybackState::Idle) || uri_is_ours {
+                zi.external_track = None;
+                zi.external_artwork_url = None;
+                pb_changed = true;
+            }
+        }
     }
     if st.has_position {
         let diff = zi.status.position.abs_diff(st.position);
@@ -459,8 +670,9 @@ fn apply_poll_status(
             pb_changed = true;
         }
     }
-    if !st.duration.is_zero() {
+    if !st.duration.is_zero() && zi.status.duration != st.duration {
         zi.status.duration = st.duration;
+        pb_changed = true;
     }
     if accept_queue_index
         && st.has_queue_index
@@ -513,6 +725,7 @@ fn arm_gapless_preload(
     new_state: PlaybackState,
 ) -> Option<PreloadTarget> {
     if new_state == PlaybackState::Playing
+        && zi.external_track.is_none()
         && !zi.next_preloaded
         && !zi.set_next_unsupported
         && ctrl.as_queue_controller().is_none()

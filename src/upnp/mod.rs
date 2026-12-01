@@ -22,8 +22,9 @@ pub use gena::{
 pub use monitor::{Monitor, MonitorCallbacks, MonitorConfig};
 pub use renderer::{
     Controller, QueueController, Renderer, RendererInfo, Result, TransportStatus,
-    URN_AV_TRANSPORT_1, URN_CONNECTION_MANAGER_1, URN_LINKPLAY_PLAYQUEUE_1,
+    TransportTrackMeta, URN_AV_TRANSPORT_1, URN_CONNECTION_MANAGER_1, URN_LINKPLAY_PLAYQUEUE_1,
     URN_RENDERING_CONTROL_1, UpnpError, extract_xml_text, new_soap_http_client,
+    parse_didl_track_meta,
 };
 
 #[cfg(test)]
@@ -455,5 +456,33 @@ LOCATION: http://192.168.1.1/rootDesc.xml\r\n\r\n";
         let err = r.play().await.expect_err("HTTP 200 SOAP fault must fail");
         assert!(matches!(err, UpnpError::SoapFault { code: 701, .. }));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn parse_didl_track_meta_handles_standard_escaped_and_gena() {
+        assert_eq!(parse_didl_track_meta(""), None);
+        assert_eq!(parse_didl_track_meta("NOT_IMPLEMENTED"), None);
+
+        let didl = r#"<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="1"><dc:title>Clash</dc:title><upnp:artist>Dave</upnp:artist><upnp:album>We're All Alone</upnp:album><upnp:albumArtURI>https://192.168.68.58/data/cover.jpeg</upnp:albumArtURI></item></DIDL-Lite>"#;
+        let meta = parse_didl_track_meta(didl).expect("parse DIDL");
+        assert_eq!(meta.title, "Clash");
+        assert_eq!(meta.artist, "Dave");
+        assert_eq!(meta.album, "We're All Alone");
+        assert_eq!(meta.artwork_url, "https://192.168.68.58/data/cover.jpeg");
+
+        // Non-HTTP(S) albumArtURI is dropped; dc:creator fallback works for artist.
+        let escaped = "&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Song&lt;/dc:title&gt;&lt;dc:creator&gt;Creator&lt;/dc:creator&gt;&lt;upnp:albumArtURI&gt;file:///etc/passwd&lt;/upnp:albumArtURI&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;";
+        let meta2 = parse_didl_track_meta(escaped).expect("parse escaped DIDL");
+        assert_eq!(meta2.title, "Song");
+        assert_eq!(meta2.artist, "Creator");
+        assert_eq!(meta2.artwork_url, "");
+
+        // GENA LastChange CurrentTrackMetaData populates ev.track_meta.
+        let gena_body = br#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>&lt;Event&gt;&lt;InstanceID val="0"&gt;&lt;TransportState val="PLAYING"/&gt;&lt;CurrentTrackMetaData val="&amp;lt;DIDL-Lite&amp;gt;&amp;lt;item&amp;gt;&amp;lt;dc:title&amp;gt;External Song&amp;lt;/dc:title&amp;gt;&amp;lt;upnp:artist&amp;gt;Other Artist&amp;lt;/upnp:artist&amp;gt;&amp;lt;/item&amp;gt;&amp;lt;/DIDL-Lite&amp;gt;"/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property></e:propertyset>"#;
+        let ev = parse_notify_body(SERVICE_AV_TRANSPORT, gena_body);
+        assert!(ev.has_any_update());
+        let gmeta = ev.track_meta.expect("GENA track_meta");
+        assert_eq!(gmeta.title, "External Song");
+        assert_eq!(gmeta.artist, "Other Artist");
     }
 }

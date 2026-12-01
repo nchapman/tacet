@@ -946,4 +946,66 @@ mod tests {
 
         mgr.close();
     }
+
+    #[tokio::test]
+    async fn external_playback_surfaces_renderer_metadata_and_proxies_lan_https_art() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let mock = Arc::new(MockPollNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:wiim".into(),
+                kind: "upnp".into(),
+                name: "Office Wiim".into(),
+                has_volume: true,
+                ..Default::default()
+            },
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                track_uri: "http://192.168.68.10:8080/media/qobuz/999.flac".into(),
+                track_meta: Some(crate::upnp::TransportTrackMeta {
+                    title: "Clash".into(),
+                    artist: "Dave".into(),
+                    album: "We're All Alone In This Together".into(),
+                    artwork_url: "https://192.168.68.58/data/lmp_cover.jpeg".into(),
+                }),
+                position: std::time::Duration::from_secs(71),
+                duration: std::time::Duration::from_secs(251),
+                has_position: true,
+                ..Default::default()
+            }),
+        });
+        mgr.register_renderer(mock.clone());
+
+        // Zone has a persisted queue item, but Tacet never loaded it; renderer is already playing.
+        mgr.test_poll_zone("upnp:wiim").await;
+        let snap = mgr.zone_snapshot("upnp:wiim").unwrap();
+        assert_eq!(snap.state, PlaybackState::Playing);
+        let cur = snap.current_track.expect("external track surfaced");
+        assert_eq!(cur.title, "Clash");
+        assert_eq!(cur.artist, "Dave");
+        assert_eq!(cur.album, "We're All Alone In This Together");
+        assert!(
+            cur.artwork_url
+                .starts_with("/api/v1/zones/upnp%3Awiim/external-art?v="),
+            "LAN HTTPS art should be proxied: {}",
+            cur.artwork_url
+        );
+        assert_eq!(
+            mgr.external_artwork_url("upnp:wiim").as_deref(),
+            Some("https://192.168.68.58/data/lmp_cover.jpeg")
+        );
+
+        // When external playback stops, external_track clears cleanly.
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.state = "STOPPED".into();
+        }
+        mgr.test_poll_zone("upnp:wiim").await;
+        let snap2 = mgr.zone_snapshot("upnp:wiim").unwrap();
+        assert_eq!(snap2.state, PlaybackState::Stopped);
+        assert!(snap2.current_track.is_none());
+        assert!(mgr.external_artwork_url("upnp:wiim").is_none());
+
+        mgr.close();
+    }
 }
