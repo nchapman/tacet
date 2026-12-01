@@ -47,6 +47,7 @@ pub(super) struct ZoneInner {
     pub(super) loaded_at: Instant,
     active_listen: Option<listen::ActiveListen>,
     pub(super) last_command_at: Instant,
+    pub(super) last_seek_at: Instant,
     pub(super) last_poll: Instant,
     /// Track metadata reported by the endpoint when playback was started externally
     /// (e.g. another Tacet server, WiiM app, Qobuz/Spotify Connect) or was already active
@@ -478,6 +479,7 @@ impl Manager {
                         loaded_at: Instant::now() - Duration::from_secs(60),
                         active_listen: None,
                         last_command_at: Instant::now() - Duration::from_secs(60),
+                        last_seek_at: Instant::now() - Duration::from_secs(60),
                         last_poll: Instant::now() - Duration::from_secs(60),
                         external_track: None,
                         external_artwork_url: None,

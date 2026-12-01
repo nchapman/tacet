@@ -22,7 +22,12 @@ export function usePlaybackClock(
     const nowMs = Date.now();
     const rawUpdatedMs = Date.parse(activeZone.positionUpdatedAt);
     const updatedMs = Number.isFinite(rawUpdatedMs) ? rawUpdatedMs + getClockOffsetMs() : nowMs;
-    const trackKey = activeZone.currentItemId || activeZone.currentTrack?.id || String(activeZone.currentIndex);
+    const trackKey =
+      activeZone.currentItemId ||
+      activeZone.currentTrack?.id ||
+      (activeZone.currentTrack
+        ? `${activeZone.currentTrack.title}\0${activeZone.currentTrack.artist}`
+        : String(activeZone.currentIndex));
     const durationSec = Math.max(0, activeZone.durationSec || activeZone.currentTrack?.durationSec || 0);
     const playing = activeZone.state === "playing";
 

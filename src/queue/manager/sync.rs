@@ -244,10 +244,11 @@ impl Manager {
         let near_end = zi.status.state == "PLAYING"
             && zi.status.duration > Duration::ZERO
             && zi.status.duration.saturating_sub(zi.status.position) <= Duration::from_secs(15);
+        let recently_commanded = zi.last_command_at.elapsed() < Duration::from_secs(8);
         let cadence = match zi.status.state.as_str() {
-            "PLAYING" if near_end => Duration::from_secs(2),
+            "PLAYING" if near_end || recently_commanded => Duration::from_secs(2),
             "PLAYING" => Duration::from_secs(if has_gena { 15 } else { 3 }),
-            "TRANSITIONING" => Duration::from_secs(if has_gena { 10 } else { 2 }),
+            "TRANSITIONING" => Duration::from_secs(2),
             _ => Duration::from_secs(if has_gena { 60 } else { 10 }),
         };
         if zi.last_poll.elapsed() < cadence {
@@ -396,15 +397,32 @@ fn apply_event_fields(
         zi.status.has_mute_val = true;
         vol_changed = true;
     }
+    let prev_norm = PlaybackState::normalize(&zi.status.state);
     if ev.has_state && zi.status.state != ev.state {
         zi.status.state = ev.state.clone();
         pb_changed = true;
+        // Re-anchor clock when hardware transitions out of buffering into real playback at 0:00.
+        if prev_norm == PlaybackState::Buffering
+            && PlaybackState::normalize(&zi.status.state) == PlaybackState::Playing
+            && !ev.has_position
+            && zi.status.position.is_zero()
+        {
+            zi.position_updated_at = Utc::now();
+        }
     }
     if ev.has_position {
-        zi.status.position = ev.position;
-        zi.status.has_position = true;
-        zi.position_updated_at = Utc::now();
-        pb_changed = true;
+        let seek_settling = zi.last_seek_at.elapsed() < Duration::from_secs(2);
+        let stale_after_seek =
+            seek_settling && ev.position.abs_diff(zi.status.position) > Duration::from_secs(3);
+        if !stale_after_seek {
+            let changed = zi.status.position != ev.position;
+            zi.status.position = ev.position;
+            zi.status.has_position = true;
+            if changed || prev_norm != PlaybackState::Playing {
+                zi.position_updated_at = Utc::now();
+                pb_changed = true;
+            }
+        }
     }
     if ev.has_duration && !ev.duration.is_zero() {
         zi.status.duration = ev.duration;
@@ -699,11 +717,24 @@ fn apply_poll_status(
         }
     }
     if st.has_position {
-        let diff = zi.status.position.abs_diff(st.position);
-        zi.status.position = st.position;
-        zi.position_updated_at = Utc::now();
-        if diff >= Duration::from_secs(1) {
-            pb_changed = true;
+        let seek_settling = zi.last_seek_at.elapsed() < Duration::from_secs(2);
+        let stale_after_seek =
+            seek_settling && st.position.abs_diff(zi.status.position) > Duration::from_secs(3);
+        if !stale_after_seek {
+            let diff = zi.status.position.abs_diff(st.position);
+            let pos_changed = zi.status.position != st.position;
+            zi.status.position = st.position;
+            // Don't re-stamp `position_updated_at` on a duplicate whole-second poll while playing,
+            // which otherwise shifts the interpolated clock backward by up to ~1s.
+            if pos_changed
+                || pb_changed
+                || PlaybackState::normalize(&zi.status.state) != PlaybackState::Playing
+            {
+                zi.position_updated_at = Utc::now();
+            }
+            if diff >= Duration::from_secs(1) {
+                pb_changed = true;
+            }
         }
     }
     if !st.duration.is_zero() && zi.status.duration != st.duration {

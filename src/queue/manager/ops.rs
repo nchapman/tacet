@@ -956,7 +956,9 @@ impl Manager {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             zi.status.position = pos;
             zi.position_updated_at = Utc::now();
-            zi.last_command_at = Instant::now();
+            let now = Instant::now();
+            zi.last_command_at = now;
+            zi.last_seek_at = now;
             zi.revision += 1;
             self.make_playback_event(zone_id, &zi)
         };

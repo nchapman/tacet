@@ -1021,4 +1021,43 @@ mod tests {
 
         mgr.close();
     }
+
+    #[tokio::test]
+    async fn stale_poll_position_after_seek_is_ignored_while_settling() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let mock = Arc::new(MockPollNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:seek".into(),
+                kind: "upnp".into(),
+                name: "Seek Test".into(),
+                has_volume: true,
+                supports_seek: true,
+                ..Default::default()
+            },
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                position: std::time::Duration::from_secs(10),
+                duration: std::time::Duration::from_secs(240),
+                has_position: true,
+                ..Default::default()
+            }),
+        });
+        mgr.register_renderer(mock.clone());
+        mgr.seek("upnp:seek", 120).await.unwrap();
+
+        // In-flight poll returns the stale pre-seek position (10s) right after seek(120): ignored.
+        mgr.test_poll_zone("upnp:seek").await;
+        assert_eq!(mgr.zone_snapshot("upnp:seek").unwrap().position_sec, 120);
+
+        // Once the renderer catches up near the seek target (121s), accept immediately.
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.position = std::time::Duration::from_secs(121);
+        }
+        mgr.test_poll_zone("upnp:seek").await;
+        assert_eq!(mgr.zone_snapshot("upnp:seek").unwrap().position_sec, 121);
+
+        mgr.close();
+    }
 }
