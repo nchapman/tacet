@@ -1163,6 +1163,16 @@ impl LibraryStore {
         let Some(existing) = fetch_raw_playlist(conn, playlist_id)? else {
             return Err(LibraryError::NotFound);
         };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
+        if qobuz_id <= 0 {
+            return Err(LibraryError::InvalidArgument(
+                "qobuz_id must be positive".into(),
+            ));
+        }
         let next_name = match name {
             Some(n) => validate_name(n)?,
             None => existing.name,
@@ -1222,6 +1232,11 @@ impl LibraryStore {
         let Some(existing) = fetch_raw_playlist(conn, playlist_id)? else {
             return Err(LibraryError::NotFound);
         };
+        if existing.is_read_only {
+            return Err(LibraryError::InvalidArgument(
+                "playlist is read-only".into(),
+            ));
+        }
         let next_name = match name {
             Some(n) => validate_name(n)?,
             None => existing.name,
