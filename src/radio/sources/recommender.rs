@@ -4,7 +4,7 @@
 //! then uses `tacet-rec` solely as the uniform reranker (exact recording first, shared-space
 //! artist fallback for tracks without MBIDs/ISRCs).
 
-use tacet_rec::{EntityTable, RecommenderEngine};
+use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions};
 
 use crate::library::Catalog;
 use crate::recommend::RecommendService;
@@ -63,18 +63,28 @@ pub(crate) fn rec_z_to_radio_score(z: f32) -> f32 {
     0.45 + 0.08 * z.max(-4.0)
 }
 
-/// Uniformly reranks all gathered radio candidates (Sonic local + Qobuz remote + fallback)
-/// using `tacet-rec` (plus the cached whole-library `TasteProfile`) as the primary oracle.
+/// Uniformly reranks all gathered radio candidates using `tacet-rec` with default
+/// whole-library `TasteProfile` personalization.
 pub(crate) fn rescore_candidates_with_recommender(
     candidates: &mut [Candidate],
     recommend: &RecommendService,
     rq: &RecQuerySeed,
 ) {
+    let profile = recommend.taste_profile();
+    let rerank_opts = rerank_options_with_profile(profile.as_deref());
+    rescore_candidates_with_options(candidates, recommend, rq, &rerank_opts);
+}
+
+/// Uniformly reranks candidates using `tacet-rec` and caller-supplied `RerankOptions`.
+pub(crate) fn rescore_candidates_with_options(
+    candidates: &mut [Candidate],
+    recommend: &RecommendService,
+    rq: &RecQuerySeed,
+    rerank_opts: &RerankOptions,
+) {
     let Some(engine) = recommend.engine() else {
         return;
     };
-    let profile = recommend.taste_profile();
-    let rerank_opts = rerank_options_with_profile(profile.as_deref());
     let mut trk_pos = Vec::new();
     let mut trk_rows = Vec::new();
     let mut art_pos = Vec::new();
@@ -97,7 +107,7 @@ pub(crate) fn rescore_candidates_with_recommender(
 
     if !trk_rows.is_empty() {
         let batch =
-            engine.score_table_rows(EntityTable::Recording, &trk_rows, &rq.query, &rerank_opts);
+            engine.score_table_rows(EntityTable::Recording, &trk_rows, &rq.query, rerank_opts);
         for (k, &pos) in trk_pos.iter().enumerate() {
             let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
             candidates[pos].score = rec_z_to_radio_score(z);
@@ -105,8 +115,7 @@ pub(crate) fn rescore_candidates_with_recommender(
     }
 
     if !art_rows.is_empty() {
-        let batch =
-            engine.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
+        let batch = engine.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, rerank_opts);
         for (k, &pos) in art_pos.iter().enumerate() {
             let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
             candidates[pos].score = rec_z_to_radio_score(discount_artist_fallback_z(z));
