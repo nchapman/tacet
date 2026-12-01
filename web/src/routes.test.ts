@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { albumPath, artistPath, decodeAlbumKey, encodeAlbumKey, sectionFromPathname, slugify } from "./routes";
+import {
+  albumPath,
+  artistPath,
+  decodeAlbumKey,
+  decodePlaylistKey,
+  encodeAlbumKey,
+  playlistPath,
+  sectionFromPathname,
+  slugify,
+} from "./routes";
 
 describe("routes", () => {
   it("maps pathnames to active sidebar sections", () => {
@@ -10,6 +19,8 @@ describe("routes", () => {
     expect(sectionFromPathname("/artists")).toBe("artists");
     expect(sectionFromPathname("/artists/Miles%20Davis")).toBe("artists");
     expect(sectionFromPathname("/songs")).toBe("songs");
+    expect(sectionFromPathname("/playlists")).toBe("playlists");
+    expect(sectionFromPathname("/playlists/local-e1566d6f")).toBe("playlists");
     expect(sectionFromPathname("/qobuz")).toBe("qobuz");
     expect(sectionFromPathname("/settings")).toBe("settings");
     expect(sectionFromPathname("/unknown")).toBe("home");
@@ -45,5 +56,12 @@ describe("routes", () => {
     expect(artistPath("Miles Davis")).toBe("/artists/Miles%20Davis");
     expect(artistPath("AC/DC")).toBe("/artists/AC%2FDC");
     expect(artistPath("Al Green", 4201)).toBe("/artists/Al%20Green?qobuzId=4201");
+  });
+
+  it("encodes and decodes playlist routes for local and Qobuz playlists", () => {
+    expect(playlistPath("local:e1566d6f")).toBe("/playlists/local-e1566d6f");
+    expect(playlistPath("qobuz:3346384")).toBe("/playlists/qobuz-3346384");
+    expect(decodePlaylistKey("local-e1566d6f")).toBe("local:e1566d6f");
+    expect(decodePlaylistKey("qobuz-3346384")).toBe("qobuz:3346384");
   });
 });

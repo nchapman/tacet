@@ -254,4 +254,29 @@ describe("TacetClient v1", () => {
     });
     expect(res.station.trackCount).toBe(25);
   });
+
+  it("fetches playlist suggestions with scope and exclude query params", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          tracks: [{ id: "qobuz:10", title: "English Harbour", artist: "The Barr Brothers" }],
+          sourceCounts: { qobuz_dynamic: 1 },
+          signalsUsed: ["recommender", "qobuz"],
+        }),
+        { status: 200 },
+      ),
+    );
+    const client = new TacetClient({ fetchImpl: fetchMock });
+
+    const res = await client.getPlaylistSuggestions("local:p1", {
+      limit: 12,
+      scope: "qobuz",
+      exclude: "qobuz:1,local:2",
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/v1/playlists/local%3Ap1/suggestions?limit=12&scope=qobuz&exclude=qobuz%3A1%2Clocal%3A2",
+    );
+    expect(res.tracks).toHaveLength(1);
+    expect(res.signalsUsed).toEqual(["recommender", "qobuz"]);
+  });
 });

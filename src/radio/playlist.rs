@@ -913,3 +913,166 @@ pub async fn suggest_for_playlist(
         signals_used,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(id: &str, artist: &str, album: &str, title: &str, isrc: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            source: "local".to_string(),
+            source_type: SOURCE_TYPE_LOCAL.to_string(),
+            provider: "local".to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            title: title.to_string(),
+            isrc: isrc.to_string(),
+            genre: "Indie Folk".to_string(),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exclusions_match_by_id_isrc_and_edition_stripped_title() {
+        let excl = PlaylistExclusions {
+            ids: HashSet::from(["local:1".to_string()]),
+            isrcs: HashSet::from(["USABC1900001".to_string()]),
+            artist_title: HashSet::from([(
+                norm_key("Andy Shauf"),
+                norm_key(strip_edition_suffix("Neon Skyline")),
+            )]),
+        };
+
+        assert!(excl.contains_track(&mk_track("local:1", "Other", "Alb", "Other", "")));
+        assert!(excl.contains_track(&mk_track(
+            "qobuz:99",
+            "Other",
+            "Alb",
+            "Other",
+            "us-abc-19-00001"
+        )));
+        assert!(excl.contains_track(&mk_track(
+            "qobuz:100",
+            "Andy Shauf",
+            "Deluxe",
+            "Neon Skyline (2024 Remaster)",
+            ""
+        )));
+        assert!(!excl.contains_track(&mk_track(
+            "qobuz:101",
+            "Andy Shauf",
+            "The Party",
+            "The Magician",
+            ""
+        )));
+    }
+
+    #[test]
+    fn evenly_sample_tracks_handles_zero_short_and_full_span() {
+        let tracks: Vec<Track> = (0..10)
+            .map(|i| mk_track(&format!("local:{i}"), "Artist", "Alb", &format!("T{i}"), ""))
+            .collect();
+
+        assert!(evenly_sample_tracks(&tracks, 0).is_empty());
+        assert!(evenly_sample_tracks(&[], 4).is_empty());
+
+        let all = evenly_sample_tracks(&tracks[..3], 5);
+        assert_eq!(all.len(), 3);
+
+        let sampled = evenly_sample_tracks(&tracks, 4);
+        assert_eq!(sampled.len(), 4);
+        assert_eq!(sampled[0].id, "local:0");
+        assert_eq!(sampled[3].id, "local:9");
+    }
+
+    #[test]
+    fn curate_one_per_artist_spaces_ensemble_variants_and_falls_back_on_overflow() {
+        let tracks = vec![
+            mk_track("local:1", "Bill Evans", "Alb1", "Peace Piece", ""),
+            mk_track("local:2", "Bill Evans Trio", "Alb2", "Waltz for Debby", ""),
+            mk_track("local:3", "Miles Davis", "Alb3", "So What", ""),
+            mk_track("local:4", "Bill Evans", "Alb4", "Blue in Green", ""),
+        ];
+
+        // Distinct artists first (Bill Evans Trio shares spacing key with Bill Evans),
+        // then overflow fills remaining slots up to limit.
+        let curated = curate_one_per_artist(tracks, 3);
+        let ids: Vec<&str> = curated.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["local:1", "local:3", "local:2"]);
+    }
+
+    #[tokio::test]
+    async fn suggest_for_playlist_demotes_existing_artist_and_album_and_handles_empty() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = mk_track(
+            "local:seed",
+            "Andy Shauf",
+            "The Neon Skyline",
+            "Neon Skyline",
+            "",
+        );
+        seed.album_id = "local:a1".to_string();
+        let mut same_album = mk_track(
+            "local:same_alb",
+            "Andy Shauf",
+            "The Neon Skyline",
+            "Clove Cigarette",
+            "",
+        );
+        same_album.album_id = "local:a1".to_string();
+        let mut fresh_artist = mk_track(
+            "local:fresh",
+            "Alexi Murdoch",
+            "Time Without Consequence",
+            "Orange Sky",
+            "",
+        );
+        fresh_artist.album_id = "local:a2".to_string();
+
+        let alb1 = crate::library::Album {
+            id: "local:a1".to_string(),
+            source: "local".to_string(),
+            source_type: SOURCE_TYPE_LOCAL.to_string(),
+            provider: "local".to_string(),
+            title: "The Neon Skyline".to_string(),
+            artist: "Andy Shauf".to_string(),
+            genre: "Indie Folk".to_string(),
+            available: true,
+            ..Default::default()
+        };
+        let alb2 = crate::library::Album {
+            id: "local:a2".to_string(),
+            title: "Time Without Consequence".to_string(),
+            artist: "Alexi Murdoch".to_string(),
+            ..alb1.clone()
+        };
+        cat.store()
+            .upsert_album_with_tracks(&alb1, &[seed.clone(), same_album])
+            .unwrap();
+        cat.store()
+            .upsert_album_with_tracks(&alb2, &[fresh_artist])
+            .unwrap();
+
+        // Empty playlist returns empty suggestions.
+        let empty =
+            suggest_for_playlist(&cat, None, None, &[], 6, PlaylistSuggestScope::Local, &[]).await;
+        assert!(empty.tracks.is_empty());
+
+        // Fresh artist ranks ahead of another track from the exact same album, while the
+        // same-album track still fills in when the library is small.
+        let sugg = suggest_for_playlist(
+            &cat,
+            None,
+            None,
+            &[seed],
+            6,
+            PlaylistSuggestScope::Local,
+            &[],
+        )
+        .await;
+        let ids: Vec<&str> = sugg.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["local:fresh", "local:same_alb"]);
+    }
+}

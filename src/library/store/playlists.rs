@@ -1447,3 +1447,138 @@ impl LibraryStore {
         build_detail(conn, pl)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(track_id: &str, title: &str) -> PlaylistTrackInput {
+        PlaylistTrackInput {
+            track_id: track_id.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            album_id: String::new(),
+            duration_sec: 180,
+            artwork_url: String::new(),
+            isrc: String::new(),
+        }
+    }
+
+    #[test]
+    fn link_and_unlink_enforce_read_only_and_positive_qobuz_id_and_dedup_ext_ids() {
+        let store = LibraryStore::open(":memory:").unwrap();
+
+        // Sync a read-only Qobuz playlist and verify both link and unlink reject it.
+        store
+            .replace_remote_playlists(
+                SOURCE_QOBUZ,
+                &[SyncedRemotePlaylist {
+                    external_id: "42".to_string(),
+                    name: "Read Only".to_string(),
+                    description: String::new(),
+                    artwork_url: String::new(),
+                    is_read_only: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    items: Vec::new(),
+                }],
+            )
+            .unwrap();
+        let ro_id = "qobuz:42";
+        assert!(matches!(
+            store.link_playlist_to_qobuz(ro_id, 99, &[], None, None),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.unlink_playlist_from_qobuz(ro_id, None, None),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+
+        // Editable local playlist: non-positive qobuz_id is rejected.
+        let pl = store
+            .create_playlist(
+                "My Mix",
+                "",
+                &[mk_input("local:1", "One"), mk_input("local:2", "Two")],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.link_playlist_to_qobuz(&pl.summary.id, 0, &[], None, None),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.link_playlist_to_qobuz(&pl.summary.id, -5, &[], None, None),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+
+        // Duplicate external_item_id values are deduplicated without violating UNIQUE.
+        let links = vec![
+            (pl.items[0].id.clone(), "7001".to_string()),
+            (pl.items[1].id.clone(), "7001".to_string()),
+        ];
+        let linked = store
+            .link_playlist_to_qobuz(&pl.summary.id, 555, &links, None, None)
+            .unwrap();
+        assert_eq!(linked.summary.source, SOURCE_QOBUZ);
+        assert_eq!(linked.items.len(), 2);
+        assert!(!linked.items[0].not_synced);
+        assert!(linked.items[1].not_synced);
+
+        // Unlinking an editable Qobuz playlist succeeds and restores local source.
+        let unlinked = store
+            .unlink_playlist_from_qobuz(&pl.summary.id, None, None)
+            .unwrap();
+        assert_eq!(unlinked.summary.source, SOURCE_LOCAL);
+        assert_eq!(unlinked.items.len(), 2);
+    }
+
+    #[test]
+    fn sync_remote_items_preserving_local_dedups_duplicate_remote_item_ids() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mk_remote_track = |id: &str, title: &str| Track {
+            id: id.to_string(),
+            source: SOURCE_QOBUZ.to_string(),
+            source_type: SOURCE_TYPE_REMOTE.to_string(),
+            provider: SOURCE_QOBUZ.to_string(),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_sec: 180,
+            available: true,
+            ..Default::default()
+        };
+        store
+            .replace_remote_playlists(
+                SOURCE_QOBUZ,
+                &[SyncedRemotePlaylist {
+                    external_id: "888".to_string(),
+                    name: "Dupes".to_string(),
+                    description: String::new(),
+                    artwork_url: String::new(),
+                    is_read_only: false,
+                    created_at: 1,
+                    updated_at: 1,
+                    items: vec![
+                        SyncedRemotePlaylistItem {
+                            external_item_id: "9001".to_string(),
+                            track: mk_remote_track("qobuz:10", "Track A"),
+                        },
+                        SyncedRemotePlaylistItem {
+                            external_item_id: "9001".to_string(),
+                            track: mk_remote_track("qobuz:10", "Track A"),
+                        },
+                        SyncedRemotePlaylistItem {
+                            external_item_id: "9002".to_string(),
+                            track: mk_remote_track("qobuz:20", "Track B"),
+                        },
+                    ],
+                }],
+            )
+            .unwrap();
+        let detail = store.get_playlist("qobuz:888").unwrap().unwrap();
+        assert_eq!(detail.items.len(), 2);
+        assert_eq!(detail.items[0].track_id, "qobuz:10");
+        assert_eq!(detail.items[1].track_id, "qobuz:20");
+    }
+}
