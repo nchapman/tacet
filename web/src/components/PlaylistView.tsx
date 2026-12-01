@@ -76,6 +76,7 @@ export function PlaylistView({
 
   useEffect(() => {
     setSuggestScopeOverride(null);
+    setConfirmSyncAction(null);
   }, [playlistId]);
 
   const { data: playlist, isLoading, error } = useQuery({
@@ -169,7 +170,7 @@ export function PlaylistView({
   const [editDesc, setEditDesc] = useState("");
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [confirmUnsync, setConfirmUnsync] = useState(false);
+  const [confirmSyncAction, setConfirmSyncAction] = useState<"enable" | "disable" | null>(null);
   const [dupOpen, setDupOpen] = useState(false);
   const [dupName, setDupName] = useState("");
   const [dupSyncToQobuz, setDupSyncToQobuz] = useState(false);
@@ -248,7 +249,7 @@ export function PlaylistView({
     try {
       const updated = await tacetClient.updatePlaylist(playlist.id, { syncToQobuz: enable });
       syncPlaylistCache(updated);
-      setConfirmUnsync(false);
+      setConfirmSyncAction(null);
       onNotify?.(
         enable ? "Synced to Qobuz" : "Qobuz Sync Turned Off",
         enable ? playlist.name : `${playlist.name} kept locally`,
@@ -489,25 +490,39 @@ export function PlaylistView({
               )}
 
               {!playlist.isReadOnly && qobuzConnected && (
-                confirmUnsync ? (
+                confirmSyncAction ? (
                   <div className="flex items-center gap-1.5 rounded-full bg-white/[0.08] border border-white/15 pl-3 pr-1.5 py-1">
-                    <span className="text-xs text-foreground/90">Remove from Qobuz &amp; keep locally?</span>
+                    <span className="text-xs text-foreground/90">
+                      {confirmSyncAction === "enable"
+                        ? "Sync this playlist to Qobuz?"
+                        : "Remove from Qobuz & keep locally?"}
+                    </span>
                     <Button
                       type="button"
                       size="sm"
                       disabled={saving}
                       className="h-7 rounded-full bg-white hover:bg-white/90 text-black px-3 text-xs"
-                      onClick={() => void handleToggleQobuzSync(false)}
+                      onClick={() => void handleToggleQobuzSync(confirmSyncAction === "enable")}
                     >
-                      {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : "Yes"}
+                      {saving ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : confirmSyncAction === "enable" ? (
+                        "Sync"
+                      ) : (
+                        "Yes"
+                      )}
                     </Button>
                     <Button
                       type="button"
                       size="icon-sm"
                       variant="ghost"
-                      aria-label="Cancel turning off Qobuz sync"
+                      aria-label={
+                        confirmSyncAction === "enable"
+                          ? "Cancel syncing to Qobuz"
+                          : "Cancel turning off Qobuz sync"
+                      }
                       className="h-7 w-7 rounded-full text-muted-foreground hover:text-white"
-                      onClick={() => setConfirmUnsync(false)}
+                      onClick={() => setConfirmSyncAction(null)}
                     >
                       <X className="h-3.5 w-3.5" />
                     </Button>
@@ -521,13 +536,9 @@ export function PlaylistView({
                       disabled={saving}
                       aria-pressed={playlist.source === "qobuz"}
                       aria-label="Sync to Qobuz"
-                      onClick={() => {
-                        if (playlist.source === "qobuz") {
-                          setConfirmUnsync(true);
-                        } else {
-                          void handleToggleQobuzSync(true);
-                        }
-                      }}
+                      onClick={() =>
+                        setConfirmSyncAction(playlist.source === "qobuz" ? "disable" : "enable")
+                      }
                       className={cn(
                         "h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14]",
                         playlist.source === "qobuz"
