@@ -745,7 +745,7 @@ export function PlaylistView({
                   </div>
                 </div>
 
-                {/* Source indicator: unsynced local track on a Qobuz playlist, or Qobuz track on a local playlist */}
+                {/* Source indicator: unsynced local track (CloudOff) or Qobuz track (Cloud) */}
                 {item.notSynced ? (
                   <Tip label="Local only — not synced to Qobuz">
                     <span
@@ -755,8 +755,7 @@ export function PlaylistView({
                       <CloudOff className="h-3.5 w-3.5" />
                     </span>
                   </Tip>
-                ) : playlist.source !== "qobuz" &&
-                  (item.track.sourceType === "remote" || item.track.provider === "qobuz") ? (
+                ) : item.track.sourceType === "remote" || item.track.provider === "qobuz" ? (
                   <Tip label="Qobuz">
                     <span
                       aria-label="Qobuz track"
