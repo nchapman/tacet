@@ -490,10 +490,21 @@ fn is_external_playback(
     {
         return false;
     }
-    // Give our own SetAVTransportURI a brief grace window to settle on the hardware.
-    if !zi.current_uri.is_empty()
-        && zi.external_track.is_none()
-        && zi.loaded_at.elapsed() < Duration::from_secs(3)
+    // Give our own SetAVTransportURI / native queue jump a brief grace window to settle on the
+    // hardware (native queue `play_index` clears `current_uri`, so check `loaded_at` regardless).
+    if zi.external_track.is_none() && zi.loaded_at.elapsed() < Duration::from_secs(3) {
+        return false;
+    }
+    // Native-queue renderers (WiiM/LinkPlay, Cast, OpenHome) may report a different/empty URI
+    // after device-side queue jumps; if Tacet owns playback and the reported title matches our
+    // current or next queued track, keep Tacet's rich Track metadata instead of downgrading it
+    // to an external track.
+    if zi.external_track.is_none()
+        && zi.ctrl.as_queue_controller().is_some()
+        && zi.active_quality.is_some()
+        && !zi.user_stopped
+        && let Some(meta) = track_meta
+        && matches_queued_track_title(zi, &meta.title)
     {
         return false;
     }
@@ -544,7 +555,32 @@ fn sync_external_track(
     duration: Duration,
 ) -> bool {
     let dur_sec = duration.as_secs_f64().round() as i32;
-    let (display_art, upstream_lan_art) = if is_lan_https_url(&meta.artwork_url) {
+    let same_track = zi.external_track.as_ref().is_some_and(|existing| {
+        existing
+            .title
+            .trim()
+            .eq_ignore_ascii_case(meta.title.trim())
+            && existing
+                .artist
+                .trim()
+                .eq_ignore_ascii_case(meta.artist.trim())
+            && existing
+                .album
+                .trim()
+                .eq_ignore_ascii_case(meta.album.trim())
+    });
+    // Renderers like WiiM often emit the upstream CDN artwork URL first and rewrite it a beat
+    // later to a locally cached `https://<lan-ip>/data/lmp_cover_...jpeg` URL (or rotate its
+    // suffix). Keep the existing non-empty artwork URL for the same track to avoid double-fades.
+    let (display_art, upstream_lan_art) = if same_track
+        && let Some(ref existing) = zi.external_track
+        && !existing.artwork_url.is_empty()
+    {
+        (
+            existing.artwork_url.clone(),
+            zi.external_artwork_url.clone(),
+        )
+    } else if is_lan_https_url(&meta.artwork_url) {
         let enc =
             percent_encoding::utf8_percent_encode(zone_id, percent_encoding::NON_ALPHANUMERIC);
         let ver = fnv1a_64(meta.artwork_url.as_bytes());

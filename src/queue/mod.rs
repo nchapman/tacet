@@ -995,6 +995,19 @@ mod tests {
             Some("https://192.168.68.58/data/lmp_cover.jpeg")
         );
 
+        // Renderer rewriting its cached cover filename for the same track must not thrash artworkUrl.
+        let prev_art = cur.artwork_url.clone();
+        let prev_rev = snap.revision;
+        {
+            let mut st = mock.status.lock().unwrap();
+            st.track_meta.as_mut().unwrap().artwork_url =
+                "https://192.168.68.58/data/lmp_cover_2.jpeg".into();
+        }
+        mgr.test_poll_zone("upnp:wiim").await;
+        let snap_same = mgr.zone_snapshot("upnp:wiim").unwrap();
+        assert_eq!(snap_same.current_track.unwrap().artwork_url, prev_art);
+        assert_eq!(snap_same.revision, prev_rev);
+
         // When external playback stops, external_track clears cleanly.
         {
             let mut st = mock.status.lock().unwrap();

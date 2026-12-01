@@ -103,6 +103,7 @@ export const AlbumArt = memo(function AlbumArt({
             />
           )}
           <img
+            key={src}
             ref={imgRef}
             src={src}
             alt={alt}
