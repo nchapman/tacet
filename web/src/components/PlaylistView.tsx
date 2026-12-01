@@ -380,6 +380,18 @@ export function PlaylistView({
                 </Button>
               </Tip>
 
+              {playlist.isReadOnly && playlist.source === "qobuz" && (
+                <Tip label="Synced from Qobuz (read-only)">
+                  <span
+                    tabIndex={0}
+                    aria-label="Synced from Qobuz (read-only)"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-white/[0.07] text-muted-foreground"
+                  >
+                    <Cloud className="h-4 w-4" />
+                  </span>
+                </Tip>
+              )}
+
               {!playlist.isReadOnly && qobuzConnected && (
                 confirmUnsync ? (
                   <div className="flex items-center gap-1.5 rounded-full bg-white/[0.08] border border-white/15 pl-3 pr-1.5 py-1">
@@ -406,8 +418,10 @@ export function PlaylistView({
                   </div>
                 ) : (
                   <Tip label={playlist.source === "qobuz" ? "Synced to Qobuz (click to turn off)" : "Sync to Qobuz"}>
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="icon"
                       disabled={saving}
                       aria-pressed={playlist.source === "qobuz"}
                       aria-label="Sync to Qobuz"
@@ -419,21 +433,20 @@ export function PlaylistView({
                         }
                       }}
                       className={cn(
-                        "inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                        "h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14]",
                         playlist.source === "qobuz"
-                          ? "border-white/25 bg-white/[0.14] text-white hover:bg-white/[0.2]"
-                          : "border-white/10 bg-white/[0.06] text-muted-foreground hover:border-white/20 hover:bg-white/[0.12] hover:text-foreground",
+                          ? "text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
                       )}
                     >
                       {saving ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <Loader2 className="h-4 w-4 animate-spin" />
                       ) : playlist.source === "qobuz" ? (
-                        <Cloud className="h-3.5 w-3.5" />
+                        <Cloud className="h-4 w-4" />
                       ) : (
-                        <CloudOff className="h-3.5 w-3.5" />
+                        <CloudOff className="h-4 w-4" />
                       )}
-                      Qobuz
-                    </button>
+                    </Button>
                   </Tip>
                 )
               )}

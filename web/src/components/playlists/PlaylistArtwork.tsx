@@ -27,18 +27,6 @@ export const PlaylistArtwork = memo(function PlaylistArtwork({
   className,
   iconClassName,
 }: PlaylistArtworkProps) {
-  if (artworkUrl) {
-    return (
-      <AlbumArt
-        artworkUrl={artworkUrl}
-        alt={alt}
-        size={size}
-        className={className}
-        iconClassName={iconClassName}
-      />
-    );
-  }
-
   const urls = mosaicArtworkUrls.filter(Boolean).slice(0, 4);
   if (urls.length >= 4) {
     return (
@@ -63,10 +51,11 @@ export const PlaylistArtwork = memo(function PlaylistArtwork({
     );
   }
 
-  if (urls.length > 0) {
+  const singleUrl = artworkUrl || urls[0];
+  if (singleUrl) {
     return (
       <AlbumArt
-        artworkUrl={urls[0]}
+        artworkUrl={singleUrl}
         alt={alt}
         size={size}
         className={className}
