@@ -140,11 +140,12 @@ export const PlayerBar = memo(function PlayerBar({
         <div className="relative z-10 flex min-w-0 items-center gap-3">
           <button
             type="button"
-            disabled={!track}
-            onClick={() => openOverlay("player")}
-            aria-label="Open full screen player"
+            {...trackAlbumPrefetch}
+            disabled={!track?.albumId}
+            onClick={() => track?.albumId && onOpenAlbum?.(track.albumId)}
+            aria-label={track?.album ? `Open album ${track.album}` : "Open album"}
             className="relative h-13 w-13 shrink-0 rounded-lg overflow-hidden shadow-lg ring-1 ring-white/10 cursor-pointer disabled:cursor-default"
-            title={track ? "Open full screen player" : undefined}
+            title={track?.album ? `Go to ${track.album}` : undefined}
           >
             <AlbumArt artworkUrl={track?.artworkUrl} alt={track?.album || track?.title || "No track"} priority className="h-full w-full" />
           </button>
