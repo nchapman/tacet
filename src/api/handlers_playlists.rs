@@ -3,15 +3,16 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::library::{
     LibraryError, PlaylistDetail, PlaylistTrackInput, SOURCE_QOBUZ, SyncedRemotePlaylist,
-    SyncedRemotePlaylistItem, validate_playlist_description, validate_playlist_name,
+    SyncedRemotePlaylistItem, Track, validate_playlist_description, validate_playlist_name,
 };
 use crate::qobuz::{Client as QobuzClient, QobuzError, QobuzSyncedPlaylistTrack};
+use crate::radio::{RadioScope, suggest_playlist_names};
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
@@ -828,4 +829,123 @@ pub async fn move_playlist_track(
     apply_provider_availability(&st, &mut detail);
     broadcast_playlists_updated(&st, &playlist_id);
     Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistSuggestionsQuery {
+    #[serde(default)]
+    limit: usize,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn resolve_item_tracks(st: &AppState, detail: &PlaylistDetail) -> Vec<Track> {
+    detail
+        .items
+        .iter()
+        .map(|item| {
+            if let Some(live) = st.catalog.track(&item.track_id) {
+                return live;
+            }
+            let mut tr = item.track.clone();
+            if tr.qobuz_track_id == 0
+                && let Some(num) = tr
+                    .id
+                    .strip_prefix("qobuz:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|&n| n > 0)
+            {
+                tr.qobuz_track_id = num;
+            }
+            tr
+        })
+        .collect()
+}
+
+pub async fn playlist_suggestions(
+    State(st): State<Arc<AppState>>,
+    Path(playlist_id): Path<String>,
+    Query(q): Query<PlaylistSuggestionsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let scope = match q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("all") => RadioScope::All,
+        Some("local") => RadioScope::Local,
+        Some(_) => return Err(ApiError::bad_request("scope must be 'all' or 'local'")),
+    };
+    let detail = st
+        .catalog
+        .get_playlist(&playlist_id)
+        .map_err(map_playlist_err)?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PLAYLIST_NOT_FOUND",
+                format!("playlist {playlist_id:?} not found"),
+            )
+        })?;
+    let tracks = resolve_item_tracks(&st, &detail);
+    let radio = st.radio.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let suggestions = radio.suggest_for_playlist(&tracks, q.limit, scope).await;
+    Ok(Json(serde_json::to_value(suggestions).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SuggestPlaylistNameReq {
+    #[serde(default)]
+    playlist_id: Option<String>,
+    #[serde(default)]
+    track_ids: Vec<String>,
+    #[serde(default)]
+    tracks: Vec<PlaylistTrackInput>,
+}
+
+pub async fn suggest_playlist_name(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req: SuggestPlaylistNameReq = if body.is_empty() {
+        SuggestPlaylistNameReq::default()
+    } else {
+        parse_strict_json(&body)?
+    };
+    let tracks: Vec<Track> = if let Some(pid) = req
+        .playlist_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let detail = st
+            .catalog
+            .get_playlist(pid)
+            .map_err(map_playlist_err)?
+            .ok_or_else(|| {
+                ApiError::not_found("PLAYLIST_NOT_FOUND", format!("playlist {pid:?} not found"))
+            })?;
+        resolve_item_tracks(&st, &detail)
+    } else {
+        let inputs = collect_track_inputs(req.track_ids, req.tracks)?;
+        inputs
+            .into_iter()
+            .map(|inp| {
+                if let Some(live) = st.catalog.track(inp.track_id.trim()) {
+                    return live;
+                }
+                Track {
+                    id: inp.track_id,
+                    title: inp.title,
+                    artist: inp.artist,
+                    album: inp.album,
+                    album_id: inp.album_id,
+                    duration_sec: inp.duration_sec,
+                    artwork_url: inp.artwork_url,
+                    isrc: inp.isrc,
+                    available: true,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+    let suggestion = suggest_playlist_names(&tracks);
+    Ok(Json(serde_json::to_value(suggestion).unwrap_or_default()))
 }

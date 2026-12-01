@@ -1,3 +1,4 @@
+pub mod playlist;
 pub mod rank;
 pub mod seed;
 pub mod sources;
@@ -21,6 +22,7 @@ use sources::recommender::{rescore_candidates_with_recommender, resolve_radio_re
 use sources::shelf::{candidates_from_shelf_albums, candidates_from_shelf_artists};
 use sources::sonic::candidates_from_sonic;
 
+pub use playlist::{PlaylistNameSuggestion, PlaylistSuggestions, suggest_playlist_names};
 pub use types::{
     Candidate, CandidateSource, DEFAULT_RADIO_LIMIT, MAX_RADIO_LIMIT, RadioError, RadioRequest,
     RadioScope, RadioSeed, RadioStation,
@@ -209,6 +211,24 @@ impl RadioEngine {
             tracks: ranked.tracks,
             source_counts: ranked.source_counts,
         })
+    }
+
+    pub async fn suggest_for_playlist(
+        &self,
+        playlist_tracks: &[crate::library::Track],
+        limit: usize,
+        scope: RadioScope,
+    ) -> PlaylistSuggestions {
+        playlist::suggest_for_playlist(
+            &self.catalog,
+            self.qobuz.as_ref(),
+            &self.sonic_index,
+            self.recommend.as_ref(),
+            playlist_tracks,
+            limit,
+            scope,
+        )
+        .await
     }
 }
 

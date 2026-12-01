@@ -39,7 +39,9 @@ import type {
   ServerInfo,
   PlaylistAddTracksResponse,
   PlaylistDetail,
+  PlaylistNameSuggestion,
   PlaylistsResponse,
+  PlaylistSuggestionsResponse,
   PlaylistsUpdatedEvent,
   PlaylistTrackInput,
   Settings,
@@ -992,6 +994,31 @@ export class TacetClient {
     return this.request(
       `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}/move`,
       { method: "POST", body: JSON.stringify({ toPosition }) },
+      undefined,
+      opts,
+    );
+  }
+
+  getPlaylistSuggestions(
+    playlistId: string,
+    params?: { limit?: number; scope?: "all" | "local" },
+    opts?: RequestOptions,
+  ): Promise<PlaylistSuggestionsResponse> {
+    return this.request(
+      `/api/v1/playlists/${encodeURIComponent(playlistId)}/suggestions`,
+      undefined,
+      params,
+      opts,
+    );
+  }
+
+  suggestPlaylistName(
+    req: { playlistId?: string; trackIds?: string[]; tracks?: PlaylistTrackInput[] },
+    opts?: RequestOptions,
+  ): Promise<PlaylistNameSuggestion> {
+    return this.request(
+      "/api/v1/playlists/suggest-name",
+      { method: "POST", body: JSON.stringify(req) },
       undefined,
       opts,
     );

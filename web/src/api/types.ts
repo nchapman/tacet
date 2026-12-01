@@ -329,6 +329,17 @@ export interface SyncPlaylistsResponse {
   total: number;
 }
 
+export interface PlaylistSuggestionsResponse {
+  tracks: Track[];
+  sourceCounts: Record<string, number>;
+  signalsUsed: string[];
+}
+
+export interface PlaylistNameSuggestion {
+  name: string;
+  alternatives: string[];
+}
+
 export interface PlaylistsUpdatedEvent {
   playlistId: string;
   deleted?: boolean;

@@ -1750,3 +1750,82 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn playlists_suggestions_and_auto_naming() {
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_sonic_test_catalog(&cat);
+
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let app = build_router(Arc::clone(&state));
+
+    // Create a playlist containing only local:t1.
+    let created = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists",
+            r#"{"name":"Seed","trackIds":["local:t1"]}"#,
+        )
+        .await,
+    )
+    .await;
+    let pl_id = created["id"].as_str().unwrap().to_string();
+
+    // 1. Suggestions exclude local:t1 (already in playlist) and return local candidates.
+    let sugg = json_body(
+        send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/playlists/{pl_id}/suggestions?limit=6&scope=local"),
+            "",
+        )
+        .await,
+    )
+    .await;
+    let tracks = sugg["tracks"].as_array().unwrap();
+    assert!(!tracks.is_empty());
+    assert!(tracks.iter().all(|t| t["id"].as_str() != Some("local:t1")));
+
+    // Invalid scope returns 400.
+    let bad_scope = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/playlists/{pl_id}/suggestions?scope=invalid"),
+        "",
+    )
+    .await;
+    assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Suggest name by playlistId and by trackIds.
+    let name_by_pl = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists/suggest-name",
+            &serde_json::json!({ "playlistId": pl_id }).to_string(),
+        )
+        .await,
+    )
+    .await;
+    assert!(!name_by_pl["name"].as_str().unwrap_or_default().is_empty());
+    assert!(name_by_pl["alternatives"].is_array());
+
+    let name_by_tracks = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/playlists/suggest-name",
+            r#"{"trackIds":["local:t1","local:t2"]}"#,
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        !name_by_tracks["name"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
+}

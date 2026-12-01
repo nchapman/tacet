@@ -175,6 +175,8 @@ export const queryKeys = {
     all: ["playlists"] as const,
     list: () => ["playlists", "list"] as const,
     detail: (playlistId: string) => ["playlists", "detail", playlistId] as const,
+    suggestions: (playlistId: string, scope: "all" | "local") =>
+      ["playlists", "suggestions", playlistId, scope] as const,
   },
 };
 

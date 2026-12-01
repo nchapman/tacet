@@ -13,14 +13,18 @@ import {
   Loader2,
   Pencil,
   Play,
+  Plus,
+  RefreshCw,
   SkipForward,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtDuration, fmtTotalDuration } from "@/api/format";
-import type { PlaylistDetail, PlaylistItem, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
+import type { PlaylistDetail, PlaylistItem, QueuePosition, QueueSource, RadioSeedKind, Track } from "@/api/types";
+import { trackToPlaylistInput } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -63,10 +67,95 @@ export function PlaylistView({
   radioLoadingKey,
 }: PlaylistViewProps) {
   const qc = useQueryClient();
+  const [suggestScope, setSuggestScope] = useState<"all" | "local">("all");
+  const [addingTrackId, setAddingTrackId] = useState<string | null>(null);
+  const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<Set<string>>(() => new Set());
+  const [nameSuggestions, setNameSuggestions] = useState<string[]>([]);
+  const [nameSuggestionIdx, setNameSuggestionIdx] = useState(0);
+  const [suggestingName, setSuggestingName] = useState(false);
+
+  useEffect(() => {
+    setDismissedSuggestionIds(new Set());
+    setNameSuggestions([]);
+    setNameSuggestionIdx(0);
+  }, [playlistId]);
+
   const { data: playlist, isLoading, error } = useQuery({
     queryKey: queryKeys.playlists.detail(playlistId),
     queryFn: ({ signal }) => tacetClient.getPlaylist(playlistId, { signal }),
   });
+
+  const effectiveSuggestScope: "all" | "local" = qobuzConnected ? suggestScope : "local";
+  const canSuggest = Boolean(playlist && !playlist.isReadOnly && playlist.items.length > 0);
+  const {
+    data: suggestionsData,
+    isFetching: suggestionsFetching,
+    refetch: refetchSuggestions,
+  } = useQuery({
+    queryKey: queryKeys.playlists.suggestions(playlistId, effectiveSuggestScope),
+    queryFn: ({ signal }) =>
+      tacetClient.getPlaylistSuggestions(
+        playlistId,
+        { limit: 12, scope: effectiveSuggestScope },
+        { signal },
+      ),
+    enabled: canSuggest,
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const existingTrackIds = new Set((playlist?.items ?? []).map((i) => i.trackId));
+  const suggestedTracks = (suggestionsData?.tracks ?? []).filter(
+    (t) => !existingTrackIds.has(t.id) && !dismissedSuggestionIds.has(t.id),
+  );
+
+  const handleAddSuggestedTrack = async (track: Track) => {
+    if (!playlist || addingTrackId !== null || busyItemId !== null || saving) return;
+    setAddingTrackId(track.id);
+    try {
+      const res = await tacetClient.addPlaylistTracks(playlist.id, {
+        tracks: [trackToPlaylistInput(track)],
+        allowDuplicates: false,
+      });
+      syncPlaylistCache(res.playlist);
+      setDismissedSuggestionIds((prev) => {
+        const next = new Set(prev);
+        next.add(track.id);
+        return next;
+      });
+      onNotify?.(
+        "Added to Playlist",
+        res.localOnly ? `${track.title} (local only)` : track.title,
+      );
+    } catch (err) {
+      onNotify?.("Add Failed", queryErrorMessage(err));
+    } finally {
+      setAddingTrackId(null);
+    }
+  };
+
+  const handleSuggestEditName = async () => {
+    if (!playlist || suggestingName) return;
+    if (nameSuggestions.length > 1) {
+      const nextIdx = (nameSuggestionIdx + 1) % nameSuggestions.length;
+      setNameSuggestionIdx(nextIdx);
+      setEditName(nameSuggestions[nextIdx]);
+      return;
+    }
+    setSuggestingName(true);
+    try {
+      const res = await tacetClient.suggestPlaylistName({ playlistId: playlist.id });
+      const all = [res.name, ...(res.alternatives ?? [])].filter(Boolean);
+      if (all.length > 0) {
+        setNameSuggestions(all);
+        setNameSuggestionIdx(0);
+        setEditName(all[0]);
+      }
+    } catch (err) {
+      onNotify?.("Name Suggestion Failed", queryErrorMessage(err));
+    } finally {
+      setSuggestingName(false);
+    }
+  };
 
   const [editing, setEditing] = useState(false);
   const [editName, setEditName] = useState("");
@@ -279,14 +368,36 @@ export function PlaylistView({
 
           {editing ? (
             <form onSubmit={handleSaveMeta} className="space-y-2.5 max-w-lg mx-auto sm:mx-0">
-              <Input
-                value={editName}
-                onChange={(e) => setEditName(e.target.value)}
-                placeholder="Playlist name"
-                maxLength={160}
-                autoFocus
-                className="h-9 bg-white/[0.06] border-white/15 text-base font-semibold"
-              />
+              <div className="relative">
+                <Input
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  placeholder="Playlist name"
+                  maxLength={160}
+                  autoFocus
+                  className={cn(
+                    "h-9 bg-white/[0.06] border-white/15 text-base font-semibold",
+                    playlist.items.length > 0 && "pr-9",
+                  )}
+                />
+                {playlist.items.length > 0 && (
+                  <Tip label="Suggest a name from tracks">
+                    <button
+                      type="button"
+                      disabled={saving || suggestingName}
+                      aria-label="Suggest playlist name"
+                      onClick={() => void handleSuggestEditName()}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/70 hover:text-foreground transition-colors cursor-pointer disabled:opacity-40"
+                    >
+                      {suggestingName ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-4 w-4" />
+                      )}
+                    </button>
+                  </Tip>
+                )}
+              </div>
               <Input
                 value={editDesc}
                 onChange={(e) => setEditDesc(e.target.value)}
@@ -704,6 +815,121 @@ export function PlaylistView({
             );
           })}
         </div>
+      )}
+
+      {/* Model-Assisted Curation: Recommended Songs */}
+      {canSuggest && (suggestedTracks.length > 0 || suggestionsFetching) && (
+        <section className="space-y-3 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <h2 className="text-sm font-semibold tracking-tight text-foreground">Recommended Songs</h2>
+              <p className="text-xs text-muted-foreground">Based on the tracks in this playlist</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {qobuzConnected && (
+                <div className="inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.03] p-0.5 text-xs">
+                  {(["all", "local"] as const).map((sc) => (
+                    <button
+                      key={sc}
+                      type="button"
+                      onClick={() => setSuggestScope(sc)}
+                      className={cn(
+                        "rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                        effectiveSuggestScope === sc
+                          ? "bg-white/[0.14] text-white"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {sc === "all" ? "All" : "Local"}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <Tip label="Refresh recommendations">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={suggestionsFetching}
+                  aria-label="Refresh recommended songs"
+                  className="h-8 w-8 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    setDismissedSuggestionIds(new Set());
+                    void refetchSuggestions();
+                  }}
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", suggestionsFetching && "animate-spin")} />
+                </Button>
+              </Tip>
+            </div>
+          </div>
+
+          {suggestedTracks.length === 0 ? (
+            <div className="flex items-center justify-center rounded-2xl border border-white/[0.06] bg-white/[0.02] py-8 text-xs text-muted-foreground">
+              <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+              Finding songs that fit…
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-white/[0.06] bg-white/[0.02] divide-y divide-white/[0.04] overflow-hidden">
+              {suggestedTracks.map((tr) => {
+                const isAdding = addingTrackId === tr.id;
+                const isActive = currentTrackId === tr.id;
+                return (
+                  <div
+                    key={tr.id}
+                    className={cn(
+                      "group flex items-center gap-3 px-3 py-2 sm:px-4 transition-colors",
+                      isActive ? "bg-white/[0.07]" : "hover:bg-white/[0.04]",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onPlay({ type: "tracks", trackIds: [tr.id] }, 0)}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
+                    >
+                      <AlbumArt
+                        artworkUrl={tr.artworkUrl}
+                        alt={tr.album || tr.title}
+                        size="sm"
+                        className="h-10 w-10 shrink-0 rounded-md"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-medium text-foreground">{tr.title}</div>
+                        <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
+                          <span className="truncate">{tr.artist || "Unknown Artist"}</span>
+                          {tr.album && (
+                            <>
+                              <span className="opacity-40">·</span>
+                              <span className="truncate">{tr.album}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                    <span className="hidden sm:inline text-xs tabular-nums text-muted-foreground/80">
+                      {fmtDuration(tr.durationSec)}
+                    </span>
+                    <Tip label="Add to Playlist">
+                      <button
+                        type="button"
+                        disabled={addingTrackId !== null || busyItemId !== null || saving}
+                        aria-label={`Add ${tr.title} to playlist`}
+                        onClick={() => void handleAddSuggestedTrack(tr)}
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/[0.06] text-foreground hover:bg-white hover:text-black disabled:opacity-40 transition-colors cursor-pointer"
+                      >
+                        {isAdding ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </Tip>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       )}
       </div>
 

@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ListMusic, Loader2, Plus } from "lucide-react";
-import { createContext, type ReactNode, useCallback, useContext, useState } from "react";
+import { Check, ListMusic, Loader2, Plus, Sparkles } from "lucide-react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
 import type { PlaylistTrackInput, Track } from "@/api/types";
@@ -58,6 +58,9 @@ export function AddToPlaylistProvider({
   const qc = useQueryClient();
   const [req, setReq] = useState<AddToPlaylistRequest | null>(null);
   const [newName, setNewName] = useState("");
+  const [nameSuggestions, setNameSuggestions] = useState<string[]>([]);
+  const [suggestionIdx, setSuggestionIdx] = useState(0);
+  const userEditedNameRef = useRef(false);
   const [syncToQobuz, setSyncToQobuz] = useState(defaultSyncToQobuz);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -66,6 +69,9 @@ export function AddToPlaylistProvider({
     (next: AddToPlaylistRequest) => {
       setReq(next);
       setNewName(next.defaultName ?? "");
+      setNameSuggestions([]);
+      setSuggestionIdx(0);
+      userEditedNameRef.current = Boolean(next.defaultName);
       setSyncToQobuz(defaultSyncToQobuz);
       setBusyId(null);
       setError(null);
@@ -76,9 +82,41 @@ export function AddToPlaylistProvider({
   const close = useCallback(() => {
     setReq(null);
     setNewName("");
+    setNameSuggestions([]);
+    setSuggestionIdx(0);
+    userEditedNameRef.current = false;
     setBusyId(null);
     setError(null);
   }, []);
+
+  // Automatically suggest a local playlist name when saving tracks (e.g. Save Queue).
+  useEffect(() => {
+    if (!req || req.tracks.length === 0) return;
+    const ac = new AbortController();
+    tacetClient
+      .suggestPlaylistName({ tracks: req.tracks }, { signal: ac.signal })
+      .then((res) => {
+        const all = [res.name, ...(res.alternatives ?? [])].filter(Boolean);
+        if (all.length === 0) return;
+        setNameSuggestions(all);
+        setSuggestionIdx(0);
+        if (!userEditedNameRef.current) {
+          setNewName(all[0]);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: user can always type any name manually.
+      });
+    return () => ac.abort();
+  }, [req]);
+
+  const cycleSuggestedName = () => {
+    if (nameSuggestions.length === 0) return;
+    const nextIdx = (suggestionIdx + 1) % nameSuggestions.length;
+    setSuggestionIdx(nextIdx);
+    setNewName(nameSuggestions[nextIdx]);
+    userEditedNameRef.current = true;
+  };
 
   const { data: playlistsData, isLoading } = useQuery({
     queryKey: queryKeys.playlists.list(),
@@ -176,15 +214,35 @@ export function AddToPlaylistProvider({
 
           <form onSubmit={handleCreate} className="mt-3 space-y-2.5">
             <div className="flex items-center gap-2">
-              <Input
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="New playlist name…"
-                maxLength={160}
-                autoFocus
-                disabled={busyId !== null}
-                className="h-9 bg-white/[0.05] border-white/10 text-sm"
-              />
+              <div className="relative flex-1">
+                <Input
+                  value={newName}
+                  onChange={(e) => {
+                    userEditedNameRef.current = true;
+                    setNewName(e.target.value);
+                  }}
+                  placeholder="New playlist name…"
+                  maxLength={160}
+                  autoFocus
+                  disabled={busyId !== null}
+                  className={cn(
+                    "h-9 bg-white/[0.05] border-white/10 text-sm",
+                    nameSuggestions.length > 1 && "pr-8",
+                  )}
+                />
+                {nameSuggestions.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={busyId !== null}
+                    onClick={cycleSuggestedName}
+                    title="Suggest another name"
+                    aria-label="Suggest another name"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground/70 hover:text-foreground transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
               <Button
                 type="submit"
                 size="sm"
