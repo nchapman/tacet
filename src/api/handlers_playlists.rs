@@ -12,7 +12,7 @@ use crate::library::{
     SyncedRemotePlaylistItem, Track, validate_playlist_description, validate_playlist_name,
 };
 use crate::qobuz::{Client as QobuzClient, QobuzError, QobuzSyncedPlaylistTrack};
-use crate::radio::RadioScope;
+use crate::radio::PlaylistSuggestScope;
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
@@ -871,9 +871,14 @@ pub async fn playlist_suggestions(
     Query(q): Query<PlaylistSuggestionsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let scope = match q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None | Some("all") => RadioScope::All,
-        Some("local") => RadioScope::Local,
-        Some(_) => return Err(ApiError::bad_request("scope must be 'all' or 'local'")),
+        None | Some("all") => PlaylistSuggestScope::All,
+        Some("local") => PlaylistSuggestScope::Local,
+        Some("qobuz") => PlaylistSuggestScope::Qobuz,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "scope must be 'all', 'local', or 'qobuz'",
+            ));
+        }
     };
     let extra_exclude_ids: Vec<String> = q
         .exclude

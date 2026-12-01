@@ -66,24 +66,37 @@ export function PlaylistView({
   radioLoadingKey,
 }: PlaylistViewProps) {
   const qc = useQueryClient();
-  const [suggestScope, setSuggestScope] = useState<"all" | "local">("all");
+  const [suggestScopeOverride, setSuggestScopeOverride] = useState<
+    "all" | "local" | "qobuz" | null
+  >(null);
   const [addingTrackId, setAddingTrackId] = useState<string | null>(null);
   const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<Set<string>>(() => new Set());
   const [refreshExcludeIds, setRefreshExcludeIds] = useState<string[]>([]);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   useEffect(() => {
-    setDismissedSuggestionIds(new Set());
-    setRefreshExcludeIds([]);
-    setRefreshNonce(0);
-  }, [playlistId, suggestScope]);
+    setSuggestScopeOverride(null);
+  }, [playlistId]);
 
   const { data: playlist, isLoading, error } = useQuery({
     queryKey: queryKeys.playlists.detail(playlistId),
     queryFn: ({ signal }) => tacetClient.getPlaylist(playlistId, { signal }),
   });
 
-  const effectiveSuggestScope: "all" | "local" = qobuzConnected ? suggestScope : "local";
+  // Default local playlists to Local suggestions and Qobuz playlists to Qobuz suggestions,
+  // while letting the user switch freely between All, Local, and Qobuz.
+  const defaultSuggestScope: "local" | "qobuz" =
+    qobuzConnected && playlist?.source === "qobuz" ? "qobuz" : "local";
+  const effectiveSuggestScope: "all" | "local" | "qobuz" = qobuzConnected
+    ? (suggestScopeOverride ?? defaultSuggestScope)
+    : "local";
+
+  useEffect(() => {
+    setDismissedSuggestionIds(new Set());
+    setRefreshExcludeIds([]);
+    setRefreshNonce(0);
+  }, [playlistId, effectiveSuggestScope]);
+
   const canSuggest = Boolean(playlist && !playlist.isReadOnly && playlist.items.length > 0);
   const {
     data: suggestionsData,
@@ -717,8 +730,8 @@ export function PlaylistView({
                   </div>
                 </div>
 
-                {/* Local-only unsynced indicator (subtle, non-error) */}
-                {item.notSynced && (
+                {/* Source indicator: unsynced local track on a Qobuz playlist, or Qobuz track on a local playlist */}
+                {item.notSynced ? (
                   <Tip label="Local only — not synced to Qobuz">
                     <span
                       aria-label="Local only, not synced to Qobuz"
@@ -727,7 +740,17 @@ export function PlaylistView({
                       <CloudOff className="h-3.5 w-3.5" />
                     </span>
                   </Tip>
-                )}
+                ) : playlist.source !== "qobuz" &&
+                  (item.track.sourceType === "remote" || item.track.provider === "qobuz") ? (
+                  <Tip label="Qobuz">
+                    <span
+                      aria-label="Qobuz track"
+                      className="inline-flex items-center justify-center text-muted-foreground/45 shrink-0"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                    </span>
+                  </Tip>
+                ) : null}
 
                 {/* Duration */}
                 <div className="hidden sm:block w-12 shrink-0 text-right text-xs font-mono text-muted-foreground/75">
@@ -800,11 +823,11 @@ export function PlaylistView({
             <div className="flex items-center gap-2">
               {qobuzConnected && (
                 <div className="inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.03] p-0.5 text-xs">
-                  {(["all", "local"] as const).map((sc) => (
+                  {(["all", "local", "qobuz"] as const).map((sc) => (
                     <button
                       key={sc}
                       type="button"
-                      onClick={() => setSuggestScope(sc)}
+                      onClick={() => setSuggestScopeOverride(sc)}
                       className={cn(
                         "rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
                         effectiveSuggestScope === sc
@@ -812,7 +835,7 @@ export function PlaylistView({
                           : "text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      {sc === "all" ? "All" : "Local"}
+                      {sc === "all" ? "All" : sc === "local" ? "Local" : "Qobuz"}
                     </button>
                   ))}
                 </div>
@@ -843,7 +866,9 @@ export function PlaylistView({
               ) : suggestionsError ? (
                 "Couldn't load recommendations — click Refresh to try again."
               ) : effectiveSuggestScope === "local" && qobuzConnected ? (
-                "No more local matches — click Refresh or switch to All for Qobuz."
+                "No more local matches — click Refresh or switch to All or Qobuz."
+              ) : effectiveSuggestScope === "qobuz" ? (
+                "No more Qobuz matches — click Refresh or switch to All or Local."
               ) : (
                 "No more recommendations in this batch — click Refresh for more."
               )}
@@ -853,6 +878,7 @@ export function PlaylistView({
               {suggestedTracks.map((tr) => {
                 const isAdding = addingTrackId === tr.id;
                 const isActive = currentTrackId === tr.id;
+                const isRemote = tr.sourceType === "remote" || tr.provider === "qobuz";
                 return (
                   <div
                     key={tr.id}
@@ -885,6 +911,16 @@ export function PlaylistView({
                         </div>
                       </div>
                     </button>
+                    {isRemote && (
+                      <Tip label="Qobuz">
+                        <span
+                          aria-label="Qobuz track"
+                          className="inline-flex shrink-0 items-center justify-center text-muted-foreground/45"
+                        >
+                          <Cloud className="h-3.5 w-3.5" />
+                        </span>
+                      </Tip>
+                    )}
                     <span className="hidden sm:inline text-xs tabular-nums text-muted-foreground/80">
                       {fmtDuration(tr.durationSec)}
                     </span>

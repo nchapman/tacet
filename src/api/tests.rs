@@ -1788,6 +1788,40 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
     assert!(!tracks.is_empty());
     assert!(tracks.iter().all(|t| t["id"].as_str() != Some("local:t1")));
 
+    // 2. Explicit ?exclude= omits the requested track IDs (used by Refresh).
+    let first_id = tracks[0]["id"].as_str().unwrap();
+    let refreshed = json_body(
+        send(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/playlists/{pl_id}/suggestions?limit=6&scope=local&exclude={first_id}"
+            ),
+            "",
+        )
+        .await,
+    )
+    .await;
+    let refreshed_tracks = refreshed["tracks"].as_array().unwrap();
+    assert!(
+        refreshed_tracks
+            .iter()
+            .all(|t| t["id"].as_str() != Some(first_id))
+    );
+
+    // 3. scope=qobuz returns no local tracks (empty when Qobuz is not connected).
+    let qobuz_only = json_body(
+        send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/playlists/{pl_id}/suggestions?limit=6&scope=qobuz"),
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert!(qobuz_only["tracks"].as_array().unwrap().is_empty());
+
     // Invalid scope returns 400.
     let bad_scope = send(
         &app,

@@ -51,6 +51,17 @@ const PLAYLIST_LSE_TEMP: f32 = 4.0;
 const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
 const FEEDBACK_WINDOW_SECS: i64 = 90 * 24 * 3600;
 
+/// Scope of candidate sources for playlist continuation suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistSuggestScope {
+    /// Blend local library and Qobuz catalog candidates on the same `tacet-rec` scale.
+    All,
+    /// Only suggest tracks from the local library.
+    Local,
+    /// Only suggest tracks from Qobuz.
+    Qobuz,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistSuggestions {
@@ -630,7 +641,7 @@ pub async fn suggest_for_playlist(
     recommend: Option<&Arc<RecommendService>>,
     playlist_tracks: &[Track],
     limit: usize,
-    scope: RadioScope,
+    scope: PlaylistSuggestScope,
     extra_exclude_ids: &[String],
 ) -> PlaylistSuggestions {
     let limit = if limit == 0 {
@@ -701,7 +712,9 @@ pub async fn suggest_for_playlist(
             .and_then(|engine| analyze_playlist_clusters(engine, &pl_tracks_owned));
         let rerank_opts = rec_for_prep.as_deref().map(playlist_rerank_options);
 
-        let local_cands = if let (Some(svc), Some(an), Some(opts)) =
+        let local_cands = if scope == PlaylistSuggestScope::Qobuz {
+            Vec::new()
+        } else if let (Some(svc), Some(an), Some(opts)) =
             (rec_for_prep.as_deref(), &analysis, &rerank_opts)
         {
             rec_local_playlist_candidates(
@@ -713,7 +726,17 @@ pub async fn suggest_for_playlist(
                 fetch_limit * 2,
             )
         } else {
-            fallback_playlist_candidates(&pl_tracks_owned, &cat_for_prep, scope, fetch_limit)
+            let fallback_scope = if scope == PlaylistSuggestScope::Local {
+                RadioScope::Local
+            } else {
+                RadioScope::All
+            };
+            fallback_playlist_candidates(
+                &pl_tracks_owned,
+                &cat_for_prep,
+                fallback_scope,
+                fetch_limit,
+            )
         };
 
         (cooldowns, feedback, analysis, rerank_opts, local_cands)
@@ -760,7 +783,7 @@ pub async fn suggest_for_playlist(
             .collect()
     };
 
-    let mut qobuz_cands = if scope == RadioScope::All
+    let mut qobuz_cands = if scope != PlaylistSuggestScope::Local
         && let Some(qb) = qobuz
         && qb.is_connected()
     {
@@ -772,7 +795,11 @@ pub async fn suggest_for_playlist(
             fetch_limit,
         )
         .await;
-        c.retain(|cand| !exclude.contains_track(&cand.track));
+        c.retain(|cand| {
+            !exclude.contains_track(&cand.track)
+                && (scope != PlaylistSuggestScope::Qobuz
+                    || cand.track.source_type != SOURCE_TYPE_LOCAL)
+        });
         if !c.is_empty() {
             signals_used.push("qobuz".to_string());
         }
@@ -811,11 +838,16 @@ pub async fn suggest_for_playlist(
             .map(|c| (c.track.id.clone(), c.source))
             .collect();
 
+        let rank_scope = if scope == PlaylistSuggestScope::Local {
+            RadioScope::Local
+        } else {
+            RadioScope::All
+        };
         let ctx = RankContext {
             seed_track: None,
             opener_rule: OpenerRule::None,
             exclude_track_ids: &exclude_for_rank.ids,
-            scope,
+            scope: rank_scope,
             limit: limit * 2,
             cooldowns: &cooldowns,
             feedback: &feedback,
