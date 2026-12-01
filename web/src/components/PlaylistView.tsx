@@ -120,6 +120,10 @@ export function PlaylistView({
       ),
     enabled: canSuggest,
     staleTime: 5 * 60 * 1000,
+    // Keep the current playlist's rows mounted while Refresh or scope switching fetches
+    // so the list doesn't collapse and jump the page scroll position.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === playlistId ? prev : undefined,
   });
 
   const existingTrackIds = new Set((playlist?.items ?? []).map((i) => i.trackId));
@@ -885,7 +889,12 @@ export function PlaylistView({
               )}
             </div>
           ) : (
-            <div className="rounded-2xl border border-white/[0.06] bg-white/[0.02] divide-y divide-white/[0.04] overflow-hidden">
+            <div
+              className={cn(
+                "rounded-2xl border border-white/[0.06] bg-white/[0.02] divide-y divide-white/[0.04] overflow-hidden transition-opacity",
+                suggestionsFetching && "opacity-60",
+              )}
+            >
               {suggestedTracks.map((tr) => {
                 const isAdding = addingTrackId === tr.id;
                 const isActive = currentTrackId === tr.id;
