@@ -45,6 +45,15 @@ const MAX_PLAYLIST_CLUSTERS: usize = 4;
 const MAX_QOBUZ_RADIO_ANCHORS: usize = 3;
 const MAX_QOBUZ_DYNAMIC_SEEDS: usize = 4;
 const MAX_LISTENED_QOBUZ_IDS: usize = 150;
+
+/// Soft penalty applied to candidates whose artist is already in the playlist (~2.5σ on
+/// `rec_z_to_radio_score`), so fresh artists rise ahead of same-artist tracks while still
+/// allowing same-artist tracks to fill in on small libraries.
+const PLAYLIST_EXISTING_ARTIST_PENALTY: f32 = 0.20;
+
+/// Additional soft penalty (~1.5σ, total ~4σ) for tracks from the exact same album as a
+/// track already in the playlist.
+const PLAYLIST_EXISTING_ALBUM_PENALTY: f32 = 0.12;
 const PLAYLIST_PERSONALIZATION: f32 = 0.12;
 const PLAYLIST_NOVELTY: f32 = 0.20;
 const PLAYLIST_LSE_TEMP: f32 = 4.0;
@@ -669,6 +678,8 @@ pub async fn suggest_for_playlist(
     }
     let mut exclude_isrcs: HashSet<String> = HashSet::new();
     let mut exclude_artist_title: HashSet<(String, String)> = HashSet::new();
+    let mut playlist_artists: HashSet<String> = HashSet::new();
+    let mut playlist_albums: HashSet<(String, String)> = HashSet::new();
     let mut listened_qobuz_seen: HashSet<i64> = HashSet::new();
     let mut listened_qobuz_ids: Vec<i64> = Vec::new();
     for tr in playlist_tracks {
@@ -681,6 +692,14 @@ pub async fn suggest_for_playlist(
         let tk = norm_key(strip_edition_suffix(&tr.title));
         if !ak.is_empty() && !tk.is_empty() {
             exclude_artist_title.insert((ak, tk));
+        }
+        let ask = artist_spacing_key(&tr.artist);
+        if !ask.is_empty() {
+            let albk = norm_key(strip_edition_suffix(&tr.album));
+            if !albk.is_empty() {
+                playlist_albums.insert((ask.clone(), albk));
+            }
+            playlist_artists.insert(ask);
         }
     }
 
@@ -828,6 +847,19 @@ pub async fn suggest_for_playlist(
         candidates.extend(local_cands);
         candidates.extend(qobuz_cands);
         candidates.retain(|c| !exclude_for_rank.contains_track(&c.track));
+
+        // Softly demote candidates from artists/albums already represented in the playlist so
+        // fresh artists surface first (while still allowing same-artist fill on small libraries).
+        for c in &mut candidates {
+            let ask = artist_spacing_key(&c.track.artist);
+            if !ask.is_empty() && playlist_artists.contains(&ask) {
+                c.score -= PLAYLIST_EXISTING_ARTIST_PENALTY;
+                let albk = norm_key(strip_edition_suffix(&c.track.album));
+                if !albk.is_empty() && playlist_albums.contains(&(ask, albk)) {
+                    c.score -= PLAYLIST_EXISTING_ALBUM_PENALTY;
+                }
+            }
+        }
 
         if candidates.is_empty() {
             return (Vec::new(), BTreeMap::new(), rec_active);
