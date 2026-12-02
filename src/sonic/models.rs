@@ -374,3 +374,132 @@ async fn download_if_missing(
         .map_err(|e| format!("rename {}: {e}", dest.display()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn extract_top_styles_averages_patches_filters_and_ranks() {
+        let labs = labels(&["a", "b", "c", "d", "e"]);
+        // Row-major [patch][class]; class means: a=0.3, b=0.5, c=0.08 (boundary),
+        // d=0.07 (below threshold), e=NaN (non-finite).
+        let data = vec![
+            0.2,
+            0.5,
+            0.08,
+            0.07,
+            f32::NAN, // patch 0
+            0.4,
+            0.5,
+            0.08,
+            0.07,
+            f32::NAN, // patch 1
+        ];
+        let tags = extract_top_styles(&data, &labs, 2);
+        let names: Vec<&str> = tags.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(names, ["b", "a", "c"]);
+        for tag in &tags {
+            assert_eq!(tag.kind, "style");
+            assert_eq!(tag.source, "effnet");
+        }
+        assert!((tags[0].score - 0.5).abs() < 1e-6);
+        assert!((tags[1].score - 0.3).abs() < 1e-6);
+        assert!((tags[2].score - 0.08).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_top_styles_keeps_at_most_five_sorted_descending() {
+        let labs = labels(&["a", "b", "c", "d", "e", "f", "g"]);
+        let data = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7];
+        let tags = extract_top_styles(&data, &labs, 1);
+        let names: Vec<&str> = tags.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(names, ["g", "f", "e", "d", "c"]);
+        assert!(tags.windows(2).all(|w| w[0].score >= w[1].score));
+    }
+
+    #[test]
+    fn extract_top_styles_empty_labels_yields_no_tags() {
+        assert!(extract_top_styles(&[], &[], 1).is_empty());
+    }
+
+    #[test]
+    fn maybe_push_mood_threshold_is_inclusive_at_065() {
+        let mut tags = Vec::new();
+        maybe_push_mood(&mut tags, "relaxed", 0.65);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].kind, "mood");
+        assert_eq!(tags[0].tag, "relaxed");
+        assert_eq!(tags[0].source, "head");
+        assert!((tags[0].score - 0.65).abs() < 1e-6);
+
+        maybe_push_mood(&mut tags, "relaxed", 0.6499);
+        assert_eq!(tags.len(), 1, "below-threshold score must not push a tag");
+    }
+
+    #[test]
+    fn record_head_score_sets_scalar_fields_without_tags() {
+        let mut scores = TrackSonicHeadsWrite::default();
+        let mut tags = Vec::new();
+        record_head_score("engagement", 0.8, &mut scores, &mut tags);
+        record_head_score("approachability", 0.7, &mut scores, &mut tags);
+        record_head_score("instrumental", 0.6, &mut scores, &mut tags);
+        record_head_score("danceability", 0.9, &mut scores, &mut tags);
+        assert_eq!(scores.engagement, Some(0.8));
+        assert_eq!(scores.approachability, Some(0.7));
+        assert_eq!(scores.instrumental, Some(0.6));
+        assert_eq!(scores.danceability, Some(0.9));
+        assert!(tags.is_empty(), "non-mood heads must not emit tags");
+    }
+
+    #[test]
+    fn record_head_score_mood_keys_push_tags_only_above_threshold() {
+        let mut scores = TrackSonicHeadsWrite::default();
+        let mut tags = Vec::new();
+        record_head_score("mood_relaxed", 0.7, &mut scores, &mut tags);
+        record_head_score("mood_acoustic", 0.5, &mut scores, &mut tags);
+        record_head_score("mood_aggressive", 0.65, &mut scores, &mut tags);
+        record_head_score("mood_electronic", 0.1, &mut scores, &mut tags);
+
+        assert_eq!(scores.mood_relaxed, Some(0.7));
+        assert_eq!(scores.mood_acoustic, Some(0.5));
+        assert_eq!(scores.mood_aggressive, Some(0.65));
+        assert_eq!(scores.mood_electronic, Some(0.1));
+
+        let names: Vec<&str> = tags.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(names, ["relaxed", "aggressive"]);
+        assert!(tags.iter().all(|t| t.kind == "mood" && t.source == "head"));
+    }
+
+    #[test]
+    fn record_head_score_unknown_key_is_noop() {
+        let mut scores = TrackSonicHeadsWrite::default();
+        let mut tags = Vec::new();
+        record_head_score("not-a-head", 0.99, &mut scores, &mut tags);
+        assert!(tags.is_empty());
+        assert_eq!(scores.engagement, None);
+        assert_eq!(scores.approachability, None);
+        assert_eq!(scores.instrumental, None);
+        assert_eq!(scores.danceability, None);
+        assert_eq!(scores.mood_relaxed, None);
+        assert_eq!(scores.mood_acoustic, None);
+        assert_eq!(scores.mood_aggressive, None);
+        assert_eq!(scores.mood_electronic, None);
+    }
+
+    #[test]
+    fn models_present_checks_base_model_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!SonicModels::models_present(dir.path()));
+        std::fs::write(dir.path().join(BASE_MODEL_FILE), b"placeholder").unwrap();
+        assert!(SonicModels::models_present(dir.path()));
+        // A directory with the model's name does not count as a present model.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir2.path().join(BASE_MODEL_FILE)).unwrap();
+        assert!(!SonicModels::models_present(dir2.path()));
+    }
+}

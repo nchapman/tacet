@@ -575,3 +575,527 @@ pub struct DynamicSuggestSeed {
     pub genre_id: i64,
     pub label_id: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qobuz::Config;
+    use axum::extract::Query;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    async fn spawn_mock(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    fn mock_client(base_url: String) -> Arc<Client> {
+        Client::new(Config {
+            base_url,
+            app_id: "100".into(),
+            app_secret: "sec".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        })
+    }
+
+    fn disc_album(id: &str, title: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "title": title,
+            "artists": [
+                {"name": "Side Person", "roles": ["associated-performer"]},
+                {"name": "Main Person", "roles": ["main-artist"]}
+            ],
+            "genre": {"id": 80, "name": "Jazz"},
+            "dates": {"original": "2020-05-01"},
+            "audio_info": {"maximum_sampling_rate": 96.0, "maximum_bit_depth": 24},
+            "rights": {"streamable": true}
+        })
+    }
+
+    #[test]
+    fn lookup_shelf_def_normalizes_slug_and_rejects_unknown() {
+        let def = lookup_shelf_def("  NEW-Releases ").unwrap();
+        assert_eq!(def.slug, "new-releases");
+        assert_eq!(def.discover_path, "/discover/newReleases");
+        assert!(def.featured_type.is_empty());
+
+        let featured = lookup_shelf_def("Most-Streamed").unwrap();
+        assert_eq!(featured.index_key, "most_streamed");
+        assert_eq!(featured.featured_type, "most-streamed");
+        assert!(featured.discover_path.is_empty());
+
+        assert!(lookup_shelf_def("no-such-shelf").is_none());
+        assert!(lookup_shelf_def("").is_none());
+    }
+
+    #[test]
+    fn normalize_genre_ids_sorts_dedups_and_filters_nonpositive() {
+        assert_eq!(normalize_genre_ids(&[5, 1, 5, 0, -2, 3]), "1,3,5");
+        assert_eq!(normalize_genre_ids(&[7]), "7");
+        assert_eq!(normalize_genre_ids(&[]), "");
+        assert_eq!(normalize_genre_ids(&[0, -1, -100]), "");
+    }
+
+    #[tokio::test]
+    async fn genres_and_discover_feed_filter_items_and_cache_responses() {
+        let genre_hits = Arc::new(AtomicUsize::new(0));
+        let index_hits = Arc::new(AtomicUsize::new(0));
+        let gh = Arc::clone(&genre_hits);
+        let ih = Arc::clone(&index_hits);
+
+        let app = Router::new()
+            .route(
+                "/genre/list",
+                get(move || {
+                    let hits = Arc::clone(&gh);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "genres": {"items": [
+                                {"id": 80, "name": " Jazz "},
+                                {"id": 0, "name": "Zero Id"},
+                                {"id": 5, "name": "   "}
+                            ]}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/discover/index",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let hits = Arc::clone(&ih);
+                    async move {
+                        assert_eq!(q.get("genre_ids").map(String::as_str), Some("1,3"));
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let mut dup = disc_album("d1", "Album One");
+                        dup["title"] = serde_json::json!("Duplicate");
+                        Json(serde_json::json!({
+                            "containers": {
+                                "new_releases": {"data": {"has_more": false, "items": [
+                                    disc_album("d1", "Album One"),
+                                    {"id": "d2", "title": "AI", "ai_generated": true},
+                                    {"id": "d3", "title": "Blocked", "rights": {"streamable": false}},
+                                    dup
+                                ]}},
+                                "most_streamed": {},
+                                "ideal_discography": {"data": {"has_more": true}},
+                                "album_of_the_week": {"data": {"items": "not-an-array"}},
+                                "qobuzissims": {"data": {"items": []}},
+                                "press_awards": {"data": {"has_more": true, "items": [
+                                    disc_album("p1", "Press Pick")
+                                ]}}
+                            }
+                        }))
+                    }
+                }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+
+        let genres = c.genres().await.unwrap();
+        assert_eq!(genres.len(), 1);
+        assert_eq!(genres[0].id, 80);
+        assert_eq!(genres[0].name, "Jazz");
+
+        let feed = c.discover(&[3, 1, 1, -5]).await.unwrap();
+        assert_eq!(feed.genres.len(), 1);
+        let slugs: Vec<&str> = feed.shelves.iter().map(|s| s.slug.as_str()).collect();
+        assert_eq!(slugs, ["new-releases", "press-awards"]);
+
+        let nr = &feed.shelves[0];
+        assert_eq!(nr.title, "New Releases");
+        assert_eq!(nr.items.len(), 1);
+        assert_eq!(nr.items[0].id, "qobuz:d1");
+        assert_eq!(nr.items[0].title, "Album One");
+        assert_eq!(nr.items[0].artist, "Main Person");
+        assert_eq!(nr.items[0].year, 2020);
+        assert_eq!(nr.items[0].max_sample_rate, 96000);
+        assert!(!nr.has_more);
+        assert!(feed.shelves[1].has_more);
+
+        // Same normalized genre params -> served from cache, no extra HTTP hits.
+        let again = c.discover(&[1, 3]).await.unwrap();
+        assert_eq!(again.shelves.len(), 2);
+        assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(genre_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_shelf_discover_path_clamps_and_paginates() {
+        let app = Router::new().route(
+            "/discover/newReleases",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                match q.get("offset").map(String::as_str) {
+                    Some("0") => {
+                        assert_eq!(q.get("limit").map(String::as_str), Some("24"));
+                        assert!(!q.contains_key("genre_ids"));
+                        Json(serde_json::json!({
+                            "has_more": true,
+                            "items": [disc_album("n1", "One"), disc_album("n2", "Two")]
+                        }))
+                    }
+                    Some("2") => {
+                        assert_eq!(q.get("limit").map(String::as_str), Some("100"));
+                        // has_more must be false when the page came back empty.
+                        Json(serde_json::json!({"has_more": true, "items": []}))
+                    }
+                    Some("5") => {
+                        assert_eq!(q.get("genre_ids").map(String::as_str), Some("7"));
+                        Json(serde_json::json!({"has_more": false, "items": []}))
+                    }
+                    other => panic!("unexpected offset {other:?}"),
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+
+        let page = c
+            .discover_shelf(" New-Releases ", &[], 0, -3)
+            .await
+            .unwrap();
+        assert_eq!(page.slug, "new-releases");
+        assert_eq!(page.limit, 24);
+        assert_eq!(page.offset, 0);
+        assert_eq!(page.items.len(), 2);
+        assert!(page.has_more);
+        assert_eq!(page.next_offset, 2);
+        assert_eq!(page.total, 0);
+
+        let empty = c.discover_shelf("new-releases", &[], 500, 2).await.unwrap();
+        assert_eq!(empty.limit, 100);
+        assert_eq!(empty.offset, 2);
+        assert!(empty.items.is_empty());
+        assert!(!empty.has_more);
+        assert_eq!(empty.next_offset, 0);
+
+        // Genre filtering is forwarded on the discover path as well.
+        let filtered = c.discover_shelf("new-releases", &[7], 10, 5).await.unwrap();
+        assert!(filtered.items.is_empty());
+        assert_eq!(filtered.offset, 5);
+
+        assert!(matches!(
+            c.discover_shelf("bogus", &[], 10, 0).await,
+            Err(QobuzError::NotFound)
+        ));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_shelf_featured_path_filters_unstreamable_and_uses_total() {
+        let app = Router::new().route(
+            "/album/getFeatured",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q.get("type").map(String::as_str), Some("most-streamed"));
+                assert_eq!(q.get("limit").map(String::as_str), Some("24"));
+                assert_eq!(q.get("offset").map(String::as_str), Some("0"));
+                assert_eq!(q.get("genre_ids").map(String::as_str), Some("9"));
+                Json(serde_json::json!({
+                    "albums": {"total": 10, "items": [
+                        {"id": "s1", "title": "Stream Me", "artist": {"id": 1, "name": "A"}, "streamable": true},
+                        {"id": "s2", "title": "Blocked", "streamable": false},
+                        {"id": "s3", "title": "Unknown Rights"}
+                    ]}
+                }))
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+
+        let page = c.discover_shelf("most-streamed", &[9], 0, 0).await.unwrap();
+        assert_eq!(page.slug, "most-streamed");
+        assert_eq!(page.title, "Most Streamed");
+        let ids: Vec<&str> = page.items.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["qobuz:s1", "qobuz:s3"]);
+        assert_eq!(page.total, 10);
+        // raw_count is 3 (pre-filter), so pagination advances past the filtered item.
+        assert!(page.has_more);
+        assert_eq!(page.next_offset, 3);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn similar_albums_and_artists_strip_prefixes_clamp_limits_and_filter() {
+        let app = Router::new()
+            .route(
+                "/album/suggest",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("album_id").map(String::as_str), Some("abc"));
+                    match q.get("limit").map(String::as_str) {
+                        Some("2") => Json(serde_json::json!({
+                            "albums": {"items": [
+                                disc_album("s1", "One"),
+                                disc_album("s2", "Two"),
+                                disc_album("s3", "Three")
+                            ]}
+                        })),
+                        Some("12") => Json(serde_json::json!({"albums": null})),
+                        other => panic!("unexpected limit {other:?}"),
+                    }
+                }),
+            )
+            .route(
+                "/artist/getSimilarArtists",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("artist_id").map(String::as_str), Some("42"));
+                    assert_eq!(q.get("limit").map(String::as_str), Some("50"));
+                    Json(serde_json::json!({
+                        "artists": {"items": [
+                            {"id": 7, "name": " Seven "},
+                            {"id": 0, "name": "Zero Id"},
+                            {"id": 8, "name": "   "}
+                        ]}
+                    }))
+                }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+
+        let albums = c.similar_albums(" qobuz:abc ", 2).await.unwrap();
+        assert_eq!(albums.len(), 2);
+        assert_eq!(albums[0].id, "qobuz:s1");
+        assert_eq!(albums[1].id, "qobuz:s2");
+
+        // limit <= 0 defaults to 12; null albums wrapper yields an empty list.
+        assert!(c.similar_albums("qobuz:abc", 0).await.unwrap().is_empty());
+        assert!(matches!(
+            c.similar_albums("   ", 5).await,
+            Err(QobuzError::NotFound)
+        ));
+        assert!(matches!(
+            c.similar_albums("qobuz:", 5).await,
+            Err(QobuzError::NotFound)
+        ));
+
+        let artists = c.similar_artists(42, 500).await.unwrap();
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].id, 7);
+        assert_eq!(artists[0].name, "Seven");
+        assert!(matches!(
+            c.similar_artists(0, 5).await,
+            Err(QobuzError::NotFound)
+        ));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dynamic_suggest_filters_invalid_seeds_and_posts_full_body() {
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_c = Arc::clone(&bodies);
+        let app = Router::new().route(
+            "/dynamic/suggest",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let bodies = Arc::clone(&bodies_c);
+                async move {
+                    bodies.lock().unwrap().push(body);
+                    Json(serde_json::json!({
+                        "tracks": {"items": [
+                            {"id": 100, "title": "Suggested", "duration": 100,
+                             "performer": {"id": 2, "name": "A"},
+                             "album": {"id": "al", "title": "AL",
+                                       "artist": {"id": 2, "name": "A"},
+                                       "genre": {"id": 3, "name": "G"},
+                                       "label": {"id": 4, "name": "L"}}},
+                            {"id": 0, "title": "Invalid"}
+                        ]}
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+
+        let valid = DynamicSuggestSeed {
+            track_id: 1,
+            artist_id: 2,
+            genre_id: 3,
+            label_id: 4,
+        };
+        let invalid = DynamicSuggestSeed {
+            track_id: 5,
+            artist_id: 0,
+            genre_id: 3,
+            label_id: 4,
+        };
+
+        let tracks = c
+            .dynamic_suggest(&[valid.clone(), invalid], &[9, 9], 0)
+            .await
+            .unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "qobuz:100");
+        assert_eq!(tracks[0].qobuz_genre_id, 3);
+        assert_eq!(tracks[0].qobuz_label_id, 4);
+
+        {
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0]["limit"], 20);
+            assert_eq!(bodies[0]["listened_tracks_ids"], serde_json::json!([9, 9]));
+            let seeds = bodies[0]["track_to_analyse"].as_array().unwrap();
+            assert_eq!(seeds.len(), 1);
+            assert_eq!(seeds[0]["track_id"], 1);
+            assert_eq!(seeds[0]["artist_id"], 2);
+            assert_eq!(seeds[0]["genre_id"], 3);
+            assert_eq!(seeds[0]["label_id"], 4);
+        }
+
+        // limit clamps to 50.
+        let _ = c.dynamic_suggest(&[valid], &[9, 9], 500).await.unwrap();
+        assert_eq!(bodies.lock().unwrap()[1]["limit"], 50);
+
+        // All-invalid seeds short-circuit without any HTTP request.
+        let none = c
+            .dynamic_suggest(
+                &[DynamicSuggestSeed {
+                    track_id: 5,
+                    artist_id: 0,
+                    genre_id: 3,
+                    label_id: 4,
+                }],
+                &[],
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn radio_endpoints_convert_tracks_and_validate_ids() {
+        let app = Router::new()
+            .route(
+                "/radio/artist",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("artist_id").map(String::as_str), Some("42"));
+                    Json(serde_json::json!({
+                        "tracks": {"items": [
+                            {"id": 11, "title": "Song", "version": "Live", "duration": 200,
+                             "isrc": "us-bjn-09-20070", "parental_warning": true,
+                             "audio_info": {"maximum_bit_depth": 24, "maximum_sampling_rate": 96.0},
+                             "artists": [
+                                 {"id": 5, "name": "Feat", "roles": ["associated-performer"]},
+                                 {"id": 6, "name": " Main ", "roles": ["main-artist"]}
+                             ],
+                             "album": {"id": "al1", "title": " Album ",
+                                       "image": {"large": "https://img.example/1.jpg"},
+                                       "genre": {"id": 3, "name": "Jazz"},
+                                       "label": {"id": 4, "name": "Lbl"}}},
+                            {"id": 12, "title": "Song (Live)", "version": "Live",
+                             "artists": [{"id": 7, "name": "First"}]},
+                            {"id": 0, "title": "Invalid"}
+                        ]}
+                    }))
+                }),
+            )
+            .route(
+                "/radio/album",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("album_id").map(String::as_str), Some("abc"));
+                    Json(serde_json::json!({"tracks": null}))
+                }),
+            )
+            .route(
+                "/radio/track",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("track_id").map(String::as_str), Some("13"));
+                    Json(serde_json::json!({
+                        "tracks": {"items": [{"id": 13, "title": "Seedish", "duration": 60}]}
+                    }))
+                }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+
+        let tracks = c.radio_artist(42).await.unwrap();
+        assert_eq!(tracks.len(), 2);
+        let t = &tracks[0];
+        assert_eq!(t.id, "qobuz:11");
+        assert_eq!(t.title, "Song (Live)");
+        assert_eq!(t.artist, "Main");
+        assert_eq!(t.album_artist, "Main");
+        assert_eq!(t.qobuz_artist_id, 6);
+        assert_eq!(t.qobuz_genre_id, 3);
+        assert_eq!(t.qobuz_label_id, 4);
+        assert_eq!(t.album_id, "qobuz:al1");
+        assert_eq!(t.album, "Album");
+        assert_eq!(t.genre, "Jazz");
+        assert_eq!(t.isrc, "USBJN0920070");
+        assert_eq!(t.sample_rate, 96000);
+        assert_eq!(t.bit_depth, 24);
+        assert!(t.explicit);
+        assert!(t.available);
+        // Version already present in title is not duplicated; first artist is the fallback.
+        assert_eq!(tracks[1].title, "Song (Live)");
+        assert_eq!(tracks[1].artist, "First");
+        assert_eq!(tracks[1].album_id, "");
+
+        assert!(c.radio_album(" qobuz:abc ").await.unwrap().is_empty());
+        let seeded = c.radio_track(13).await.unwrap();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].id, "qobuz:13");
+
+        assert!(matches!(c.radio_artist(0).await, Err(QobuzError::NotFound)));
+        assert!(matches!(
+            c.radio_album("  ").await,
+            Err(QobuzError::NotFound)
+        ));
+        assert!(matches!(c.radio_track(-1).await, Err(QobuzError::NotFound)));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_methods_require_auth() {
+        let c = Client::new(Config::default());
+        assert!(matches!(c.genres().await, Err(QobuzError::Unauthenticated)));
+        assert!(matches!(
+            c.discover(&[]).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.discover_shelf("new-releases", &[], 10, 0).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.similar_albums("abc", 5).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.similar_artists(42, 5).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.dynamic_suggest(&[], &[], 5).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.radio_artist(42).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.radio_album("abc").await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.radio_track(42).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+    }
+}

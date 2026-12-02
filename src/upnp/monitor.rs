@@ -120,24 +120,20 @@ impl Monitor {
         }
 
         let existing = (self.cb.list_upnp)();
-        for info in existing {
-            if seen_ids.contains(&info.id) {
-                continue;
-            }
-            if (self.cb.is_active)(&info.id) {
+        let candidates = miss_candidates(
+            &seen_ids,
+            &existing,
+            &|id| (self.cb.is_active)(id),
+            missed,
+            self.cfg.miss_threshold,
+        );
+        for info in candidates {
+            if probe_location(&info.location).await {
                 missed.remove(&info.id);
-                continue;
-            }
-            let count = missed.entry(info.id.clone()).or_insert(0);
-            *count += 1;
-            if *count >= self.cfg.miss_threshold {
-                if probe_location(&info.location).await {
-                    *count = 0;
-                } else {
-                    missed.remove(&info.id);
-                    logged_loc.remove(&info.id);
-                    (self.cb.on_removed)(&info.id, &info.name);
-                }
+            } else {
+                missed.remove(&info.id);
+                logged_loc.remove(&info.id);
+                (self.cb.on_removed)(&info.id, &info.name);
             }
         }
     }
@@ -252,6 +248,31 @@ impl Monitor {
     }
 }
 
+/// Idle renderers that have missed enough sweeps to warrant a confirming probe. Seen and
+/// active renderers have their miss count reset. Pure so the eviction policy is testable
+/// without SSDP/HTTP.
+pub(crate) fn miss_candidates(
+    seen_ids: &HashSet<String>,
+    existing: &[RendererInfo],
+    is_active: &dyn Fn(&str) -> bool,
+    missed: &mut HashMap<String, usize>,
+    miss_threshold: usize,
+) -> Vec<RendererInfo> {
+    let mut out = Vec::new();
+    for info in existing {
+        if seen_ids.contains(&info.id) || is_active(&info.id) {
+            missed.remove(&info.id);
+            continue;
+        }
+        let count = missed.entry(info.id.clone()).or_insert(0);
+        *count += 1;
+        if *count >= miss_threshold {
+            out.push(info.clone());
+        }
+    }
+    out
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SsdpNotify {
     Alive { location: String },
@@ -344,4 +365,77 @@ fn bind_ssdp_multicast_socket() -> std::io::Result<tokio::net::UdpSocket> {
     }
     sock.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(sock.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: &str) -> RendererInfo {
+        RendererInfo {
+            id: id.into(),
+            name: id.into(),
+            location: format!("http://{id}/desc.xml"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn miss_candidates_accumulates_until_threshold_then_resets_when_seen() {
+        let existing = vec![info("a")];
+        let mut missed = HashMap::new();
+        let none = HashSet::new();
+        let inactive = |_: &str| false;
+        // Below threshold: no probe candidate yet.
+        assert!(miss_candidates(&none, &existing, &inactive, &mut missed, 3).is_empty());
+        assert!(miss_candidates(&none, &existing, &inactive, &mut missed, 3).is_empty());
+        // Third consecutive miss reaches the threshold.
+        let c = miss_candidates(&none, &existing, &inactive, &mut missed, 3);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].id, "a");
+        // Being seen again resets the counter.
+        let seen: HashSet<String> = ["a".to_string()].into_iter().collect();
+        assert!(miss_candidates(&seen, &existing, &inactive, &mut missed, 3).is_empty());
+        assert!(!missed.contains_key("a"));
+    }
+
+    #[test]
+    fn miss_candidates_exempts_active_renderers() {
+        let existing = vec![info("a")];
+        let mut missed = HashMap::new();
+        let none = HashSet::new();
+        let active = |id: &str| id == "a";
+        for _ in 0..5 {
+            assert!(miss_candidates(&none, &existing, &active, &mut missed, 3).is_empty());
+        }
+        assert!(missed.is_empty());
+    }
+
+    #[test]
+    fn parse_ssdp_notify_alive_renderer_with_location() {
+        let raw = "NOTIFY * HTTP/1.1\r\nNT: urn:schemas-upnp-org:service:AVTransport:1\r\nNTS: ssdp:alive\r\nLOCATION: http://192.168.1.5:49152/desc.xml\r\nUSN: uuid:abc::urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n";
+        match parse_ssdp_notify(raw) {
+            Some(SsdpNotify::Alive { location }) => {
+                assert_eq!(location, "http://192.168.1.5:49152/desc.xml");
+            }
+            _ => panic!("expected Alive"),
+        }
+    }
+
+    #[test]
+    fn parse_ssdp_notify_root_byebye_and_non_renderer_ignored() {
+        let byebye = "NOTIFY * HTTP/1.1\r\nNT: upnp:rootdevice\r\nNTS: ssdp:byebye\r\nUSN: uuid:abc\r\nLOCATION: http://h/d.xml\r\n\r\n";
+        assert!(matches!(
+            parse_ssdp_notify(byebye),
+            Some(SsdpNotify::Byebye { .. })
+        ));
+        // A non-renderer NT (e.g. a server) is ignored.
+        let other = "NOTIFY * HTTP/1.1\r\nNT: urn:schemas-upnp-org:device:MediaServer:1\r\nNTS: ssdp:alive\r\nLOCATION: http://h/d.xml\r\n\r\n";
+        assert!(parse_ssdp_notify(other).is_none());
+        // Alive without a location is unusable.
+        let noloc = "NOTIFY * HTTP/1.1\r\nNT: urn:schemas-upnp-org:service:AVTransport:1\r\nNTS: ssdp:alive\r\n\r\n";
+        assert!(parse_ssdp_notify(noloc).is_none());
+        // Not a NOTIFY at all.
+        assert!(parse_ssdp_notify("M-SEARCH * HTTP/1.1\r\n\r\n").is_none());
+    }
 }

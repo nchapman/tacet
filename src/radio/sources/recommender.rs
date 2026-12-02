@@ -126,3 +126,233 @@ pub(crate) fn rescore_candidates_with_options(
         candidates[pos].score *= FALLBACK_DAMPING_WHEN_REC_ACTIVE;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{Album, Track};
+    use crate::recommend::profile::tests::{fixture_engine, fixture_profile_toward};
+    use crate::sonic::SonicIndex;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::radio::types::CandidateSource;
+
+    fn empty_seed(kind: &'static str) -> ResolvedSeed {
+        ResolvedSeed {
+            kind,
+            label: String::new(),
+            seed_track: None,
+            seed_album: None,
+            seed_tracks: Vec::new(),
+            exclude_track_ids: HashSet::new(),
+            artist_name: String::new(),
+            qobuz_album_id: String::new(),
+            qobuz_artist_id: 0,
+            mb_artist_id: String::new(),
+            genre: String::new(),
+            year: 0,
+        }
+    }
+
+    fn mapped_track() -> Track {
+        Track {
+            id: "local:t1".into(),
+            mb_recording_id: "trk-a".into(),
+            artist: "Artist A".into(),
+            title: "Song A".into(),
+            ..Default::default()
+        }
+    }
+
+    fn mapped_album() -> Album {
+        Album {
+            id: "local:a1".into(),
+            mb_release_group_id: "alb-a".into(),
+            artist: "Artist A".into(),
+            title: "Album A".into(),
+            ..Default::default()
+        }
+    }
+
+    fn offline_service() -> Arc<RecommendService> {
+        let cat = Catalog::new_in_memory(vec![]);
+        RecommendService::new(
+            cat,
+            None,
+            Arc::new(SonicIndex::new()),
+            PathBuf::from("/nonexistent-rec-dir"),
+            CancellationToken::new(),
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // rec_z_to_radio_score (pure mapping)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn rec_z_maps_onto_radio_relevance_scale() {
+        assert!((rec_z_to_radio_score(0.0) - 0.45).abs() < 1e-6);
+        assert!((rec_z_to_radio_score(5.0) - 0.85).abs() < 1e-6);
+        assert!((rec_z_to_radio_score(15.0) - 1.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rec_z_clamps_very_negative_scores() {
+        // z is floored at -4 so the score never drops below 0.13.
+        assert!((rec_z_to_radio_score(-10.0) - 0.13).abs() < 1e-6);
+        assert!((rec_z_to_radio_score(-4.0) - 0.13).abs() < 1e-6);
+    }
+
+    // ------------------------------------------------------------------
+    // build_seed_query
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn seed_query_prefers_seed_track_recording() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("track");
+        seed.seed_track = Some(mapped_track());
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "recording");
+    }
+
+    #[test]
+    fn seed_query_track_wins_even_for_album_kind() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("album");
+        seed.seed_track = Some(mapped_track());
+        seed.seed_album = Some(mapped_album());
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "recording");
+    }
+
+    #[test]
+    fn seed_query_album_uses_seed_album_release_group() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("album");
+        seed.seed_album = Some(mapped_album());
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "release_group");
+    }
+
+    #[test]
+    fn seed_query_album_falls_back_to_first_tracks_album() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let alb = mapped_album();
+        cat.store().upsert_album_with_tracks(&alb, &[]).unwrap();
+        let mut seed = empty_seed("album");
+        let mut tr = mapped_track();
+        tr.album_id = "local:a1".into();
+        seed.seed_tracks = vec![tr];
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "release_group");
+    }
+
+    #[test]
+    fn seed_query_album_falls_back_to_artist() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("album");
+        seed.artist_name = "Artist A".into();
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "artist");
+    }
+
+    #[test]
+    fn seed_query_artist_seed_resolves_artist() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("artist");
+        seed.artist_name = "Artist A".into();
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "artist");
+    }
+
+    #[test]
+    fn seed_query_falls_back_to_genre_when_artist_unmapped() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("artist");
+        seed.artist_name = "Nobody Known".into();
+        seed.genre = "Jazz".into();
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+        assert_eq!(rq.query.basis(), "genre");
+    }
+
+    #[test]
+    fn seed_query_unresolvable_returns_none() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("artist");
+        seed.artist_name = "Nobody Known".into();
+        seed.genre = "Unknown Genre".into();
+        assert!(build_seed_query(&engine, &seed, &cat).is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // RecommendService-bound guards (engine absent)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn resolve_radio_rec_query_without_engine_returns_none() {
+        let svc = offline_service();
+        let mut seed = empty_seed("track");
+        seed.seed_track = Some(mapped_track());
+        assert!(resolve_radio_rec_query(&seed, &svc).is_none());
+    }
+
+    #[test]
+    fn rescore_without_engine_leaves_candidate_scores_unchanged() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut seed = empty_seed("track");
+        seed.seed_track = Some(mapped_track());
+        let rq = build_seed_query(&engine, &seed, &cat).expect("query");
+
+        let svc = offline_service();
+        let mut candidates = vec![
+            Candidate {
+                track: mapped_track(),
+                score: 0.9,
+                source: CandidateSource::Sonic,
+            },
+            Candidate {
+                track: Track {
+                    id: "local:unmapped".into(),
+                    artist: "Nobody".into(),
+                    title: "Nothing".into(),
+                    ..Default::default()
+                },
+                score: 0.4,
+                source: CandidateSource::LocalFallback,
+            },
+        ];
+        rescore_candidates_with_recommender(&mut candidates, &svc, &rq);
+        assert!((candidates[0].score - 0.9).abs() < 1e-6);
+        assert!((candidates[1].score - 0.4).abs() < 1e-6);
+
+        let opts = rerank_options_with_profile(None);
+        rescore_candidates_with_options(&mut candidates, &svc, &rq, &opts);
+        assert!((candidates[0].score - 0.9).abs() < 1e-6);
+        assert!((candidates[1].score - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rerank_options_with_profile_carries_cached_profile() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        let opts = rerank_options_with_profile(Some(&profile));
+        assert!(opts.profile.is_some());
+        assert_eq!(
+            opts.personalization,
+            crate::recommend::profile::DEFAULT_PERSONALIZATION
+        );
+    }
+}

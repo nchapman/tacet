@@ -220,3 +220,398 @@ pub fn rerank_albums_by_profile(
         *dst = orig[src_idx].clone();
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::library::{SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
+    use std::path::Path;
+    use tacet_rec::{LoadOptions, OnnxLifecycle, ProfileCenter};
+
+    // ------------------------------------------------------------------
+    // Minimal synthetic `tacet-rec` bundle fixture (shared with the radio
+    // recommender tests). Builds a tiny 4-dim f32 bundle on disk so the real
+    // `RecommenderEngine` load path runs without the multi-GB production model.
+    // ------------------------------------------------------------------
+
+    pub(crate) const FIXTURE_MODEL_VERSION: &str = "fixture-v1";
+    const DIM: usize = 4;
+
+    fn unit(axis: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; DIM];
+        v[axis] = 1.0;
+        v
+    }
+
+    fn write_npy_f32(path: impl AsRef<Path>, rows: &[Vec<f32>]) {
+        let path = path.as_ref();
+        let n_rows = rows.len();
+        let n_cols = if n_rows == 0 { DIM } else { rows[0].len() };
+        let dict =
+            format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({n_rows}, {n_cols}), }}");
+        // Pad the header so the data section starts on a 64-byte boundary.
+        let mut header = dict.into_bytes();
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(b' ');
+        }
+        header.push(b'\n');
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        out.extend_from_slice(&header);
+        for row in rows {
+            for &x in row {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn write_npy_f32_1d(path: impl AsRef<Path>, vals: &[f32]) {
+        write_npy_f32(path, &[vals.to_vec()]);
+    }
+
+    /// Serialized empty USearch dense index (0 vectors) accepted by `Index::view`.
+    fn empty_usearch_bytes(dim: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Matrix dimensions: 0 rows, ceil(dim/8) bytes per b1 vector.
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(dim as u32).div_ceil(8).to_le_bytes());
+        // 64-byte dense header.
+        let mut head = [0u8; 64];
+        head[..7].copy_from_slice(b"usearch");
+        head[7..9].copy_from_slice(&2u16.to_le_bytes()); // major
+        head[9..11].copy_from_slice(&26u16.to_le_bytes()); // minor
+        head[11..13].copy_from_slice(&6u16.to_le_bytes()); // patch
+        head[13] = b'b'; // hamming metric
+        head[14] = 1; // b1x8 scalar
+        head[15] = 14; // u64 key
+        head[16] = 15; // u32 compressed slot
+        head[33..41].copy_from_slice(&(dim as u64).to_le_bytes());
+        out.extend_from_slice(&head);
+        // 40-byte graph header with size = 0 (empty index).
+        out.extend_from_slice(&[0u8; 40]);
+        out
+    }
+
+    fn write_fixture_metadata(dir: &Path) {
+        let conn = rusqlite::Connection::open(dir.join("metadata.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE aliases(ns TEXT, external_id TEXT, canonical_id TEXT);
+             CREATE TABLE artist_names(name_key TEXT, artist_id TEXT);
+             INSERT INTO aliases VALUES('track','Artist A - Song A','trk-a');
+             INSERT INTO aliases VALUES('track','Artist B - Song B','trk-b');
+             INSERT INTO aliases VALUES('album','Artist A - Album A','alb-a');
+             INSERT INTO aliases VALUES('album','Artist B - Album B','alb-b');
+             INSERT INTO artist_names VALUES('artist a','art-a');
+             INSERT INTO artist_names VALUES('artist b','art-b');",
+        )
+        .unwrap();
+    }
+
+    /// Loads a real `RecommenderEngine` from a tiny synthetic bundle. The returned
+    /// `TempDir` must be kept alive for the lifetime of the engine (mmap'd files).
+    pub(crate) fn fixture_engine() -> (RecommenderEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::write(
+            p.join("model_meta.json"),
+            format!("{{\"model_version\":\"{FIXTURE_MODEL_VERSION}\",\"storage_format\":\"f32\"}}"),
+        )
+        .unwrap();
+        std::fs::write(p.join("track_ids.json"), "[\"trk-a\",\"trk-b\"]").unwrap();
+        std::fs::write(p.join("album_ids.json"), "[\"alb-a\",\"alb-b\"]").unwrap();
+        std::fs::write(p.join("album_lp_ids.json"), "[\"alb-a\",\"alb-b\"]").unwrap();
+        std::fs::write(p.join("artist_ids.json"), "[\"art-a\",\"art-b\"]").unwrap();
+        std::fs::write(p.join("genre_ids.json"), "[\"Jazz\",\"Electronic\"]").unwrap();
+        write_npy_f32_1d(p.join("rht_signs.npy"), &[1.0; DIM]);
+        write_npy_f32(p.join("track_embeddings.npy"), &[unit(0), unit(1)]);
+        write_npy_f32(p.join("album_embeddings.npy"), &[unit(0), unit(1)]);
+        write_npy_f32(p.join("artist_embeddings.npy"), &[unit(0), unit(1)]);
+        write_npy_f32(p.join("genre_embeddings.npy"), &[unit(0), unit(1)]);
+        for name in [
+            "tracks_b1.usearch",
+            "albums_lp_b1.usearch",
+            "artists_b1.usearch",
+        ] {
+            std::fs::write(p.join(name), empty_usearch_bytes(DIM)).unwrap();
+        }
+        write_fixture_metadata(p);
+        let opts = LoadOptions {
+            low_memory: true,
+            build_search_index: Some(false),
+            sqlite_mmap_bytes: Some(0),
+            onnx_lifecycle: Some(OnnxLifecycle::Ephemeral),
+        };
+        let engine = RecommenderEngine::load_with_options(p, &opts).expect("load fixture bundle");
+        (engine, dir)
+    }
+
+    pub(crate) fn fixture_profile_toward(axis: usize, engine: &RecommenderEngine) -> TasteProfile {
+        let seeds = [SeedSpec {
+            entity_type: SeedType::ReleaseGroup,
+            value: if axis == 0 {
+                "alb-a".into()
+            } else {
+                "alb-b".into()
+            },
+            weight: 1.0,
+        }];
+        engine
+            .build_profile(&seeds, &BuildProfileOptions::default())
+            .unwrap()
+            .profile
+    }
+
+    // ------------------------------------------------------------------
+    // Catalog seeding helpers
+    // ------------------------------------------------------------------
+
+    fn local_album(id: &str, artist: &str, title: &str) -> Album {
+        Album {
+            id: id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            artist: artist.into(),
+            title: title.into(),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn local_track(id: &str, album_id: &str, artist: &str, title: &str) -> Track {
+        Track {
+            id: id.into(),
+            album_id: album_id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            artist: artist.into(),
+            title: title.into(),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn seed_album(cat: &Catalog, alb: &Album, tracks: &[Track]) {
+        cat.store().upsert_album_with_tracks(alb, tracks).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // rerank_options_with_profile
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn rerank_options_without_profile_uses_default_strength() {
+        let opts = rerank_options_with_profile(None);
+        assert!(opts.profile.is_none());
+        assert_eq!(opts.personalization, DEFAULT_PERSONALIZATION);
+    }
+
+    #[test]
+    fn rerank_options_with_profile_clones_profile_at_default_strength() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        let opts = rerank_options_with_profile(Some(&profile));
+        let carried = opts.profile.expect("profile carried");
+        assert_eq!(carried.model_version, profile.model_version);
+        assert_eq!(carried.centers.len(), profile.centers.len());
+        assert_eq!(opts.personalization, DEFAULT_PERSONALIZATION);
+    }
+
+    // ------------------------------------------------------------------
+    // build_library_taste_profile
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn build_profile_empty_library_returns_none() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        assert!(build_library_taste_profile(&cat, &engine).is_none());
+    }
+
+    #[test]
+    fn build_profile_unmapped_library_returns_none() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        seed_album(&cat, &local_album("local:x", "Nobody", "Nothing"), &[]);
+        assert!(build_library_taste_profile(&cat, &engine).is_none());
+    }
+
+    #[test]
+    fn build_profile_skips_unavailable_albums() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut alb = local_album("local:a", "Artist A", "Album A");
+        alb.mb_release_group_id = "alb-a".into();
+        alb.available = false;
+        seed_album(&cat, &alb, &[]);
+        assert!(build_library_taste_profile(&cat, &engine).is_none());
+    }
+
+    #[test]
+    fn build_profile_maps_release_groups_and_stamps_generation() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut a = local_album("local:a", "Artist A", "Album A");
+        a.mb_release_group_id = "alb-a".into();
+        let mut b = local_album("local:b", "Artist B", "Album B");
+        b.mb_release_group_id = "alb-b".into();
+        seed_album(&cat, &a, &[]);
+        seed_album(&cat, &b, &[]);
+
+        let built = build_library_taste_profile(&cat, &engine).expect("profile built");
+        assert_eq!(built.generation, cat.catalog_generation());
+        assert_eq!(built.model_version, FIXTURE_MODEL_VERSION);
+        assert_eq!(built.summary.item_count, 2);
+        assert!(!built.summary.clusters.is_empty());
+        let weight_sum: f32 = built.summary.clusters.iter().map(|c| c.weight).sum();
+        assert!((weight_sum - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn build_profile_falls_back_to_artist_when_album_unmapped() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        // No release-group MBID / barcode / title match, but the artist name resolves.
+        seed_album(
+            &cat,
+            &local_album("local:a", "Artist A", "Unknown Title"),
+            &[],
+        );
+        let built = build_library_taste_profile(&cat, &engine).expect("profile built");
+        assert_eq!(built.summary.item_count, 1);
+    }
+
+    #[test]
+    fn build_profile_falls_back_to_tracks_for_compilations() {
+        let (engine, _dir) = fixture_engine();
+        let cat = Catalog::new_in_memory(vec![]);
+        let mut comp = local_album("local:comp", "Various Artists", "Hits");
+        comp.mb_release_group_id = String::new();
+        let mut t1 = local_track("local:t1", "local:comp", "Artist A", "Song A");
+        t1.mb_recording_id = "trk-a".into();
+        // t2 has no recording match but its artist resolves (artist fallback weight).
+        let t2 = local_track("local:t2", "local:comp", "Artist B", "Mystery Song");
+        seed_album(&cat, &comp, &[t1, t2]);
+        let built = build_library_taste_profile(&cat, &engine).expect("profile built");
+        assert_eq!(built.summary.item_count, 2);
+    }
+
+    // ------------------------------------------------------------------
+    // rerank_albums_by_profile
+    // ------------------------------------------------------------------
+
+    fn mapped_album(id: &str, rg: &str) -> Album {
+        let mut a = local_album(id, "Artist", "Title");
+        a.mb_release_group_id = rg.into();
+        a
+    }
+
+    #[test]
+    fn rerank_orders_exact_matches_by_profile_affinity() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        let mut albums = vec![mapped_album("b", "alb-b"), mapped_album("a", "alb-a")];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        assert_eq!(albums[0].id, "a");
+        assert_eq!(albums[1].id, "b");
+    }
+
+    #[test]
+    fn rerank_exact_release_group_beats_discounted_artist_fallback() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        // Both point at the same e0 embedding, but the artist-only fallback is discounted.
+        let mut artist_only = local_album("artist", "Artist A", "Unmapped Title");
+        artist_only.mb_artist_id = "art-a".into();
+        let exact = mapped_album("exact", "alb-a");
+        let mut albums = vec![artist_only, exact];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        assert_eq!(albums[0].id, "exact");
+        assert_eq!(albums[1].id, "artist");
+    }
+
+    #[test]
+    fn rerank_artist_only_fallback_orders_by_discounted_affinity() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        // Neither album maps to a release-group row; both fall back to their artist row.
+        let mut a = local_album("a", "Artist A", "Unmapped Title A");
+        a.mb_artist_id = "art-a".into();
+        let mut b = local_album("b", "Artist B", "Unmapped Title B");
+        b.mb_artist_id = "art-b".into();
+        let mut albums = vec![b, a];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        assert_eq!(albums[0].id, "a");
+        assert_eq!(albums[1].id, "b");
+    }
+
+    #[test]
+    fn rerank_keeps_unmapped_items_below_matched_in_original_order() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        let mut albums = vec![
+            local_album("u1", "Nobody", "Nothing"),
+            mapped_album("b", "alb-b"),
+            local_album("u2", "Nobody", "Nothing Else"),
+            mapped_album("a", "alb-a"),
+        ];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        let ids: Vec<&str> = albums.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "u1", "u2"]);
+    }
+
+    #[test]
+    fn rerank_single_or_empty_list_is_noop() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        let mut empty: Vec<Album> = vec![];
+        rerank_albums_by_profile(&mut empty, &engine, &profile);
+        assert!(empty.is_empty());
+        let mut one = vec![mapped_album("a", "alb-a")];
+        rerank_albums_by_profile(&mut one, &engine, &profile);
+        assert_eq!(one[0].id, "a");
+    }
+
+    #[test]
+    fn rerank_all_unmapped_is_noop() {
+        let (engine, _dir) = fixture_engine();
+        let profile = fixture_profile_toward(0, &engine);
+        let mut albums = vec![
+            local_album("u1", "Nobody", "Nothing"),
+            local_album("u2", "Nobody", "More"),
+        ];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        assert_eq!(albums[0].id, "u1");
+        assert_eq!(albums[1].id, "u2");
+    }
+
+    #[test]
+    fn rerank_mismatched_profile_model_version_is_noop() {
+        let (engine, _dir) = fixture_engine();
+        let mut profile = fixture_profile_toward(0, &engine);
+        profile.model_version = "some-other-model".into();
+        let mut albums = vec![mapped_album("b", "alb-b"), mapped_album("a", "alb-a")];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        assert_eq!(albums[0].id, "b");
+        assert_eq!(albums[1].id, "a");
+    }
+
+    #[test]
+    fn rerank_empty_profile_centers_is_noop() {
+        let (engine, _dir) = fixture_engine();
+        let profile = TasteProfile {
+            model_version: FIXTURE_MODEL_VERSION.into(),
+            dim: DIM,
+            centers: Vec::<ProfileCenter>::new(),
+            item_count: 0,
+        };
+        let mut albums = vec![mapped_album("b", "alb-b"), mapped_album("a", "alb-a")];
+        rerank_albums_by_profile(&mut albums, &engine, &profile);
+        assert_eq!(albums[0].id, "b");
+    }
+}

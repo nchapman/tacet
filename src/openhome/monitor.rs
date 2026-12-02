@@ -16,6 +16,30 @@ pub struct OpenHomeMonitorCallbacks {
     pub on_removed: OnRemovedCallback,
 }
 
+/// Idle renderers that have missed enough sweeps to warrant a confirming probe. Seen and
+/// active renderers have their miss count reset. Pure so the eviction policy is testable.
+fn miss_candidates(
+    seen_ids: &HashSet<String>,
+    known: &[RendererInfo],
+    is_active: &dyn Fn(&str) -> bool,
+    misses: &mut HashMap<String, u32>,
+    threshold: u32,
+) -> Vec<RendererInfo> {
+    let mut out = Vec::new();
+    for r in known {
+        if seen_ids.contains(&r.id) || is_active(&r.id) {
+            misses.remove(&r.id);
+            continue;
+        }
+        let count = misses.entry(r.id.clone()).or_insert(0);
+        *count += 1;
+        if *count >= threshold {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
 /// Periodic OpenHome SSDP discovery & health monitor.
 /// Mirrors `upnp::Monitor` and `CastMonitor` so OpenHome renderers appear
 /// automatically on startup and disappear cleanly when powered off.
@@ -111,24 +135,19 @@ impl OpenHomeMonitor {
         }
 
         // Step 3: track misses on idle renderers and confirm with HTTP probe before evicting.
-        let mut candidates = Vec::new();
-        {
+        let candidates = {
             let mut misses = self.misses.lock().unwrap_or_else(|e| e.into_inner());
             for id in &seen_ids {
                 misses.remove(id);
             }
-            for r in &known {
-                if seen_ids.contains(&r.id) || (self.cb.is_active)(&r.id) {
-                    misses.remove(&r.id);
-                    continue;
-                }
-                let count = misses.entry(r.id.clone()).or_insert(0);
-                *count += 1;
-                if *count >= 3 {
-                    candidates.push(r.clone());
-                }
-            }
-        }
+            miss_candidates(
+                &seen_ids,
+                &known,
+                &|id| (self.cb.is_active)(id),
+                &mut misses,
+                3,
+            )
+        };
 
         for r in candidates {
             if probe_location(&r.location).await {
@@ -148,5 +167,36 @@ impl OpenHomeMonitor {
                 (self.cb.on_removed)(&r.id, &r.name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(id: &str) -> RendererInfo {
+        RendererInfo {
+            id: id.into(),
+            name: id.into(),
+            location: format!("http://{id}/desc.xml"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn miss_candidates_reaches_threshold_and_resets_on_seen_or_active() {
+        let known = vec![info("a"), info("b")];
+        let mut misses = HashMap::new();
+        let none = HashSet::new();
+        let inactive = |_: &str| false;
+        assert!(miss_candidates(&none, &known, &inactive, &mut misses, 3).is_empty());
+        assert!(miss_candidates(&none, &known, &inactive, &mut misses, 3).is_empty());
+        let c = miss_candidates(&none, &known, &inactive, &mut misses, 3);
+        assert_eq!(c.len(), 2);
+        // Seen resets; active exempts and resets.
+        let seen: HashSet<String> = ["a".to_string()].into_iter().collect();
+        let active = |id: &str| id == "b";
+        assert!(miss_candidates(&seen, &known, &active, &mut misses, 3).is_empty());
+        assert!(misses.is_empty());
     }
 }
