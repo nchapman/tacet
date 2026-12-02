@@ -1024,6 +1024,37 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+type ArtEntry = (String, &'static str, Bytes, std::time::Instant);
+
+/// Serve a fresh cache hit, else run `fetch`; on fetch failure fall back to the last good bytes
+/// for the same URL (stale-while-error) so an unreachable/sleeping renderer doesn't break art.
+/// Returns the response plus any freshly fetched bytes for the caller to cache.
+async fn resolve_lan_art<F>(
+    entry: Option<ArtEntry>,
+    cache_ctrl: &str,
+    ttl: Duration,
+    fetch: F,
+) -> (Response, Option<(&'static str, Bytes)>)
+where
+    F: std::future::Future<Output = Result<(&'static str, Bytes), StatusCode>>,
+{
+    if let Some((_, mime, bytes, fetched_at)) = &entry
+        && fetched_at.elapsed() < ttl
+    {
+        return (art_response(mime, bytes.clone(), cache_ctrl), None);
+    }
+    match fetch.await {
+        Ok((mime, bytes)) => (
+            art_response(mime, bytes.clone(), cache_ctrl),
+            Some((mime, bytes)),
+        ),
+        Err(status) => match entry {
+            Some((_, mime, bytes, _)) => (art_response(mime, bytes, cache_ctrl), None),
+            None => (status.into_response(), None),
+        },
+    }
+}
+
 fn art_response(mime: &'static str, bytes: Bytes, cache_ctrl: &str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
@@ -1086,19 +1117,6 @@ pub async fn get_external_art(
         .get(&zone_id)
         .cloned()
         .filter(|(cached_url, ..)| cached_url == &raw_url);
-    // Honor the advertised max-age: a renderer reusing a fixed cover filename must not be
-    // served the first fetch's bytes indefinitely.
-    if let Some((_, mime, cached_bytes, fetched_at)) = &entry
-        && fetched_at.elapsed() < Duration::from_secs(300)
-    {
-        return art_response(mime, cached_bytes.clone(), cache_ctrl);
-    }
-    // Past the TTL we refetch, but a renderer that went unreachable/sleeping must not break an
-    // already-working cover: fall back to the last good bytes for the same URL on any failure.
-    let stale_or = |status: StatusCode| match &entry {
-        Some((_, mime, cached_bytes, _)) => art_response(mime, cached_bytes.clone(), cache_ctrl),
-        None => status.into_response(),
-    };
 
     static LAN_ART_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = LAN_ART_CLIENT.get_or_init(|| {
@@ -1110,47 +1128,147 @@ pub async fn get_external_art(
             .expect("build LAN external art reqwest client")
     });
 
-    let Ok(mut resp) = client.get(parsed).send().await else {
-        return stale_or(StatusCode::BAD_GATEWAY);
-    };
-    if !resp.status().is_success() {
-        return stale_or(StatusCode::NOT_FOUND);
-    }
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_EXTERNAL_ART_BYTES as u64)
-    {
-        return stale_or(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    let mut bytes = Vec::with_capacity(
-        resp.content_length()
-            .map_or(0, |n| n.min(MAX_EXTERNAL_ART_BYTES as u64) as usize),
-    );
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if bytes.len().saturating_add(chunk.len()) > MAX_EXTERNAL_ART_BYTES {
-                    return stale_or(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => return stale_or(StatusCode::BAD_GATEWAY),
+    let fetch = async move {
+        let mut resp = client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if !resp.status().is_success() {
+            return Err(StatusCode::NOT_FOUND);
         }
-    }
-    let Some(mime) = sniff_image_mime(&bytes) else {
-        return stale_or(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_EXTERNAL_ART_BYTES as u64)
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let mut bytes = Vec::with_capacity(
+            resp.content_length()
+                .map_or(0, |n| n.min(MAX_EXTERNAL_ART_BYTES as u64) as usize),
+        );
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_EXTERNAL_ART_BYTES {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return Err(StatusCode::BAD_GATEWAY),
+            }
+        }
+        let mime = sniff_image_mime(&bytes).ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+        Ok((mime, Bytes::from(bytes)))
     };
-    let bytes = Bytes::from(bytes);
-    {
+    let (resp, fresh) = resolve_lan_art(entry, cache_ctrl, Duration::from_secs(300), fetch).await;
+    if let Some((mime, bytes)) = fresh {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 32 && !guard.contains_key(&zone_id) {
             guard.clear();
         }
-        guard.insert(
-            zone_id,
-            (raw_url, mime, bytes.clone(), std::time::Instant::now()),
-        );
+        guard.insert(zone_id, (raw_url, mime, bytes, std::time::Instant::now()));
     }
-    art_response(mime, bytes, cache_ctrl)
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArtEntry, resolve_lan_art};
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use std::time::Duration;
+
+    fn entry(url: &str, mime: &'static str, bytes: &[u8], age: Duration) -> ArtEntry {
+        (
+            url.into(),
+            mime,
+            Bytes::copy_from_slice(bytes),
+            std::time::Instant::now().checked_sub(age).unwrap(),
+        )
+    }
+
+    async fn body(resp: Response) -> Vec<u8> {
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    const TTL: Duration = Duration::from_secs(300);
+
+    #[tokio::test]
+    async fn fresh_cache_hit_is_served_without_fetching() {
+        let e = entry(
+            "https://h/a.jpg",
+            "image/jpeg",
+            b"old",
+            Duration::from_secs(10),
+        );
+        // A *successful* fetch returning different bytes proves the fresh hit short-circuits:
+        // if the TTL check were bypassed we'd serve (and cache) "new" instead of "old".
+        let (resp, fresh) = resolve_lan_art(Some(e), "no-store", TTL, async {
+            Ok(("image/png", Bytes::from_static(b"new")))
+        })
+        .await;
+        assert!(fresh.is_none());
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body(resp).await, b"old");
+    }
+
+    #[tokio::test]
+    async fn stale_entry_refetches_and_serves_new_bytes() {
+        let e = entry(
+            "https://h/a.jpg",
+            "image/jpeg",
+            b"old",
+            Duration::from_secs(400),
+        );
+        let (resp, fresh) = resolve_lan_art(Some(e), "no-store", TTL, async {
+            Ok(("image/png", Bytes::from_static(b"new")))
+        })
+        .await;
+        assert!(fresh.is_some());
+        assert_eq!(body(resp).await, b"new");
+    }
+
+    #[tokio::test]
+    async fn stale_entry_serves_cached_bytes_when_refetch_fails() {
+        let e = entry(
+            "https://h/a.jpg",
+            "image/jpeg",
+            b"old",
+            Duration::from_secs(400),
+        );
+        let (resp, fresh) = resolve_lan_art(Some(e), "no-store", TTL, async {
+            Err::<(&'static str, Bytes), StatusCode>(StatusCode::BAD_GATEWAY)
+        })
+        .await;
+        assert!(fresh.is_none());
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body(resp).await, b"old");
+    }
+
+    #[tokio::test]
+    async fn cache_miss_propagates_fetch_error() {
+        let (resp, fresh) = resolve_lan_art(None, "no-store", TTL, async {
+            Err::<(&'static str, Bytes), StatusCode>(StatusCode::NOT_FOUND)
+        })
+        .await;
+        assert!(fresh.is_none());
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cache_miss_returns_fetched_bytes() {
+        let (resp, fresh) = resolve_lan_art(None, "no-store", TTL, async {
+            Ok(("image/png", Bytes::from_static(b"new")))
+        })
+        .await;
+        assert!(fresh.is_some());
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body(resp).await, b"new");
+    }
 }

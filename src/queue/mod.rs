@@ -1076,6 +1076,119 @@ mod tests {
         mgr2.close();
     }
 
+    fn gena_event(renderer_id: &str) -> crate::upnp::DeviceEvent {
+        crate::upnp::DeviceEvent {
+            renderer_id: renderer_id.into(),
+            service: "AVTransport".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn setup_external_zone(mgr: &Manager, id: &str) -> Arc<MockPollNative> {
+        let mock = Arc::new(MockPollNative {
+            info: crate::upnp::RendererInfo {
+                id: id.into(),
+                kind: "upnp".into(),
+                name: "Gena Wiim".into(),
+                ..Default::default()
+            },
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                track_uri: "http://192.168.68.10:8080/media/qobuz/1.flac".into(),
+                track_meta: Some(crate::upnp::TransportTrackMeta {
+                    title: "First".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    artwork_url: String::new(),
+                }),
+                position: std::time::Duration::from_secs(71),
+                duration: std::time::Duration::from_secs(251),
+                has_position: true,
+                ..Default::default()
+            }),
+        });
+        mgr.register_renderer(mock.clone());
+        mgr.test_poll_zone(id).await;
+        mock
+    }
+
+    #[tokio::test]
+    async fn gena_track_change_without_duration_does_not_inherit_previous_length() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let _mock = setup_external_zone(&mgr, "upnp:gena1").await;
+        assert_eq!(mgr.zone_snapshot("upnp:gena1").unwrap().duration_sec, 251);
+
+        // Track change carrying metadata but NO duration must report unknown, not 251.
+        let mut ev = gena_event("upnp:gena1");
+        ev.has_state = true;
+        ev.state = "PLAYING".into();
+        ev.has_position = true;
+        ev.position = std::time::Duration::ZERO;
+        ev.track_meta = Some(crate::upnp::TransportTrackMeta {
+            title: "Second".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            artwork_url: String::new(),
+        });
+        mgr.apply_device_event(ev);
+        let snap = mgr.zone_snapshot("upnp:gena1").unwrap();
+        assert_eq!(snap.current_track.unwrap().title, "Second");
+        assert_eq!(snap.duration_sec, 0);
+
+        // A later event that does carry a duration fills it in.
+        let mut ev2 = gena_event("upnp:gena1");
+        ev2.has_duration = true;
+        ev2.duration = std::time::Duration::from_secs(300);
+        ev2.track_meta = Some(crate::upnp::TransportTrackMeta {
+            title: "Second".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            artwork_url: String::new(),
+        });
+        mgr.apply_device_event(ev2);
+        assert_eq!(mgr.zone_snapshot("upnp:gena1").unwrap().duration_sec, 300);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn gena_volume_and_mute_events_update_zone() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let _mock = setup_external_zone(&mgr, "upnp:gena2").await;
+        let mut ev = gena_event("upnp:gena2");
+        ev.has_volume = true;
+        ev.volume = 30;
+        ev.has_mute = true;
+        ev.muted = true;
+        mgr.apply_device_event(ev);
+        let snap = mgr.zone_snapshot("upnp:gena2").unwrap();
+        assert_eq!(snap.volume, 30);
+        assert!(snap.muted);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn gena_stop_clears_external_track() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let _mock = setup_external_zone(&mgr, "upnp:gena3").await;
+        assert!(
+            mgr.zone_snapshot("upnp:gena3")
+                .unwrap()
+                .current_track
+                .is_some()
+        );
+        let mut ev = gena_event("upnp:gena3");
+        ev.has_state = true;
+        ev.state = "STOPPED".into();
+        mgr.apply_device_event(ev);
+        let snap = mgr.zone_snapshot("upnp:gena3").unwrap();
+        assert_eq!(snap.state, PlaybackState::Stopped);
+        assert!(snap.current_track.is_none());
+        mgr.close();
+    }
+
     #[tokio::test]
     async fn external_playback_surfaces_renderer_metadata_and_proxies_lan_https_art() {
         let cat = Catalog::new_in_memory(vec![]);

@@ -1,6 +1,22 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { ZoneSnapshot } from "../api/types";
-import { selectTacetClient, TacetAPIError, TacetClient } from "../api/client";
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  DiscoverZonesResponse,
+  EnrichmentStatus,
+  PlaybackEvent,
+  PlaylistsUpdatedEvent,
+  RecommendStatus,
+  Settings,
+  SnapshotEvent,
+  SonicStatus,
+  Track,
+  ZoneSnapshot,
+} from "../api/types";
+import { type EventHandlers, selectTacetClient, tacetClient, TacetAPIError, TacetClient } from "../api/client";
+import { queryKeys } from "../lib/query";
 import {
   isRetryableRegistrationError,
   loadPlayerToken,
@@ -9,7 +25,14 @@ import {
 } from "./useBrowserPlayer";
 import { loadKnownNativeZoneIds, rememberNativeZoneIds } from "../lib/nativeAudio";
 import { expectedNativeZoneIds } from "./useNativePlayer";
-import { readSavedZoneId, resolveActiveZone, saveZoneId } from "./useTacet";
+import { readSavedZoneId, resolveActiveZone, saveZoneId, type UseTacetOptions, useTacet } from "./useTacet";
+
+// The pure-helper tests below swap in a fake `window`; remember the jsdom one so
+// hook tests (and any later describe) always get the real DOM back.
+const originalWindow = globalThis.window;
+function restoreWindow() {
+  (globalThis as { window?: unknown }).window = originalWindow;
+}
 
 function makeZone(zoneId: string, name: string, kind: "upnp" | "player" = "upnp"): ZoneSnapshot {
   return {
@@ -104,7 +127,7 @@ describe("player token persistence", () => {
 
   afterEach(() => {
     selectTacetClient(new TacetClient());
-    delete (globalThis as { window?: unknown }).window;
+    restoreWindow();
   });
 
   it("never reuses a player token from another selected server", () => {
@@ -146,6 +169,11 @@ describe("player token persistence", () => {
     selectTacetClient(new TacetClient({ baseUrl: "http://nas.local:4320" }));
     saveZoneId("uuid:living-room");
     expect(readSavedZoneId()).toBe("uuid:living-room");
+
+    // Clearing the preference removes the stored key entirely.
+    saveZoneId("");
+    expect(readSavedZoneId()).toBe("");
+    saveZoneId("uuid:living-room");
 
     selectTacetClient(new TacetClient({ baseUrl: "http://127.0.0.1:4321" }));
     expect(readSavedZoneId()).toBe("");
@@ -208,7 +236,7 @@ describe("expectedNativeZoneIds", () => {
   });
 
   afterEach(() => {
-    delete (globalThis as { window?: unknown }).window;
+    restoreWindow();
   });
 
   it("persists and deduplicates observed native zone IDs (including derived UPnP UDN)", () => {
@@ -219,5 +247,711 @@ describe("expectedNativeZoneIds", () => {
     rememberNativeZoneIds(["openhome:abc-123", "uuid:v5-derived"]);
     expect(rememberNativeZoneIds(["openhome:abc-123"])).toEqual(["openhome:abc-123", "uuid:v5-derived"]);
     expect(loadKnownNativeZoneIds()).toEqual(["openhome:abc-123", "uuid:v5-derived"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// useTacet hook: live connection, zone selection, and playback state via SSE.
+// The API client singleton is the external boundary: we spy on it (same style
+// as PlaylistView.test.tsx) so no real fetch/EventSource is ever created.
+// ---------------------------------------------------------------------------
+
+function makeTrack(id: string, title: string): Track {
+  return {
+    id,
+    source: "local",
+    title,
+    artist: "Miles Davis",
+    album: "Kind of Blue",
+    durationSec: 200,
+    mime: "audio/flac",
+    ext: ".flac",
+  };
+}
+
+const baseSettings: Settings = {
+  streamMode: "relay",
+  qobuzMaxQuality: "flac_24_192",
+  libraryWatchEnabled: true,
+  libraryScanIntervalMin: 60,
+};
+
+function makeSnapshot(zones: ZoneSnapshot[], overrides: Partial<SnapshotEvent> = {}): SnapshotEvent {
+  return {
+    serverTime: "2026-01-01T00:00:00Z",
+    zones,
+    settings: { ...baseSettings, streamMode: "direct", libraryScanIntervalMin: 30 },
+    qobuz: { configured: true, authenticated: true, maxFormatId: 27, maxQuality: "flac_24_192" },
+    library: { configured: true, scanning: false, tracks: 120, albums: 12, etag: "e1" },
+    ...overrides,
+  };
+}
+
+function makePlaybackEvent(zoneId: string, revision: number, overrides: Partial<PlaybackEvent> = {}): PlaybackEvent {
+  return {
+    zoneId,
+    revision,
+    state: "playing",
+    positionSec: 42,
+    positionUpdatedAt: "2026-01-01T00:00:42Z",
+    durationSec: 200,
+    currentIndex: 0,
+    currentItemId: "qi-1",
+    currentTrack: makeTrack("t1", "Nardis"),
+    gaplessArmed: false,
+    eventsActive: true,
+    ...overrides,
+  };
+}
+
+function makeRecommendStatus(loaded: boolean): RecommendStatus {
+  return {
+    enabled: true,
+    variant: "mini",
+    approxSizeMb: 12,
+    bundleReady: true,
+    loaded,
+    loading: false,
+    downloading: false,
+    hasVibe: false,
+    hasAcarec: false,
+  };
+}
+
+describe("useTacet (hook)", () => {
+  const LOCAL_ID = "player:local";
+  const WIIM_ID = "uuid:wiim";
+  const local = makeZone(LOCAL_ID, "Mac Chrome", "player");
+  const wiim = makeZone(WIIM_ID, "Living Room WiiM");
+
+  let root: Root;
+  let container: HTMLDivElement;
+  let queryClient: QueryClient;
+  let handlers: EventHandlers;
+  let unsubscribe: ReturnType<typeof vi.fn<() => void>>;
+  let zoneApi: Record<string, ReturnType<typeof vi.fn>>;
+  let state: ReturnType<typeof useTacet> | null;
+
+  function Harness({ options }: { options?: UseTacetOptions | string | null }) {
+    state = useTacet(options);
+    return null;
+  }
+
+  async function render(options?: UseTacetOptions | string | null) {
+    await act(async () => {
+      root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { options })));
+    });
+  }
+
+  async function emit(fn: () => void) {
+    await act(async () => {
+      fn();
+    });
+  }
+
+  async function renderWithZones(options?: UseTacetOptions | string | null) {
+    await render(options);
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([wiim, local])));
+  }
+
+  const zoneById = (id: string) => state!.zones.find((z) => z.zoneId === id)!;
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    window.localStorage.clear();
+    selectTacetClient(new TacetClient());
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    state = null;
+    handlers = {};
+    unsubscribe = vi.fn<() => void>();
+    vi.spyOn(tacetClient, "subscribeEvents").mockImplementation((h) => {
+      handlers = h;
+      return unsubscribe;
+    });
+    const ok = makeZone(LOCAL_ID, "Mac Chrome", "player");
+    zoneApi = {};
+    for (const method of [
+      "play",
+      "addItems",
+      "jump",
+      "removeItem",
+      "clearQueue",
+      "transport",
+      "seek",
+      "setVolume",
+      "setMute",
+      "setQuality",
+      "setShuffle",
+      "setRepeat",
+    ]) {
+      zoneApi[method] = vi.fn().mockResolvedValue(ok);
+    }
+    zoneApi.startRadio = vi.fn().mockResolvedValue({
+      zone: ok,
+      station: { seedKind: "track", seedLabel: "Nardis Radio", trackCount: 10, sourceCounts: { local: 10 } },
+    });
+    vi.spyOn(tacetClient, "zone").mockReturnValue(zoneApi as unknown as ReturnType<TacetClient["zone"]>);
+    vi.spyOn(tacetClient, "listZones").mockResolvedValue({ zones: [] });
+    vi.spyOn(tacetClient, "discoverZones").mockResolvedValue({ discovered: 0, zones: [] });
+    vi.spyOn(tacetClient, "patchSettings").mockImplementation(async (patch) => ({ ...baseSettings, ...patch }));
+  });
+
+  afterEach(async () => {
+    await act(() => root.unmount());
+    container.remove();
+    queryClient.clear();
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    selectTacetClient(new TacetClient());
+  });
+
+  it("reports connecting → live → reconnecting and unsubscribes on unmount", async () => {
+    await render();
+    expect(state!.connection).toBe("connecting");
+    await emit(() => handlers.onOpen?.());
+    expect(state!.connection).toBe("live");
+    await emit(() => handlers.onError?.());
+    expect(state!.connection).toBe("reconnecting");
+    await emit(() => handlers.onOpen?.());
+    expect(state!.connection).toBe("live");
+    expect(unsubscribe).not.toHaveBeenCalled();
+    await act(() => root.unmount());
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies the initial snapshot to zones, settings, statuses, and query caches", async () => {
+    const onSnapshotZones = vi.fn();
+    const sonic: SonicStatus = {
+      enabled: true,
+      modelsReady: true,
+      downloading: false,
+      running: false,
+      ffmpegAvailable: true,
+      indexedTracks: 10,
+      totalLocalTracks: 120,
+      analyzedTracks: 10,
+      headsComputedTracks: 10,
+      pendingTracks: 110,
+    };
+    const enrichment: EnrichmentStatus = {
+      enabled: true,
+      running: false,
+      totalAlbums: 12,
+      matchedAlbums: 8,
+      partialAlbums: 1,
+      unmatchedAlbums: 2,
+      failedAlbums: 1,
+      pendingAlbums: 0,
+    };
+    const recommendations = makeRecommendStatus(false);
+    await render({ defaultZoneId: LOCAL_ID, onSnapshotZones });
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([wiim, local], { sonic, enrichment, recommendations })));
+
+    expect(state!.zones.map((z) => z.zoneId)).toEqual([WIIM_ID, LOCAL_ID]);
+    expect(state!.activeZone?.zoneId).toBe(LOCAL_ID);
+    expect(state!.settings.streamMode).toBe("direct");
+    expect(state!.settings.libraryScanIntervalMin).toBe(30);
+    expect(state!.qobuzStatus?.authenticated).toBe(true);
+    expect(state!.libraryStatus?.tracks).toBe(120);
+    expect(onSnapshotZones).toHaveBeenCalledWith([wiim, local]);
+    expect(queryClient.getQueryData(queryKeys.sonic.status)).toEqual(sonic);
+    expect(queryClient.getQueryData(queryKeys.enrichment.status)).toEqual(enrichment);
+    expect(queryClient.getQueryData(queryKeys.recommendations.status)).toEqual(recommendations);
+  });
+
+  it("prefers the persisted zone over the default local device", async () => {
+    window.localStorage.setItem("tacet.selectedZoneId", WIIM_ID);
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+  });
+
+  it("accepts a plain string option as the default zone id", async () => {
+    await renderWithZones(LOCAL_ID);
+    expect(state!.activeZone?.zoneId).toBe(LOCAL_ID);
+  });
+
+  it("skips ignored stale zones when resolving the active device", async () => {
+    window.localStorage.setItem("tacet.selectedZoneId", "openhome:stale");
+    const stale = makeZone("openhome:stale", "Tacet Desktop");
+    await render({ defaultZoneId: LOCAL_ID, ignoredZoneIds: ["openhome:stale"] });
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([stale, wiim, local])));
+    expect(state!.activeZone?.zoneId).toBe(LOCAL_ID);
+  });
+
+  it("selectZone persists the choice and snaps back when a temporarily absent zone returns", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    await emit(() => state!.selectZone(WIIM_ID));
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+    expect(readSavedZoneId()).toBe(WIIM_ID);
+
+    // Speaker drops off the network: fall back to local without losing the preference.
+    await emit(() => handlers.onZonesUpdated?.({ zones: [local] }));
+    expect(state!.activeZone?.zoneId).toBe(LOCAL_ID);
+    expect(readSavedZoneId()).toBe(WIIM_ID);
+
+    // Speaker rediscovered: snap back automatically.
+    await emit(() => handlers.onZonesUpdated?.({ zones: [wiim, local] }));
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+  });
+
+  it("updates playback state from events and ignores stale or unknown-zone revisions", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    await emit(() => handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 2)));
+    expect(zoneById(LOCAL_ID)).toMatchObject({
+      revision: 2,
+      state: "playing",
+      positionSec: 42,
+      currentIndex: 0,
+      currentItemId: "qi-1",
+    });
+    expect(zoneById(LOCAL_ID).currentTrack?.title).toBe("Nardis");
+
+    await emit(() => handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 1, { state: "paused" })));
+    expect(zoneById(LOCAL_ID).state).toBe("playing");
+
+    await emit(() => handlers.onPlayback?.(makePlaybackEvent("uuid:ghost", 9)));
+    expect(state!.zones.map((z) => z.zoneId)).toEqual([WIIM_ID, LOCAL_ID]);
+  });
+
+  it("applies volume events with revision guarding", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    await emit(() => handlers.onVolume?.({ zoneId: LOCAL_ID, revision: 2, volume: 80, muted: true }));
+    expect(zoneById(LOCAL_ID)).toMatchObject({ revision: 2, volume: 80, muted: true });
+    await emit(() => handlers.onVolume?.({ zoneId: LOCAL_ID, revision: 1, volume: 10, muted: false }));
+    expect(zoneById(LOCAL_ID)).toMatchObject({ volume: 80, muted: true });
+  });
+
+  it("replaces the queue from queue events and ignores stale revisions", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    const track = makeTrack("t9", "So What");
+    await emit(() =>
+      handlers.onQueue?.({
+        zoneId: LOCAL_ID,
+        revision: 3,
+        currentIndex: 0,
+        currentItemId: "qi-9",
+        currentTrack: track,
+        items: [{ itemId: "qi-9", track }],
+      }),
+    );
+    expect(zoneById(LOCAL_ID).revision).toBe(3);
+    expect(zoneById(LOCAL_ID).queue).toEqual([{ itemId: "qi-9", track }]);
+    expect(zoneById(LOCAL_ID).currentTrack?.title).toBe("So What");
+
+    await emit(() =>
+      handlers.onQueue?.({ zoneId: LOCAL_ID, revision: 2, currentIndex: -1, items: [] }),
+    );
+    expect(zoneById(LOCAL_ID).queue).toHaveLength(1);
+  });
+
+  it("keeps newer local revisions on zonesUpdated and drops departed zones", async () => {
+    await render();
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([{ ...local, revision: 5 }])));
+    await emit(() => handlers.onZonesUpdated?.({ zones: [{ ...local, revision: 2 }] }));
+    expect(zoneById(LOCAL_ID).revision).toBe(5);
+
+    await emit(() => handlers.onZonesUpdated?.({ zones: [{ ...local, revision: 6 }, wiim] }));
+    expect(state!.zones.map((z) => [z.zoneId, z.revision])).toEqual([
+      [LOCAL_ID, 6],
+      [WIIM_ID, 1],
+    ]);
+
+    await emit(() => handlers.onZonesUpdated?.({ zones: [wiim] }));
+    expect(state!.zones.map((z) => z.zoneId)).toEqual([WIIM_ID]);
+  });
+
+  it("force-replaces zones on a fresh snapshot even when server revisions reset", async () => {
+    await render();
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([{ ...local, revision: 5 }])));
+    // Server restarted: revision counter reset, but the snapshot is authoritative.
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([{ ...local, revision: 1 }])));
+    expect(zoneById(LOCAL_ID).revision).toBe(1);
+  });
+
+  it("resyncs zones from listZones on demand and swallows resync failures", async () => {
+    await render();
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([{ ...local, revision: 5 }])));
+    vi.spyOn(tacetClient, "listZones").mockResolvedValue({ zones: [{ ...local, revision: 1 }] });
+    await emit(() => handlers.onResync?.());
+    expect(zoneById(LOCAL_ID).revision).toBe(1);
+
+    vi.spyOn(tacetClient, "listZones").mockRejectedValue(new Error("offline"));
+    await emit(() => handlers.onResync?.());
+    expect(state!.error).toBe("");
+    expect(zoneById(LOCAL_ID).revision).toBe(1);
+  });
+
+  it("upsertZone ignores older revisions and inserts new zones", async () => {
+    await render();
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([{ ...local, revision: 5 }])));
+    await emit(() => state!.upsertZone({ ...local, revision: 3, state: "playing" }));
+    expect(zoneById(LOCAL_ID).revision).toBe(5);
+    expect(zoneById(LOCAL_ID).state).toBe("stopped");
+    await emit(() => state!.upsertZone(wiim));
+    expect(state!.zones.map((z) => z.zoneId)).toEqual([LOCAL_ID, WIIM_ID]);
+  });
+
+  it("surfaces zone errors only for the active zone and clears them on demand", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    const zoneError = (zoneId: string) => ({
+      id: "err-1",
+      zoneId,
+      error: { code: "RENDERER_LOST", message: "renderer lost", retryable: true },
+      occurredAt: "2026-01-01T00:00:00Z",
+    });
+    await emit(() => handlers.onZoneError?.(zoneError(WIIM_ID)));
+    expect(state!.error).toBe("");
+    await emit(() => handlers.onZoneError?.(zoneError(LOCAL_ID)));
+    expect(state!.error).toBe("renderer lost");
+    await emit(() => state!.clearError());
+    expect(state!.error).toBe("");
+    await emit(() => handlers.onZoneError?.(zoneError(LOCAL_ID)));
+    await emit(() => state!.selectZone(WIIM_ID));
+    expect(state!.error).toBe("");
+  });
+
+  it("applies settings, qobuz, and library status events", async () => {
+    await render();
+    await emit(() => handlers.onSettingsUpdated?.({ ...baseSettings, streamMode: "direct" }));
+    expect(state!.settings.streamMode).toBe("direct");
+    await emit(() =>
+      handlers.onQobuzStatus?.({ configured: false, authenticated: false, maxFormatId: 0, maxQuality: "mp3_320" }),
+    );
+    expect(state!.qobuzStatus?.configured).toBe(false);
+    await emit(() =>
+      handlers.onLibraryUpdated?.({ configured: true, scanning: true, tracks: 130, albums: 13, etag: "e2" }),
+    );
+    expect(state!.libraryStatus).toMatchObject({ scanning: true, tracks: 130, etag: "e2" });
+  });
+
+  it("mirrors sonic and enrichment status events into the query cache", async () => {
+    await render();
+    const sonic = { enabled: true, modelsReady: false } as SonicStatus;
+    const enrichment = { enabled: false, running: true } as EnrichmentStatus;
+    await emit(() => handlers.onSonicStatus?.(sonic));
+    await emit(() => handlers.onEnrichmentStatus?.(enrichment));
+    expect(queryClient.getQueryData(queryKeys.sonic.status)).toEqual(sonic);
+    expect(queryClient.getQueryData(queryKeys.enrichment.status)).toEqual(enrichment);
+  });
+
+  it("patches settings through the client and reflects the server response", async () => {
+    await render();
+    await act(async () => {
+      await state!.setStreamMode("direct");
+    });
+    expect(tacetClient.patchSettings).toHaveBeenCalledWith({ streamMode: "direct" });
+    expect(state!.settings.streamMode).toBe("direct");
+
+    await act(async () => {
+      await state!.setLibraryAutoScan({ libraryWatchEnabled: false });
+    });
+    expect(tacetClient.patchSettings).toHaveBeenCalledWith({ libraryWatchEnabled: false });
+    expect(state!.settings.libraryWatchEnabled).toBe(false);
+  });
+
+  it("surfaces action failures as error state and clears them on the next success", async () => {
+    await render();
+    vi.spyOn(tacetClient, "patchSettings").mockRejectedValue(new Error("server said no"));
+    await act(async () => {
+      await state!.setQobuzMaxQuality("mp3_320");
+    });
+    expect(state!.error).toBe("server said no");
+
+    vi.spyOn(tacetClient, "patchSettings").mockImplementation(async (patch) => ({ ...baseSettings, ...patch }));
+    await act(async () => {
+      await state!.setStreamMode("relay");
+    });
+    expect(state!.error).toBe("");
+  });
+
+  it("refuses playback actions with a helpful error when no device is active", async () => {
+    await render();
+    await act(async () => {
+      expect(await state!.playSource({ type: "album", albumId: "a1" })).toBeUndefined();
+    });
+    expect(state!.error).toBe("No playback device selected — choose a device in the player bar");
+    await act(async () => {
+      expect(await state!.addSource({ type: "tracks", trackIds: ["t1"] })).toBeUndefined();
+      expect(await state!.startRadio("track", "t1")).toBeUndefined();
+      expect(await state!.transport("play")).toBeUndefined();
+      expect(await state!.seek(10)).toBeUndefined();
+    });
+    expect(tacetClient.zone).not.toHaveBeenCalled();
+  });
+
+  it("plays and enqueues on the active zone and upserts the returned snapshot", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    zoneApi.play.mockResolvedValue({ ...local, revision: 2, state: "playing" });
+    const source = { type: "album", albumId: "a1" } as const;
+    await act(async () => {
+      await state!.playSource(source, 3);
+    });
+    expect(tacetClient.zone).toHaveBeenCalledWith(LOCAL_ID);
+    expect(zoneApi.play).toHaveBeenCalledWith(source, 3);
+    expect(state!.activeZone).toMatchObject({ revision: 2, state: "playing" });
+
+    zoneApi.addItems.mockResolvedValue({ ...local, revision: 3 });
+    await act(async () => {
+      await state!.addSource(source);
+    });
+    expect(zoneApi.addItems).toHaveBeenCalledWith(source, { position: "end", autoplay: true });
+    await act(async () => {
+      await state!.addSource(source, "next", false);
+    });
+    expect(zoneApi.addItems).toHaveBeenCalledWith(source, { position: "next", autoplay: false });
+    expect(state!.activeZone?.revision).toBe(3);
+  });
+
+  it("forwards queue and transport controls to the active zone", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    await act(async () => {
+      await state!.transport("pause");
+      await state!.jumpItem("qi-1");
+      await state!.removeItem("qi-2");
+      await state!.clearQueue();
+      await state!.setMute(true);
+      await state!.setShuffle(true);
+      await state!.setRepeat("one");
+    });
+    expect(zoneApi.transport).toHaveBeenCalledWith("pause");
+    expect(zoneApi.jump).toHaveBeenCalledWith("qi-1");
+    expect(zoneApi.removeItem).toHaveBeenCalledWith("qi-2");
+    expect(zoneApi.clearQueue).toHaveBeenCalled();
+    expect(zoneApi.setMute).toHaveBeenCalledWith(true);
+    expect(zoneApi.setShuffle).toHaveBeenCalledWith(true);
+    expect(zoneApi.setRepeat).toHaveBeenCalledWith("one");
+  });
+
+  it("clamps and rounds seek and volume targets", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    await act(async () => {
+      await state!.seek(-4.6);
+      await state!.setVolume(150);
+    });
+    expect(zoneApi.seek).toHaveBeenCalledWith(0);
+    expect(zoneApi.setVolume).toHaveBeenCalledWith(100);
+    await act(async () => {
+      await state!.seek(12.6);
+      await state!.setVolume(-2);
+    });
+    expect(zoneApi.seek).toHaveBeenCalledWith(13);
+    expect(zoneApi.setVolume).toHaveBeenCalledWith(0);
+    await act(async () => {
+      await state!.setVolume(33.4);
+    });
+    expect(zoneApi.setVolume).toHaveBeenCalledWith(33);
+  });
+
+  it("sets quality on an explicit zone even without an active selection", async () => {
+    await render();
+    await act(async () => {
+      await state!.setZoneQuality(WIIM_ID, "opus_128");
+    });
+    expect(tacetClient.zone).toHaveBeenCalledWith(WIIM_ID);
+    expect(zoneApi.setQuality).toHaveBeenCalledWith("opus_128");
+  });
+
+  it("startRadio exposes a loading key, ignores concurrent starts, and clears on completion", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    let resolveRadio!: (value: unknown) => void;
+    zoneApi.startRadio.mockImplementation(() => new Promise((resolve) => {
+      resolveRadio = resolve;
+    }));
+
+    let first!: Promise<unknown>;
+    await act(async () => {
+      first = state!.startRadio("track", "t1", { keySuffix: "x", candidateAlbumIds: ["a1"] }) as Promise<unknown>;
+    });
+    expect(state!.radioLoadingKey).toBe("track:t1:x");
+    expect(zoneApi.startRadio).toHaveBeenCalledWith({ kind: "track", id: "t1", candidateAlbumIds: ["a1"] });
+
+    let second!: Promise<unknown>;
+    await act(async () => {
+      second = state!.startRadio("track", "t2") as Promise<unknown>;
+    });
+    expect(zoneApi.startRadio).toHaveBeenCalledTimes(1);
+    expect(await second).toBeUndefined();
+
+    await act(async () => {
+      resolveRadio({
+        zone: { ...local, revision: 2 },
+        station: { seedKind: "track", seedLabel: "Nardis Radio", trackCount: 10, sourceCounts: {} },
+      });
+      await first;
+    });
+    expect(state!.radioLoadingKey).toBeNull();
+    expect(state!.activeZone?.revision).toBe(2);
+  });
+
+  it("clears the radio loading key early when a queue event passes the start revision", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    let resolveRadio!: (value: unknown) => void;
+    zoneApi.startRadio.mockImplementation(() => new Promise((resolve) => {
+      resolveRadio = resolve;
+    }));
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = state!.startRadio("track", "t1") as Promise<unknown>;
+    });
+    expect(state!.radioLoadingKey).toBe("track:t1");
+
+    // Same revision as at start: not proof the radio queue landed yet.
+    await emit(() => handlers.onQueue?.({ zoneId: LOCAL_ID, revision: 1, currentIndex: 0, items: [] }));
+    expect(state!.radioLoadingKey).toBe("track:t1");
+    // Newer revision on the active zone: the radio queue has landed.
+    await emit(() => handlers.onQueue?.({ zoneId: LOCAL_ID, revision: 2, currentIndex: 0, items: [] }));
+    expect(state!.radioLoadingKey).toBeNull();
+
+    await act(async () => {
+      resolveRadio({
+        zone: { ...local, revision: 3 },
+        station: { seedKind: "track", seedLabel: "s", trackCount: 1, sourceCounts: {} },
+      });
+      await pending;
+    });
+    expect(state!.radioLoadingKey).toBeNull();
+  });
+
+  it("startRadio failure surfaces the error and clears the loading key", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    zoneApi.startRadio.mockRejectedValue(new Error("radio failed"));
+    await act(async () => {
+      await state!.startRadio("track", "t1");
+    });
+    expect(state!.error).toBe("radio failed");
+    expect(state!.radioLoadingKey).toBeNull();
+    // A subsequent start is allowed once the previous one finished.
+    zoneApi.startRadio.mockResolvedValue({
+      zone: local,
+      station: { seedKind: "track", seedLabel: "s", trackCount: 1, sourceCounts: {} },
+    });
+    await act(async () => {
+      await state!.startRadio("track", "t2");
+    });
+    expect(zoneApi.startRadio).toHaveBeenCalledTimes(2);
+  });
+
+  it("exposes discovering while discovery runs and adopts discovered zones", async () => {
+    let resolveDiscovery!: (value: DiscoverZonesResponse) => void;
+    vi.spyOn(tacetClient, "discoverZones").mockImplementation(() => new Promise((resolve) => {
+      resolveDiscovery = resolve;
+    }));
+    await render();
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = state!.discoverZones();
+    });
+    expect(state!.discovering).toBe(true);
+    await act(async () => {
+      resolveDiscovery({ discovered: 1, zones: [wiim] });
+      await pending;
+    });
+    expect(state!.discovering).toBe(false);
+    expect(state!.zones.map((z) => z.zoneId)).toEqual([WIIM_ID]);
+  });
+
+  it("connectZone selects and persists the new zone; failures return false with an error", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    vi.spyOn(tacetClient, "connectZone").mockResolvedValue({ zone: wiim, zones: [wiim, local] });
+    let ok!: boolean;
+    await act(async () => {
+      ok = await state!.connectZone("http://192.168.1.50:49152/");
+    });
+    expect(ok).toBe(true);
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+    expect(readSavedZoneId()).toBe(WIIM_ID);
+
+    vi.spyOn(tacetClient, "connectZone").mockRejectedValue(new Error("unreachable"));
+    await act(async () => {
+      ok = await state!.connectZone("http://192.168.1.99:49152/");
+    });
+    expect(ok).toBe(false);
+    expect(state!.error).toBe("unreachable");
+  });
+
+  it("replaces the selected zone only when it matches, persisting the swap", async () => {
+    const newLocal = makeZone("player:new", "Mac Chrome", "player");
+    await render({ defaultZoneId: LOCAL_ID });
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([wiim, local, newLocal])));
+    await emit(() => state!.selectZone(WIIM_ID));
+
+    await emit(() => state!.replaceSelectedZoneIfMatches(LOCAL_ID, "player:new"));
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+    expect(readSavedZoneId()).toBe(WIIM_ID);
+
+    await emit(() => state!.replaceSelectedZoneIfMatches(WIIM_ID, "player:new"));
+    expect(state!.activeZone?.zoneId).toBe("player:new");
+    expect(readSavedZoneId()).toBe("player:new");
+  });
+
+  it("invalidates playlist caches on playlist events and removes deleted details", async () => {
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const remove = vi.spyOn(queryClient, "removeQueries");
+    await render();
+    await emit(() => handlers.onPlaylistsUpdated?.({ playlistId: "p1" }));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.playlists.list() });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.playlists.detail("p1") });
+
+    await emit(() => handlers.onPlaylistsUpdated?.({ playlistId: "p2", deleted: true }));
+    expect(remove).toHaveBeenCalledWith({ queryKey: queryKeys.playlists.detail("p2") });
+
+    await emit(() => handlers.onPlaylistsUpdated?.(undefined as unknown as PlaylistsUpdatedEvent));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.playlists.all });
+  });
+
+  it("invalidates discover and recommendation feeds only when the engine key changes", async () => {
+    await render();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    // No engine key known yet (no snapshot): first status must not invalidate.
+    await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(true)));
+    expect(invalidate).not.toHaveBeenCalled();
+
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([], { recommendations: makeRecommendStatus(false) })));
+    invalidate.mockClear();
+    // Same engine key: nothing to refresh.
+    await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(false)));
+    expect(invalidate).not.toHaveBeenCalled();
+    // Engine finished loading: refresh recommendation-driven feeds.
+    await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(true)));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.discover.all });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["playlists", "suggestions"] });
+    expect(queryClient.getQueryData(queryKeys.recommendations.status)).toEqual(makeRecommendStatus(true));
+  });
+
+  it("tolerates unavailable localStorage when reading or saving the zone preference", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    expect(readSavedZoneId()).toBe("");
+    expect(() => saveZoneId(WIIM_ID)).not.toThrow();
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    expect(state!.activeZone?.zoneId).toBe(LOCAL_ID);
+    await emit(() => state!.selectZone(WIIM_ID));
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+  });
+
+  it("tracks the server clock offset from snapshot and playback serverTime", async () => {
+    await render();
+    expect(state!.getClockOffsetMs()).toBe(0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:10Z"));
+      await emit(() => handlers.onSnapshot?.(makeSnapshot([], { serverTime: "2026-01-01T00:00:05Z" })));
+      expect(state!.getClockOffsetMs()).toBe(5000);
+      vi.setSystemTime(new Date("2026-01-01T00:00:20Z"));
+      await emit(() =>
+        handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 2, { serverTime: "2026-01-01T00:00:18Z" })),
+      );
+      expect(state!.getClockOffsetMs()).toBe(2000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
