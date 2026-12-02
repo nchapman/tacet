@@ -14,14 +14,17 @@ use tacet_rec::{
     SeedType, TasteProfile,
 };
 
-use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
-use crate::qobuz::client::strip_bracketed_suffix;
+use crate::library::{Album, Catalog, SOURCE_LOCAL, Track};
 
 use super::RecommendService;
-use super::fusion::{RankSignal, discount_artist_fallback_z, norm_key, rank_score, z_score};
+use super::dedup::{
+    album_dedupe_key, artist_spacing_key, is_same_album, is_self_artist, track_dedupe_key,
+};
+use super::fusion::{RankSignal, norm_key, qobuz_rank_z, rank_score};
 use super::local_candidates::{score_local_index, top_k_positions};
 use super::local_index::{
-    resolve_album_row, resolve_artist_row, resolve_genre_fallback, resolve_track_row,
+    LocalArtistMeta, resolve_album_row, resolve_artist_row, resolve_genre_fallback,
+    resolve_track_row,
 };
 use super::profile::rerank_options_with_profile;
 use super::resolver::{
@@ -256,62 +259,6 @@ pub(crate) fn build_track_rec_query(
     None
 }
 
-fn album_dedupe_key(a: &Album) -> String {
-    format!(
-        "{}|{}",
-        norm_key(&a.artist),
-        norm_key(strip_bracketed_suffix(&a.title))
-    )
-}
-
-fn track_dedupe_key(t: &Track) -> String {
-    format!(
-        "{}|{}",
-        norm_key(&t.artist),
-        norm_key(strip_bracketed_suffix(&t.title))
-    )
-}
-
-/// Returns true when `cand` is the same album (or another edition/remaster/ensemble-credit
-/// variant) as `seed`, so an album never recommends itself.
-fn is_same_album(seed: &Album, cand: &Album) -> bool {
-    if cand.id == seed.id {
-        return true;
-    }
-    if !seed.mb_release_group_id.is_empty() && seed.mb_release_group_id == cand.mb_release_group_id
-    {
-        return true;
-    }
-    let st = norm_key(strip_bracketed_suffix(&seed.title));
-    let ct = norm_key(strip_bracketed_suffix(&cand.title));
-    if st.is_empty() || st != ct {
-        return false;
-    }
-    let sa = norm_key(&seed.artist);
-    let ca = norm_key(&cand.artist);
-    if sa == ca {
-        return true;
-    }
-    let min_len = sa.len().min(ca.len());
-    min_len >= 4 && (sa.starts_with(&ca) || ca.starts_with(&sa))
-}
-
-fn is_self_artist(
-    engine: Option<&RecommenderEngine>,
-    seed_artist: &str,
-    cand_artist: &str,
-) -> bool {
-    let sa = norm_key(seed_artist);
-    let ca = norm_key(cand_artist);
-    if sa.is_empty() || ca.is_empty() {
-        return false;
-    }
-    if sa == ca {
-        return true;
-    }
-    engine.is_some_and(|e| e.is_self_alias(seed_artist, cand_artist))
-}
-
 // ---------------------------------------------------------------------------
 // Unified Similar Albums
 // ---------------------------------------------------------------------------
@@ -408,6 +355,9 @@ async fn similar_albums_qobuz(
             let mut seen = HashSet::new();
             for alb in qobuz_items {
                 if is_same_album(seed, &alb) {
+                    continue;
+                }
+                if alb.track_count > 0 && alb.track_count < MIN_SIMILAR_ALBUM_TRACKS {
                     continue;
                 }
                 let key = album_dedupe_key(&alb);
@@ -513,35 +463,34 @@ fn rerank_and_cap_albums(
             if let Some((_, row, _)) = resolve_album_row(eng, &c.album) {
                 alb_pos.push(i);
                 alb_rows.push(row);
-            } else if let Some((_, row, _)) = resolve_artist_row(eng, &c.album.artist, "") {
+            } else if let Some((_, row, _)) =
+                resolve_artist_row(eng, &c.album.artist, &c.album.mb_artist_id)
+            {
                 art_pos.push(i);
                 art_rows.push(row);
             }
         }
-        if !alb_rows.is_empty() {
-            let batch = eng.score_table_rows(
-                EntityTable::ReleaseGroup,
-                &alb_rows,
-                &rq.query,
-                &rerank_opts,
-            );
-            for (k, &pos) in alb_pos.iter().enumerate() {
-                pool[pos].signal.rec_z =
-                    Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
-            }
-        }
-        if !art_rows.is_empty() {
-            let batch =
-                eng.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
-            for (k, &pos) in art_pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                pool[pos].signal.rec_z = Some(discount_artist_fallback_z(z));
+        let mut scores = vec![f32::NEG_INFINITY; pool.len()];
+        score_local_index(
+            eng,
+            EntityTable::ReleaseGroup,
+            &alb_rows,
+            &alb_pos,
+            &art_rows,
+            &art_pos,
+            &rq.query,
+            &rerank_opts,
+            &mut scores,
+        );
+        for (i, c) in pool.iter_mut().enumerate() {
+            if scores[i].is_finite() {
+                c.signal.rec_z = Some(scores[i]);
             }
         }
     }
 
     let rec_active = rec_seed.is_some();
-    let seed_ak = norm_key(seed_artist);
+    let seed_ak = artist_spacing_key(seed_artist);
     let mut scored: Vec<(Album, f32)> = pool
         .into_iter()
         .map(|c| {
@@ -559,7 +508,7 @@ fn rerank_and_cap_albums(
         if out.len() >= limit {
             break;
         }
-        let ak = norm_key(&alb.artist);
+        let ak = artist_spacing_key(&alb.artist);
         if !seed_ak.is_empty() && ak == seed_ak {
             deferred_same_artist.push(alb);
             continue;
@@ -599,7 +548,7 @@ pub async fn similar_artists(
     mode: SimilarMode,
 ) -> UnifiedArtistsResponse {
     let seed_name = artist_name.trim().to_string();
-    let local_artists = build_local_artist_meta(&svc.catalog);
+    let local_artists = svc.local_artist_meta();
     let seed_norm = norm_key(&seed_name);
     let seed_meta = local_artists.get(&seed_norm);
     let seed_mbid = seed_meta.map(|m| m.mb_artist_id.as_str()).unwrap_or("");
@@ -611,6 +560,8 @@ pub async fn similar_artists(
 
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, ArtistCand> = HashMap::new();
+    // Keep the engine for self-artist alias filtering even in Qobuz mode; rec_seed/rerank below
+    // stay gated on `uses_recommender`, so Qobuz mode still ranks in native order.
     let engine = svc.engine();
     let rec_seed = if mode.uses_recommender() {
         engine
@@ -682,60 +633,6 @@ pub async fn similar_artists(
     }
 }
 
-struct LocalArtistMeta {
-    display_name: String,
-    artwork_url: String,
-    album_count: i32,
-    track_count: i32,
-    mb_artist_id: String,
-    genre: String,
-}
-
-fn build_local_artist_meta(catalog: &Catalog) -> HashMap<String, LocalArtistMeta> {
-    let albums = catalog
-        .query_albums(&AlbumFilter {
-            source_type: SOURCE_TYPE_LOCAL.into(),
-            limit: 100_000,
-            ..Default::default()
-        })
-        .map(|(v, _)| v)
-        .unwrap_or_default();
-
-    let mut out: HashMap<String, LocalArtistMeta> = HashMap::new();
-    for a in albums {
-        if !a.available || a.artist.trim().is_empty() {
-            continue;
-        }
-        let key = norm_key(&a.artist);
-        if key.is_empty() {
-            continue;
-        }
-        out.entry(key)
-            .and_modify(|m| {
-                m.album_count += 1;
-                m.track_count += a.track_count;
-                if m.artwork_url.is_empty() && !a.artwork_url.is_empty() {
-                    m.artwork_url = a.artwork_url.clone();
-                }
-                if m.mb_artist_id.is_empty() && !a.mb_artist_id.is_empty() {
-                    m.mb_artist_id = a.mb_artist_id.clone();
-                }
-                if m.genre.is_empty() && !a.genre.is_empty() {
-                    m.genre = a.genre.clone();
-                }
-            })
-            .or_insert_with(|| LocalArtistMeta {
-                display_name: a.artist.trim().to_string(),
-                artwork_url: a.artwork_url,
-                album_count: 1,
-                track_count: a.track_count,
-                mb_artist_id: a.mb_artist_id,
-                genre: a.genre,
-            });
-    }
-    out
-}
-
 fn merge_qobuz_artists(
     items: Vec<crate::qobuz::Artist>,
     engine: Option<&RecommenderEngine>,
@@ -804,10 +701,21 @@ fn rerank_artists(
                 rows.push(row);
             }
         }
-        if !rows.is_empty() {
-            let batch = eng.score_table_rows(EntityTable::Artist, &rows, &rq.query, &rerank_opts);
-            for (k, &p) in pos.iter().enumerate() {
-                pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
+        let mut scores = vec![f32::NEG_INFINITY; pool.len()];
+        score_local_index(
+            eng,
+            EntityTable::Artist,
+            &rows,
+            &pos,
+            &[],
+            &[],
+            &rq.query,
+            &rerank_opts,
+            &mut scores,
+        );
+        for (i, c) in pool.iter_mut().enumerate() {
+            if scores[i].is_finite() {
+                c.signal.rec_z = Some(scores[i]);
             }
         }
     }
@@ -865,6 +773,10 @@ pub async fn similar_tracks(
     let has_qobuz = svc.connected_qobuz().is_some();
     let available_modes = build_available_modes(has_profile, has_qobuz);
 
+    if mode == SimilarMode::Qobuz {
+        return similar_tracks_qobuz(svc, &seed, &seed_key, limit, available_modes).await;
+    }
+
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, TrackCand> = HashMap::new();
     let engine = mode.uses_recommender().then(|| svc.engine()).flatten();
@@ -909,6 +821,51 @@ pub async fn similar_tracks(
     UnifiedTracksResponse {
         items,
         signals: signals_used,
+        available_modes,
+    }
+}
+
+/// Qobuz mode: raw Qobuz radio results in native order (dedup + seed exclusion only), matching
+/// the raw-order contract of `similar_albums_qobuz` without engine rerank or diversity caps.
+async fn similar_tracks_qobuz(
+    svc: &RecommendService,
+    seed: &Track,
+    seed_key: &str,
+    limit: usize,
+    available_modes: Vec<&'static str>,
+) -> UnifiedTracksResponse {
+    let mut items = Vec::new();
+    let mut signals = Vec::new();
+    if let Some(qb) = svc.connected_qobuz()
+        && let Some(qseed) = resolve_cached_qobuz_track(&svc.catalog, qb, seed).await
+        && let Ok(Ok(tracks)) =
+            tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qseed.track_id)).await
+        && !tracks.is_empty()
+    {
+        signals.push("qobuz");
+        let preferred = svc.catalog.prefer_local_tracks(tracks);
+        let mut seen = HashSet::new();
+        for (rank, tr) in preferred.into_iter().enumerate() {
+            if tr.id == seed.id {
+                continue;
+            }
+            let key = track_dedupe_key(&tr);
+            if key == seed_key || key == "|" || !seen.insert(key) {
+                continue;
+            }
+            items.push(UnifiedTrackItem {
+                track: tr,
+                score: qobuz_rank_z(rank),
+                sources: vec!["qobuz"],
+            });
+            if items.len() >= limit {
+                break;
+            }
+        }
+    }
+    UnifiedTracksResponse {
+        items,
+        signals,
         available_modes,
     }
 }
@@ -1194,30 +1151,34 @@ fn rerank_and_cap_tracks(
             if let Some((_, row, _)) = resolve_track_row(eng, &c.track) {
                 trk_pos.push(i);
                 trk_rows.push(row);
-            } else if let Some((_, row, _)) = resolve_artist_row(eng, &c.track.artist, "") {
+            } else if let Some((_, row, _)) =
+                resolve_artist_row(eng, &c.track.artist, &c.track.mb_artist_id)
+            {
                 art_pos.push(i);
                 art_rows.push(row);
             }
         }
-        if !trk_rows.is_empty() {
-            let batch =
-                eng.score_table_rows(EntityTable::Recording, &trk_rows, &rq.query, &rerank_opts);
-            for (k, &p) in trk_pos.iter().enumerate() {
-                pool[p].signal.rec_z = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
-            }
-        }
-        if !art_rows.is_empty() {
-            let batch =
-                eng.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, &rerank_opts);
-            for (k, &p) in art_pos.iter().enumerate() {
-                let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-                pool[p].signal.rec_z = Some(discount_artist_fallback_z(z));
+        let mut scores = vec![f32::NEG_INFINITY; pool.len()];
+        score_local_index(
+            eng,
+            EntityTable::Recording,
+            &trk_rows,
+            &trk_pos,
+            &art_rows,
+            &art_pos,
+            &rq.query,
+            &rerank_opts,
+            &mut scores,
+        );
+        for (i, c) in pool.iter_mut().enumerate() {
+            if scores[i].is_finite() {
+                c.signal.rec_z = Some(scores[i]);
             }
         }
     }
 
     let rec_active = rec_seed.is_some();
-    let seed_artist_key = norm_key(seed_artist);
+    let seed_artist_key = artist_spacing_key(seed_artist);
     let mut scored: Vec<(Track, f32, Vec<&'static str>)> = pool
         .into_iter()
         .map(|c| {
@@ -1238,7 +1199,7 @@ fn rerank_and_cap_tracks(
         if !seen_ids.insert(tr.id.clone()) {
             continue;
         }
-        let ak = norm_key(&tr.artist);
+        let ak = artist_spacing_key(&tr.artist);
         let cap = if !seed_artist_key.is_empty() && ak == seed_artist_key {
             1
         } else {

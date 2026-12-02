@@ -36,6 +36,7 @@ use super::rank::{
 };
 use super::sources::recommender::{rec_z_to_radio_score, rescore_candidates_with_options};
 use super::types::{Candidate, CandidateSource, RadioScope};
+use super::{COOLDOWN_WINDOW_SECS, FEEDBACK_WINDOW_SECS};
 
 const PLAYLIST_SUGGEST_DEFAULT_LIMIT: usize = 12;
 const PLAYLIST_SUGGEST_MAX_LIMIT: usize = 30;
@@ -58,8 +59,6 @@ const PLAYLIST_EXISTING_ALBUM_PENALTY: f32 = 0.12;
 const PLAYLIST_PERSONALIZATION: f32 = 0.12;
 const PLAYLIST_NOVELTY: f32 = 0.20;
 const PLAYLIST_LSE_TEMP: f32 = 4.0;
-const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
-const FEEDBACK_WINDOW_SECS: i64 = 90 * 24 * 3600;
 
 /// Scope of candidate sources for playlist continuation suggestions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -803,6 +802,19 @@ pub async fn suggest_for_playlist(
         Vec::new()
     };
 
+    // Upgrade remote suggestions to local editions (ISRC-first) so tracks the user owns play
+    // locally with their play history, matching Radio and the Similar shelves. Skipped for the
+    // Qobuz-only scope, which must stay pure remote.
+    if scope != PlaylistSuggestScope::Qobuz && !qobuz_cands.is_empty() {
+        let remote_tracks: Vec<Track> = qobuz_cands.iter().map(|c| c.track.clone()).collect();
+        let preferred = catalog.prefer_local_tracks(remote_tracks);
+        for (c, tr) in qobuz_cands.iter_mut().zip(preferred) {
+            c.track = tr;
+        }
+    }
+
+    let has_local_candidates = !local_cands.is_empty();
+
     // Offload Qobuz rescoring + final ranking to the blocking pool as well.
     let rec_for_rank = recommend.cloned();
     let exclude_for_rank = Arc::clone(&exclude);
@@ -881,6 +893,9 @@ pub async fn suggest_for_playlist(
     };
     if rec_active {
         signals_used.insert(0, "recommender".to_string());
+    }
+    if has_local_candidates {
+        signals_used.push("local".to_string());
     }
 
     PlaylistSuggestions {

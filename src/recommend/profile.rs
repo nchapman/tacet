@@ -17,7 +17,7 @@ use tacet_rec::{
 
 use crate::library::{Album, AlbumFilter, Catalog};
 
-use super::fusion::{discount_artist_fallback_z, z_score};
+use super::local_candidates::score_local_index;
 use super::local_index::{resolve_album_row, resolve_artist_row, resolve_track_row};
 
 /// Default personalization weight passed to `tacet-rec` (`0.0..=0.6`, adaptively gated).
@@ -189,27 +189,29 @@ pub fn rerank_albums_by_profile(
     }
 
     let opts = RerankOptions::default();
-    let mut scores: Vec<Option<f32>> = vec![None; albums.len()];
-    if !alb_rows.is_empty() {
-        let batch = engine.score_table_rows(EntityTable::ReleaseGroup, &alb_rows, &rq, &opts);
-        for (k, &pos) in alb_pos.iter().enumerate() {
-            scores[pos] = Some(z_score(batch.scores[k], batch.bg_mean, batch.bg_std));
-        }
-    }
-    if !art_rows.is_empty() {
-        let batch = engine.score_table_rows(EntityTable::Artist, &art_rows, &rq, &opts);
-        for (k, &pos) in art_pos.iter().enumerate() {
-            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            scores[pos] = Some(discount_artist_fallback_z(z));
-        }
-    }
+    let mut scores = vec![f32::NEG_INFINITY; albums.len()];
+    score_local_index(
+        engine,
+        EntityTable::ReleaseGroup,
+        &alb_rows,
+        &alb_pos,
+        &art_rows,
+        &art_pos,
+        &rq,
+        &opts,
+        &mut scores,
+    );
 
     let mut order: Vec<(usize, f32)> = scores
         .into_iter()
         .enumerate()
         .map(|(i, s)| {
             // Unmapped items sit gently below matched items in their original editorial order.
-            let rank_val = s.unwrap_or(-2.0 - 0.01 * (i as f32));
+            let rank_val = if s.is_finite() {
+                s
+            } else {
+                -2.0 - 0.01 * (i as f32)
+            };
             (i, rank_val)
         })
         .collect();

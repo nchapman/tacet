@@ -6,6 +6,7 @@
 
 pub mod bundle;
 mod bundle_manifest;
+pub mod dedup;
 pub mod fusion;
 pub mod local_candidates;
 pub mod local_index;
@@ -13,6 +14,7 @@ pub mod profile;
 pub mod resolver;
 pub mod unified;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -81,6 +83,12 @@ struct CachedIndex<T> {
     index: Arc<T>,
 }
 
+/// Catalog-only artist metadata cache (no model dependency), keyed by library generation.
+struct CachedArtistMeta {
+    generation: u64,
+    meta: Arc<HashMap<String, local_index::LocalArtistMeta>>,
+}
+
 pub struct RecommendService {
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) qobuz: Option<Arc<QobuzClient>>,
@@ -90,6 +98,7 @@ pub struct RecommendService {
     local_track_index: RwLock<Option<CachedIndex<LocalTrackRowIndex>>>,
     local_album_index: RwLock<Option<CachedIndex<LocalAlbumRowIndex>>>,
     local_artist_index: RwLock<Option<CachedIndex<LocalArtistRowIndex>>>,
+    local_artist_meta: RwLock<Option<CachedArtistMeta>>,
     local_index_build_lock: Mutex<()>,
     enabled: AtomicBool,
     loading: AtomicBool,
@@ -133,6 +142,7 @@ impl RecommendService {
             local_track_index: RwLock::new(None),
             local_album_index: RwLock::new(None),
             local_artist_index: RwLock::new(None),
+            local_artist_meta: RwLock::new(None),
             local_index_build_lock: Mutex::new(()),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
@@ -231,6 +241,61 @@ impl RecommendService {
     /// Returns the cached compact local-track row index for fast whole-library `tacet-rec`
     /// scoring, rebuilding lazily when the library generation or model version changes.
     /// Serialized via `local_track_index_build_lock` to prevent concurrent cold-cache stampedes.
+    /// Cached local artist display metadata, rebuilt lazily when the library generation changes.
+    /// Catalog-only (no model dependency), so it is available even without a loaded bundle.
+    pub(crate) fn local_artist_meta(&self) -> Arc<HashMap<String, local_index::LocalArtistMeta>> {
+        let cur_gen = self.catalog.catalog_generation();
+        if let Some(existing) = self
+            .local_artist_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && existing.generation == cur_gen
+        {
+            return Arc::clone(&existing.meta);
+        }
+        let _guard = self
+            .local_index_build_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur_gen = self.catalog.catalog_generation();
+        if let Some(existing) = self
+            .local_artist_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && existing.generation == cur_gen
+        {
+            return Arc::clone(&existing.meta);
+        }
+        let built = Arc::new(local_index::build_local_artist_meta(&self.catalog));
+        *self
+            .local_artist_meta
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedArtistMeta {
+            generation: cur_gen,
+            meta: Arc::clone(&built),
+        });
+        built
+    }
+
+    /// Drops all cached local row indexes (engine disabled or a new bundle loaded). They rebuild
+    /// lazily on next use against the current `(generation, model_version)`.
+    fn clear_local_indexes(&self) {
+        *self
+            .local_track_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .local_album_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .local_artist_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub fn local_track_index(&self) -> Option<Arc<LocalTrackRowIndex>> {
         self.cached_local_index(&self.local_track_index, |eng| {
             local_index::build_local_track_row_index(&self.catalog, eng)
@@ -439,10 +504,7 @@ impl RecommendService {
                 .taste_profile
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .local_track_index
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.clear_local_indexes();
             self.meta
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -575,10 +637,7 @@ impl RecommendService {
                     .taste_profile
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Some(taste);
-                *self
-                    .local_track_index
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.clear_local_indexes();
                 // Release old mmap/SQLite handles before pruning inactive bundle directories.
                 drop(prev_engine);
                 self.meta

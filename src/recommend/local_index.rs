@@ -61,35 +61,7 @@ fn try_resolve_barcode(engine: &RecommenderEngine, raw: &str) -> Option<(String,
     None
 }
 
-pub fn strip_edition_suffix(title: &str) -> &str {
-    let mut s = title.trim();
-    for delim in ['(', '['] {
-        if let Some(idx) = s.rfind(delim) {
-            let tail = s[idx..].to_ascii_lowercase();
-            if tail.contains("edition")
-                || tail.contains("deluxe")
-                || tail.contains("remaster")
-                || tail.contains("expanded")
-                || tail.contains("anniversary")
-                || tail.contains("bonus")
-                || tail.contains("version")
-            {
-                s = s[..idx].trim();
-            }
-        }
-    }
-    if let Some(idx) = s.rfind(':') {
-        let tail = s[idx..].to_ascii_lowercase();
-        if tail.contains("edition")
-            || tail.contains("deluxe")
-            || tail.contains("remaster")
-            || tail.contains("expanded")
-        {
-            s = s[..idx].trim();
-        }
-    }
-    s
-}
+pub use super::dedup::strip_edition_suffix;
 
 /// Resolves any album (local or Qobuz) to `(canonical_mbid, row_idx, confidence)`.
 pub fn resolve_album_row(engine: &RecommenderEngine, a: &Album) -> Option<(String, usize, f32)> {
@@ -368,6 +340,63 @@ pub fn build_local_artist_row_index(
         }
     }
     index
+}
+
+/// Display metadata for a local artist, aggregated from their available local albums. Keyed by
+/// normalized artist name; used to hydrate Similar Artists candidates without a per-request scan.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LocalArtistMeta {
+    pub display_name: String,
+    pub artwork_url: String,
+    pub album_count: i32,
+    pub track_count: i32,
+    pub mb_artist_id: String,
+    pub genre: String,
+}
+
+pub(crate) fn build_local_artist_meta(catalog: &Catalog) -> HashMap<String, LocalArtistMeta> {
+    let albums = catalog
+        .query_albums(&AlbumFilter {
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            limit: 100_000,
+            ..Default::default()
+        })
+        .map(|(v, _)| v)
+        .unwrap_or_default();
+
+    let mut out: HashMap<String, LocalArtistMeta> = HashMap::new();
+    for a in albums {
+        if !a.available || a.artist.trim().is_empty() {
+            continue;
+        }
+        let key = norm_key(&a.artist);
+        if key.is_empty() {
+            continue;
+        }
+        out.entry(key)
+            .and_modify(|m| {
+                m.album_count += 1;
+                m.track_count += a.track_count;
+                if m.artwork_url.is_empty() && !a.artwork_url.is_empty() {
+                    m.artwork_url = a.artwork_url.clone();
+                }
+                if m.mb_artist_id.is_empty() && !a.mb_artist_id.is_empty() {
+                    m.mb_artist_id = a.mb_artist_id.clone();
+                }
+                if m.genre.is_empty() && !a.genre.is_empty() {
+                    m.genre = a.genre.clone();
+                }
+            })
+            .or_insert_with(|| LocalArtistMeta {
+                display_name: a.artist.trim().to_string(),
+                artwork_url: a.artwork_url,
+                album_count: 1,
+                track_count: a.track_count,
+                mb_artist_id: a.mb_artist_id,
+                genre: a.genre,
+            });
+    }
+    out
 }
 
 #[cfg(test)]

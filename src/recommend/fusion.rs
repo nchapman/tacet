@@ -3,7 +3,7 @@
 
 /// Damping applied to unmapped fallback items (Qobuz rank) when `tacet-rec`
 /// is actively scoring the rest of the candidate pool.
-const FALLBACK_DAMPING_WHEN_REC_ACTIVE: f32 = 0.5;
+pub(crate) const FALLBACK_DAMPING_WHEN_REC_ACTIVE: f32 = 0.5;
 
 /// Signals for ranking a single candidate item.
 #[derive(Debug, Clone, Default)]

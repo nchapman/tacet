@@ -8,7 +8,8 @@ use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions};
 
 use crate::library::Catalog;
 use crate::recommend::RecommendService;
-use crate::recommend::fusion::{discount_artist_fallback_z, z_score};
+use crate::recommend::fusion::FALLBACK_DAMPING_WHEN_REC_ACTIVE;
+use crate::recommend::local_candidates::score_local_index;
 use crate::recommend::local_index::{resolve_artist_row, resolve_track_row};
 use crate::recommend::profile::rerank_options_with_profile;
 use crate::recommend::unified::{
@@ -17,10 +18,6 @@ use crate::recommend::unified::{
 
 use super::super::seed::ResolvedSeed;
 use super::super::types::Candidate;
-
-/// Damping applied to unmapped fallback candidates (Qobuz / local fallback) when
-/// `tacet-rec` is actively scoring the rest of the radio pool.
-const FALLBACK_DAMPING_WHEN_REC_ACTIVE: f32 = 0.5;
 
 /// Resolves the `tacet-rec` query vector for a radio seed so gathered candidates can be reranked.
 pub(crate) fn resolve_radio_rec_query(
@@ -89,8 +86,6 @@ pub(crate) fn rescore_candidates_with_options(
     let mut trk_rows = Vec::new();
     let mut art_pos = Vec::new();
     let mut art_rows = Vec::new();
-    let mut unmapped_pos = Vec::new();
-
     for (i, c) in candidates.iter().enumerate() {
         if let Some((_, row, _)) = resolve_track_row(&engine, &c.track) {
             trk_pos.push(i);
@@ -100,30 +95,28 @@ pub(crate) fn rescore_candidates_with_options(
         {
             art_pos.push(i);
             art_rows.push(row);
+        }
+    }
+
+    let mut scores = vec![f32::NEG_INFINITY; candidates.len()];
+    score_local_index(
+        &engine,
+        EntityTable::Recording,
+        &trk_rows,
+        &trk_pos,
+        &art_rows,
+        &art_pos,
+        &rq.query,
+        rerank_opts,
+        &mut scores,
+    );
+    for (i, c) in candidates.iter_mut().enumerate() {
+        if scores[i].is_finite() {
+            c.score = rec_z_to_radio_score(scores[i]);
         } else {
-            unmapped_pos.push(i);
+            // Unmapped fallback candidates sit gently below scored ones.
+            c.score *= FALLBACK_DAMPING_WHEN_REC_ACTIVE;
         }
-    }
-
-    if !trk_rows.is_empty() {
-        let batch =
-            engine.score_table_rows(EntityTable::Recording, &trk_rows, &rq.query, rerank_opts);
-        for (k, &pos) in trk_pos.iter().enumerate() {
-            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            candidates[pos].score = rec_z_to_radio_score(z);
-        }
-    }
-
-    if !art_rows.is_empty() {
-        let batch = engine.score_table_rows(EntityTable::Artist, &art_rows, &rq.query, rerank_opts);
-        for (k, &pos) in art_pos.iter().enumerate() {
-            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            candidates[pos].score = rec_z_to_radio_score(discount_artist_fallback_z(z));
-        }
-    }
-
-    for pos in unmapped_pos {
-        candidates[pos].score *= FALLBACK_DAMPING_WHEN_REC_ACTIVE;
     }
 }
 

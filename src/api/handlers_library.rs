@@ -1029,6 +1029,10 @@ pub async fn qobuz_album(
 
 // --- Discover ---
 
+/// Editorial Discover fetches chain several Qobuz calls; bound them well below the client-wide
+/// HTTP timeout so a slow recommendation path can't stall for tens of seconds.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(8);
+
 pub async fn discover_feed(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
@@ -1051,7 +1055,16 @@ pub async fn discover_feed(
             .as_deref(),
         Some("0" | "false" | "no")
     );
-    let mut feed = qb.discover(&genre_ids).await?;
+    let mut feed = match tokio::time::timeout(DISCOVER_TIMEOUT, qb.discover(&genre_ids)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Ok(Json(serde_json::json!({
+                "connected": true,
+                "genres": [],
+                "shelves": [],
+            })));
+        }
+    };
     for shelf in &mut feed.shelves {
         shelf.items = st
             .catalog
@@ -1088,8 +1101,36 @@ pub async fn discover_shelf(
             .or_else(|| qv.get("genre_ids"))
             .map(String::as_str),
     );
-    let mut page = qb.discover_shelf(&slug, &genre_ids, limit, offset).await?;
+    let personalize = !matches!(
+        qv.get("personalized")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "no")
+    );
+    let mut page = match tokio::time::timeout(
+        DISCOVER_TIMEOUT,
+        qb.discover_shelf(&slug, &genre_ids, limit, offset),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            return Ok(Json(serde_json::json!({
+                "slug": slug,
+                "title": "",
+                "items": [],
+                "limit": limit,
+                "offset": offset,
+                "hasMore": false,
+            })));
+        }
+    };
     page.items = st.catalog.prefer_local_albums(page.items);
+    // Rerank paginated shelves on the same profile basis as the feed so page 1 and page 2 of a
+    // shelf order consistently.
+    if personalize && let Some(rec) = st.recommend() {
+        rec.rerank_discover_albums(&mut page.items);
+    }
     Ok(Json(serde_json::to_value(page).unwrap_or_default()))
 }
 

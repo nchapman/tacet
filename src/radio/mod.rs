@@ -26,8 +26,8 @@ pub use types::{
     RadioScope, RadioSeed, RadioStation,
 };
 
-const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
-const FEEDBACK_WINDOW_SECS: i64 = 90 * 24 * 3600;
+pub(crate) const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
+pub(crate) const FEEDBACK_WINDOW_SECS: i64 = 90 * 24 * 3600;
 const DEFAULT_JITTER: f32 = 0.04;
 
 pub struct RadioEngine {

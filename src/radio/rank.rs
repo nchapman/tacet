@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tacet_rec::RecommenderEngine;
 
 use crate::library::{RecentCooldowns, SOURCE_TYPE_LOCAL, Track, TrackFeedback, normalize_isrc};
+pub(crate) use crate::recommend::dedup::artist_spacing_key;
+use crate::recommend::dedup::track_dedupe_key;
 use crate::recommend::local_index::resolve_track_row;
 
 use super::types::{Candidate, CandidateSource, RadioScope};
@@ -71,7 +73,8 @@ pub fn rank_candidates_with_signals<R: rand::Rng>(
     rec_engine: Option<&RecommenderEngine>,
     rng: &mut R,
 ) -> RankedStation {
-    let deduped = deduplicate_candidates(candidates, ctx.scope, ctx.exclude_track_ids);
+    let deduped =
+        deduplicate_candidates(candidates, ctx.scope, ctx.exclude_track_ids, ctx.seed_track);
     let mut scored: Vec<Candidate> = deduped
         .into_iter()
         .map(|mut c| {
@@ -185,7 +188,11 @@ fn deduplicate_candidates(
     candidates: Vec<Candidate>,
     scope: RadioScope,
     exclude_ids: &HashSet<String>,
+    seed_track: Option<&Track>,
 ) -> Vec<Candidate> {
+    // Exclude alternate editions of the Track Radio seed (same normalized artist+title), not
+    // just its exact id, so a remaster/reissue of the seed can't reappear in the tail.
+    let seed_key = seed_track.map(track_dedupe_key);
     let mut by_key: HashMap<String, Candidate> = HashMap::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_isrcs: HashMap<String, String> = HashMap::new();
@@ -197,12 +204,17 @@ fn deduplicate_candidates(
         if cand.track.id.is_empty() || exclude_ids.contains(&cand.track.id) {
             continue;
         }
+        if let Some(sk) = &seed_key
+            && track_dedupe_key(&cand.track) == *sk
+        {
+            continue;
+        }
         if !seen_ids.insert(cand.track.id.clone()) {
             continue;
         }
 
         let isrc = normalize_isrc(&cand.track.isrc);
-        let fallback_key = canonical_track_key(&cand.track);
+        let fallback_key = track_dedupe_key(&cand.track);
         let key = if !isrc.is_empty() {
             if let Some(existing) = seen_isrcs.get(&isrc) {
                 existing.clone()
@@ -425,55 +437,6 @@ pub(crate) fn normalize_artist_key(artist: &str) -> String {
     artist.trim().to_lowercase()
 }
 
-/// Normalizes an artist name for radio spacing and per-artist caps so ensemble
-/// credits ("Bill Evans Trio", "The Dave Brubeck Quartet", "Brad Mehldau Trio")
-/// share a spacing window and repeat budget with the leader's solo credit.
-pub(crate) fn artist_spacing_key(artist: &str) -> String {
-    const ENSEMBLE_SUFFIXES: &[&str] = &[
-        " jazz orchestra",
-        " big band",
-        " all stars",
-        " allstars",
-        " orchestra",
-        " collective",
-        " experience",
-        " ensemble",
-        " swingtet",
-        " quartet",
-        " quintet",
-        " project",
-        " sextet",
-        " septet",
-        " octet",
-        " group",
-        " trio",
-        " band",
-    ];
-    let mut s = artist.trim().to_lowercase();
-    if let Some(rest) = s.strip_prefix("the ")
-        && !rest.is_empty()
-    {
-        s = rest.to_string();
-    }
-    for suffix in ENSEMBLE_SUFFIXES {
-        if let Some(prefix) = s.strip_suffix(suffix) {
-            let trimmed = prefix.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    s
-}
-
-fn canonical_track_key(track: &Track) -> String {
-    format!(
-        "nt:{}|{}",
-        track.artist.trim().to_lowercase(),
-        track.title.trim().to_lowercase()
-    )
-}
-
 pub fn source_base_weight(source: CandidateSource) -> f32 {
     match source {
         CandidateSource::Recommender => 0.96,
@@ -510,6 +473,45 @@ mod tests {
             available: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn excludes_alternate_edition_of_track_seed() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let seed = mk_track("local:seed", "Miles Davis", "So What", "", true);
+        let candidates = vec![
+            Candidate {
+                track: mk_track("qobuz:9", "Miles Davis", "So What (Remastered)", "", false),
+                score: 0.9,
+                source: CandidateSource::QobuzDynamic,
+            },
+            Candidate {
+                track: mk_track("local:other", "Bill Evans", "Peace Piece", "", true),
+                score: 0.8,
+                source: CandidateSource::LocalFallback,
+            },
+        ];
+        let exclude: HashSet<String> = [seed.id.clone()].into_iter().collect();
+        let cooldowns = RecentCooldowns::default();
+        let feedback = HashMap::new();
+        let res = rank_candidates(
+            candidates,
+            &RankContext {
+                seed_track: Some(&seed),
+                opener_rule: OpenerRule::None,
+                exclude_track_ids: &exclude,
+                scope: RadioScope::All,
+                limit: 10,
+                cooldowns: &cooldowns,
+                feedback: &feedback,
+                now_unix: 1_700_000_000,
+                jitter: 0.0,
+            },
+            &mut rng,
+        );
+        let ids: Vec<&str> = res.tracks.iter().map(|t| t.id.as_str()).collect();
+        // The remastered reissue of the seed is excluded by normalized key, not just exact id.
+        assert_eq!(ids, vec!["local:seed", "local:other"]);
     }
 
     #[test]
