@@ -242,32 +242,25 @@ Track, Album, and Artist Radio are implemented as a modular, local-first pipelin
   │              qobuz_artist_id, qobuz_album_id, mb_artist_id, isrc        │
   └───────────────────────────────────┬─────────────────────────────────────┘
                                       │
-          ┌───────────────────────────┼───────────────────────────┐
+          ┌───────────────────────────┴───────────────────────────┐
           │         2. PARALLEL CANDIDATE SOURCES                 │
-          ▼                           ▼                           ▼
-  ┌───────────────────┐     ┌───────────────────┐       ┌───────────────────┐
-  │ Local SonicIndex  │     │ Qobuz (4s cap)    │       │ ListenBrainz (3s) │
-  │ (in-memory ~1ms)  │     │ (scope == all)    │       │ (cached 7d in DB) │
-  │                   │     │                   │       │                   │
-  │ • Track: nearest  │     │ 1. GET /radio/*   │       │ MBID ──▶ similar  │
-  │   to track vec    │     │    (1 fast call)  │       │ artists ──▶ match │
-  │ • Album/Artist:   │     │ 2. POST /dynamic/ │       │ local library     │
-  │   nearest to avg  │     │    suggest        │       │ (+ Qobuz if thin) │
-  │   centroid vec    │     │ 3. Concurrent     │       └─────────┬─────────┘
-  │                   │     │    similar_*      │                 │
-  │   weight: 0.92    │     │   weight: 0.90    │         weight: 0.80
-  └─────────┬─────────┘     └─────────┬─────────┘                 │
-            │                         │                           │
-            │               ┌─────────┴─────────┐                 │
-            │               │ Offline Fallback  │                 │
-            │               │ (local SQLite)    │                 │
-            │               │ • anchor tracks   │                 │
-            │               │ • same artist     │                 │
-            │               │ • same genre/era  │                 │
-            │               │ • top played      │                 │
-            │               │   weight: 0.45    │                 │
-            │               └─────────┬─────────┘                 │
-            └─────────────────────────┼───────────────────────────┘
+          ▼                                                       ▼
+  ┌───────────────────────────┐                   ┌───────────────────────────┐
+  │ Local metadata fallback   │                   │ Qobuz (4s cap)            │
+  │ (local SQLite, always)    │                   │ (scope == all)            │
+  │ • anchor tracks           │                   │ 1. GET /radio/*           │
+  │ • same artist             │                   │ 2. POST /dynamic/suggest  │
+  │ • same genre/era          │                   │ 3. Concurrent similar_*   │
+  │ • top played              │                   │   weight: 0.90            │
+  │   weight: 0.45            │                   └─────────────┬─────────────┘
+  └─────────────┬─────────────┘                                 │
+                └───────────────────────────┬───────────────────┘
+                                            ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ 2b. TACET-REC RERANK  (src/radio/sources/recommender.rs)                │
+  │    Score the merged pool against the seed query (+ taste profile);      │
+  │    metadata fallback keeps Radio working when no bundle is loaded.      │
+  └───────────────────────────────────┬─────────────────────────────────────┘
                                       ▼
   ┌─────────────────────────────────────────────────────────────────────────┐
   │ 3. RANK & GUARDRAILS  (src/radio/rank.rs)                               │
@@ -291,15 +284,14 @@ Track, Album, and Artist Radio are implemented as a modular, local-first pipelin
 | Stage | **Track Radio** | **Album Radio** | **Artist Radio** |
 | :--- | :--- | :--- | :--- |
 | **Opener at index 0** | **Exact selected track** (continues seamlessly if already active in the zone) | **Top-ranked track from that album** (rest spaced away from that artist) | **Top-ranked track by that artist** (rest spaced away from that artist) |
-| **Local `SonicIndex`** | Nearest neighbors to the track's 1280-d embedding | Nearest neighbors to the **centroid** of the album's analyzed tracks | Nearest neighbors to the **centroid** of the artist's analyzed tracks |
+| **Local candidates** | Local tracks scored against the seed query by `tacet-rec` | Local tracks scored against the album seed query | Local tracks scored against the artist seed query |
 | **Qobuz primary** | `GET /radio/track` + `POST /dynamic/suggest` (ISRC-resolved if local) | `GET /radio/album` + `POST /dynamic/suggest` (+ `similar_albums` if thin) | `GET /radio/artist` (+ `similar_artists` if thin) |
-| **ListenBrainz** | Uses track's `mb_artist_id` | Uses album's `mb_artist_id` | Uses artist's `mb_artist_id` |
 | **Offline fallback** | Same artist → same genre/era → top played | Album anchor → same artist → same genre/era → top played | Artist anchor → same artist → same genre/era → top played |
 
 ### Module & API Map
 - `src/radio/types.rs` — `RadioSeed`, `RadioScope`, `RadioRequest`, `Candidate`, `CandidateSource`, `RadioStation`, `RadioError`.
 - `src/radio/seed.rs` — seed resolution against local `Catalog` with Qobuz fallback.
-- `src/radio/sources/{sonic,qobuz,listenbrainz,fallback}.rs` — isolated, timeout-bounded candidate generators.
+- `src/radio/sources/{qobuz,fallback,recommender}.rs` — candidate generators (Qobuz is timeout-bounded; the recommender reranks the merged pool with `tacet-rec`).
 - `src/radio/rank.rs` — pure, I/O-free dedup, history-signal scoring, and artist spacing.
 - `src/radio/mod.rs` — `RadioEngine` orchestrator (`build_station`).
 - `src/api/handlers_radio.rs` — `POST /api/v1/zones/{zoneId}/radio` (starts playback) and `POST /api/v1/radio/preview` (dry-run station preview).

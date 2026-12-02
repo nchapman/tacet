@@ -7,6 +7,7 @@
 pub mod bundle;
 mod bundle_manifest;
 pub mod fusion;
+pub mod local_candidates;
 pub mod local_index;
 pub mod profile;
 pub mod resolver;
@@ -26,7 +27,7 @@ use crate::library::{Catalog, PREF_REC_ENABLED, PREF_REC_VARIANT};
 use crate::qobuz::Client as QobuzClient;
 
 pub use bundle::{BundleVariant, DownloadProgress};
-pub use local_index::LocalTrackRowIndex;
+pub use local_index::{LocalAlbumRowIndex, LocalArtistRowIndex, LocalTrackRowIndex};
 pub use profile::{CachedTasteProfile, TasteClusterSummary, TasteProfileSummary};
 pub use unified::{
     SimilarMode, UnifiedAlbumsResponse, UnifiedArtistItem, UnifiedArtistsResponse,
@@ -74,10 +75,10 @@ struct CachedProfileState {
     built: Option<CachedTasteProfile>,
 }
 
-struct CachedLocalTrackIndex {
+struct CachedIndex<T> {
     generation: u64,
     model_version: String,
-    index: Arc<LocalTrackRowIndex>,
+    index: Arc<T>,
 }
 
 pub struct RecommendService {
@@ -86,8 +87,10 @@ pub struct RecommendService {
     models_dir: PathBuf,
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     taste_profile: RwLock<Option<CachedProfileState>>,
-    local_track_index: RwLock<Option<CachedLocalTrackIndex>>,
-    local_track_index_build_lock: Mutex<()>,
+    local_track_index: RwLock<Option<CachedIndex<LocalTrackRowIndex>>>,
+    local_album_index: RwLock<Option<CachedIndex<LocalAlbumRowIndex>>>,
+    local_artist_index: RwLock<Option<CachedIndex<LocalArtistRowIndex>>>,
+    local_index_build_lock: Mutex<()>,
     enabled: AtomicBool,
     loading: AtomicBool,
     downloading: AtomicBool,
@@ -128,7 +131,9 @@ impl RecommendService {
             engine: RwLock::new(None),
             taste_profile: RwLock::new(None),
             local_track_index: RwLock::new(None),
-            local_track_index_build_lock: Mutex::new(()),
+            local_album_index: RwLock::new(None),
+            local_artist_index: RwLock::new(None),
+            local_index_build_lock: Mutex::new(()),
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
@@ -227,13 +232,36 @@ impl RecommendService {
     /// scoring, rebuilding lazily when the library generation or model version changes.
     /// Serialized via `local_track_index_build_lock` to prevent concurrent cold-cache stampedes.
     pub fn local_track_index(&self) -> Option<Arc<LocalTrackRowIndex>> {
+        self.cached_local_index(&self.local_track_index, |eng| {
+            local_index::build_local_track_row_index(&self.catalog, eng)
+        })
+    }
+
+    /// Cached local album row index (exact `ReleaseGroup` + `Artist` fallback), rebuilt lazily
+    /// when the library generation or loaded bundle version changes.
+    pub fn local_album_index(&self) -> Option<Arc<LocalAlbumRowIndex>> {
+        self.cached_local_index(&self.local_album_index, |eng| {
+            local_index::build_local_album_row_index(&self.catalog, eng)
+        })
+    }
+
+    /// Cached local artist row index, rebuilt lazily on library/model changes.
+    pub fn local_artist_index(&self) -> Option<Arc<LocalArtistRowIndex>> {
+        self.cached_local_index(&self.local_artist_index, |eng| {
+            local_index::build_local_artist_row_index(&self.catalog, eng)
+        })
+    }
+
+    /// Shared double-checked caching for the local row indexes. Serialized via
+    /// `local_index_build_lock` to prevent concurrent cold-cache stampedes.
+    fn cached_local_index<T>(
+        &self,
+        cell: &RwLock<Option<CachedIndex<T>>>,
+        build: impl FnOnce(&RecommenderEngine) -> T,
+    ) -> Option<Arc<T>> {
         let eng = self.engine()?;
         let cur_gen = self.catalog.catalog_generation();
-        if let Some(existing) = self
-            .local_track_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+        if let Some(existing) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref()
             && existing.generation == cur_gen
             && existing.model_version == eng.model_version
         {
@@ -241,29 +269,19 @@ impl RecommendService {
         }
 
         let _build_guard = self
-            .local_track_index_build_lock
+            .local_index_build_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cur_gen = self.catalog.catalog_generation();
-        if let Some(existing) = self
-            .local_track_index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+        if let Some(existing) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref()
             && existing.generation == cur_gen
             && existing.model_version == eng.model_version
         {
             return Some(Arc::clone(&existing.index));
         }
 
-        let built = Arc::new(local_index::build_local_track_row_index(
-            &self.catalog,
-            &eng,
-        ));
-        *self
-            .local_track_index
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(CachedLocalTrackIndex {
+        let built = Arc::new(build(&eng));
+        *cell.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedIndex {
             generation: cur_gen,
             model_version: eng.model_version.clone(),
             index: Arc::clone(&built),

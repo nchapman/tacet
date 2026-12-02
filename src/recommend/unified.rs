@@ -10,15 +10,16 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tacet_rec::{
-    ColdRecordingSeed, EntityTable, RecommenderEngine, ResolvedQuery, SeedSpec, SeedType,
-    TasteProfile,
+    ColdRecordingSeed, EntityTable, RecommenderEngine, RerankOptions, ResolvedQuery, SeedSpec,
+    SeedType, TasteProfile,
 };
 
-use crate::library::{Album, AlbumFilter, Catalog, SOURCE_TYPE_LOCAL, Track};
+use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
 use crate::qobuz::client::strip_bracketed_suffix;
 
 use super::RecommendService;
 use super::fusion::{RankSignal, discount_artist_fallback_z, norm_key, rank_score, z_score};
+use super::local_candidates::{score_local_index, top_k_positions};
 use super::local_index::{
     resolve_album_row, resolve_artist_row, resolve_genre_fallback, resolve_track_row,
 };
@@ -355,6 +356,18 @@ pub async fn similar_albums(
         signals_used.push("recommender");
     }
 
+    let profile = (mode == SimilarMode::Personalized)
+        .then(|| svc.taste_profile())
+        .flatten();
+
+    // Local candidates scored directly against the seed query so the shelf works offline.
+    if let Some(rq) = rec_seed.as_ref() {
+        let opts = rerank_options_with_profile(profile.as_deref());
+        if collect_local_albums(svc, rq, &opts, &seed, limit * 3, &mut cands) {
+            signals_used.push("local");
+        }
+    }
+
     if mode.uses_recommender()
         && let Some(qb) = svc.connected_qobuz()
     {
@@ -365,9 +378,6 @@ pub async fn similar_albums(
         }
     }
 
-    let profile = (mode == SimilarMode::Personalized)
-        .then(|| svc.taste_profile())
-        .flatten();
     let items = rerank_and_cap_albums(
         cands,
         engine.as_deref(),
@@ -613,6 +623,26 @@ pub async fn similar_artists(
         signals_used.push("recommender");
     }
 
+    let profile = (mode == SimilarMode::Personalized)
+        .then(|| svc.taste_profile())
+        .flatten();
+
+    // Local candidates scored directly against the seed query so the shelf works offline.
+    if let Some(rq) = rec_seed.as_ref() {
+        let opts = rerank_options_with_profile(profile.as_deref());
+        if collect_local_artists(
+            svc,
+            rq,
+            &opts,
+            &seed_name,
+            &local_artists,
+            limit * 3,
+            &mut cands,
+        ) {
+            signals_used.push("local");
+        }
+    }
+
     if let Some(qb) = svc.connected_qobuz()
         && let Some(qid) =
             resolve_cached_qobuz_artist_id(&svc.catalog, qb, &seed_name, qobuz_artist_id).await
@@ -636,9 +666,6 @@ pub async fn similar_artists(
     let rerank_eng = mode
         .uses_recommender()
         .then_some(engine.as_deref())
-        .flatten();
-    let profile = (mode == SimilarMode::Personalized)
-        .then(|| svc.taste_profile())
         .flatten();
     let ranked = rerank_artists(
         cands,
@@ -848,6 +875,18 @@ pub async fn similar_tracks(
         signals_used.push("recommender");
     }
 
+    let profile = (mode == SimilarMode::Personalized)
+        .then(|| svc.taste_profile())
+        .flatten();
+
+    // Local candidates scored directly against the seed query so the shelf works offline.
+    if let Some(rq) = rec_seed.as_ref() {
+        let opts = rerank_options_with_profile(profile.as_deref());
+        if collect_local_tracks(svc, rq, &opts, &seed.id, &seed_key, limit * 4, &mut cands) {
+            signals_used.push("local");
+        }
+    }
+
     if let Some(qb) = svc.connected_qobuz()
         && let Some(qseed) = resolve_cached_qobuz_track(&svc.catalog, qb, &seed).await
         && let Ok(Ok(tracks)) =
@@ -859,9 +898,6 @@ pub async fn similar_tracks(
         merge_qobuz_tracks(preferred, &seed.id, &seed_key, &mut cands);
     }
 
-    let profile = (mode == SimilarMode::Personalized)
-        .then(|| svc.taste_profile())
-        .flatten();
     let items = rerank_and_cap_tracks(
         cands,
         engine.as_deref(),
@@ -920,6 +956,218 @@ fn merge_qobuz_tracks(
                 },
             });
     }
+}
+
+/// Generates local album candidates by scoring the cached local album index against the seed
+/// query, so Similar Albums works without Qobuz. Winners carry a precomputed `rec_z`.
+fn collect_local_albums(
+    svc: &RecommendService,
+    rq: &RecQuerySeed,
+    opts: &RerankOptions,
+    seed: &Album,
+    top_k: usize,
+    cands: &mut HashMap<String, AlbumCand>,
+) -> bool {
+    let Some(engine) = svc.engine() else {
+        return false;
+    };
+    let Some(idx) = svc.local_album_index() else {
+        return false;
+    };
+    if idx.entries.is_empty() {
+        return false;
+    }
+    let mut scores = vec![f32::NEG_INFINITY; idx.entries.len()];
+    score_local_index(
+        &engine,
+        EntityTable::ReleaseGroup,
+        &idx.alb_rows,
+        &idx.alb_pos,
+        &idx.art_rows,
+        &idx.art_pos,
+        &rq.query,
+        opts,
+        &mut scores,
+    );
+    let mut found = false;
+    for (pos, z) in top_k_positions(&scores, top_k.max(24)) {
+        let entry = &idx.entries[pos];
+        if entry.album_id == seed.id {
+            continue;
+        }
+        let Some(alb) = svc.catalog.album(&entry.album_id) else {
+            continue;
+        };
+        if !alb.available || is_same_album(seed, &alb) {
+            continue;
+        }
+        // Match the Qobuz merge filter so short releases are treated identically regardless of
+        // whether the copy arrived from the local index or from Qobuz.
+        if alb.track_count > 0 && alb.track_count < MIN_SIMILAR_ALBUM_TRACKS {
+            continue;
+        }
+        let key = album_dedupe_key(&alb);
+        if key == "|" {
+            continue;
+        }
+        cands
+            .entry(key)
+            .and_modify(|e| {
+                if e.signal.rec_z.is_none_or(|p| z > p) {
+                    e.signal.rec_z = Some(z);
+                }
+                if e.album.source != SOURCE_LOCAL && alb.source == SOURCE_LOCAL {
+                    e.album = alb.clone();
+                }
+            })
+            .or_insert_with(|| AlbumCand {
+                album: alb,
+                signal: RankSignal {
+                    rec_z: Some(z),
+                    ..Default::default()
+                },
+            });
+        found = true;
+    }
+    found
+}
+
+/// Generates local artist candidates by scoring the cached local artist index against the seed
+/// query, so Similar Artists works without Qobuz.
+#[allow(clippy::too_many_arguments)]
+fn collect_local_artists(
+    svc: &RecommendService,
+    rq: &RecQuerySeed,
+    opts: &RerankOptions,
+    seed_name: &str,
+    local_artists: &HashMap<String, LocalArtistMeta>,
+    top_k: usize,
+    cands: &mut HashMap<String, ArtistCand>,
+) -> bool {
+    let Some(engine) = svc.engine() else {
+        return false;
+    };
+    let Some(idx) = svc.local_artist_index() else {
+        return false;
+    };
+    if idx.entries.is_empty() {
+        return false;
+    }
+    let mut scores = vec![f32::NEG_INFINITY; idx.entries.len()];
+    score_local_index(
+        &engine,
+        EntityTable::Artist,
+        &idx.art_rows,
+        &idx.art_pos,
+        &[],
+        &[],
+        &rq.query,
+        opts,
+        &mut scores,
+    );
+    let seed_key = norm_key(seed_name);
+    let mut found = false;
+    for (pos, z) in top_k_positions(&scores, top_k.max(24)) {
+        let entry = &idx.entries[pos];
+        if entry.norm_name == seed_key
+            || is_self_artist(Some(&engine), seed_name, &entry.display_name)
+        {
+            continue;
+        }
+        let meta = local_artists.get(&entry.norm_name);
+        cands
+            .entry(entry.norm_name.clone())
+            .and_modify(|e| {
+                if e.signal.rec_z.is_none_or(|p| z > p) {
+                    e.signal.rec_z = Some(z);
+                }
+                e.in_library = true;
+            })
+            .or_insert_with(|| ArtistCand {
+                name: meta.map_or_else(|| entry.display_name.clone(), |m| m.display_name.clone()),
+                qobuz_id: None,
+                artwork_url: meta.map_or_default(|m| m.artwork_url.clone()),
+                in_library: true,
+                album_count: meta.map_or(0, |m| m.album_count),
+                track_count: meta.map_or(0, |m| m.track_count),
+                signal: RankSignal {
+                    rec_z: Some(z),
+                    ..Default::default()
+                },
+            });
+        found = true;
+    }
+    found
+}
+
+/// Generates local track candidates by scoring the cached local track index against the seed
+/// query, so Queue → Similar works without Qobuz.
+fn collect_local_tracks(
+    svc: &RecommendService,
+    rq: &RecQuerySeed,
+    opts: &RerankOptions,
+    seed_id: &str,
+    seed_key: &str,
+    top_k: usize,
+    cands: &mut HashMap<String, TrackCand>,
+) -> bool {
+    let Some(engine) = svc.engine() else {
+        return false;
+    };
+    let Some(idx) = svc.local_track_index() else {
+        return false;
+    };
+    if idx.entries.is_empty() {
+        return false;
+    }
+    let mut scores = vec![f32::NEG_INFINITY; idx.entries.len()];
+    score_local_index(
+        &engine,
+        EntityTable::Recording,
+        &idx.trk_rows,
+        &idx.trk_pos,
+        &idx.art_rows,
+        &idx.art_pos,
+        &rq.query,
+        opts,
+        &mut scores,
+    );
+    let mut found = false;
+    for (pos, z) in top_k_positions(&scores, top_k.max(30)) {
+        let entry = &idx.entries[pos];
+        if entry.track_id == seed_id {
+            continue;
+        }
+        let Some(tr) = svc.catalog.track(&entry.track_id) else {
+            continue;
+        };
+        if !tr.available {
+            continue;
+        }
+        let key = track_dedupe_key(&tr);
+        if key == seed_key || key == "|" {
+            continue;
+        }
+        cands
+            .entry(key)
+            .and_modify(|e| {
+                if e.signal.rec_z.is_none_or(|p| z > p) {
+                    e.signal.rec_z = Some(z);
+                }
+                if e.track.source != SOURCE_LOCAL && tr.source == SOURCE_LOCAL {
+                    e.track = tr.clone();
+                }
+            })
+            .or_insert_with(|| TrackCand {
+                track: tr,
+                signal: RankSignal {
+                    rec_z: Some(z),
+                    ..Default::default()
+                },
+            });
+        found = true;
+    }
+    found
 }
 
 fn rerank_and_cap_tracks(

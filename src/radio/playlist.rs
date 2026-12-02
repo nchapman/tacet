@@ -23,7 +23,8 @@ use crate::library::{
 };
 use crate::qobuz::{Client as QobuzClient, DynamicSuggestSeed};
 use crate::recommend::RecommendService;
-use crate::recommend::fusion::{discount_artist_fallback_z, norm_key, z_score};
+use crate::recommend::fusion::norm_key;
+use crate::recommend::local_candidates::{score_local_index, top_k_positions};
 use crate::recommend::local_index::{
     resolve_artist_row, resolve_genre_fallback, resolve_track_row, strip_edition_suffix,
 };
@@ -310,51 +311,26 @@ fn rec_local_playlist_candidates(
     }
 
     let mut scores = vec![f32::NEG_INFINITY; row_index.entries.len()];
-
-    if !row_index.trk_rows.is_empty() {
-        let batch = engine.score_table_rows(
-            EntityTable::Recording,
-            &row_index.trk_rows,
-            &rq.query,
-            rerank_opts,
-        );
-        for (k, &pos) in row_index.trk_pos.iter().enumerate() {
-            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            scores[pos] = rec_z_to_radio_score(z);
-        }
-    }
-    if !row_index.art_rows.is_empty() {
-        let batch = engine.score_table_rows(
-            EntityTable::Artist,
-            &row_index.art_rows,
-            &rq.query,
-            rerank_opts,
-        );
-        for (k, &pos) in row_index.art_pos.iter().enumerate() {
-            let z = z_score(batch.scores[k], batch.bg_mean, batch.bg_std);
-            scores[pos] = rec_z_to_radio_score(discount_artist_fallback_z(z));
-        }
-    }
-
-    let mut ranked_pos: Vec<(usize, f32)> = scores
-        .into_iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_finite())
-        .collect();
+    score_local_index(
+        &engine,
+        EntityTable::Recording,
+        &row_index.trk_rows,
+        &row_index.trk_pos,
+        &row_index.art_rows,
+        &row_index.art_pos,
+        &rq.query,
+        rerank_opts,
+        &mut scores,
+    );
     // Partial selection avoids an O(N log N) full sort on 50k–100k track libraries.
-    let top_k = (limit * 16).max(512);
-    if ranked_pos.len() > top_k {
-        ranked_pos.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
-        ranked_pos.truncate(top_k);
-    }
-    ranked_pos.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let ranked_pos = top_k_positions(&scores, (limit * 16).max(512));
 
     // Keep diverse local artists, drop tracks already in the playlist or duplicate song titles
     // (e.g. EP + LP editions), and only hydrate the winning `limit` tracks from SQLite.
     let mut artist_counts: HashMap<&str, usize> = HashMap::new();
     let mut seen_titles: HashSet<(&str, &str)> = HashSet::new();
     let mut out = Vec::with_capacity(limit.min(ranked_pos.len()));
-    for (pos, score) in ranked_pos {
+    for (pos, z) in ranked_pos {
         let entry = &row_index.entries[pos];
         if exclude.ids.contains(&entry.track_id) {
             continue;
@@ -388,7 +364,7 @@ fn rec_local_playlist_candidates(
         }
         out.push(Candidate {
             track,
-            score,
+            score: rec_z_to_radio_score(z),
             source: CandidateSource::Recommender,
         });
         if out.len() >= limit {

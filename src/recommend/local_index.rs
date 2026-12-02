@@ -1,9 +1,11 @@
 //! Entity resolution helpers mapping `Catalog` tracks, albums, and artists onto `tacet-rec`
 //! embedding row indices (tier 0 MBID → tier 1 ISRC/UPC → tier 2 exact/normalized name).
 
+use std::collections::HashMap;
+
 use tacet_rec::RecommenderEngine;
 
-use crate::library::{Album, Catalog, Track, normalize_isrc};
+use crate::library::{Album, AlbumFilter, Catalog, SOURCE_TYPE_LOCAL, Track, normalize_isrc};
 
 use super::fusion::norm_key;
 
@@ -240,4 +242,198 @@ pub fn build_local_track_row_index(
     }
 
     index
+}
+
+/// Compact metadata for a single local album mapped into `tacet-rec`'s embedding tables.
+#[derive(Debug, Clone)]
+pub struct LocalAlbumRowEntry {
+    pub album_id: String,
+    pub norm_artist: String,
+    pub norm_title: String,
+}
+
+/// Pre-resolved in-memory row index for scoring all local albums against any `tacet-rec`
+/// query (exact `ReleaseGroup` first, `Artist` fallback for unmatched releases).
+#[derive(Debug, Default)]
+pub struct LocalAlbumRowIndex {
+    pub entries: Vec<LocalAlbumRowEntry>,
+    pub alb_pos: Vec<usize>,
+    pub alb_rows: Vec<usize>,
+    pub art_pos: Vec<usize>,
+    pub art_rows: Vec<usize>,
+}
+
+const MAX_LOCAL_ROW_INDEX_ALBUMS: i32 = 100_000;
+
+/// Build a `LocalAlbumRowIndex` for all currently available local albums.
+pub fn build_local_album_row_index(
+    catalog: &Catalog,
+    engine: &RecommenderEngine,
+) -> LocalAlbumRowIndex {
+    let albums = catalog
+        .query_albums(&AlbumFilter {
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            limit: MAX_LOCAL_ROW_INDEX_ALBUMS,
+            ..Default::default()
+        })
+        .map(|(v, _)| v)
+        .unwrap_or_default();
+
+    let mut index = LocalAlbumRowIndex::default();
+    for a in albums {
+        if !a.available {
+            continue;
+        }
+        let entry = LocalAlbumRowEntry {
+            album_id: a.id.clone(),
+            norm_artist: norm_key(&a.artist),
+            norm_title: norm_key(strip_edition_suffix(&a.title)),
+        };
+        if let Some((_, row, _)) = resolve_album_row(engine, &a) {
+            let pos = index.entries.len();
+            index.entries.push(entry);
+            index.alb_pos.push(pos);
+            index.alb_rows.push(row);
+        } else if let Some((_, row, _)) = resolve_artist_row(engine, &a.artist, &a.mb_artist_id) {
+            let pos = index.entries.len();
+            index.entries.push(entry);
+            index.art_pos.push(pos);
+            index.art_rows.push(row);
+        }
+    }
+    index
+}
+
+/// Compact metadata for a single local artist mapped into `tacet-rec`'s `Artist` table.
+#[derive(Debug, Clone)]
+pub struct LocalArtistRowEntry {
+    pub norm_name: String,
+    pub display_name: String,
+    pub mb_artist_id: String,
+}
+
+/// Pre-resolved in-memory row index for scoring all local artists against any `tacet-rec` query.
+#[derive(Debug, Default)]
+pub struct LocalArtistRowIndex {
+    pub entries: Vec<LocalArtistRowEntry>,
+    pub art_pos: Vec<usize>,
+    pub art_rows: Vec<usize>,
+}
+
+/// Build a `LocalArtistRowIndex` from the distinct artists present in the local album library.
+pub fn build_local_artist_row_index(
+    catalog: &Catalog,
+    engine: &RecommenderEngine,
+) -> LocalArtistRowIndex {
+    let albums = catalog
+        .query_albums(&AlbumFilter {
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            limit: MAX_LOCAL_ROW_INDEX_ALBUMS,
+            ..Default::default()
+        })
+        .map(|(v, _)| v)
+        .unwrap_or_default();
+
+    // Deduplicate artists by normalized name, keeping the first display name / MBID seen.
+    let mut artists: HashMap<String, (String, String)> = HashMap::new();
+    for a in albums {
+        if !a.available || a.artist.trim().is_empty() {
+            continue;
+        }
+        let key = norm_key(&a.artist);
+        if key.is_empty() {
+            continue;
+        }
+        artists
+            .entry(key)
+            .and_modify(|(_, mbid)| {
+                if mbid.is_empty() && !a.mb_artist_id.is_empty() {
+                    *mbid = a.mb_artist_id.clone();
+                }
+            })
+            .or_insert_with(|| (a.artist.trim().to_string(), a.mb_artist_id.clone()));
+    }
+
+    let mut index = LocalArtistRowIndex::default();
+    for (norm_name, (display_name, mb_artist_id)) in artists {
+        if let Some((_, row, _)) = resolve_artist_row(engine, &display_name, &mb_artist_id) {
+            let pos = index.entries.len();
+            index.entries.push(LocalArtistRowEntry {
+                norm_name,
+                display_name,
+                mb_artist_id,
+            });
+            index.art_pos.push(pos);
+            index.art_rows.push(row);
+        }
+    }
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{SOURCE_LOCAL, SOURCE_TYPE_LOCAL};
+    use crate::recommend::profile::tests::fixture_engine;
+    use std::sync::Arc;
+
+    fn seed_catalog() -> Arc<Catalog> {
+        let cat = Catalog::new_in_memory(vec![]);
+        let alb = Album {
+            id: "local:a1".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Album A".into(),
+            artist: "Artist A".into(),
+            mb_release_group_id: "alb-a".into(),
+            mb_artist_id: "art-a".into(),
+            available: true,
+            ..Default::default()
+        };
+        let tr = Track {
+            id: "local:t1".into(),
+            album_id: "local:a1".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Song A".into(),
+            artist: "Artist A".into(),
+            mb_recording_id: "trk-a".into(),
+            mb_artist_id: "art-a".into(),
+            available: true,
+            ..Default::default()
+        };
+        cat.store().upsert_album_with_tracks(&alb, &[tr]).unwrap();
+        cat
+    }
+
+    #[test]
+    fn track_index_resolves_local_tracks_to_recording_rows() {
+        let (engine, _dir) = fixture_engine();
+        let idx = build_local_track_row_index(&seed_catalog(), &engine);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].track_id, "local:t1");
+        assert_eq!(idx.trk_rows.len(), 1);
+        assert!(idx.art_rows.is_empty());
+    }
+
+    #[test]
+    fn album_index_resolves_local_albums_to_release_group_rows() {
+        let (engine, _dir) = fixture_engine();
+        let idx = build_local_album_row_index(&seed_catalog(), &engine);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].album_id, "local:a1");
+        assert_eq!(idx.alb_rows.len(), 1);
+        assert!(idx.art_rows.is_empty());
+    }
+
+    #[test]
+    fn artist_index_deduplicates_and_resolves_local_artists() {
+        let (engine, _dir) = fixture_engine();
+        let idx = build_local_artist_row_index(&seed_catalog(), &engine);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].display_name, "Artist A");
+        assert_eq!(idx.art_rows.len(), 1);
+    }
 }
