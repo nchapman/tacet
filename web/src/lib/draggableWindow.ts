@@ -18,14 +18,33 @@ export function startDragOnMouseDown(
   skip?: (e: MouseEvent) => boolean,
 ): () => void {
   const win = getCurrentWindow();
+  const inBand = (e: MouseEvent) => {
+    const rect = band.getBoundingClientRect();
+    return e.clientY >= rect.top && e.clientY <= rect.bottom;
+  };
   const handler = (e: MouseEvent) => {
     if (e.button !== 0) return; // left button only
-    const rect = band.getBoundingClientRect();
-    if (e.clientY < rect.top || e.clientY > rect.bottom) return; // outside the titlebar band
+    if (!inBand(e)) return; // outside the titlebar band
     if (skip?.(e)) return;
     if (e.detail === 2) void win.toggleMaximize().catch(console.error);
     else void win.startDragging().catch(console.error);
   };
+  // The overlay is pointer-events:none, so the cursor over the band would otherwise come from
+  // the content beneath (I-beam over selectable text). Show the drag affordance (plain arrow,
+  // matching the sidebar strip) on draggable spots and leave controls their own cursors.
+  let cursor = "";
+  const move = (e: MouseEvent) => {
+    const next = inBand(e) && !skip?.(e) ? "default" : "";
+    if (next !== cursor) {
+      cursor = next;
+      document.documentElement.style.cursor = next;
+    }
+  };
   document.addEventListener("mousedown", handler);
-  return () => document.removeEventListener("mousedown", handler);
+  document.addEventListener("mousemove", move);
+  return () => {
+    document.removeEventListener("mousedown", handler);
+    document.removeEventListener("mousemove", move);
+    document.documentElement.style.cursor = "";
+  };
 }

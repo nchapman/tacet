@@ -105,6 +105,21 @@ describe("desktop titlebar", () => {
     expect(api.startDragging).not.toHaveBeenCalled();
   });
 
+  it("shows the drag cursor over draggable band spots, not over controls or below the band", async () => {
+    await render(<WindowTitlebar chrome={{ style: "traffic-lights" }} />);
+    const pageContent = document.createElement("div");
+    const chip = document.createElement("button");
+    container.append(pageContent, chip);
+    const move = (el: Node, clientY = 0) =>
+      act(() => el.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientY })));
+    await move(pageContent);
+    expect(document.documentElement.style.cursor).toBe("default");
+    await move(chip);
+    expect(document.documentElement.style.cursor).toBe("");
+    await move(pageContent, 100);
+    expect(document.documentElement.style.cursor).toBe("");
+  });
+
   it("drags the window from the overlay titlebar on left-button mousedown", async () => {
     await render(<WindowTitlebar chrome={{ style: "traffic-lights" }} />);
     const header = container.querySelector("header") as HTMLElement;
