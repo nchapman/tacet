@@ -93,6 +93,14 @@ body,
   flex-shrink: 0;
   user-select: none;
 }
+/* On the wide traffic-lights layout the grid drops the titlebar row, so stage and queue
+   content start at y=0 beneath this overlay. Only the sidebar-width leading section (which
+   the sidebar clears with a spacer) may capture events there; the rest of the strip must
+   fall through so page-header and queue controls underneath stay clickable. */
+@media (min-width: 1024px) {
+  :root:not(:has(.window-buttons)) .window-titlebar { pointer-events: none; }
+  :root:not(:has(.window-buttons)) .titlebar-leading { pointer-events: auto; }
+}
 .titlebar-action {
   display: grid;
   place-items: center;

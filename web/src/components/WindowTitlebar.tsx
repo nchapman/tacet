@@ -17,7 +17,7 @@ export function WindowTitlebar({ chrome, leading }: {
 
   return (
     <header aria-label="Window titlebar" className="window-titlebar" ref={dragRef}>
-      <div className="flex items-center gap-1 px-2 lg:w-60 lg:pr-3" style={chrome.style === "traffic-lights" ? { paddingLeft: 84 } : undefined}>
+      <div className="titlebar-leading flex items-center gap-1 px-2 lg:w-60 lg:pr-3" style={chrome.style === "traffic-lights" ? { paddingLeft: 84 } : undefined}>
         {leading}
       </div>
       <div className="flex h-full items-center justify-end">

@@ -57,6 +57,10 @@ pub(super) struct ZoneInner {
     /// over a self-signed certificate (e.g. WiiM `https://192.168.x.x/data/lmp_cover_...`),
     /// proxied by `/api/v1/zones/{zoneId}/external-art`.
     pub(super) external_artwork_url: Option<String>,
+    /// True when a persisted queue was restored but Tacet has not loaded a track this session.
+    /// Lets a renderer still playing our restored queue keep Tacet's rich Track, without treating
+    /// a freshly-queued, never-started zone as owning playback. Cleared on first load.
+    pub(super) restored_unplayed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +437,7 @@ impl Manager {
                 } else {
                     None
                 };
+                let had_persisted_queue = restored.is_some();
                 let (queue, original_queue, current_index, shuffle, repeat) = match restored {
                     Some(pq) => {
                         let items = self.wrap_tracks(pq.queue);
@@ -483,6 +488,7 @@ impl Manager {
                         last_poll: Instant::now() - Duration::from_secs(60),
                         external_track: None,
                         external_artwork_url: None,
+                        restored_unplayed: had_persisted_queue,
                     }),
                 });
                 g.insert(zone_id.clone(), z);

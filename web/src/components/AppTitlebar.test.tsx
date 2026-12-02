@@ -85,6 +85,8 @@ describe("desktop titlebar", () => {
     await render(<WindowTitlebar chrome={{ style: "traffic-lights" }} />);
     expect(container.textContent).toBe("");
     expect(container.querySelector("header")).not.toBeNull();
+    // The click-through CSS rule hooks this class; keep it coupled to the component.
+    expect(container.querySelector(".window-titlebar > .titlebar-leading")).not.toBeNull();
   });
 
   it("drags the window from the overlay titlebar on left-button mousedown", async () => {

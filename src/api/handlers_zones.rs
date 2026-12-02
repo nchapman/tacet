@@ -1024,10 +1024,22 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn art_response(mime: &'static str, bytes: Bytes, cache_ctrl: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CACHE_CONTROL, cache_ctrl)
+        .header("X-Content-Type-Options", "nosniff")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 /// Proxies self-signed LAN HTTPS cover art reported by a renderer (e.g. WiiM's
 /// `https://192.168.x.x/data/lmp_cover_...jpeg`) so browsers can display external playback art.
 /// The upstream URL is read exclusively from server-side `ZoneManager` state (never from user input)
 /// and must resolve to the zone's own allowed LAN renderer IP.
+#[allow(clippy::too_many_lines)]
 pub async fn get_external_art(
     State(st): State<Arc<AppState>>,
     Path(zone_id): Path<String>,
@@ -1039,7 +1051,12 @@ pub async fn get_external_art(
     let Ok(parsed) = url::Url::parse(&raw_url) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(renderer_ip) = renderer_host.trim().parse::<std::net::IpAddr>() else {
+    // `host` comes from Url::host_str(), which brackets IPv6 literals; strip them before parsing.
+    let Ok(renderer_ip) = renderer_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let url_ip = match parsed.host() {
@@ -1059,25 +1076,29 @@ pub async fn get_external_art(
     };
 
     // Per-zone single-entry cache so AlbumArt, UltraBlurBackdrop, and multiple tabs share one fetch.
-    type ArtCacheMap = std::sync::Mutex<HashMap<String, (String, &'static str, Bytes)>>;
+    type ArtCacheMap =
+        std::sync::Mutex<HashMap<String, (String, &'static str, Bytes, std::time::Instant)>>;
     static LAN_ART_CACHE: std::sync::OnceLock<ArtCacheMap> = std::sync::OnceLock::new();
     let cache = LAN_ART_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Some((cached_url, mime, cached_bytes)) = cache
+    let entry = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&zone_id)
         .cloned()
-        && cached_url == raw_url
+        .filter(|(cached_url, ..)| cached_url == &raw_url);
+    // Honor the advertised max-age: a renderer reusing a fixed cover filename must not be
+    // served the first fetch's bytes indefinitely.
+    if let Some((_, mime, cached_bytes, fetched_at)) = &entry
+        && fetched_at.elapsed() < Duration::from_secs(300)
     {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::CONTENT_LENGTH, cached_bytes.len())
-            .header(header::CACHE_CONTROL, cache_ctrl)
-            .header("X-Content-Type-Options", "nosniff")
-            .body(axum::body::Body::from(cached_bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return art_response(mime, cached_bytes.clone(), cache_ctrl);
     }
+    // Past the TTL we refetch, but a renderer that went unreachable/sleeping must not break an
+    // already-working cover: fall back to the last good bytes for the same URL on any failure.
+    let stale_or = |status: StatusCode| match &entry {
+        Some((_, mime, cached_bytes, _)) => art_response(mime, cached_bytes.clone(), cache_ctrl),
+        None => status.into_response(),
+    };
 
     static LAN_ART_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = LAN_ART_CLIENT.get_or_init(|| {
@@ -1090,16 +1111,16 @@ pub async fn get_external_art(
     });
 
     let Ok(mut resp) = client.get(parsed).send().await else {
-        return StatusCode::BAD_GATEWAY.into_response();
+        return stale_or(StatusCode::BAD_GATEWAY);
     };
     if !resp.status().is_success() {
-        return StatusCode::NOT_FOUND.into_response();
+        return stale_or(StatusCode::NOT_FOUND);
     }
     if resp
         .content_length()
         .is_some_and(|n| n > MAX_EXTERNAL_ART_BYTES as u64)
     {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        return stale_or(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let mut bytes = Vec::with_capacity(
         resp.content_length()
@@ -1109,16 +1130,16 @@ pub async fn get_external_art(
         match resp.chunk().await {
             Ok(Some(chunk)) => {
                 if bytes.len().saturating_add(chunk.len()) > MAX_EXTERNAL_ART_BYTES {
-                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                    return stale_or(StatusCode::PAYLOAD_TOO_LARGE);
                 }
                 bytes.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(_) => return stale_or(StatusCode::BAD_GATEWAY),
         }
     }
     let Some(mime) = sniff_image_mime(&bytes) else {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        return stale_or(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     };
     let bytes = Bytes::from(bytes);
     {
@@ -1126,14 +1147,10 @@ pub async fn get_external_art(
         if guard.len() >= 32 && !guard.contains_key(&zone_id) {
             guard.clear();
         }
-        guard.insert(zone_id, (raw_url, mime, bytes.clone()));
+        guard.insert(
+            zone_id,
+            (raw_url, mime, bytes.clone(), std::time::Instant::now()),
+        );
     }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::CONTENT_LENGTH, bytes.len())
-        .header(header::CACHE_CONTROL, cache_ctrl)
-        .header("X-Content-Type-Options", "nosniff")
-        .body(axum::body::Body::from(bytes))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    art_response(mime, bytes, cache_ctrl)
 }

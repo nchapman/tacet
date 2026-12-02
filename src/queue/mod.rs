@@ -948,6 +948,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_zone_at_zero_does_not_emit_playback_events_every_poll() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let mock = Arc::new(MockPollNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:paused0".into(),
+                kind: "upnp".into(),
+                name: "Paused".into(),
+                ..Default::default()
+            },
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PAUSED".into(),
+                position: std::time::Duration::ZERO,
+                has_position: true,
+                ..Default::default()
+            }),
+        });
+        mgr.register_renderer(mock.clone());
+        mgr.test_poll_zone("upnp:paused0").await;
+        let first = mgr.zone_snapshot("upnp:paused0").unwrap();
+        mgr.test_poll_zone("upnp:paused0").await;
+        let second = mgr.zone_snapshot("upnp:paused0").unwrap();
+        // A paused zone sitting at 00:00 must not bump revision / emit on every poll.
+        assert_eq!(second.revision, first.revision);
+        assert_eq!(second.position_sec, 0);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn never_started_queue_still_detects_foreign_matching_title() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let mock = Arc::new(MockPollNative {
+            info: crate::upnp::RendererInfo {
+                id: "upnp:neverstart".into(),
+                kind: "upnp".into(),
+                name: "Never Started".into(),
+                host: "192.168.68.58".into(),
+                ..Default::default()
+            },
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                track_uri: "http://192.168.68.10:8080/media/qobuz/999.flac".into(),
+                track_meta: Some(crate::upnp::TransportTrackMeta {
+                    title: "Track 1".into(),
+                    artist: "Artist".into(),
+                    album: String::new(),
+                    artwork_url: String::new(),
+                }),
+                position: std::time::Duration::from_secs(5),
+                duration: std::time::Duration::from_secs(120),
+                has_position: true,
+                queue_index: 0,
+                has_queue_index: true,
+                ..Default::default()
+            }),
+        });
+        mgr.register_renderer(mock.clone());
+        // Queued but never started: current_uri empty, active_quality None, restored_unplayed false.
+        mgr.set_queue(
+            "upnp:neverstart",
+            vec![test_track(1), test_track(2)],
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        mgr.test_poll_zone("upnp:neverstart").await;
+        let snap = mgr.zone_snapshot("upnp:neverstart").unwrap();
+        // A foreign source playing a matching title must surface as external, not adopt the queue.
+        assert!(snap.current_item_id.is_empty());
+        assert_eq!(snap.current_track.unwrap().id, "");
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn restored_native_queue_playing_tacet_track_is_not_external() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mk_info = || crate::upnp::RendererInfo {
+            id: "upnp:restore1".into(),
+            kind: "upnp".into(),
+            name: "Restore Wiim".into(),
+            host: "192.168.68.58".into(),
+            ..Default::default()
+        };
+        // Persist a queue, then "restart" the manager (active_quality/current_uri are not restored).
+        let mgr1 = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        mgr1.register_renderer(Arc::new(MockPollNative {
+            info: mk_info(),
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus::default()),
+        }));
+        mgr1.set_queue("upnp:restore1", vec![test_track(1), test_track(2)], 0, true)
+            .await
+            .unwrap();
+        mgr1.close();
+
+        let mgr2 = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        mgr2.load_persisted_zones();
+        // The renderer is still playing Tacet's own queued track after the restart.
+        let mock = Arc::new(MockPollNative {
+            info: mk_info(),
+            status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+                state: "PLAYING".into(),
+                track_uri: "http://127.0.0.1:4320/media/local/1.flac".into(),
+                track_meta: Some(crate::upnp::TransportTrackMeta {
+                    title: "Track 1".into(),
+                    artist: "Artist".into(),
+                    album: String::new(),
+                    artwork_url: String::new(),
+                }),
+                position: std::time::Duration::from_secs(5),
+                duration: std::time::Duration::from_secs(120),
+                has_position: true,
+                queue_index: 0,
+                has_queue_index: true,
+                ..Default::default()
+            }),
+        });
+        mgr2.register_renderer(mock.clone());
+        mgr2.test_poll_zone("upnp:restore1").await;
+        let snap = mgr2.zone_snapshot("upnp:restore1").unwrap();
+        // The queued track must be adopted, not surfaced as an external track (empty id/item_id).
+        assert_eq!(snap.current_track.unwrap().id, "local:1");
+        assert!(!snap.current_item_id.is_empty());
+        assert!(mgr2.external_artwork_url("upnp:restore1").is_none());
+        mgr2.close();
+    }
+
+    #[tokio::test]
     async fn external_playback_surfaces_renderer_metadata_and_proxies_lan_https_art() {
         let cat = Catalog::new_in_memory(vec![]);
         let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
@@ -1013,6 +1142,20 @@ mod tests {
             mgr.external_artwork_url("upnp:wiim").as_deref(),
             Some("https://192.168.68.58/data/lmp_cover_2.jpeg")
         );
+
+        // Case/whitespace jitter in reported metadata for the same track must not rebuild it
+        // (which would churn revision/SSE on every poll).
+        let prev_rev_jitter = snap_same.revision;
+        {
+            let mut st = mock.status.lock().unwrap();
+            let meta = st.track_meta.as_mut().unwrap();
+            meta.title = "  CLASH ".into();
+            meta.artist = "dave".into();
+        }
+        mgr.test_poll_zone("upnp:wiim").await;
+        let snap_jitter = mgr.zone_snapshot("upnp:wiim").unwrap();
+        assert_eq!(snap_jitter.revision, prev_rev_jitter);
+        assert_eq!(snap_jitter.current_track.unwrap().title, "Clash");
 
         // Pausing then resuming an external track works even with an empty Tacet queue,
         // and stop() clears external_track immediately.

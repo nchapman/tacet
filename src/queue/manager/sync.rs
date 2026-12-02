@@ -453,7 +453,14 @@ fn apply_event_fields(
     }
     if foreign {
         if let Some(ref meta) = ev.track_meta {
-            if sync_external_track(zi, zone_id, meta, zi.status.duration, !ev.has_position) {
+            // Pass the event's own duration (zero when absent), not `status.duration`, so a new
+            // external track doesn't inherit the previous track's length on the GENA path.
+            let ev_dur = if ev.has_duration {
+                ev.duration
+            } else {
+                Duration::ZERO
+            };
+            if sync_external_track(zi, zone_id, meta, ev_dur, !ev.has_position) {
                 pb_changed = true;
             }
         } else if zi.external_track.is_none() && zi.status.state != "STOPPED" {
@@ -510,7 +517,7 @@ fn matches_queued_track_title(
         return true;
     }
     if zi.ctrl.as_queue_controller().is_some()
-        && zi.active_quality.is_some()
+        && (zi.active_quality.is_some() || zi.restored_unplayed)
         && !zi.user_stopped
         && device_queue_index.is_some_and(matches_idx)
     {
@@ -554,8 +561,12 @@ fn is_external_playback(
     // Native-queue renderers (WiiM/LinkPlay, Cast, OpenHome) may report a different/empty URI
     // after device-side auto-advance or queue jumps; if Tacet owns playback and the reported
     // title matches our current, next, or device-indexed queued track, keep Tacet's rich Track.
+    // `active_quality` is in-memory only and is not restored on restart, so also accept the match
+    // for a restored-but-unplayed queue: a renderer still playing Tacet's persisted queue must not
+    // be misclassified as external after a server restart. A freshly-queued, never-started zone is
+    // NOT covered (`restored_unplayed` false), so foreign playback there is still detected.
     if zi.ctrl.as_queue_controller().is_some()
-        && zi.active_quality.is_some()
+        && (zi.active_quality.is_some() || zi.restored_unplayed)
         && !zi.user_stopped
         && let Some(meta) = track_meta
         && matches_queued_track_title(zi, &meta.title, device_queue_index)
@@ -586,7 +597,12 @@ fn is_renderer_lan_https_url(raw: &str, renderer_host: &str) -> bool {
     if url.scheme() != "https" {
         return false;
     }
-    let Ok(renderer_ip) = renderer_host.trim().parse::<std::net::IpAddr>() else {
+    // `host` comes from Url::host_str(), which brackets IPv6 literals; strip them before parsing.
+    let Ok(renderer_ip) = renderer_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+    else {
         return false;
     };
     let url_ip = match url.host() {
@@ -666,11 +682,11 @@ fn sync_external_track(
     } else {
         0
     };
+    // Use the same normalized comparison as `same_track` so case/whitespace jitter between
+    // events doesn't rebuild the track (and churn revision/SSE) on every poll.
     let changed = match zi.external_track {
         Some(ref existing) => {
-            existing.title != meta.title
-                || existing.artist != meta.artist
-                || existing.album != meta.album
+            !same_track
                 || existing.artwork_url != display_art
                 || (effective_dur > 0 && existing.duration_sec != effective_dur)
         }
@@ -693,6 +709,10 @@ fn sync_external_track(
             available: true,
             ..Default::default()
         });
+        // Don't let a new external track inherit the previous track's length in `status.duration`
+        // (snapshot/events prefer it over the track's own duration); write the resolved value,
+        // including zero when the renderer reports none.
+        zi.status.duration = Duration::from_secs(effective_dur.max(0) as u64);
         zi.active_quality = None;
         zi.next_preloaded = false;
         zi.next_uri.clear();
@@ -790,7 +810,10 @@ fn apply_poll_status(
         if !stale_after_seek {
             let diff = zi.status.position.abs_diff(st.position);
             let pos_changed = zi.status.position != st.position;
+            // Only a *playing* renderer stuck at 0 needs a clock re-stamp; a paused/stopped zone
+            // sitting at 00:00 must not emit a playback event on every poll forever.
             let stuck_at_zero = st.position.is_zero()
+                && matches!(new_norm, PlaybackState::Playing | PlaybackState::Buffering)
                 && Utc::now().signed_duration_since(zi.position_updated_at)
                     > chrono::Duration::seconds(1);
             zi.status.position = st.position;
@@ -903,5 +926,32 @@ fn clear_preload_if_matching(z: &Zone, expected_cur: i32, next_index: i32, mark_
         zi.next_preloaded = false;
         zi.next_uri.clear();
         zi.next_index = -1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_renderer_lan_https_url;
+
+    #[test]
+    fn lan_https_art_matches_ipv6_renderer_host_with_or_without_brackets() {
+        // Url::host_str() brackets IPv6 literals; both forms must parse.
+        assert!(is_renderer_lan_https_url(
+            "https://[fd00::1]/cover.jpg",
+            "[fd00::1]"
+        ));
+        assert!(is_renderer_lan_https_url(
+            "https://[fd00::1]/cover.jpg",
+            "fd00::1"
+        ));
+        // Mismatched host or non-HTTPS must not be proxied.
+        assert!(!is_renderer_lan_https_url(
+            "https://[fd00::2]/cover.jpg",
+            "[fd00::1]"
+        ));
+        assert!(!is_renderer_lan_https_url(
+            "http://[fd00::1]/cover.jpg",
+            "[fd00::1]"
+        ));
     }
 }

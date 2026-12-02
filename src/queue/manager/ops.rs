@@ -1370,6 +1370,7 @@ impl Manager {
             zi.current_uri = media.url.clone();
             zi.external_track = None;
             zi.external_artwork_url = None;
+            zi.restored_unplayed = false;
             zi.active_quality = Some(eff_q);
             zi.user_stopped = false;
             zi.loaded_at = Instant::now();
