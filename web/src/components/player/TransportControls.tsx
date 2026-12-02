@@ -13,6 +13,7 @@ import {
 import type { RepeatMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
+import { Tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 /** Shared playback flags derived from a `ZoneSnapshot`. */
@@ -205,17 +206,19 @@ export function VolumeControl({
 }: VolumeControlProps) {
   return (
     <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        disabled={!hasZone}
-        onClick={() => onMute(!muted)}
-        aria-label={muted ? "Unmute" : "Mute"}
-        className={buttonClassName}
-      >
-        {muted || shownVol === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-      </Button>
+      <Tip label={muted ? "Unmute" : "Mute"}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={!hasZone}
+          onClick={() => onMute(!muted)}
+          aria-label={muted ? "Unmute" : "Mute"}
+          className={buttonClassName}
+        >
+          {muted || shownVol === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+        </Button>
+      </Tip>
       <Slider
         aria-label="Volume"
         min={0}

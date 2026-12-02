@@ -10,6 +10,7 @@ import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/compone
 import { RadioIconButton } from "@/components/RadioButton";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
+import { Tip } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
@@ -235,25 +236,27 @@ export const PlayerBar = memo(function PlayerBar({
         {/* Right: Output Device Popover, Radio, Queue Toggle, Volume, Expand */}
         <div className="relative z-10 flex items-center justify-end gap-1.5">
           <Popover open={devicePopoverOpen} onOpenChange={setDevicePopoverOpen}>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                aria-label="Select playback device"
-                className={cn(
-                  "inline-flex h-8 max-w-[175px] items-center gap-2 rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                  hasZone
-                    ? "border-white/[0.08] bg-white/[0.04] text-foreground/85 hover:bg-white/[0.08] hover:text-white"
-                    : "border-white/[0.06] bg-white/[0.03] text-muted-foreground hover:text-foreground",
-                )}
-              >
+            <Tip label="Select playback device">
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="Select playback device"
+                  className={cn(
+                    "inline-flex h-8 max-w-[175px] items-center gap-2 rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                    hasZone
+                      ? "border-white/[0.08] bg-white/[0.04] text-foreground/85 hover:bg-white/[0.08] hover:text-white"
+                      : "border-white/[0.06] bg-white/[0.03] text-muted-foreground hover:text-foreground",
+                  )}
+                >
                 {isBrowserActive ? (
                   <Laptop className={cn("h-3.5 w-3.5 shrink-0", playing ? "text-emerald-400" : "text-muted-foreground")} />
                 ) : (
                   <Speaker className={cn("h-3.5 w-3.5 shrink-0", playing ? "text-emerald-400" : "text-muted-foreground")} />
                 )}
-                <span className="truncate">{activeDeviceName}</span>
-              </button>
-            </PopoverTrigger>
+                  <span className="truncate">{activeDeviceName}</span>
+                </button>
+              </PopoverTrigger>
+            </Tip>
             <PopoverContent align="end" side="top" className="max-h-[calc(100dvh-110px)] overflow-y-auto">
               <DeviceList
                 zones={zones}
@@ -281,22 +284,24 @@ export const PlayerBar = memo(function PlayerBar({
             />
           )}
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            onClick={onToggleQueue}
-            aria-label="Toggle queue"
-            aria-pressed={queueOpen}
-            className={cn("relative", queueOpen && "text-emerald-400 bg-emerald-400/10")}
-          >
-            <ListOrdered className="h-4 w-4" />
-            {(activeZone?.queue?.length ?? 0) > 0 && (
-              <span className="absolute -top-1 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full border border-white/15 bg-black/75 backdrop-blur-md px-1 text-[9px] font-mono text-foreground shadow">
-                {fmtCount(activeZone!.queue.length)}
-              </span>
-            )}
-          </Button>
+          <Tip label="Toggle queue">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={onToggleQueue}
+              aria-label="Toggle queue"
+              aria-pressed={queueOpen}
+              className={cn("relative", queueOpen && "text-emerald-400 bg-emerald-400/10")}
+            >
+              <ListOrdered className="h-4 w-4" />
+              {(activeZone?.queue?.length ?? 0) > 0 && (
+                <span className="absolute -top-1 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full border border-white/15 bg-black/75 backdrop-blur-md px-1 text-[9px] font-mono text-foreground shadow">
+                  {fmtCount(activeZone!.queue.length)}
+                </span>
+              )}
+            </Button>
+          </Tip>
 
           <div className="flex items-center gap-1.5 pl-1">
             <VolumeControl
@@ -309,18 +314,19 @@ export const PlayerBar = memo(function PlayerBar({
             />
           </div>
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            disabled={!track}
-            onClick={() => openOverlay("player")}
-            aria-label="Open full screen player"
-            title="Full screen player"
-            className="text-muted-foreground hover:text-foreground"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </Button>
+          <Tip label="Full screen player">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              disabled={!track}
+              onClick={() => openOverlay("player")}
+              aria-label="Open full screen player"
+              className="text-muted-foreground hover:text-foreground"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </Button>
+          </Tip>
         </div>
       </footer>
 
