@@ -687,7 +687,6 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
         "settings": st.current_settings(),
         "qobuz": qobuz_status,
         "library": st.catalog.status(),
-        "sonic": st.sonic().map(|w| w.status()),
         "enrichment": st.enrichment().map(|w| w.status()),
         "recommendations": st.recommend().map(|r| r.status()),
     });

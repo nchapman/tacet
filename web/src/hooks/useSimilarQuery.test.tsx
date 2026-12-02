@@ -85,7 +85,7 @@ describe("useSimilarQuery", () => {
         queryKeyForMode: (mode) => ["test-similar", seed, mode],
         queryFn: async (mode) => {
           calls.push({ seed, mode });
-          return { items: [`${seed}:${mode}`], availableModes: ["personalized", "smart", "sonic"] };
+          return { items: [`${seed}:${mode}`], availableModes: ["personalized", "smart", "qobuz"] };
         },
         enabled: true,
         staleTime: 60_000,
@@ -120,7 +120,7 @@ describe("useSimilarQuery", () => {
         queryKeyForMode: (mode) => ["test-similar", seed, mode],
         queryFn: async (mode) => {
           calls.push({ seed, mode });
-          return { items: [`${seed}:${mode}`], availableModes: ["personalized", "smart", "sonic"] };
+          return { items: [`${seed}:${mode}`], availableModes: ["personalized", "smart", "qobuz"] };
         },
         enabled: true,
         staleTime: 60_000,
@@ -131,19 +131,19 @@ describe("useSimilarQuery", () => {
 
     await renderWithQuery(<Harness seed="artist-a" />);
     await act(async () => {
-      latest!.setMode("sonic");
+      latest!.setMode("qobuz");
     });
     expect(calls).toEqual([
       { seed: "artist-a", mode: "personalized" },
-      { seed: "artist-a", mode: "sonic" },
+      { seed: "artist-a", mode: "qobuz" },
     ]);
-    expect(latest!.effectiveMode).toBe("sonic");
+    expect(latest!.effectiveMode).toBe("qobuz");
 
-    // Switching to artist-b must NOT fire an extra query for ("artist-b", "sonic").
+    // Switching to artist-b must NOT fire an extra query for ("artist-b", "qobuz").
     await renderWithQuery(<Harness seed="artist-b" />);
     expect(calls).toEqual([
       { seed: "artist-a", mode: "personalized" },
-      { seed: "artist-a", mode: "sonic" },
+      { seed: "artist-a", mode: "qobuz" },
       { seed: "artist-b", mode: "personalized" },
     ]);
     expect(latest!.effectiveMode).toBe("personalized");
@@ -166,14 +166,14 @@ describe("useSimilarQuery", () => {
       return null;
     }
 
-    // Server only exposes sonic (neither personalized nor smart).
-    await renderWithQuery(<Harness availableModes={["sonic"]} />);
-    expect(latest!.effectiveMode).toBe("sonic");
+    // Server only exposes qobuz (neither personalized nor smart).
+    await renderWithQuery(<Harness availableModes={["qobuz"]} />);
+    expect(latest!.effectiveMode).toBe("qobuz");
     expect(latest!.isDefaultMode).toBe(true);
     expect(latest!.isBlendedMode).toBe(false);
 
     // Turning off Developer mode resets any user override back to default immediately,
-    // while still clamping to server-reported availableModes (["sonic"]) when smart isn't offered.
+    // while still clamping to server-reported availableModes (["qobuz"]) when smart isn't offered.
     await act(async () => {
       latest!.setMode("qobuz");
     });
@@ -183,8 +183,8 @@ describe("useSimilarQuery", () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(latest!.mode).toBe("sonic");
-    expect(latest!.effectiveMode).toBe("sonic");
+    expect(latest!.mode).toBe("qobuz");
+    expect(latest!.effectiveMode).toBe("qobuz");
     expect(latest!.debugMode).toBe(false);
   });
 

@@ -476,7 +476,6 @@ export interface SnapshotEvent {
   settings: Settings;
   qobuz: QobuzStatus;
   library: LibraryStatus;
-  sonic?: SonicStatus | null;
   enrichment?: EnrichmentStatus | null;
   recommendations?: RecommendStatus | null;
 }
@@ -640,7 +639,7 @@ export interface UnifiedTrackItem {
   sources: string[];
 }
 
-export type SimilarMode = "personalized" | "smart" | "sonic" | "qobuz";
+export type SimilarMode = "personalized" | "smart" | "qobuz";
 
 export interface UnifiedAlbumsResponse {
   items: Album[];
@@ -671,36 +670,6 @@ export interface RadioPreviewResponse {
   seedTrackId?: string;
   tracks: Track[];
   sourceCounts: Record<string, number>;
-}
-
-export interface SonicSimilarTrackItem {
-  track: Track;
-  score: number;
-}
-
-export interface SonicSimilarAlbumItem {
-  album: Album;
-  score: number;
-}
-
-export interface SonicSimilarArtistItem {
-  artist: ArtistSummary;
-  score: number;
-}
-
-export interface SonicStatus {
-  enabled: boolean;
-  modelsReady: boolean;
-  downloading: boolean;
-  running: boolean;
-  ffmpegAvailable: boolean;
-  indexedTracks: number;
-  totalLocalTracks: number;
-  analyzedTracks: number;
-  headsComputedTracks: number;
-  pendingTracks: number;
-  lastRunAt?: string | null;
-  lastError?: string | null;
 }
 
 export interface EnrichmentStatus {

@@ -8,7 +8,7 @@ coverage.out
 *.test
 
 # Frontend dependencies & Vite embedded output
-web/node_modules/
+node_modules/
 web/dist/*
 !web/dist/.gitkeep
 

@@ -4,7 +4,6 @@ use tacet_rec::RecommenderEngine;
 
 use crate::library::{RecentCooldowns, SOURCE_TYPE_LOCAL, Track, TrackFeedback, normalize_isrc};
 use crate::recommend::local_index::resolve_track_row;
-use crate::sonic::SonicIndex;
 
 use super::types::{Candidate, CandidateSource, RadioScope};
 
@@ -61,15 +60,14 @@ pub fn rank_candidates<R: rand::Rng>(
     ctx: &RankContext<'_>,
     rng: &mut R,
 ) -> RankedStation {
-    rank_candidates_with_signals(candidates, ctx, None, None, rng)
+    rank_candidates_with_signals(candidates, ctx, None, rng)
 }
 
-/// Full ranking pipeline with optional `SonicIndex` and `RecommenderEngine` for
-/// artist-graph family spacing and smooth track-to-track transitions.
+/// Full ranking pipeline with an optional `RecommenderEngine` for artist-graph
+/// family spacing and smooth track-to-track transitions.
 pub fn rank_candidates_with_signals<R: rand::Rng>(
     candidates: Vec<Candidate>,
     ctx: &RankContext<'_>,
-    sonic_index: Option<&SonicIndex>,
     rec_engine: Option<&RecommenderEngine>,
     rng: &mut R,
 ) -> RankedStation {
@@ -112,7 +110,6 @@ pub fn rank_candidates_with_signals<R: rand::Rng>(
         scored,
         target_tail,
         opener.as_ref().map(|(t, _)| t),
-        sonic_index,
         rec_engine,
     );
 
@@ -300,7 +297,6 @@ fn space_and_select(
     mut pool: Vec<Candidate>,
     limit: usize,
     seed_track: Option<&Track>,
-    sonic_index: Option<&SonicIndex>,
     rec_engine: Option<&RecommenderEngine>,
 ) -> Vec<Candidate> {
     if limit == 0 || pool.is_empty() {
@@ -321,7 +317,7 @@ fn space_and_select(
         }
     }
 
-    let has_transition = sonic_index.is_some() || rec_engine.is_some();
+    let has_transition = rec_engine.is_some();
 
     // Pass 1: strict artist window (including artist-graph family & ensemble variants) + per-artist cap + smooth transitions
     while chosen.len() < limit && !pool.is_empty() {
@@ -359,7 +355,7 @@ fn space_and_select(
 
             let trans = if has_transition {
                 prev_track
-                    .map(|p| transition_similarity(p, &c.track, sonic_index, rec_engine))
+                    .map(|p| transition_similarity(p, &c.track, rec_engine))
                     .unwrap_or(0.0)
             } else {
                 0.0
@@ -405,18 +401,12 @@ fn space_and_select(
 fn transition_similarity(
     prev: &Track,
     cand: &Track,
-    sonic_index: Option<&SonicIndex>,
     rec_engine: Option<&RecommenderEngine>,
 ) -> f32 {
     let pa = normalize_artist_key(&prev.artist);
     let ca = normalize_artist_key(&cand.artist);
     if !pa.is_empty() && pa == ca {
         return 0.0;
-    }
-    if let Some(si) = sonic_index
-        && let Some(sim) = si.similarity_between(&prev.id, &cand.id)
-    {
-        return sim;
     }
     if let Some(eng) = rec_engine
         && let (Some((_, r1, c1)), Some((_, r2, c2))) =
@@ -487,7 +477,6 @@ fn canonical_track_key(track: &Track) -> String {
 pub fn source_base_weight(source: CandidateSource) -> f32 {
     match source {
         CandidateSource::Recommender => 0.96,
-        CandidateSource::Sonic => 0.92,
         CandidateSource::QobuzDynamic => 0.90,
         CandidateSource::Shelf => 0.85,
         CandidateSource::QobuzSimilar => 0.78,
@@ -542,7 +531,7 @@ mod tests {
             Candidate {
                 track: mk_track("local:1", "Bill Evans", "Peace Piece", "US0000000002", true),
                 score: 0.70,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: mk_track("qobuz:2", "John Coltrane", "Naima", "US0000000003", false),
@@ -603,35 +592,35 @@ mod tests {
             Candidate {
                 track: mk_track("local:a2", "Artist A", "Track A2", "", true),
                 score: 0.99,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             // Frequently skipped -> penalized
             Candidate {
                 track: mk_track("local:skip", "Artist B", "Skip Me", "", true),
                 score: 0.95,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             // Recently played via ISRC cooldown -> penalized
             Candidate {
                 track: mk_track("local:cool", "Artist C", "Recent", "US1234567890", true),
                 score: 0.94,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             // Fresh, well-loved track -> should rise to #1 after seed
             Candidate {
                 track: mk_track("local:good1", "Artist D", "Good 1", "", true),
                 score: 0.85,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: mk_track("local:good2", "Artist E", "Good 2", "", true),
                 score: 0.82,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: mk_track("local:good3", "Artist F", "Good 3", "", true),
                 score: 0.80,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
         ];
 
@@ -695,17 +684,17 @@ mod tests {
             Candidate {
                 track: mk_track("local:other1", "Bill Evans", "Peace Piece", "", true),
                 score: 0.99,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: mk_track("local:other2", "John Coltrane", "Naima", "", true),
                 score: 0.92,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: alb_t2.clone(),
                 score: 0.80,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: alb_t1.clone(),

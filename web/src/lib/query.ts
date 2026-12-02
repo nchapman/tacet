@@ -147,14 +147,6 @@ export const queryKeys = {
       ["discover", "similar-albums", albumId, mode] as const,
     similarArtists: (artistId: number) => ["discover", "similar-artists", artistId] as const,
   },
-  sonic: {
-    all: ["sonic"] as const,
-    status: ["sonic", "status"] as const,
-    similarTracks: (trackId: string, limit = 5) => ["sonic", "similar-tracks", trackId, limit] as const,
-    similarAlbums: (albumId: string, limit = 12) => ["sonic", "similar-albums", albumId, limit] as const,
-    similarArtists: (artistName: string, limit = 12) =>
-      ["sonic", "similar-artists", artistName.toLowerCase(), limit] as const,
-  },
   enrichment: {
     status: ["enrichment", "status"] as const,
   },

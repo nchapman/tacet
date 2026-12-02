@@ -1,8 +1,8 @@
 //! Embedded `tacet-rec` reranker for Radio.
 //!
-//! Radio gathers local candidates from `SonicIndex` and remote candidates from Qobuz Pattern 1,
-//! then uses `tacet-rec` solely as the uniform reranker (exact recording first, shared-space
-//! artist fallback for tracks without MBIDs/ISRCs).
+//! Radio gathers local candidates from the metadata fallback and remote candidates from Qobuz
+//! Pattern 1, then uses `tacet-rec` solely as the uniform reranker (exact recording first,
+//! shared-space artist fallback for tracks without MBIDs/ISRCs).
 
 use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions};
 
@@ -18,7 +18,7 @@ use crate::recommend::unified::{
 use super::super::seed::ResolvedSeed;
 use super::super::types::Candidate;
 
-/// Damping applied to unmapped fallback candidates (Sonic / Qobuz / local fallback) when
+/// Damping applied to unmapped fallback candidates (Qobuz / local fallback) when
 /// `tacet-rec` is actively scoring the rest of the radio pool.
 const FALLBACK_DAMPING_WHEN_REC_ACTIVE: f32 = 0.5;
 
@@ -132,7 +132,6 @@ mod tests {
     use super::*;
     use crate::library::{Album, Track};
     use crate::recommend::profile::tests::{fixture_engine, fixture_profile_toward};
-    use crate::sonic::SonicIndex;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -182,7 +181,6 @@ mod tests {
         RecommendService::new(
             cat,
             None,
-            Arc::new(SonicIndex::new()),
             PathBuf::from("/nonexistent-rec-dir"),
             CancellationToken::new(),
         )
@@ -321,7 +319,7 @@ mod tests {
             Candidate {
                 track: mapped_track(),
                 score: 0.9,
-                source: CandidateSource::Sonic,
+                source: CandidateSource::LocalFallback,
             },
             Candidate {
                 track: Track {

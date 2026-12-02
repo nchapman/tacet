@@ -1,9 +1,9 @@
 //! Unified recommendation pipelines for Similar Albums, Similar Artists, and Similar Tracks.
 //!
-//! Each pipeline gathers candidates from `SonicIndex` (local) and Qobuz Pattern 1 (remote),
+//! Each pipeline gathers candidates from the local library and Qobuz Pattern 1 (remote),
 //! then lets `tacet-rec` rerank the entire pool uniformly (with optional additive boosts and
-//! graceful Sonic / Qobuz rank fallback for items `tacet-rec` cannot score). If neither Sonic
-//! nor Qobuz produces candidates, nothing is shown.
+//! graceful Qobuz rank fallback for items `tacet-rec` cannot score). If no source produces
+//! candidates, nothing is shown.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -14,9 +14,8 @@ use tacet_rec::{
     TasteProfile,
 };
 
-use crate::library::{Album, AlbumFilter, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
+use crate::library::{Album, AlbumFilter, Catalog, SOURCE_TYPE_LOCAL, Track};
 use crate::qobuz::client::strip_bracketed_suffix;
-use crate::sonic::{MODEL_VERSION, SonicIndex};
 
 use super::RecommendService;
 use super::fusion::{RankSignal, discount_artist_fallback_z, norm_key, rank_score, z_score};
@@ -42,8 +41,6 @@ pub enum SimilarMode {
     Personalized,
     /// Unified pool (local + Qobuz) reranked by `tacet-rec` without profile personalization.
     Smart,
-    /// Pure local `SonicIndex` acoustic similarity.
-    Sonic,
     /// Raw Qobuz similar/radio results in Qobuz's native order.
     Qobuz,
 }
@@ -53,9 +50,8 @@ impl SimilarMode {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("personalized") => Ok(Self::Personalized),
             Some("smart") => Ok(Self::Smart),
-            Some("sonic") => Ok(Self::Sonic),
             Some("qobuz") => Ok(Self::Qobuz),
-            _ => Err("mode must be one of: personalized, smart, sonic, qobuz"),
+            _ => Err("mode must be one of: personalized, smart, qobuz"),
         }
     }
 
@@ -64,15 +60,12 @@ impl SimilarMode {
     }
 }
 
-fn build_available_modes(has_profile: bool, has_sonic: bool, has_qobuz: bool) -> Vec<&'static str> {
-    let mut modes = Vec::with_capacity(4);
+fn build_available_modes(has_profile: bool, has_qobuz: bool) -> Vec<&'static str> {
+    let mut modes = Vec::with_capacity(3);
     if has_profile {
         modes.push("personalized");
     }
     modes.push("smart");
-    if has_sonic {
-        modes.push("sonic");
-    }
     if has_qobuz {
         modes.push("qobuz");
     }
@@ -345,15 +338,8 @@ pub async fn similar_albums(
     };
 
     let has_qobuz = svc.connected_qobuz().is_some();
-    let has_sonic = !svc.sonic.is_empty()
-        && seed.source == SOURCE_LOCAL
-        && svc
-            .catalog
-            .sonic_track_groups(MODEL_VERSION)
-            .map(|rows| rows.iter().any(|(_, alb_id, _)| alb_id == &seed.id))
-            .unwrap_or(false);
     let has_profile = svc.taste_profile().is_some();
-    let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
+    let available_modes = build_available_modes(has_profile, has_qobuz);
 
     if mode == SimilarMode::Qobuz {
         return similar_albums_qobuz(svc, &seed, limit, available_modes).await;
@@ -369,9 +355,6 @@ pub async fn similar_albums(
         signals_used.push("recommender");
     }
 
-    if collect_sonic_albums(&svc.catalog, &svc.sonic, &seed, limit * 3, &mut cands) {
-        signals_used.push("sonic");
-    }
     if mode.uses_recommender()
         && let Some(qb) = svc.connected_qobuz()
     {
@@ -448,89 +431,6 @@ async fn resolve_seed_album(svc: &RecommendService, album_id: &str) -> Option<Al
             .and_then(Result::ok);
     }
     None
-}
-
-/// Computes `(mean, std)` over centroid-to-centroid cosine similarities with a conservative
-/// `std` floor so small libraries never inflate tiny centroid differences into extreme z-scores.
-fn group_centroid_stats(matches: &[(String, f32)]) -> (f32, f32) {
-    if matches.len() < 3 {
-        return (0.75, 0.15);
-    }
-    let n = matches.len() as f32;
-    let mean = matches.iter().map(|(_, s)| *s).sum::<f32>() / n;
-    let var = matches
-        .iter()
-        .map(|(_, s)| {
-            let d = *s - mean;
-            d * d
-        })
-        .sum::<f32>()
-        / n;
-    (mean, var.sqrt().max(0.10))
-}
-
-fn collect_sonic_albums(
-    catalog: &Catalog,
-    sonic: &SonicIndex,
-    seed: &Album,
-    top_k: usize,
-    cands: &mut HashMap<String, AlbumCand>,
-) -> bool {
-    if sonic.is_empty() {
-        return false;
-    }
-    let Ok(rows) = catalog.sonic_track_groups(MODEL_VERSION) else {
-        return false;
-    };
-    let mut by_album: HashMap<String, Vec<String>> = HashMap::new();
-    for (track_id, alb_id, _artist) in rows {
-        if !alb_id.is_empty() {
-            by_album.entry(alb_id).or_default().push(track_id);
-        }
-    }
-    let group_count = by_album.len();
-    if !by_album.contains_key(&seed.id) {
-        return false;
-    }
-    // Score against all local album centroids so background stats match centroid-vs-centroid scale
-    let all_matches = sonic.similar_groups(&seed.id, by_album, group_count.max(1));
-    if all_matches.is_empty() {
-        return false;
-    }
-    let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
-
-    for (alb_id, sim) in all_matches.into_iter().take(top_k.max(24)) {
-        if alb_id == seed.id {
-            continue;
-        }
-        let Some(alb) = catalog.album(&alb_id) else {
-            continue;
-        };
-        if is_same_album(seed, &alb) {
-            continue;
-        }
-        let key = album_dedupe_key(&alb);
-        if key == "|" {
-            continue;
-        }
-        let z = z_score(sim, bg_mean, bg_std);
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                e.signal.sonic_z = Some(z);
-                if e.album.source != SOURCE_LOCAL && alb.source == SOURCE_LOCAL {
-                    e.album = alb.clone();
-                }
-            })
-            .or_insert_with(|| AlbumCand {
-                album: alb,
-                signal: RankSignal {
-                    sonic_z: Some(z),
-                    ..Default::default()
-                },
-            });
-    }
-    true
 }
 
 async fn fetch_qobuz_similar_albums(
@@ -696,15 +596,8 @@ pub async fn similar_artists(
     let seed_genre = seed_meta.map(|m| m.genre.as_str()).unwrap_or("");
 
     let has_qobuz = svc.connected_qobuz().is_some();
-    let has_sonic = !svc.sonic.is_empty()
-        && !seed_norm.is_empty()
-        && svc
-            .catalog
-            .sonic_track_groups(MODEL_VERSION)
-            .map(|rows| rows.iter().any(|(_, _, a)| norm_key(a) == seed_norm))
-            .unwrap_or(false);
     let has_profile = svc.taste_profile().is_some();
-    let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
+    let available_modes = build_available_modes(has_profile, has_qobuz);
 
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, ArtistCand> = HashMap::new();
@@ -720,22 +613,7 @@ pub async fn similar_artists(
         signals_used.push("recommender");
     }
 
-    if mode != SimilarMode::Qobuz
-        && collect_sonic_artists(
-            &svc.catalog,
-            &svc.sonic,
-            engine.as_deref(),
-            &seed_name,
-            &local_artists,
-            limit * 3,
-            &mut cands,
-        )
-    {
-        signals_used.push("sonic");
-    }
-
-    if mode != SimilarMode::Sonic
-        && let Some(qb) = svc.connected_qobuz()
+    if let Some(qb) = svc.connected_qobuz()
         && let Some(qid) =
             resolve_cached_qobuz_artist_id(&svc.catalog, qb, &seed_name, qobuz_artist_id).await
         && let Ok(Ok(items)) = tokio::time::timeout(
@@ -829,69 +707,6 @@ fn build_local_artist_meta(catalog: &Catalog) -> HashMap<String, LocalArtistMeta
             });
     }
     out
-}
-
-fn collect_sonic_artists(
-    catalog: &Catalog,
-    sonic: &SonicIndex,
-    engine: Option<&RecommenderEngine>,
-    seed_name: &str,
-    local_artists: &HashMap<String, LocalArtistMeta>,
-    top_k: usize,
-    cands: &mut HashMap<String, ArtistCand>,
-) -> bool {
-    if sonic.is_empty() {
-        return false;
-    }
-    let Ok(rows) = catalog.sonic_track_groups(MODEL_VERSION) else {
-        return false;
-    };
-    let mut by_artist: HashMap<String, Vec<String>> = HashMap::new();
-    let mut display_names: HashMap<String, String> = HashMap::new();
-    for (track_id, _alb_id, artist) in rows {
-        let key = norm_key(&artist);
-        if !key.is_empty() {
-            display_names
-                .entry(key.clone())
-                .or_insert_with(|| artist.trim().to_string());
-            by_artist.entry(key).or_default().push(track_id);
-        }
-    }
-    let seed_key = norm_key(seed_name);
-    let group_count = by_artist.len();
-    if !by_artist.contains_key(&seed_key) {
-        return false;
-    }
-    let all_matches = sonic.similar_groups(&seed_key, by_artist, group_count.max(1));
-    if all_matches.is_empty() {
-        return false;
-    }
-    let (bg_mean, bg_std) = group_centroid_stats(&all_matches);
-
-    for (key, sim) in all_matches.into_iter().take(top_k.max(24)) {
-        let name = display_names.get(&key).cloned().unwrap_or_default();
-        if key == seed_key || is_self_artist(engine, seed_name, &name) {
-            continue;
-        }
-        let meta = local_artists.get(&key);
-        let z = z_score(sim, bg_mean, bg_std);
-        cands
-            .entry(key)
-            .and_modify(|e| e.signal.sonic_z = Some(z))
-            .or_insert_with(|| ArtistCand {
-                name: meta.map_or(name, |m| m.display_name.clone()),
-                qobuz_id: None,
-                artwork_url: meta.map_or_default(|m| m.artwork_url.clone()),
-                in_library: true,
-                album_count: meta.map_or(0, |m| m.album_count),
-                track_count: meta.map_or(0, |m| m.track_count),
-                signal: RankSignal {
-                    sonic_z: Some(z),
-                    ..Default::default()
-                },
-            });
-    }
-    true
 }
 
 fn merge_qobuz_artists(
@@ -1021,8 +836,7 @@ pub async fn similar_tracks(
     let seed_key = track_dedupe_key(&seed);
     let has_profile = svc.taste_profile().is_some();
     let has_qobuz = svc.connected_qobuz().is_some();
-    let has_sonic = svc.sonic.track_vector(&seed.id).is_some();
-    let available_modes = build_available_modes(has_profile, has_sonic, has_qobuz);
+    let available_modes = build_available_modes(has_profile, has_qobuz);
 
     let mut signals_used: Vec<&'static str> = Vec::new();
     let mut cands: HashMap<String, TrackCand> = HashMap::new();
@@ -1034,21 +848,7 @@ pub async fn similar_tracks(
         signals_used.push("recommender");
     }
 
-    if mode != SimilarMode::Qobuz
-        && collect_sonic_tracks(
-            &svc.catalog,
-            &svc.sonic,
-            &seed.id,
-            &seed_key,
-            limit * 4,
-            &mut cands,
-        )
-    {
-        signals_used.push("sonic");
-    }
-
-    if mode != SimilarMode::Sonic
-        && let Some(qb) = svc.connected_qobuz()
+    if let Some(qb) = svc.connected_qobuz()
         && let Some(qseed) = resolve_cached_qobuz_track(&svc.catalog, qb, &seed).await
         && let Ok(Ok(tracks)) =
             tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.radio_track(qseed.track_id)).await
@@ -1091,50 +891,6 @@ async fn resolve_seed_track(svc: &RecommendService, track_id: &str) -> Option<Tr
             .and_then(Result::ok);
     }
     None
-}
-
-fn collect_sonic_tracks(
-    catalog: &Catalog,
-    sonic: &SonicIndex,
-    seed_id: &str,
-    seed_key: &str,
-    top_k: usize,
-    cands: &mut HashMap<String, TrackCand>,
-) -> bool {
-    let Some(seed_vec) = sonic.track_vector(seed_id) else {
-        return false;
-    };
-    let (bg_mean, bg_std) = sonic.background_stats(&seed_vec);
-    let matches = sonic.similar_tracks(seed_id, top_k.max(30));
-    if matches.is_empty() {
-        return false;
-    }
-    for (tid, sim) in matches {
-        let Some(tr) = catalog.track(&tid) else {
-            continue;
-        };
-        let key = track_dedupe_key(&tr);
-        if key == seed_key || key == "|" {
-            continue;
-        }
-        let z = z_score(sim, bg_mean, bg_std);
-        cands
-            .entry(key)
-            .and_modify(|e| {
-                e.signal.sonic_z = Some(z);
-                if e.track.source != SOURCE_LOCAL && tr.source == SOURCE_LOCAL {
-                    e.track = tr.clone();
-                }
-            })
-            .or_insert_with(|| TrackCand {
-                track: tr,
-                signal: RankSignal {
-                    sonic_z: Some(z),
-                    ..Default::default()
-                },
-            });
-    }
-    true
 }
 
 fn merge_qobuz_tracks(

@@ -12,7 +12,6 @@ use chrono::Utc;
 use crate::library::{Catalog, RecentCooldowns};
 use crate::qobuz::Client as QobuzClient;
 use crate::recommend::RecommendService;
-use crate::sonic::SonicIndex;
 
 use rank::{OpenerRule, RankContext, rank_candidates_with_signals};
 use seed::resolve_seed;
@@ -20,7 +19,6 @@ use sources::fallback::candidates_from_fallback;
 use sources::qobuz::candidates_from_qobuz;
 use sources::recommender::{rescore_candidates_with_recommender, resolve_radio_rec_query};
 use sources::shelf::{candidates_from_shelf_albums, candidates_from_shelf_artists};
-use sources::sonic::candidates_from_sonic;
 
 pub use playlist::{PlaylistSuggestScope, PlaylistSuggestions};
 pub use types::{
@@ -35,7 +33,6 @@ const DEFAULT_JITTER: f32 = 0.04;
 pub struct RadioEngine {
     catalog: Arc<Catalog>,
     qobuz: Option<Arc<QobuzClient>>,
-    sonic_index: Arc<SonicIndex>,
     recommend: Option<Arc<RecommendService>>,
 }
 
@@ -43,13 +40,11 @@ impl RadioEngine {
     pub fn new(
         catalog: Arc<Catalog>,
         qobuz: Option<Arc<QobuzClient>>,
-        sonic_index: Arc<SonicIndex>,
         recommend: Option<Arc<RecommendService>>,
     ) -> Self {
         Self {
             catalog,
             qobuz,
-            sonic_index,
             recommend,
         }
     }
@@ -80,9 +75,7 @@ impl RadioEngine {
             .await;
         }
 
-        // Local candidates come from Sonic (+ metadata fallback when Sonic is unindexed)
-        let sonic_cands =
-            candidates_from_sonic(resolved, &self.catalog, &self.sonic_index, fetch_limit);
+        // Local candidates come from the metadata fallback (artist/genre/era overlap).
         let fallback_cands =
             candidates_from_fallback(resolved, &self.catalog, req.scope, fetch_limit);
 
@@ -96,9 +89,7 @@ impl RadioEngine {
             Vec::new()
         };
 
-        let mut cands =
-            Vec::with_capacity(sonic_cands.len() + qobuz_cands.len() + fallback_cands.len());
-        cands.extend(sonic_cands);
+        let mut cands = Vec::with_capacity(qobuz_cands.len() + fallback_cands.len());
         cands.extend(qobuz_cands);
         cands.extend(fallback_cands);
         cands
@@ -183,7 +174,6 @@ impl RadioEngine {
                 now_unix: now,
                 jitter: DEFAULT_JITTER,
             },
-            (!self.sonic_index.is_empty()).then_some(&self.sonic_index),
             rec_engine.as_deref(),
             &mut rng,
         );
@@ -237,22 +227,8 @@ impl RadioEngine {
 mod tests {
     use super::*;
     use crate::library::{Album, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
-    use crate::sonic::quantize::{EMBEDDING_DIM, Int8UnitVec};
 
-    fn basis(hot: usize) -> Int8UnitVec {
-        let mut raw = vec![0.0f32; EMBEDDING_DIM];
-        raw[hot] = 1.0;
-        Int8UnitVec::from_raw_f32(&raw).unwrap()
-    }
-
-    fn blend(a: usize, b: usize, t: f32) -> Int8UnitVec {
-        let mut raw = vec![0.0f32; EMBEDDING_DIM];
-        raw[a] = 1.0 - t;
-        raw[b] = t;
-        Int8UnitVec::from_raw_f32(&raw).unwrap()
-    }
-
-    fn seed_local_library() -> (Arc<Catalog>, Arc<SonicIndex>) {
+    fn seed_local_library() -> Arc<Catalog> {
         let cat = Catalog::new_in_memory(vec![]);
         let items = [
             (
@@ -328,20 +304,15 @@ mod tests {
                 .unwrap();
         }
 
-        let sonic = Arc::new(SonicIndex::new());
-        sonic.upsert_track("local:t1".into(), basis(0));
-        sonic.upsert_track("local:t2".into(), blend(0, 1, 0.25)); // closest to t1
-        sonic.upsert_track("local:t3".into(), blend(0, 1, 0.65)); // moderate to t1
-        sonic.upsert_track("local:t4".into(), basis(2)); // orthogonal to t1
-        (cat, sonic)
+        cat
     }
 
     #[tokio::test]
     async fn local_track_album_and_artist_radio_build_full_stations() {
-        let (cat, sonic) = seed_local_library();
-        let engine = RadioEngine::new(cat, None, sonic, None);
+        let cat = seed_local_library();
+        let engine = RadioEngine::new(cat, None, None);
 
-        // 1. Track Radio: seed track pinned at index 0, closest sonic neighbor at index 1
+        // 1. Track Radio: seed track pinned at index 0, local fallback fills the tail
         let track_station = engine
             .build_station(RadioRequest {
                 seed: RadioSeed::Track {
@@ -357,11 +328,11 @@ mod tests {
         assert_eq!(track_station.seed_kind, "track");
         assert_eq!(track_station.seed_track_id.as_deref(), Some("local:t1"));
         assert_eq!(track_station.tracks[0].id, "local:t1");
-        assert_eq!(track_station.tracks[1].id, "local:t2");
+        assert_eq!(track_station.tracks.len(), 4);
         assert!(
             track_station
                 .source_counts
-                .get("sonic")
+                .get("local_fallback")
                 .copied()
                 .unwrap_or(0)
                 >= 2
@@ -419,8 +390,8 @@ mod tests {
 
     #[tokio::test]
     async fn shelf_albums_and_artists_radio_build_stations() {
-        let (cat, sonic) = seed_local_library();
-        let engine = RadioEngine::new(Arc::clone(&cat), None, sonic, None);
+        let cat = seed_local_library();
+        let engine = RadioEngine::new(Arc::clone(&cat), None, None);
 
         // Suggested Albums Radio draws strictly from candidate_album_ids
         let shelf_albums_station = engine

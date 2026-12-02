@@ -412,6 +412,18 @@ CREATE INDEX IF NOT EXISTS idx_playlist_items_track
     ON playlist_items(track_id);
 "#,
     },
+    Migration {
+        version: 7,
+        name: "remove_sonic_analysis",
+        sql: r#"
+-- Sonic audio analysis was removed in favor of the tacet-rec model. Drop its tables and
+-- orphaned data; entity_tags is shared with resolver genre tags, so only purge sonic rows.
+DROP TABLE IF EXISTS track_sonic_heads;
+DROP TABLE IF EXISTS track_sonic;
+DELETE FROM entity_tags WHERE source IN ('effnet', 'head');
+DELETE FROM app_prefs WHERE key = 'sonic_analysis_enabled';
+"#,
+    },
 ];
 
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {

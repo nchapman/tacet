@@ -11,9 +11,8 @@ pub use scanner::Catalog;
 pub use store::{
     AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, ListeningStats, PlayContext,
     PlayEventRecord, PlayHistoryEntry, PlayOutcome, PlaylistDetail, PlaylistItem, PlaylistSummary,
-    PlaylistTrackInput, RecQobuzMapEntry, RecentCooldowns, RecentPlayRecency, SonicStats,
-    SonicTagEntry, StoredSonicEmbedding, SyncedRemotePlaylist, SyncedRemotePlaylistItem,
-    TopArtistEntry, TrackEnrichmentPatch, TrackFeedback, TrackSonicHeadsWrite, TrackSonicWrite,
+    PlaylistTrackInput, RecQobuzMapEntry, RecentCooldowns, RecentPlayRecency, SyncedRemotePlaylist,
+    SyncedRemotePlaylistItem, TopArtistEntry, TrackEnrichmentPatch, TrackFeedback,
     validate_playlist_description, validate_playlist_name,
 };
 pub use types::*;
@@ -39,7 +38,7 @@ mod tests {
     #[test]
     fn store_prefs_credentials_and_search() {
         let cat = Catalog::new_in_memory(vec![]);
-        assert_eq!(cat.schema_version().unwrap(), 6);
+        assert_eq!(cat.schema_version().unwrap(), 7);
 
         cat.set_pref(PREF_STREAM_MODE, "direct").unwrap();
         assert_eq!(
@@ -602,9 +601,6 @@ mod tests {
              VALUES ('t1', 'a1', 'local', 'local', 't1', 'S', 's', 'A', 'a', 'T', 't', 1, 1);
              INSERT INTO album_enrichment(album_id, status, confidence, resolved_at) VALUES ('a1', 'matched', 1.0, 1);
              INSERT INTO track_qobuz_match(track_id, qobuz_track_id, match_method, matched_at) VALUES ('t1', 99, 'isrc', 1);
-             INSERT INTO track_sonic(track_id, model_version, emb_uint8, emb_min, emb_scale, analyzed_at)
-             VALUES ('t1', 'discogs-effnet-bsdynamic-1', zeroblob(1280), -0.1, 0.004, 1);
-             INSERT INTO track_sonic_heads(track_id, engagement, instrumental, computed_at) VALUES ('t1', 0.8, 0.9, 1);
              INSERT INTO entity_tags(entity_type, entity_id, kind, tag, score, source) VALUES ('album', 'a1', 'genre', 'jazz', 1.0, 'resolver');
              INSERT INTO entity_tags(entity_type, entity_id, kind, tag, score, source) VALUES ('track', 't1', 'mood', 'relaxed', 0.85, 'head');",
         )
@@ -615,10 +611,15 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM entity_tags", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining_tags, 0);
-        let remaining_sonic: i64 = conn
-            .query_row("SELECT COUNT(*) FROM track_sonic", [], |r| r.get(0))
+        // Migration 7 removed sonic analysis: its tables must no longer exist.
+        let sonic_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('track_sonic','track_sonic_heads')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(remaining_sonic, 0);
+        assert_eq!(sonic_tables, 0);
     }
 
     #[test]
@@ -1071,52 +1072,6 @@ mod tests {
         let updated = cat.store().get_track("local:t1").unwrap().unwrap();
         assert_eq!(updated.play_count, 2);
         assert_eq!(updated.last_played_at.unwrap().timestamp(), 1700005000);
-    }
-
-    #[test]
-    fn sonic_store_roundtrip_stats_and_delete_cascade() {
-        let (_dir, cat, t1, _) = seed_history_catalog();
-        let mv = "discogs-effnet-bs64-1";
-        assert_eq!(cat.sonic_stats(mv).unwrap().pending_tracks, 2);
-
-        cat.save_track_sonic(&TrackSonicWrite {
-            track_id: t1.id.clone(),
-            model_version: mv.into(),
-            file_mtime_ns: 12345,
-            emb_uint8: vec![42u8; 1280],
-            emb_min: -1.0,
-            emb_scale: 0.01,
-            heads: Some(TrackSonicHeadsWrite {
-                heads_version: 1,
-                mood_relaxed: Some(0.85),
-                danceability: Some(0.25),
-                ..Default::default()
-            }),
-            tags: vec![SonicTagEntry {
-                kind: "style".into(),
-                tag: "Jazz---Modal".into(),
-                score: 0.91,
-                source: "essentia".into(),
-            }],
-        })
-        .unwrap();
-
-        let stats = cat.sonic_stats(mv).unwrap();
-        assert_eq!(stats.analyzed_tracks, 1);
-        assert_eq!(stats.heads_computed_tracks, 1);
-        assert_eq!(stats.pending_tracks, 1);
-
-        let loaded = cat.load_all_track_sonic(mv).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].track_id, t1.id);
-        assert_eq!(loaded[0].emb_uint8.len(), 1280);
-
-        // Deleting the album cascades tracks -> track_sonic, track_sonic_heads, and entity_tags trigger
-        cat.store().delete_album(&t1.album_id).unwrap();
-        let after = cat.sonic_stats(mv).unwrap();
-        assert_eq!(after.analyzed_tracks, 0);
-        assert_eq!(after.heads_computed_tracks, 0);
-        assert!(cat.load_all_track_sonic(mv).unwrap().is_empty());
     }
 
     #[test]

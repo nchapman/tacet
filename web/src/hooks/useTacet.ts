@@ -187,7 +187,6 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         if (snap.settings) setSettings(snap.settings);
         if (snap.qobuz) setQobuzStatus(snap.qobuz);
         if (snap.library) setLibraryStatus(snap.library);
-        if (snap.sonic) queryClient.setQueryData(queryKeys.sonic.status, snap.sonic);
         if (snap.enrichment) queryClient.setQueryData(queryKeys.enrichment.status, snap.enrichment);
         if (snap.recommendations) {
           queryClient.setQueryData(queryKeys.recommendations.status, snap.recommendations);
@@ -282,7 +281,6 @@ export function useTacet(options?: UseTacetOptions | string | null) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.all });
         }
       },
-      onSonicStatus: (st) => queryClient.setQueryData(queryKeys.sonic.status, st),
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
       onRecommendationsStatus: (st) => {
         queryClient.setQueryData(queryKeys.recommendations.status, st);

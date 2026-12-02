@@ -45,10 +45,6 @@ import type {
   PlaylistTrackInput,
   Settings,
   SnapshotEvent,
-  SonicSimilarAlbumItem,
-  SonicSimilarArtistItem,
-  SonicSimilarTrackItem,
-  SonicStatus,
   StartRadioRequest,
   StartRadioResponse,
   StreamMode,
@@ -93,7 +89,6 @@ export interface EventHandlers {
   onQobuzStatus?: (ev: QobuzStatus) => void;
   onLibraryUpdated?: (ev: LibraryStatus) => void;
   onPlaylistsUpdated?: (ev: PlaylistsUpdatedEvent) => void;
-  onSonicStatus?: (ev: SonicStatus) => void;
   onEnrichmentStatus?: (ev: EnrichmentStatus) => void;
   onRecommendationsStatus?: (ev: RecommendStatus) => void;
   onResync?: () => void;
@@ -440,7 +435,6 @@ export class TacetClient {
     bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
     bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);
-    bind<SonicStatus>("sonic.status", handlers.onSonicStatus);
     bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
     bind<RecommendStatus>("recommendations.status", handlers.onRecommendationsStatus);
     es.addEventListener("resync", () => handlers.onResync?.());
@@ -854,41 +848,8 @@ export class TacetClient {
     );
   }
 
-  getSonicSimilarTracks(
-    trackId: string,
-    limit = 5,
-    opts?: RequestOptions,
-  ): Promise<{ items: SonicSimilarTrackItem[] }> {
-    return this.request(`/api/v1/tracks/${encodeURIComponent(trackId)}/similar-sonic`, {}, { limit }, opts);
-  }
-
-  getSonicSimilarAlbums(
-    albumId: string,
-    limit = 12,
-    opts?: RequestOptions,
-  ): Promise<{ items: SonicSimilarAlbumItem[] }> {
-    return this.request(`/api/v1/albums/${encodeURIComponent(albumId)}/similar-sonic`, {}, { limit }, opts);
-  }
-
-  getSonicSimilarArtists(
-    artistName: string,
-    limit = 12,
-    opts?: RequestOptions,
-  ): Promise<{ items: SonicSimilarArtistItem[] }> {
-    return this.request("/api/v1/artists/similar-sonic", {}, { name: artistName, limit }, opts);
-  }
-
   previewRadio(req: StartRadioRequest, opts?: RequestOptions): Promise<RadioPreviewResponse> {
     return this.request("/api/v1/radio/preview", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
-  }
-
-  getSonicStatus(opts?: RequestOptions): Promise<SonicStatus> {
-    return this.request("/api/v1/library/sonic", {}, undefined, opts);
-  }
-
-  runSonic(enable?: boolean, opts?: RequestOptions): Promise<SonicStatus> {
-    const query = enable === undefined ? undefined : { enable: enable ? "true" : "false" };
-    return this.request("/api/v1/library/sonic/run", { method: "POST" }, query, opts);
   }
 
   getEnrichmentStatus(opts?: RequestOptions): Promise<EnrichmentStatus> {

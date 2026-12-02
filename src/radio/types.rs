@@ -59,7 +59,6 @@ impl RadioRequest {
 #[serde(rename_all = "snake_case")]
 pub enum CandidateSource {
     Recommender,
-    Sonic,
     QobuzDynamic,
     QobuzSimilar,
     Shelf,
@@ -70,7 +69,6 @@ impl CandidateSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Recommender => "recommender",
-            Self::Sonic => "sonic",
             Self::QobuzDynamic => "qobuz_dynamic",
             Self::QobuzSimilar => "qobuz_similar",
             Self::Shelf => "shelf",

@@ -5,7 +5,6 @@ mod playlists;
 mod prefs;
 mod query;
 pub use query::LocalRecIndexRow;
-mod sonic;
 mod versions;
 
 use std::collections::HashMap;
@@ -31,9 +30,6 @@ pub use playlists::{
 };
 pub use prefs::RecQobuzMapEntry;
 pub use query::build_fts_query;
-pub use sonic::{
-    SonicStats, SonicTagEntry, StoredSonicEmbedding, TrackSonicHeadsWrite, TrackSonicWrite,
-};
 
 pub const DEFAULT_MISSING_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
 

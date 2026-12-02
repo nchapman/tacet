@@ -11,7 +11,6 @@ import type {
   RecommendStatus,
   Settings,
   SnapshotEvent,
-  SonicStatus,
   Track,
   ZoneSnapshot,
 } from "../api/types";
@@ -425,18 +424,6 @@ describe("useTacet (hook)", () => {
 
   it("applies the initial snapshot to zones, settings, statuses, and query caches", async () => {
     const onSnapshotZones = vi.fn();
-    const sonic: SonicStatus = {
-      enabled: true,
-      modelsReady: true,
-      downloading: false,
-      running: false,
-      ffmpegAvailable: true,
-      indexedTracks: 10,
-      totalLocalTracks: 120,
-      analyzedTracks: 10,
-      headsComputedTracks: 10,
-      pendingTracks: 110,
-    };
     const enrichment: EnrichmentStatus = {
       enabled: true,
       running: false,
@@ -449,7 +436,7 @@ describe("useTacet (hook)", () => {
     };
     const recommendations = makeRecommendStatus(false);
     await render({ defaultZoneId: LOCAL_ID, onSnapshotZones });
-    await emit(() => handlers.onSnapshot?.(makeSnapshot([wiim, local], { sonic, enrichment, recommendations })));
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([wiim, local], { enrichment, recommendations })));
 
     expect(state!.zones.map((z) => z.zoneId)).toEqual([WIIM_ID, LOCAL_ID]);
     expect(state!.activeZone?.zoneId).toBe(LOCAL_ID);
@@ -458,7 +445,6 @@ describe("useTacet (hook)", () => {
     expect(state!.qobuzStatus?.authenticated).toBe(true);
     expect(state!.libraryStatus?.tracks).toBe(120);
     expect(onSnapshotZones).toHaveBeenCalledWith([wiim, local]);
-    expect(queryClient.getQueryData(queryKeys.sonic.status)).toEqual(sonic);
     expect(queryClient.getQueryData(queryKeys.enrichment.status)).toEqual(enrichment);
     expect(queryClient.getQueryData(queryKeys.recommendations.status)).toEqual(recommendations);
   });
@@ -628,13 +614,10 @@ describe("useTacet (hook)", () => {
     expect(state!.libraryStatus).toMatchObject({ scanning: true, tracks: 130, etag: "e2" });
   });
 
-  it("mirrors sonic and enrichment status events into the query cache", async () => {
+  it("mirrors enrichment status events into the query cache", async () => {
     await render();
-    const sonic = { enabled: true, modelsReady: false } as SonicStatus;
     const enrichment = { enabled: false, running: true } as EnrichmentStatus;
-    await emit(() => handlers.onSonicStatus?.(sonic));
     await emit(() => handlers.onEnrichmentStatus?.(enrichment));
-    expect(queryClient.getQueryData(queryKeys.sonic.status)).toEqual(sonic);
     expect(queryClient.getQueryData(queryKeys.enrichment.status)).toEqual(enrichment);
   });
 

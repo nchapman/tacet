@@ -612,11 +612,8 @@ async fn enrichment_endpoints_report_status_and_trigger_worker() {
     assert_eq!(run_resp2.status(), StatusCode::ACCEPTED);
 }
 
-fn seed_sonic_test_catalog(cat: &Catalog) {
-    use crate::library::{
-        Album, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track, TrackSonicHeadsWrite, TrackSonicWrite,
-    };
-    use crate::sonic::{EMBEDDING_DIM, MODEL_VERSION, quantize_uint8};
+fn seed_test_catalog(cat: &Catalog) {
+    use crate::library::{Album, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
 
     let alb = Album {
         id: "local:a1".into(),
@@ -654,87 +651,6 @@ fn seed_sonic_test_catalog(cat: &Catalog) {
     };
     let t3 = mk_track("local:t3", "local:a2", "Other Artist", "Track Three");
     cat.store().upsert_album_with_tracks(&alb2, &[t3]).unwrap();
-
-    let mut e1 = vec![0.0f32; EMBEDDING_DIM];
-    e1[0] = 1.0;
-    let mut e2 = vec![0.0f32; EMBEDDING_DIM];
-    e2[0] = 0.9;
-    e2[1] = 0.2;
-    let q1 = quantize_uint8(&e1);
-    let q2 = quantize_uint8(&e2);
-    let q3 = quantize_uint8(&e2);
-    for (tid, q) in [("local:t1", q1), ("local:t2", q2), ("local:t3", q3)] {
-        cat.save_track_sonic(&TrackSonicWrite {
-            track_id: tid.into(),
-            model_version: MODEL_VERSION.into(),
-            file_mtime_ns: 0,
-            emb_uint8: q.bytes,
-            emb_min: q.min,
-            emb_scale: q.scale,
-            heads: Some(TrackSonicHeadsWrite {
-                heads_version: 1,
-                mood_relaxed: Some(0.8),
-                ..Default::default()
-            }),
-            tags: vec![],
-        })
-        .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn sonic_endpoints_report_status_enable_and_query_similar_tracks() {
-    use crate::sonic::SonicWorker;
-
-    let cat = Catalog::new_in_memory(vec![]);
-    seed_sonic_test_catalog(&cat);
-
-    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
-    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
-    let tmp = tempfile::tempdir().unwrap();
-    let sonic = SonicWorker::new(
-        Arc::clone(&cat),
-        tmp.path().to_path_buf(),
-        state.shutdown.clone(),
-    );
-    state.set_sonic(sonic);
-    let app = build_router(state);
-
-    let st = json_body(send(&app, Method::GET, "/api/v1/library/sonic", "").await).await;
-    assert_eq!(st["enabled"], false);
-    assert_eq!(st["indexedTracks"], 3);
-    assert_eq!(st["analyzedTracks"], 3);
-    assert_eq!(st["pendingTracks"], 0);
-
-    // Disabled without ?enable=true returns 409 Conflict.
-    let run_disabled = send(&app, Method::POST, "/api/v1/library/sonic/run", "").await;
-    assert_eq!(run_disabled.status(), StatusCode::CONFLICT);
-
-    // Opting in with ?enable=true enables & returns 202.
-    let run_en = send(
-        &app,
-        Method::POST,
-        "/api/v1/library/sonic/run?enable=true",
-        "",
-    )
-    .await;
-    assert_eq!(run_en.status(), StatusCode::ACCEPTED);
-
-    // Similar tracks query excludes same-album tracks (local:t2) and returns other-album matches.
-    let sim = json_body(
-        send(
-            &app,
-            Method::GET,
-            "/api/v1/tracks/local:t1/similar-sonic",
-            "",
-        )
-        .await,
-    )
-    .await;
-    let items = sim["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["track"]["id"], "local:t3");
-    assert!(items[0]["score"].as_f64().unwrap() > 0.9);
 }
 
 #[tokio::test]
@@ -965,25 +881,16 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
 #[tokio::test]
 async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
     use crate::recommend::RecommendService;
-    use crate::sonic::SonicWorker;
 
     let cat = Catalog::new_in_memory(vec![]);
-    seed_sonic_test_catalog(&cat);
+    seed_test_catalog(&cat);
 
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
     let tmp = tempfile::tempdir().unwrap();
-    let sonic = SonicWorker::new(
-        Arc::clone(&cat),
-        tmp.path().join("sonic"),
-        state.shutdown.clone(),
-    );
-    let sonic_index = Arc::clone(sonic.index());
-    state.set_sonic(sonic);
     let rec = RecommendService::new(
         Arc::clone(&cat),
         None,
-        sonic_index,
         tmp.path().join("rec"),
         state.shutdown.clone(),
     );
@@ -1020,7 +927,8 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
     assert_eq!(cfg["enabled"], false);
     assert_eq!(cfg["variant"], "lite");
 
-    // Unified similar albums works 100% locally via Sonic centroids
+    // With no tacet-rec bundle loaded and no Qobuz connection, the unified shelves have no
+    // candidate source and return empty cleanly (sonic acoustic generation was removed).
     let alb_sim = json_body(
         send(
             &app,
@@ -1031,11 +939,9 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         .await,
     )
     .await;
-    assert_eq!(alb_sim["items"].as_array().unwrap().len(), 1);
-    assert_eq!(alb_sim["items"][0]["id"], "local:a2");
-    assert_eq!(alb_sim["signals"], serde_json::json!(["sonic"]));
+    assert_eq!(alb_sim["items"].as_array().unwrap().len(), 0);
+    assert_eq!(alb_sim["availableModes"], serde_json::json!(["smart"]));
 
-    // Unified similar artists works 100% locally via Sonic centroids
     let art_sim = json_body(
         send(
             &app,
@@ -1046,11 +952,8 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         .await,
     )
     .await;
-    assert_eq!(art_sim["items"].as_array().unwrap().len(), 1);
-    assert_eq!(art_sim["items"][0]["name"], "Other Artist");
-    assert_eq!(art_sim["items"][0]["inLibrary"], true);
+    assert_eq!(art_sim["items"].as_array().unwrap().len(), 0);
 
-    // Unified similar tracks works 100% locally via Sonic
     let tr_sim = json_body(
         send(
             &app,
@@ -1061,15 +964,13 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         .await,
     )
     .await;
-    let items = tr_sim["items"].as_array().unwrap();
-    assert!(!items.is_empty());
-    assert!(items.iter().any(|it| it["track"]["id"] == "local:t3"));
+    assert_eq!(tr_sim["items"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
 async fn playlists_crud_and_reorder() {
     let cat = Catalog::new_in_memory(vec![]);
-    seed_sonic_test_catalog(&cat);
+    seed_test_catalog(&cat);
 
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
@@ -1182,7 +1083,7 @@ async fn playlists_crud_and_reorder() {
 #[tokio::test]
 async fn playlists_playback_skips_unavailable_and_updates_last_played() {
     let cat = Catalog::new_in_memory(vec![]);
-    seed_sonic_test_catalog(&cat);
+    seed_test_catalog(&cat);
 
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
@@ -1754,7 +1655,7 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
 #[tokio::test]
 async fn playlists_suggestions_exclude_existing_and_validate_scope() {
     let cat = Catalog::new_in_memory(vec![]);
-    seed_sonic_test_catalog(&cat);
+    seed_test_catalog(&cat);
 
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());

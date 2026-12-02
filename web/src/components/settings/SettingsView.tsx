@@ -92,11 +92,7 @@ export function SettingsView({
             onError={setErrMsg}
           />
 
-          <RecommendationsSettingsSection
-            libraryStatus={libraryStatus}
-            onNotify={onNotify}
-            onError={setErrMsg}
-          />
+          <RecommendationsSettingsSection onNotify={onNotify} onError={setErrMsg} />
 
           <QobuzSettingsSection
             libraryStatus={libraryStatus}

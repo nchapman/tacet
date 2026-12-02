@@ -117,7 +117,7 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
           <p className="text-sm font-medium text-foreground/80">No suggested tracks found</p>
           <p className="mt-1 text-xs text-muted-foreground max-w-[210px]">
             {similarMode === "smart"
-              ? "Enable the Recommendation Engine or Sonic Analysis in Settings for deeper local matches."
+              ? "Connect Qobuz in Settings to discover similar tracks."
               : "No similar tracks found for this source."}
           </p>
         </div>

@@ -1,7 +1,7 @@
-//! Unified recommendation service embedding `tacet-rec`, `SonicIndex`, and Qobuz.
+//! Unified recommendation service embedding `tacet-rec` and Qobuz.
 //!
 //! Works seamlessly across all configurations:
-//! - 100% local library (with or without `tacet-rec` bundle, with or without Sonic analysis)
+//! - 100% local library (with or without `tacet-rec` bundle)
 //! - Qobuz-connected library (Pattern 1 hot path + Pattern 2 lazy Qobuz hydration)
 
 pub mod bundle;
@@ -24,7 +24,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::library::{Catalog, PREF_REC_ENABLED, PREF_REC_VARIANT};
 use crate::qobuz::Client as QobuzClient;
-use crate::sonic::SonicIndex;
 
 pub use bundle::{BundleVariant, DownloadProgress};
 pub use local_index::LocalTrackRowIndex;
@@ -84,7 +83,6 @@ struct CachedLocalTrackIndex {
 pub struct RecommendService {
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) qobuz: Option<Arc<QobuzClient>>,
-    pub(crate) sonic: Arc<SonicIndex>,
     models_dir: PathBuf,
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     taste_profile: RwLock<Option<CachedProfileState>>,
@@ -105,7 +103,6 @@ impl RecommendService {
     pub fn new(
         catalog: Arc<Catalog>,
         qobuz: Option<Arc<QobuzClient>>,
-        sonic: Arc<SonicIndex>,
         models_dir: PathBuf,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
@@ -127,7 +124,6 @@ impl RecommendService {
         Arc::new(Self {
             catalog,
             qobuz,
-            sonic,
             models_dir,
             engine: RwLock::new(None),
             taste_profile: RwLock::new(None),

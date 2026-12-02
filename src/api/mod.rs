@@ -34,7 +34,6 @@ use crate::queue::{Manager as QueueManager, StreamMode};
 use crate::radio::RadioEngine;
 use crate::recommend::RecommendService;
 use crate::resolver::EnrichmentWorker;
-use crate::sonic::{SonicIndex, SonicWorker};
 use crate::upnp::GenaClient;
 
 use self::errors::{ApiError, ApiResult, parse_strict_json};
@@ -62,7 +61,6 @@ pub struct AppState {
     pub cache: RwLock<Option<Arc<Cache>>>,
     pub auto_scanner: RwLock<Option<Arc<AutoScanner>>>,
     pub enrichment: RwLock<Option<Arc<EnrichmentWorker>>>,
-    pub sonic: RwLock<Option<Arc<SonicWorker>>>,
     pub recommend: RwLock<Option<Arc<RecommendService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
@@ -104,12 +102,7 @@ impl AppState {
             mgr_lib.broadcast("library.updated", &status);
         }));
 
-        let radio = Arc::new(RadioEngine::new(
-            Arc::clone(&catalog),
-            qobuz.clone(),
-            Arc::new(SonicIndex::new()),
-            None,
-        ));
+        let radio = Arc::new(RadioEngine::new(Arc::clone(&catalog), qobuz.clone(), None));
 
         let mut sid_bytes = [0u8; 8];
         rand::fill(&mut sid_bytes);
@@ -121,7 +114,6 @@ impl AppState {
             cache: RwLock::new(None),
             auto_scanner: RwLock::new(None),
             enrichment: RwLock::new(None),
-            sonic: RwLock::new(None),
             recommend: RwLock::new(None),
             radio: RwLock::new(radio),
             qobuz,
@@ -180,11 +172,6 @@ impl AppState {
         self.rebuild_radio_engine();
     }
 
-    pub fn set_sonic(&self, worker: Arc<SonicWorker>) {
-        *self.sonic.write().unwrap_or_else(|e| e.into_inner()) = Some(worker);
-        self.rebuild_radio_engine();
-    }
-
     pub fn set_recommend(&self, svc: Arc<RecommendService>) {
         *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
         self.rebuild_radio_engine();
@@ -198,15 +185,10 @@ impl AppState {
     }
 
     fn rebuild_radio_engine(&self) {
-        let sonic_index = self
-            .sonic()
-            .map(|w| Arc::clone(w.index()))
-            .unwrap_or_else(|| Arc::new(SonicIndex::new()));
         let recommend = self.recommend();
         let engine = Arc::new(RadioEngine::new(
             Arc::clone(&self.catalog),
             self.qobuz.clone(),
-            sonic_index,
             recommend,
         ));
         *self.radio.write().unwrap_or_else(|e| e.into_inner()) = engine;
@@ -214,16 +196,6 @@ impl AppState {
 
     pub fn radio(&self) -> Arc<RadioEngine> {
         Arc::clone(&self.radio.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    pub fn sonic(&self) -> Option<Arc<SonicWorker>> {
-        self.sonic.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub fn trigger_sonic(&self) {
-        if let Some(worker) = self.sonic() {
-            worker.trigger();
-        }
     }
 
     pub fn set_public_url(&self, url: impl Into<String>) {
@@ -543,26 +515,6 @@ fn intelligence_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/library/enrichment/run",
             post(handlers_library::library_enrichment_run),
-        )
-        .route(
-            "/api/v1/library/sonic",
-            get(handlers_library::library_sonic_status),
-        )
-        .route(
-            "/api/v1/library/sonic/run",
-            post(handlers_library::library_sonic_run),
-        )
-        .route(
-            "/api/v1/tracks/{id}/similar-sonic",
-            get(handlers_library::track_similar_sonic),
-        )
-        .route(
-            "/api/v1/albums/{id}/similar-sonic",
-            get(handlers_library::album_similar_sonic),
-        )
-        .route(
-            "/api/v1/artists/similar-sonic",
-            get(handlers_library::artist_similar_sonic),
         )
 }
 

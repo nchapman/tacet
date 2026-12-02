@@ -237,7 +237,7 @@ describe("TacetClient v1", () => {
       new Response(
         JSON.stringify({
           zone: { zoneId: "player:web", queue: [], currentIndex: 0 },
-          station: { seedKind: "track", seedLabel: "So What", trackCount: 25, sourceCounts: { sonic: 24 } },
+          station: { seedKind: "track", seedLabel: "So What", trackCount: 25, sourceCounts: { recommender: 24 } },
         }),
         { status: 200 },
       ),

@@ -13,5 +13,4 @@ pub mod radio;
 pub mod recommend;
 pub mod resolver;
 pub mod singleflight;
-pub mod sonic;
 pub mod upnp;

@@ -158,6 +158,12 @@ When offline, when `tacet-resolver` / ListenBrainz aren't used, or when a librar
 
 ## 7. Local Sonic Analysis (`Discogs-EffNet` + Classification Heads)
 
+> **Removed.** Local sonic analysis was retired in favor of the `tacet-rec` model, which
+> already ranks recommendations and radio uniformly. The acoustic pipeline (Essentia
+> Discogs-EffNet embeddings, the `SonicIndex`, the "Sonically Similar" mode, and the
+> `track_sonic` tables) no longer exists; the section below is kept as historical design
+> rationale. See `docs/unified-recommendations.md` for the current architecture.
+
 Neither Qobuz nor ListenBrainz provides per-track sonic embeddings, moods, or texture scores. Running **Essentia's `discogs-effnet-bsdynamic-1.onnx`** locally via ONNX Runtime (`ort` in Rust) gives `tacet` the complete Plexamp Sonic Analysis feature set completely offline — with zero Python/TensorFlow runtime.
 
 ### 7.1 Base Model (`discogs-effnet-bsdynamic-1.onnx`) — Verified Live
@@ -217,6 +223,11 @@ Tested on 35 real tracks from the local library (`discogs-effnet` raw outputs si
 ---
 
 ## 8. Implemented Radio Engine (`src/radio/`)
+
+> **Historical.** This section predates the removal of sonic analysis and the ListenBrainz
+> source. Today Radio gathers candidates from the local metadata fallback + Qobuz and reranks
+> with `tacet-rec`; there is no `SonicIndex` or ListenBrainz stage. See
+> `docs/unified-recommendations.md` for the current pipeline.
 
 Track, Album, and Artist Radio are implemented as a modular, local-first pipeline that blends all available signal sources concurrently and runs a pure, deterministic ranking pass before handing off to `QueueManager::start_radio_queue`.
 

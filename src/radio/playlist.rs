@@ -887,9 +887,9 @@ pub async fn suggest_for_playlist(
             jitter: 0.03,
         };
         let mut rng = rand::rngs::StdRng::from_os_rng();
-        // Pass `None` for both sonic and rec_engine so playlist suggestions don't apply Radio's
+        // Pass `None` for rec_engine so playlist suggestions don't apply Radio's
         // track-to-track transition chaining (which locks onto a single sub-vibe cluster).
-        let ranked = rank_candidates_with_signals(candidates, &ctx, None, None, &mut rng);
+        let ranked = rank_candidates_with_signals(candidates, &ctx, None, &mut rng);
         let curated = curate_one_per_artist(ranked.tracks, limit);
         let source_counts = tally_source_counts(&curated, &source_by_id);
         (curated, source_counts, rec_active)

@@ -22,7 +22,6 @@ use tacet::qobuz::{
 };
 use tacet::queue::{AudioQuality, Manager as QueueManager, StreamMode};
 use tacet::resolver::{EnrichmentWorker, ResolverConfig};
-use tacet::sonic::SonicWorker;
 use tacet::upnp::{self, GenaClient, Monitor, MonitorCallbacks, MonitorConfig};
 
 #[derive(Parser, Debug)]
@@ -245,21 +244,6 @@ fn start_background_workers(
     state.set_enrichment(Arc::clone(&enrichment));
     enrichment.start();
 
-    let sonic_dir = std::env::var("TACET_SONIC_MODELS_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("models").join("sonic"));
-    let sonic = SonicWorker::new(Arc::clone(catalog), sonic_dir, state.shutdown.clone());
-    {
-        let q = Arc::clone(&state.manager);
-        sonic.set_on_status(move |status| q.broadcast("sonic.status", &status));
-    }
-    let sonic_index = Arc::clone(sonic.index());
-    state.set_sonic(Arc::clone(&sonic));
-    sonic.start();
-
     let rec_dir = std::env::var("TACET_REC_MODELS_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -269,7 +253,6 @@ fn start_background_workers(
     let recommend = tacet::recommend::RecommendService::new(
         Arc::clone(catalog),
         state.qobuz.clone(),
-        sonic_index,
         rec_dir,
         state.shutdown.clone(),
     );
@@ -422,7 +405,6 @@ fn start_autoscan(catalog: &Arc<Catalog>, state: &Arc<AppState>) -> Arc<AutoScan
             state_for_scan.media.prewarm_art();
             state_for_scan.prewarm_artists();
             state_for_scan.trigger_enrichment();
-            state_for_scan.trigger_sonic();
         })),
     );
     state.set_auto_scanner(Arc::clone(&auto_scanner));
@@ -437,13 +419,11 @@ fn start_autoscan(catalog: &Arc<Catalog>, state: &Arc<AppState>) -> Arc<AutoScan
                 state_bg.media.prewarm_art();
                 state_bg.prewarm_artists();
                 state_bg.trigger_enrichment();
-                state_bg.trigger_sonic();
             }
         });
     } else {
         state.prewarm_artists();
         state.trigger_enrichment();
-        state.trigger_sonic();
     }
     auto_scanner
 }

@@ -59,35 +59,9 @@ COPY --from=rust-builder /out-tacet /usr/local/bin/tacet
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Pre-bake Essentia Discogs-EffNet ONNX models (~21 MB total; CC BY-NC-SA 4.0,
-# Music Technology Group, Universitat Pompeu Fabra) outside /data so mounting /data
-# never hides them and sonic analysis works offline out of the box.
-RUN mkdir -p /usr/share/tacet/models/sonic \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/discogs-effnet-bsdynamic-1.onnx \
-        "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bsdynamic-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/discogs-effnet-bsdynamic-1.json \
-        "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bsdynamic-1.json" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/engagement_regression-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/engagement/engagement_regression-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/approachability_regression-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/approachability/approachability_regression-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/voice_instrumental-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/voice_instrumental/voice_instrumental-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/danceability-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/danceability/danceability-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/mood_relaxed-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/mood_relaxed/mood_relaxed-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/mood_acoustic-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/mood_acoustic/mood_acoustic-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/mood_aggressive-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/mood_aggressive/mood_aggressive-discogs-effnet-1.onnx" \
-    && curl -fsSL -o /usr/share/tacet/models/sonic/mood_electronic-discogs-effnet-1.onnx \
-        "https://essentia.upf.edu/models/classification-heads/mood_electronic/mood_electronic-discogs-effnet-1.onnx"
-
 ENV TACET_PORT=4320 \
     TACET_DATA_DIR=/data \
-    TACET_MUSIC_DIR=/music \
-    TACET_SONIC_MODELS_DIR=/usr/share/tacet/models/sonic
+    TACET_MUSIC_DIR=/music
 
 VOLUME ["/data", "/music"]
 EXPOSE 4320

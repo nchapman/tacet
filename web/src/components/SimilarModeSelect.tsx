@@ -6,7 +6,6 @@ import { cn } from "@/lib/utils";
 const MODE_LABELS: Record<SimilarMode, string> = {
   personalized: "Personalized",
   smart: "Smart",
-  sonic: "Sonically Similar",
   qobuz: "Qobuz",
 };
 
@@ -19,7 +18,7 @@ interface SimilarModeSelectProps {
 
 /**
  * Compact inline selector for switching a similar-items shelf between Personalized (default
- * when a TasteProfile is active), Smart, Sonically Similar, and Qobuz. Only shown when
+ * when a TasteProfile is active), Smart, and Qobuz. Only shown when
  * Developer mode is enabled and more than one mode is available.
  */
 export function SimilarModeSelect({
