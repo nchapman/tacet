@@ -123,7 +123,7 @@ export function NowPlayingOverlay({
         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(0,0,0,0.12)_0%,rgba(9,9,11,0.62)_100%)]"
       />
 
-      {windowChrome && <div data-tauri-drag-region="deep" className="relative z-10 h-[var(--titlebar-height,0px)] shrink-0" />}
+      {windowChrome && <div className="relative z-10 h-[var(--titlebar-height,0px)] shrink-0" />}
 
       {/* Top bar — responsive across mobile & desktop */}
       <header className="relative z-10 flex items-center justify-between px-4 py-3 lg:px-8 lg:py-5 shrink-0">

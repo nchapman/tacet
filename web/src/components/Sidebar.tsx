@@ -25,7 +25,9 @@ const LIBRARY_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }>
 export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onNavigate }: SidebarProps) {
   return (
     <aside className="[grid-area:sidebar] hidden lg:flex w-60 min-h-0 flex-col border-r border-white/[0.07] bg-black/30 select-none">
-      {windowChrome && <div data-tauri-drag-region="deep" className="h-[var(--titlebar-height,0px)] shrink-0" />}
+      {/* Clear the overlay titlebar (traffic lights / window controls) above the nav. */}
+      {windowChrome && <div className="h-[var(--titlebar-height,0px)] shrink-0" />}
+
       {/* Brand header — hidden on desktop where the window itself is Tacet and Settings lives in the titlebar */}
       {!windowChrome && (
         <div className="flex items-center justify-between pl-[18px] pr-3 pt-4 pb-3 shrink-0">

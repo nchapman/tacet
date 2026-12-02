@@ -1,13 +1,22 @@
 import { Copy, Minus, Square, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { WindowChrome } from "@/lib/windowChrome";
+import { startDragOnMouseDown } from "@/lib/draggableWindow";
 
 // The frame owns window operations; the React app supplies the useful space between them.
 export function WindowTitlebar({ chrome, leading }: {
   chrome: WindowChrome; leading?: ReactNode;
 }) {
+  // The drag handle is the whole titlebar bar. Ignore clicks on the window
+  // controls so they still work as buttons instead of starting a window drag.
+  const dragSkip = (e: MouseEvent) => e.target instanceof Element && e.target.closest("button") != null;
+  const dragRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    return dragRef.current ? startDragOnMouseDown(dragRef.current, dragSkip) : undefined;
+  }, [chrome.style]);
+
   return (
-    <header aria-label="Window titlebar" data-tauri-drag-region="deep" className="window-titlebar">
+    <header aria-label="Window titlebar" className="window-titlebar" ref={dragRef}>
       <div className="flex items-center gap-1 px-2 lg:w-60 lg:pr-3" style={chrome.style === "traffic-lights" ? { paddingLeft: 84 } : undefined}>
         {leading}
       </div>
@@ -32,7 +41,7 @@ function WindowButtons({ chrome }: { chrome: Extract<WindowChrome, { style: "win
   }, [chrome]);
   const toggleLabel = maximized ? "Restore window" : "Maximize window";
   return (
-    <div className="window-buttons flex h-full" data-tauri-drag-region="false">
+    <div className="window-buttons flex h-full">
       <button aria-label="Minimize window" title="Minimize window" onClick={() => void chrome.minimize().catch(console.error)}><Minus /></button>
       <button aria-label={toggleLabel} title={toggleLabel} onClick={() => void chrome.toggleMaximize().catch(console.error)}>{maximized ? <Copy /> : <Square />}</button>
       <button aria-label="Close window" title="Close window" className="close-window" onClick={() => void chrome.close().catch(console.error)}><X /></button>

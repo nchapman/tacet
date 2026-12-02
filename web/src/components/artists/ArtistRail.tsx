@@ -10,7 +10,6 @@ import { queryKeys } from "@/lib/query";
 import { useScrollRestoration } from "@/lib/scroll";
 import { cn } from "@/lib/utils";
 import { useVirtualWindow } from "@/lib/virtualWindow";
-import { windowChrome } from "@/lib/windowChrome";
 
 export const ARTIST_PAGE_SIZE = 100;
 const ARTIST_ROW_HEIGHT = 56;
@@ -138,7 +137,6 @@ export function ArtistRail({
       )}
     >
       <div
-        data-tauri-drag-region={windowChrome ? "deep" : undefined}
         className="flex h-16 items-center border-b border-white/[0.06] px-4 shrink-0"
       >
         <div className="flex w-full items-baseline justify-between">

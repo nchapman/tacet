@@ -86,6 +86,7 @@ body,
   position: relative;
   z-index: 60;
   display: flex;
+  pointer-events: auto;
   justify-content: space-between;
   align-items: center;
   height: var(--titlebar-height);

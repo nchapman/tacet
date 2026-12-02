@@ -316,7 +316,6 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
       {windowChrome && <AppTitlebar chrome={windowChrome} />}
 
       <div className="app-workspace relative z-10 flex-1 min-h-0 overflow-hidden">
-        {windowChrome && <div data-tauri-drag-region="deep" className="[grid-area:titlebar]" />}
         <Sidebar
           activeSection={section}
           libraryStatus={tacet.libraryStatus}

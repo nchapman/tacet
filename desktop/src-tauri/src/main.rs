@@ -101,7 +101,9 @@ fn main() {
             } else {
                 None
             };
-            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?;
+            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                // Start dragging before the webview regains focus after clicking an unfocused window.
+                .accept_first_mouse(true);
             #[cfg(target_os = "macos")]
             let (window, chrome) = (
                 window
