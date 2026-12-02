@@ -39,7 +39,8 @@ const render = (node: ReactNode) => act(() => root.render(node));
 // Note `button` (0=left, 1=middle, 2=right) differs from the `buttons` bitmask
 // (1=left, 2=right, 4=middle), so derive one from the other when not given.
 const pressDrag = (el: Node, init: MouseEventInit) => {
-  const e = new MouseEvent("mousedown", init);
+  // Real mousedowns bubble; the drag listener lives on document, so the synthetic one must too.
+  const e = new MouseEvent("mousedown", { bubbles: true, ...init });
   if (init.button === undefined) {
     const buttons = init.buttons ?? 1;
     const button = buttons & 1 ? 0 : buttons & 4 ? 1 : buttons & 2 ? 2 : -1;
@@ -85,8 +86,23 @@ describe("desktop titlebar", () => {
     await render(<WindowTitlebar chrome={{ style: "traffic-lights" }} />);
     expect(container.textContent).toBe("");
     expect(container.querySelector("header")).not.toBeNull();
-    // The click-through CSS rule hooks this class; keep it coupled to the component.
-    expect(container.querySelector(".window-titlebar > .titlebar-leading")).not.toBeNull();
+  });
+
+  it("drags from non-interactive content in the titlebar band, not just the titlebar itself", async () => {
+    await render(<WindowTitlebar chrome={{ style: "traffic-lights" }} />);
+    // Stands in for a page header sitting under the pointer-events:none overlay.
+    const pageContent = document.createElement("div");
+    container.append(pageContent);
+    await pressDrag(pageContent, { buttons: 1, detail: 1, clientY: 0 });
+    expect(api.startDragging).toHaveBeenCalledOnce();
+  });
+
+  it("leaves clicks on controls in the titlebar band to the app", async () => {
+    await render(<WindowTitlebar chrome={{ style: "traffic-lights" }} />);
+    const chip = document.createElement("button");
+    container.append(chip);
+    await pressDrag(chip, { buttons: 1, detail: 1, clientY: 0 });
+    expect(api.startDragging).not.toHaveBeenCalled();
   });
 
   it("drags the window from the overlay titlebar on left-button mousedown", async () => {

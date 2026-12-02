@@ -7,9 +7,13 @@ import { startDragOnMouseDown } from "@/lib/draggableWindow";
 export function WindowTitlebar({ chrome, leading }: {
   chrome: WindowChrome; leading?: ReactNode;
 }) {
-  // The drag handle is the whole titlebar bar. Ignore clicks on the window
-  // controls so they still work as buttons instead of starting a window drag.
-  const dragSkip = (e: MouseEvent) => e.target instanceof Element && e.target.closest("button") != null;
+  // The drag handle is the whole top band. Leave presses on interactive controls (window
+  // buttons, page-header chips/selects, queue actions) to the app instead of starting a drag.
+  const dragSkip = (e: MouseEvent) =>
+    e.target instanceof Element &&
+    e.target.closest(
+      "button, a, input, select, textarea, label, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='radio'], [role='switch'], [contenteditable='true']",
+    ) != null;
   const dragRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     return dragRef.current ? startDragOnMouseDown(dragRef.current, dragSkip) : undefined;
@@ -17,7 +21,7 @@ export function WindowTitlebar({ chrome, leading }: {
 
   return (
     <header aria-label="Window titlebar" className="window-titlebar" ref={dragRef}>
-      <div className="titlebar-leading flex items-center gap-1 px-2 lg:w-60 lg:pr-3" style={chrome.style === "traffic-lights" ? { paddingLeft: 84 } : undefined}>
+      <div className="flex items-center gap-1 px-2 lg:w-60 lg:pr-3" style={chrome.style === "traffic-lights" ? { paddingLeft: 84 } : undefined}>
         {leading}
       </div>
       <div className="flex h-full items-center justify-end">
