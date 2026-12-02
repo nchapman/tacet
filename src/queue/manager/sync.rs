@@ -436,9 +436,17 @@ fn apply_event_fields(
             seek_settling && ev.position.abs_diff(zi.status.position) > Duration::from_secs(3);
         if !stale_after_seek {
             let changed = zi.status.position != ev.position;
+            // Mirror the poll path: a playing renderer stuck at 0 (live/stream source) must
+            // re-stamp the anchor or the interpolated clock drifts without bound on event-only
+            // zones whose poll timer is disabled.
+            let new_norm = PlaybackState::normalize(&zi.status.state);
+            let stuck_at_zero = ev.position.is_zero()
+                && matches!(new_norm, PlaybackState::Playing | PlaybackState::Buffering)
+                && Utc::now().signed_duration_since(zi.position_updated_at)
+                    > chrono::Duration::seconds(1);
             zi.status.position = ev.position;
             zi.status.has_position = true;
-            if changed || prev_norm != PlaybackState::Playing {
+            if changed || prev_norm != PlaybackState::Playing || stuck_at_zero {
                 zi.position_updated_at = Utc::now();
                 pb_changed = true;
             }
@@ -632,7 +640,6 @@ fn sync_external_track(
     let dur_sec = duration.as_secs_f64().round() as i32;
     let renderer_host = zi.ctrl.info().host;
     let is_lan_art = is_renderer_lan_https_url(&meta.artwork_url, &renderer_host);
-    let was_external = zi.external_track.is_some();
     let same_track = zi.external_track.as_ref().is_some_and(|existing| {
         existing
             .title
@@ -695,7 +702,10 @@ fn sync_external_track(
     // Even if display URL stayed stable, keep upstream LAN URL fresh for new tabs.
     zi.external_artwork_url = upstream_lan_art;
     if changed {
-        if was_external && !same_track && reset_pos_on_track_change {
+        // Reset on ANY track change (including the first external takeover, where was_external
+        // is false): a metadata-only event otherwise leaves the previous Tacet track's position
+        // attached to the new external track for the whole session.
+        if !same_track && reset_pos_on_track_change {
             zi.status.position = Duration::ZERO;
             zi.position_updated_at = Utc::now();
             zi.last_command_at = Instant::now();
@@ -932,6 +942,147 @@ fn clear_preload_if_matching(z: &Zone, expected_cur: i32, next_index: i32, mark_
 #[cfg(test)]
 mod tests {
     use super::is_renderer_lan_https_url;
+    use super::{ZoneInner, apply_event_fields, sync_external_track};
+    use crate::queue::types::{AudioQuality, RepeatMode};
+    use crate::upnp::{Controller, DeviceEvent, RendererInfo, TransportStatus, TransportTrackMeta};
+    use chrono::Utc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct StubCtrl;
+    #[async_trait::async_trait]
+    impl Controller for StubCtrl {
+        fn info(&self) -> RendererInfo {
+            RendererInfo {
+                id: "z".into(),
+                kind: "upnp".into(),
+                name: "Stub".into(),
+                ..Default::default()
+            }
+        }
+        fn local_ip(&self) -> String {
+            "127.0.0.1".into()
+        }
+        async fn set_uri(&self, _: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_next_uri(&self, _: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn play(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn pause(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn seek(&self, _: Duration) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn status(&self) -> crate::upnp::Result<TransportStatus> {
+            Ok(TransportStatus::default())
+        }
+        async fn set_volume(&self, _: i32) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_mute(&self, _: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_zone() -> ZoneInner {
+        ZoneInner {
+            ctrl: Arc::new(StubCtrl),
+            queue: vec![],
+            original_queue: vec![],
+            current_index: -1,
+            shuffle: false,
+            repeat: RepeatMode::default(),
+            revision: 0,
+            status: TransportStatus::default(),
+            position_updated_at: Utc::now(),
+            current_uri: String::new(),
+            next_uri: String::new(),
+            next_index: -1,
+            audio_quality: AudioQuality::default(),
+            active_quality: None,
+            next_preloaded: false,
+            set_next_unsupported: false,
+            native_queue_dirty: false,
+            user_stopped: false,
+            loaded_at: Instant::now(),
+            active_listen: None,
+            last_command_at: Instant::now(),
+            last_seek_at: Instant::now(),
+            last_poll: Instant::now(),
+            external_track: None,
+            external_artwork_url: None,
+            restored_unplayed: false,
+        }
+    }
+
+    fn position_event(position: Duration) -> DeviceEvent {
+        DeviceEvent {
+            renderer_id: "z".into(),
+            service: "AVTransport".into(),
+            seq: 1,
+            has_state: true,
+            state: "PLAYING".into(),
+            has_position: true,
+            position,
+            has_track_uri: false,
+            track_uri: String::new(),
+            track_meta: None,
+            has_duration: false,
+            duration: Duration::ZERO,
+            has_volume: false,
+            volume: 0,
+            has_mute: false,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn event_stuck_at_zero_while_playing_reanchors_clock() {
+        let mut zi = test_zone();
+        zi.status.state = "PLAYING".into();
+        zi.status.position = Duration::ZERO;
+        zi.position_updated_at = Utc::now() - chrono::Duration::seconds(5);
+        // A live/stream renderer keeps reporting 0 while PLAYING; the anchor must refresh or the
+        // interpolated clock drifts without bound on event-only zones.
+        let (_, pb_changed) =
+            apply_event_fields(&mut zi, "z", &position_event(Duration::ZERO), false);
+        assert!(pb_changed);
+        assert!(
+            Utc::now().signed_duration_since(zi.position_updated_at) < chrono::Duration::seconds(1)
+        );
+    }
+
+    #[test]
+    fn first_external_takeover_resets_inherited_position() {
+        let mut zi = test_zone();
+        zi.status.position = Duration::from_secs(180);
+        zi.position_updated_at = Utc::now() - chrono::Duration::seconds(5);
+        let meta = TransportTrackMeta {
+            title: "New".into(),
+            artist: "A".into(),
+            album: "B".into(),
+            artwork_url: String::new(),
+        };
+        // Metadata-only takeover (no position in the event): the new external track must not
+        // inherit the previous Tacet track's 3:00 position.
+        assert!(sync_external_track(
+            &mut zi,
+            "z",
+            &meta,
+            Duration::ZERO,
+            true
+        ));
+        assert_eq!(zi.status.position, Duration::ZERO);
+        assert!(zi.external_track.is_some());
+    }
 
     #[test]
     fn lan_https_art_matches_ipv6_renderer_host_with_or_without_brackets() {

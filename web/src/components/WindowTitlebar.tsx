@@ -12,7 +12,7 @@ export function WindowTitlebar({ chrome, leading }: {
   const dragSkip = (e: MouseEvent) =>
     e.target instanceof Element &&
     e.target.closest(
-      "button, a, input, select, textarea, label, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='radio'], [role='switch'], [contenteditable='true']",
+      "button, a, input, select, textarea, label, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='checkbox'], [role='radio'], [role='switch'], [contenteditable='true'], [data-tauri-drag-region]",
     ) != null;
   const dragRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
