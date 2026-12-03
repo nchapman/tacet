@@ -56,10 +56,12 @@ Uniform rerank via `tacet-rec` (`score_table_rows`) + whole-library `TasteProfil
 
 ## 5. Model Bundle Lifecycle & Security (`src/recommend/bundle.rs`, `bundle_manifest.rs`)
 
-- Supports three opt-in pre-packaged bundles from `nchapman/tacet-recommender-v8.2`:
-  - **Mini** (`v8.2-mini`, ~474 MB — default)
-  - **Lite** (`v8.2-lite`, ~1.0 GB)
-  - **Full** (`v8.2-full`, ~3.2 GB)
+- Supports three opt-in pre-packaged bundles from `nchapman/tacet-recommender-v8.3`:
+  - **Mini** (`v8.3-mini`, ~527 MB — default)
+  - **Lite** (`v8.3-lite`, ~1.0 GB)
+  - **Full** (`v8.3-full`, ~3.2 GB)
+- The default Mini bundle is baked into the Docker image at build time (`docker/model-bake.py`, a cached layer independent of app code) and loaded read-only via `TACET_REC_BAKED_DIR`, so it needs no runtime download. The model-size selector is gated behind Developer / Debug mode; larger variants download into the data volume.
+- Both manifests are regenerated from one pinned commit by `scripts/gen_bundle_manifest.py` (Rust runtime manifest + `docker/model-manifest.json`).
 - Downloads are pinned to an immutable Hugging Face commit (`HF_REVISION`) with a committed per-file size + SHA-256 manifest.
 - Streaming downloads enforce `expected_size` before writing each chunk, verify SHA-256 before atomic rename, write a `.verified-rev` stamp, and prune inactive/older bundle directories only after the new engine loads cleanly.
 - Operations are serialized and cancellable via per-operation `CancellationToken` + sequence guards so disabling the model or switching variants mid-download/load cleanly cancels stale work.

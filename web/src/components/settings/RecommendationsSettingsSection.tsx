@@ -8,6 +8,7 @@ import { type ActivityStage, SettingsActivityStrip } from "@/components/settings
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { useDebugMode } from "@/lib/debugMode";
 import { queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -16,7 +17,7 @@ const REC_VARIANT_OPTIONS: ReadonlyArray<{
   label: string;
   size: string;
 }> = [
-  { value: "mini", label: "Mini", size: "474 MB" },
+  { value: "mini", label: "Mini", size: "527 MB" },
   { value: "lite", label: "Lite", size: "1.0 GB" },
   { value: "full", label: "Full", size: "3.2 GB" },
 ];
@@ -63,6 +64,7 @@ export function RecommendationsSettingsSection({
   onError,
 }: RecommendationsSettingsSectionProps) {
   const queryClient = useQueryClient();
+  const [debugMode] = useDebugMode();
   const [recBusy, setRecBusy] = useState(false);
 
   // Live updates arrive via SSE (`recommendations.status`) in useTacet; this query only
@@ -194,33 +196,37 @@ export function RecommendationsSettingsSection({
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs text-muted-foreground">Model size</span>
-          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
-            {REC_VARIANT_OPTIONS.map((opt) => {
-              const active = (rec?.variant ?? "mini") === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  aria-pressed={active}
-                  disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
-                  onClick={() => {
-                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
-                  }}
-                  className={cn(
-                    "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
-                    active
-                      ? "bg-white text-black"
-                      : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
-                  )}
-                >
-                  {opt.label} <span className="opacity-70">{opt.size}</span>
-                </button>
-              );
-            })}
+        {/* Model size is a diagnostic control: Mini is baked into the server image; larger
+            variants are opt-in under Developer / Debug mode. */}
+        {debugMode && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">Model size</span>
+            <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
+              {REC_VARIANT_OPTIONS.map((opt) => {
+                const active = (rec?.variant ?? "mini") === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
+                    onClick={() => {
+                      if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
+                    }}
+                    className={cn(
+                      "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                      active
+                        ? "bg-white text-black"
+                        : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
+                    )}
+                  >
+                    {opt.label} <span className="opacity-70">{opt.size}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Personal Taste Profile */}

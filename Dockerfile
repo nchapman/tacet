@@ -39,6 +39,14 @@ RUN cargo build --release --locked \
     && strip target/release/tacet \
     && cp target/release/tacet /out-tacet
 
+# Stage 4b: Bake the default recommendation model into a cacheable image layer.
+# Depends only on docker/model-manifest.json + model-bake.py (not the Rust build), so this
+# ~552 MB download stays cached across application code changes. The app loads it read-only
+# via TACET_REC_BAKED_DIR; debug-selected larger variants download into the data volume.
+FROM --platform=$BUILDPLATFORM python:3.13-slim-trixie AS model-baker
+COPY docker/model-manifest.json docker/model-bake.py /tmp/
+RUN python3 /tmp/model-bake.py /tmp/model-manifest.json /baked
+
 # Stage 5: Minimal Debian Trixie runtime image with CA certs, timezone data, ffmpeg, and non-root user.
 FROM debian:trixie-slim
 
@@ -56,12 +64,14 @@ RUN apt-get update \
     && chown -R tacet:tacet /data /music
 
 COPY --from=rust-builder /out-tacet /usr/local/bin/tacet
+COPY --from=model-baker /baked /opt/tacet/bundles
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 ENV TACET_PORT=4320 \
     TACET_DATA_DIR=/data \
-    TACET_MUSIC_DIR=/music
+    TACET_MUSIC_DIR=/music \
+    TACET_REC_BAKED_DIR=/opt/tacet/bundles
 
 VOLUME ["/data", "/music"]
 EXPOSE 4320

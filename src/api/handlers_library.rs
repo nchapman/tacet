@@ -1297,7 +1297,7 @@ pub async fn recommendations_status(
         return Ok(Json(serde_json::json!({
             "enabled": false,
             "variant": "mini",
-            "approxSizeMb": 474,
+            "approxSizeMb": 527,
             "bundleReady": false,
             "loaded": false,
             "loading": false,

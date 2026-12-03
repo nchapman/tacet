@@ -22,3 +22,7 @@ desktop/src-tauri/target/
 .DS_Store
 .env
 .env.*
+
+# Python bytecode (manifest generator / Docker bake script)
+__pycache__/
+*.pyc

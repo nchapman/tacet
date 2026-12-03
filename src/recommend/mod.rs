@@ -93,6 +93,7 @@ pub struct RecommendService {
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) qobuz: Option<Arc<QobuzClient>>,
     models_dir: PathBuf,
+    baked_dir: Option<PathBuf>,
     engine: RwLock<Option<Arc<RecommenderEngine>>>,
     taste_profile: RwLock<Option<CachedProfileState>>,
     local_track_index: RwLock<Option<CachedIndex<LocalTrackRowIndex>>>,
@@ -132,11 +133,17 @@ impl RecommendService {
             .and_then(|v| BundleVariant::parse(&v))
             .unwrap_or_default();
 
+        let baked_dir = std::env::var("TACET_REC_BAKED_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let op_cancel = shutdown.child_token();
         Arc::new(Self {
             catalog,
             qobuz,
             models_dir,
+            baked_dir,
             engine: RwLock::new(None),
             taste_profile: RwLock::new(None),
             local_track_index: RwLock::new(None),
@@ -189,10 +196,9 @@ impl RecommendService {
     pub fn start(self: &Arc<Self>) {
         if self.enabled.load(Ordering::Relaxed) {
             let variant = self.variant();
-            let dir = bundle::variant_dir(&self.models_dir, variant);
             let (seq, cancel) = self.begin_operation();
             let svc = Arc::clone(self);
-            if bundle::bundle_verified(&dir, variant) {
+            if let Some(dir) = self.verified_bundle_dir(variant) {
                 tokio::spawn(async move {
                     let _guard = svc.op_lock.lock().await;
                     if !svc.is_current_operation(seq, variant) {
@@ -436,8 +442,7 @@ impl RecommendService {
 
     pub fn status(&self) -> RecommendStatus {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = bundle::variant_dir(&self.models_dir, meta.variant);
-        let ready = bundle::bundle_verified(&dir, meta.variant);
+        let ready = self.verified_bundle_dir(meta.variant).is_some();
         let eng = self.engine();
         let taste_summary = self
             .taste_profile
@@ -525,6 +530,13 @@ impl RecommendService {
         self.status()
     }
 
+    /// Resolves a verified bundle directory for `variant`, preferring the writable models dir
+    /// and falling back to a read-only baked bundle (e.g. pre-downloaded into the Docker image
+    /// via `TACET_REC_BAKED_DIR`) so the default model needs no runtime download.
+    fn verified_bundle_dir(&self, variant: BundleVariant) -> Option<PathBuf> {
+        resolve_verified_bundle_dir(&self.models_dir, self.baked_dir.as_deref(), variant)
+    }
+
     async fn ensure_downloaded_and_loaded(
         self: Arc<Self>,
         seq: u64,
@@ -536,8 +548,10 @@ impl RecommendService {
             return;
         }
 
-        let dir = bundle::variant_dir(&self.models_dir, variant);
-        if !bundle::bundle_verified(&dir, variant) {
+        let mut dir = bundle::variant_dir(&self.models_dir, variant);
+        if let Some(verified) = self.verified_bundle_dir(variant) {
+            dir = verified;
+        } else {
             self.downloading.store(true, Ordering::SeqCst);
             self.emit_status();
 
@@ -701,5 +715,100 @@ impl RecommendService {
         if let (Some(eng), Some(prof)) = (self.engine(), self.taste_profile()) {
             profile::rerank_albums_by_profile(albums, &eng, &prof);
         }
+    }
+}
+
+/// Prefers a verified bundle in the writable `models_dir`, falling back to a read-only baked
+/// bundle (e.g. pre-downloaded into the Docker image via `TACET_REC_BAKED_DIR`) so the default
+/// model needs no runtime download. Returns `None` when neither location holds a verified bundle.
+fn resolve_verified_bundle_dir(
+    models_dir: &std::path::Path,
+    baked_dir: Option<&std::path::Path>,
+    variant: BundleVariant,
+) -> Option<PathBuf> {
+    let dir = bundle::variant_dir(models_dir, variant);
+    if bundle::bundle_verified(&dir, variant) {
+        return Some(dir);
+    }
+    if let Some(baked) = baked_dir {
+        let bdir = bundle::variant_dir(baked, variant);
+        if bundle::bundle_verified(&bdir, variant) {
+            return Some(bdir);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes a bundle that passes `bundle_verified`: every manifest file at its exact size plus
+    /// the pinned-revision stamp. Uses sparse files so the multi-hundred-MB manifest costs no disk.
+    fn write_verified_bundle(base: &std::path::Path, variant: BundleVariant) -> PathBuf {
+        let dir = bundle::variant_dir(base, variant);
+        for spec in variant.manifest() {
+            let path = dir.join(spec.rel_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(spec.size)
+                .unwrap();
+        }
+        std::fs::write(
+            dir.join(".verified-rev"),
+            format!("{}\n", bundle_manifest::HF_REVISION),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolver_prefers_models_dir_then_baked_dir() {
+        let models = tempfile::tempdir().unwrap();
+        let baked = tempfile::tempdir().unwrap();
+        let variant = BundleVariant::Mini;
+
+        // Neither present: nothing to load.
+        assert!(resolve_verified_bundle_dir(models.path(), Some(baked.path()), variant).is_none());
+
+        // Baked-only (the Docker default): loads the read-only baked bundle, no download.
+        let baked_dir = write_verified_bundle(baked.path(), variant);
+        assert_eq!(
+            resolve_verified_bundle_dir(models.path(), Some(baked.path()), variant),
+            Some(baked_dir)
+        );
+
+        // A verified writable bundle wins over the baked one (e.g. a debug re-download).
+        let models_dir = write_verified_bundle(models.path(), variant);
+        assert_eq!(
+            resolve_verified_bundle_dir(models.path(), Some(baked.path()), variant),
+            Some(models_dir.clone())
+        );
+
+        // No baked dir configured: only the models dir is considered.
+        assert_eq!(
+            resolve_verified_bundle_dir(models.path(), None, variant),
+            Some(models_dir)
+        );
+    }
+
+    #[test]
+    fn resolver_ignores_unverified_baked_bundle() {
+        let models = tempfile::tempdir().unwrap();
+        let baked = tempfile::tempdir().unwrap();
+        let variant = BundleVariant::Mini;
+
+        // All files present at the right sizes, but no verified-revision stamp: not trusted.
+        let dir = bundle::variant_dir(baked.path(), variant);
+        for spec in variant.manifest() {
+            let path = dir.join(spec.rel_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(spec.size)
+                .unwrap();
+        }
+        assert!(resolve_verified_bundle_dir(models.path(), Some(baked.path()), variant).is_none());
     }
 }

@@ -1,0 +1,118 @@
+{
+  "repo": "nchapman/tacet-recommender-v8.3",
+  "revision": "6da3787257fc8a6c6605bf8ec32362d041a90624",
+  "subdir": "v8.3-mini",
+  "stamp_file": ".verified-rev",
+  "files": [
+    {
+      "rel_path": "model/acarec_audio.onnx",
+      "size": 11696675,
+      "sha256": "bd1eb19d545030127aefa5a603d5ed30c5a60f58bb8c4762fed53b5db012b797"
+    },
+    {
+      "rel_path": "model/acarec_meta.json",
+      "size": 2316,
+      "sha256": "c9b72563ead533c6cafe39b208f38fcb118213e85ea7e8c183fb71c624bb44c6"
+    },
+    {
+      "rel_path": "model/album_embeddings_nf4.npy",
+      "size": 20480128,
+      "sha256": "aba6984fa9f3a92309132b892c8e6bcdfc13750bd68d665c4cc344ab9c0112fb"
+    },
+    {
+      "rel_path": "model/album_ids.json",
+      "size": 3200000,
+      "sha256": "fc94829a094d843ee8b85d7c7e83cd0232eb6e837454322e38d0c1ed7c9675dc"
+    },
+    {
+      "rel_path": "model/album_lp_ids.json",
+      "size": 3200000,
+      "sha256": "fc94829a094d843ee8b85d7c7e83cd0232eb6e837454322e38d0c1ed7c9675dc"
+    },
+    {
+      "rel_path": "model/albums_lp_b1.usearch",
+      "size": 22112512,
+      "sha256": "62e11411617d62e48cc6fc4f4578cd01f11c38f7f0476f52bf979054eeabaaae"
+    },
+    {
+      "rel_path": "model/artist_embeddings_nf4.npy",
+      "size": 20480128,
+      "sha256": "0d5e21d9a9605f8222e4962bdde343e686e6c93288d243e4da646957043efff2"
+    },
+    {
+      "rel_path": "model/artist_graph.json",
+      "size": 4505584,
+      "sha256": "f2ce439b272a7d9a05d95cce817c2f16dea7978d0e05a1bb49a4ac3d52bd131d"
+    },
+    {
+      "rel_path": "model/artist_ids.json",
+      "size": 3200000,
+      "sha256": "15e1b64fa56aabcf19d9a7f82637686b6f759d20e3a551556f82dd0d639165e1"
+    },
+    {
+      "rel_path": "model/artists_b1.usearch",
+      "size": 22112512,
+      "sha256": "1f520c136045c35eef0d9e490a3d3dc919607caa07a17ab23f0ef67324a3967d"
+    },
+    {
+      "rel_path": "model/genre_embeddings.npy",
+      "size": 1798272,
+      "sha256": "30a08ea5fbb97c7afed17c59ee51ca39c6cbf91ca39eb83a43ad060521f65b19"
+    },
+    {
+      "rel_path": "model/genre_ids.json",
+      "size": 12766,
+      "sha256": "1e431274d46e27fc26d036794df69b12de68abefc8cae17826c5f2b7a2082711"
+    },
+    {
+      "rel_path": "model/metadata.sqlite",
+      "size": 241610752,
+      "sha256": "49310464147720ce5a9afb3003447aa288c01481cecc46853258239ed104b080"
+    },
+    {
+      "rel_path": "model/model_meta.json",
+      "size": 549,
+      "sha256": "f7527a5e017b445930b3709c07f58595f8f0a18f15f332b208685276f30546ca"
+    },
+    {
+      "rel_path": "model/rht_signs.npy",
+      "size": 2176,
+      "sha256": "fa76f9d6e85a463bb8138d6a076721f008b2750fcc93e6d33c8dfeb4868182a9"
+    },
+    {
+      "rel_path": "model/tokenizer/tokenizer.json",
+      "size": 17082735,
+      "sha256": "6040ba36e3e2f7b2fa6ae076b69d024a08666bea4c345105a32e542900fcc7e7"
+    },
+    {
+      "rel_path": "model/tokenizer/tokenizer_config.json",
+      "size": 408,
+      "sha256": "33b75086cc783ee5d78cab4dae0762d9cab1c40a8e0feb6e65d60c8d69a6afc1"
+    },
+    {
+      "rel_path": "model/track_embeddings_nf4.npy",
+      "size": 25600128,
+      "sha256": "d293ac36213a5c06d8ba7dd1dd4e3f3158d2f6247f604251a2502ff0af46154e"
+    },
+    {
+      "rel_path": "model/track_ids.json",
+      "size": 4000000,
+      "sha256": "4780033bc436137bbc04b770539516bb1d725c0e3e07545f4568b8da2f5d0e2d"
+    },
+    {
+      "rel_path": "model/tracks_b1.usearch",
+      "size": 27644812,
+      "sha256": "3fcf75ddb9e317770888355655ac735b219f77632d2c6dd3934693deea8a6fdb"
+    },
+    {
+      "rel_path": "model/vibe_encoder_int8.onnx",
+      "size": 118170253,
+      "sha256": "5951130e267c215466e88e275a2a752301057981179357b256478c2497538405"
+    },
+    {
+      "rel_path": "model/vibe_head.onnx",
+      "size": 5175156,
+      "sha256": "b0930457177ae6d81c85a20b26d9d3c7ec5da73659239e94f0db2b92580bf6fe"
+    }
+  ]
+}

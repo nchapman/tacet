@@ -37,9 +37,9 @@ pub enum BundleVariant {
 impl BundleVariant {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "mini" | "v8.2-mini" => Some(Self::Mini),
-            "lite" | "v8.2-lite" => Some(Self::Lite),
-            "full" | "v8.2-full" => Some(Self::Full),
+            "mini" | "v8.3-mini" | "v8.2-mini" => Some(Self::Mini),
+            "lite" | "v8.3-lite" | "v8.2-lite" => Some(Self::Lite),
+            "full" | "v8.3-full" | "v8.2-full" => Some(Self::Full),
             _ => None,
         }
     }
@@ -54,9 +54,9 @@ impl BundleVariant {
 
     pub const fn hf_subdir(self) -> &'static str {
         match self {
-            Self::Mini => "v8.2-mini",
-            Self::Lite => "v8.2-lite",
-            Self::Full => "v8.2-full",
+            Self::Mini => "v8.3-mini",
+            Self::Lite => "v8.3-lite",
+            Self::Full => "v8.3-full",
         }
     }
 
@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn cleanup_other_bundles_removes_inactive_variants_and_old_versions_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let keep = tmp.path().join("v8.2-lite");
+        let keep = tmp.path().join(BundleVariant::Lite.hf_subdir());
         let old_variant = tmp.path().join("v8.2-mini");
         let old_version = tmp.path().join("v8.1-full");
         let unrelated_dir = tmp.path().join("custom-notes");
