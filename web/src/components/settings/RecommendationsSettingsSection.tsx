@@ -167,6 +167,38 @@ export function RecommendationsSettingsSection({
         }
       />
 
+      {/* Model size is a diagnostic control: Mini is baked into the server image; larger
+          variants are opt-in under Developer / Debug mode. */}
+      {debugMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">Model size</span>
+          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
+            {REC_VARIANT_OPTIONS.map((opt) => {
+              const active = (rec?.variant ?? "mini") === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
+                  onClick={() => {
+                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
+                  }}
+                  className={cn(
+                    "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                    active
+                      ? "bg-white text-black"
+                      : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
+                  )}
+                >
+                  {opt.label} <span className="opacity-70">{opt.size}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Transient Activity Strip (only visible while downloading/loading) */}
       <SettingsActivityStrip stages={activeStages} accent="indigo" />
 
@@ -239,37 +271,6 @@ export function RecommendationsSettingsSection({
         </p>
       )}
 
-      {/* Model size is a diagnostic control: Mini is baked into the server image; larger
-          variants are opt-in under Developer / Debug mode. */}
-      {debugMode && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-4">
-          <span className="text-xs text-muted-foreground">Model size</span>
-          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
-            {REC_VARIANT_OPTIONS.map((opt) => {
-              const active = (rec?.variant ?? "mini") === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  aria-pressed={active}
-                  disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
-                  onClick={() => {
-                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
-                  }}
-                  className={cn(
-                    "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
-                    active
-                      ? "bg-white text-black"
-                      : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
-                  )}
-                >
-                  {opt.label} <span className="opacity-70">{opt.size}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
     </SettingsCard>
   );
 }
