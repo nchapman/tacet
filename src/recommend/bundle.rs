@@ -1,6 +1,7 @@
 //! Bundle management for embedded `tacet-rec` model artifacts hosted on Hugging Face.
 //!
-//! Bundles are opt-in downloads stored under `<TACET_DATA_DIR>/models/recommender/<variant>`.
+//! The default Mini bundle is baked into the Docker image (loaded read-only via
+//! `TACET_REC_BAKED_DIR`); downloaded bundles live under `<TACET_DATA_DIR>/models/recommender/<variant>`.
 //! Downloads are pinned to an immutable commit revision and verified file-by-file via SHA-256
 //! before atomic rename from `.part` temp files so interrupted or tampered downloads fail closed.
 

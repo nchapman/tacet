@@ -119,13 +119,13 @@ impl RecommendService {
         models_dir: PathBuf,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        // Enabled by default; an explicit stored "false" (user opted out) is still honored.
         let saved_enabled = catalog
             .get_pref(PREF_REC_ENABLED)
             .ok()
             .flatten()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(true);
         let saved_variant = catalog
             .get_pref(PREF_REC_VARIANT)
             .ok()
@@ -810,5 +810,33 @@ mod tests {
                 .unwrap();
         }
         assert!(resolve_verified_bundle_dir(models.path(), Some(baked.path()), variant).is_none());
+    }
+
+    #[test]
+    fn recommendations_enabled_by_default_but_honors_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = |pref: Option<&str>| {
+            let cat = Catalog::new_in_memory(vec![]);
+            if let Some(v) = pref {
+                cat.set_pref(PREF_REC_ENABLED, v).unwrap();
+            }
+            RecommendService::new(
+                cat,
+                None,
+                dir.path().to_path_buf(),
+                CancellationToken::new(),
+            )
+        };
+
+        assert!(
+            service(None).status().enabled,
+            "enabled by default when no preference is stored"
+        );
+        assert!(service(Some("true")).status().enabled);
+        assert!(
+            !service(Some("false")).status().enabled,
+            "an explicit opt-out is honored"
+        );
+        assert!(!service(Some("0")).status().enabled);
     }
 }

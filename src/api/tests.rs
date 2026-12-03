@@ -897,9 +897,9 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
     state.set_recommend(rec);
     let app = build_router(state);
 
-    // Status defaults to disabled mini bundle
+    // Status defaults to the enabled mini bundle (on by default; no bundle present yet)
     let st = json_body(send(&app, Method::GET, "/api/v1/recommendations/status", "").await).await;
-    assert_eq!(st["enabled"], false);
+    assert_eq!(st["enabled"], true);
     assert_eq!(st["variant"], "mini");
     assert_eq!(st["bundleReady"], false);
 

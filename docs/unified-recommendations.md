@@ -1,6 +1,6 @@
 # Unified Recommendations Architecture
 
-`tacet` embeds the pure-Rust [`tacet-rec`](https://github.com/nchapman/tacet-recommender) recommendation engine as an opt-in, on-server personalization and reranking layer across Similar Albums, Similar Artists, Queue → Similar, Radio, and Home Discover shelves.
+`tacet` embeds the pure-Rust [`tacet-rec`](https://github.com/nchapman/tacet-recommender) recommendation engine as an on-by-default, on-server personalization and reranking layer across Similar Albums, Similar Artists, Queue → Similar, Radio, and Home Discover shelves.
 
 ## 1. Roles & Separation of Concerns
 
@@ -56,7 +56,7 @@ Uniform rerank via `tacet-rec` (`score_table_rows`) + whole-library `TasteProfil
 
 ## 5. Model Bundle Lifecycle & Security (`src/recommend/bundle.rs`, `bundle_manifest.rs`)
 
-- Supports three opt-in pre-packaged bundles from `nchapman/tacet-recommender-v8.3`:
+- Supports three pre-packaged bundles from `nchapman/tacet-recommender-v8.3` (Mini by default; larger sizes opt-in under Developer / Debug mode):
   - **Mini** (`v8.3-mini`, ~527 MB — default)
   - **Lite** (`v8.3-lite`, ~1.0 GB)
   - **Full** (`v8.3-full`, ~3.2 GB)
