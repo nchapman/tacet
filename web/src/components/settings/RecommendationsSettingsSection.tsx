@@ -157,6 +157,14 @@ export function RecommendationsSettingsSection({
         title="Recommendations"
         subtitle={formatSummarySubtitle(rec)}
         truncateSubtitle
+        action={
+          <Switch
+            aria-label="Recommendations"
+            checked={Boolean(rec?.enabled)}
+            disabled={recBusy || recQuery.isLoading}
+            onCheckedChange={(checked) => void handleUpdateRec(checked)}
+          />
+        }
       />
 
       {/* Transient Activity Strip (only visible while downloading/loading) */}
@@ -183,67 +191,16 @@ export function RecommendationsSettingsSection({
         </div>
       )}
 
-      {/* Music Graph Model */}
-      <div className="border-t border-white/[0.06] pt-4 space-y-3">
-        <div className="flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <div className="text-sm font-medium text-white">Music graph model</div>
-            <p className="text-xs text-muted-foreground">
-              Curates recommendations, radio, and Discover, privately, on your server.
-            </p>
-          </div>
-          <Switch
-            aria-label="Music graph model"
-            checked={Boolean(rec?.enabled)}
-            disabled={recBusy || recQuery.isLoading}
-            onCheckedChange={(checked) => void handleUpdateRec(checked)}
-          />
-        </div>
-
-        {/* Model size is a diagnostic control: Mini is baked into the server image; larger
-            variants are opt-in under Developer / Debug mode. */}
-        {debugMode && (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs text-muted-foreground">Model size</span>
-            <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
-              {REC_VARIANT_OPTIONS.map((opt) => {
-                const active = (rec?.variant ?? "mini") === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={active}
-                    disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
-                    onClick={() => {
-                      if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
-                    }}
-                    className={cn(
-                      "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
-                      active
-                        ? "bg-white text-black"
-                        : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
-                    )}
-                  >
-                    {opt.label} <span className="opacity-70">{opt.size}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Personal Taste Profile: one row per discovered interest, sized by its share of taste. */}
-      {tasteProfile && (
-        <div className="border-t border-white/[0.06] pt-4 space-y-3">
-          <div className="min-w-0">
-            <div className="text-sm font-medium text-white">Taste profile</div>
-            <p className="text-xs text-muted-foreground">
-              Your taste spans {tasteInterests.length}{" "}
-              {tasteInterests.length === 1 ? "style" : "styles"} · {fmtCount(tasteProfile.itemCount)}{" "}
-              matched {tasteProfile.itemCount === 1 ? "item" : "items"}
-            </p>
-          </div>
+      {/* With a single recommendation engine, the toggle lives in the header and the taste
+          profile is the body. When no profile is available yet (off / loading / no matches),
+          show the value proposition instead. */}
+      {tasteProfile ? (
+        <div className="space-y-3">
+          <p className="text-xs text-muted-foreground">
+            Your taste spans {tasteInterests.length}{" "}
+            {tasteInterests.length === 1 ? "style" : "styles"} · {fmtCount(tasteProfile.itemCount)}{" "}
+            matched {tasteProfile.itemCount === 1 ? "item" : "items"}
+          </p>
           <div className="space-y-2.5">
             {tasteInterests.map((interest) => (
               <div key={`${interest.genres.join("|")}-${interest.itemCount}`} className="space-y-1">
@@ -274,6 +231,42 @@ export function RecommendationsSettingsSection({
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          Curates recommendations, radio, and Discover, privately, on your server.
+        </p>
+      )}
+
+      {/* Model size is a diagnostic control: Mini is baked into the server image; larger
+          variants are opt-in under Developer / Debug mode. */}
+      {debugMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-4">
+          <span className="text-xs text-muted-foreground">Model size</span>
+          <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
+            {REC_VARIANT_OPTIONS.map((opt) => {
+              const active = (rec?.variant ?? "mini") === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
+                  onClick={() => {
+                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
+                  }}
+                  className={cn(
+                    "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
+                    active
+                      ? "bg-white text-black"
+                      : "text-muted-foreground hover:text-foreground hover:bg-white/[0.06]",
+                  )}
+                >
+                  {opt.label} <span className="opacity-70">{opt.size}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
