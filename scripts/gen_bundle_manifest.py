@@ -11,8 +11,8 @@ model upgrade:
     python3 scripts/gen_bundle_manifest.py <repo> <revision> [-o src/recommend/bundle_manifest.rs]
 
 Example:
-    python3 scripts/gen_bundle_manifest.py nchapman/tacet-recommender-v8.3 \
-        6da3787257fc8a6c6605bf8ec32362d041a90624
+    python3 scripts/gen_bundle_manifest.py nchapman/tacet-recommender-0.8.4 \
+        77bd184ef897928ef09316694ea6f0c0ca73dad3
 """
 
 import argparse
@@ -106,7 +106,10 @@ def main():
     ]
     mini_manifest = None
     for const, name in VARIANTS:
-        subdir = f"v{repo.split('-v')[-1]}-{name}"
+        # Bundle subdirs carry the repo's trailing version token, e.g. `0.8.4-mini`
+        # (current scheme) or `v8.3-mini` (legacy repos).
+        version = repo.rsplit("-", 1)[-1]
+        subdir = f"{version}-{name}"
         files = variant_files(repo, revision, subdir)
         if name == "mini":
             mini_manifest = {

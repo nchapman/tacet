@@ -211,7 +211,7 @@ pub(crate) fn build_track_rec_query(
             return Some(RecQuerySeed { query });
         }
     }
-    // Tier 3 cold start: project via ACARec metadata ONLY (audio_features = None).
+    // Tier 3 cold start: project via ACARec metadata + artist-catalog attention only.
     if engine.has_acarec() && !track.artist.trim().is_empty() && !track.title.trim().is_empty() {
         let genres: Vec<String> = track
             .genre
@@ -229,7 +229,6 @@ pub(crate) fn build_track_rec_query(
             duration_ms: (track.duration_sec > 0).then(|| f64::from(track.duration_sec) * 1000.0),
             release_year: (track.year > 1900).then_some(track.year),
             explicit: None,
-            audio_features: None,
             weight: 1.0,
         }];
         if let Some(query) = engine.resolve_query(&[], &cold) {

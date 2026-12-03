@@ -1,10 +1,10 @@
 //! Pinned Hugging Face commit and SHA-256 file manifests for `tacet-rec` model bundles.
 //!
-//! Generated from `nchapman/tacet-recommender-v8.3` at immutable commit `6da3787257fc8a6c6605bf8ec32362d041a90624`.
+//! Generated from `nchapman/tacet-recommender-0.8.4` at immutable commit `77bd184ef897928ef09316694ea6f0c0ca73dad3`.
 //! Regenerate with `scripts/gen_bundle_manifest.py <repo> <revision>`.
 
-pub const HF_REPO: &str = "nchapman/tacet-recommender-v8.3";
-pub const HF_REVISION: &str = "6da3787257fc8a6c6605bf8ec32362d041a90624";
+pub const HF_REPO: &str = "nchapman/tacet-recommender-0.8.4";
+pub const HF_REVISION: &str = "77bd184ef897928ef09316694ea6f0c0ca73dad3";
 
 #[derive(Debug, Clone, Copy)]
 pub struct BundleFileSpec {
@@ -27,7 +27,7 @@ pub const MINI_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/album_embeddings_nf4.npy",
         size: 20480128,
-        sha256: "aba6984fa9f3a92309132b892c8e6bcdfc13750bd68d665c4cc344ab9c0112fb",
+        sha256: "53d08e3f83405001edeeb5deea0ed63b30a29207ec0cd943104eb06c0db7443d",
     },
     BundleFileSpec {
         rel_path: "model/album_ids.json",
@@ -42,12 +42,12 @@ pub const MINI_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/albums_lp_b1.usearch",
         size: 22112512,
-        sha256: "62e11411617d62e48cc6fc4f4578cd01f11c38f7f0476f52bf979054eeabaaae",
+        sha256: "3364f7436b5d58c21429dad4e333e7ac99194b025b421126e19eb463f71a0497",
     },
     BundleFileSpec {
         rel_path: "model/artist_embeddings_nf4.npy",
         size: 20480128,
-        sha256: "0d5e21d9a9605f8222e4962bdde343e686e6c93288d243e4da646957043efff2",
+        sha256: "ef1707b8d9fd750b1a308e121c785fa41290379bed9d4fb6e7c7022aee7217f2",
     },
     BundleFileSpec {
         rel_path: "model/artist_graph.json",
@@ -62,7 +62,7 @@ pub const MINI_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/artists_b1.usearch",
         size: 22112512,
-        sha256: "1f520c136045c35eef0d9e490a3d3dc919607caa07a17ab23f0ef67324a3967d",
+        sha256: "50e87295b6b92bd07f3a5f15bb4dd759ee5e770e5641dc451519ae8793c633be",
     },
     BundleFileSpec {
         rel_path: "model/genre_embeddings.npy",
@@ -81,8 +81,8 @@ pub const MINI_FILES: &[BundleFileSpec] = &[
     },
     BundleFileSpec {
         rel_path: "model/model_meta.json",
-        size: 549,
-        sha256: "f7527a5e017b445930b3709c07f58595f8f0a18f15f332b208685276f30546ca",
+        size: 550,
+        sha256: "5b29ed082e61c60829c8d0755fa723c94a6448d3895fa1eb45df8222b9923032",
     },
     BundleFileSpec {
         rel_path: "model/rht_signs.npy",
@@ -112,7 +112,7 @@ pub const MINI_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/tracks_b1.usearch",
         size: 27644812,
-        sha256: "3fcf75ddb9e317770888355655ac735b219f77632d2c6dd3934693deea8a6fdb",
+        sha256: "24a65b53eb8ebcad76e7bf840d0111c112c474453c1a4664730fe7a85827d89e",
     },
     BundleFileSpec {
         rel_path: "model/vibe_encoder_int8.onnx",
@@ -140,7 +140,7 @@ pub const LITE_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/album_embeddings_nf4.npy",
         size: 38400128,
-        sha256: "404fd0f89b9787c1e7565034bc3e1b61caabd27897c5384c70a377c863888961",
+        sha256: "bcf8d1887e794a48592d9ef3856b261552a4c8c21b1a737c59f774d7489af231",
     },
     BundleFileSpec {
         rel_path: "model/album_ids.json",
@@ -155,12 +155,12 @@ pub const LITE_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/albums_lp_b1.usearch",
         size: 41463212,
-        sha256: "08510ecc03ec67fdb4ebdaf7b9d3176e4bf7104c00449f537ac5f34bcdb60f20",
+        sha256: "7894b6ad7db22b27380452f0e773fcf1484619a602310ff6e8399272158589d1",
     },
     BundleFileSpec {
         rel_path: "model/artist_embeddings_nf4.npy",
         size: 46599552,
-        sha256: "b3df18a1845f2417a05333bf1b5de403e56285ce49a181981bd4e0133ca35051",
+        sha256: "eae1da1e534c9438556a87a50408acc7ca2ff2192d911253c20076c9d6500f3a",
     },
     BundleFileSpec {
         rel_path: "model/artist_graph.json",
@@ -175,7 +175,7 @@ pub const LITE_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/artists_b1.usearch",
         size: 50313000,
-        sha256: "94368d4a57593a69b2a13f11cbd7a916cdd98468271658171ba9759191c9a3dd",
+        sha256: "ef3aa8a9dbc935f8a5f8a314abe40d68833ec03056af42cfac9d7955a2684509",
     },
     BundleFileSpec {
         rel_path: "model/genre_embeddings.npy",
@@ -194,8 +194,8 @@ pub const LITE_FILES: &[BundleFileSpec] = &[
     },
     BundleFileSpec {
         rel_path: "model/model_meta.json",
-        size: 552,
-        sha256: "96f707ab39ec20434590649534c9e7970953471a754cbbe895055fb49c2e8f67",
+        size: 553,
+        sha256: "acb84e4db493f7d5bc5cba40275a01df9dc94e34d2d6627112940544a232beaa",
     },
     BundleFileSpec {
         rel_path: "model/rht_signs.npy",
@@ -225,7 +225,7 @@ pub const LITE_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/tracks_b1.usearch",
         size: 110556812,
-        sha256: "6727caf8dc63b56e63e0b5e841106a93d8d7bb48c798de85028cc1373c45d786",
+        sha256: "f03e24499a8ba1cf8ae51a6cca3c768b65acf535b51793cf607a012ee9fa8ba6",
     },
     BundleFileSpec {
         rel_path: "model/vibe_encoder_int8.onnx",
@@ -253,7 +253,7 @@ pub const FULL_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/album_embeddings_i8.npy",
         size: 256196736,
-        sha256: "7d605fec643a9b87ce25821cf86d98e974087e8f410e91b40d684f07d2635dee",
+        sha256: "1ba40a283731ffd7a6fad367a07b3d0da1eefdb8f050c1bbc1869b72a200eb70",
     },
     BundleFileSpec {
         rel_path: "model/album_ids.json",
@@ -268,17 +268,17 @@ pub const FULL_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/album_scales.npy",
         size: 1000896,
-        sha256: "14e22acf599561ea67bbcafc49d9c608b218dd58606dd0aaf9a5073558501dd0",
+        sha256: "ae3de7ee84fc68018f7dc486035437c947465f621694cab6ad1c870f19c4ac48",
     },
     BundleFileSpec {
         rel_path: "model/albums_lp_b1.usearch",
         size: 88791352,
-        sha256: "62073b88a85f051defd06bcbfd3ecf2c37eb8abc35ee4c43e7a8a83bc0afb0d5",
+        sha256: "3f0ad68589a39488ff3d1d3926b3148e98511f9bf234abf63f6c4cdcd460ddd5",
     },
     BundleFileSpec {
         rel_path: "model/artist_embeddings_i8.npy",
         size: 93198976,
-        sha256: "82178eabc1f73ffff20eae71f93b05d803be54016b3d8bed68fc217001061d3c",
+        sha256: "6ce7cc16336cb6fda98ab3f39cd8f26546eaa200e6deb11be1f54edc8d8983e4",
     },
     BundleFileSpec {
         rel_path: "model/artist_graph.json",
@@ -293,12 +293,12 @@ pub const FULL_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/artist_scales.npy",
         size: 364186,
-        sha256: "fe00fc7eb35f04192d45dfe3fb16fc669f370e2b1a48ae1f8b7d55a239e2f953",
+        sha256: "b094c140f7b5e1f0036e74f26452dddcf1e22c2488a31cd26b4a370b5d961f6f",
     },
     BundleFileSpec {
         rel_path: "model/artists_b1.usearch",
         size: 50313000,
-        sha256: "335389b17f8d113830bbeb52fd574071f3c2d5bc7ac0c24db8b7e87000a6b1af",
+        sha256: "a355d800f3ec9596f956043ea595deb0148ca4b1474369b58f1f239f44dae748",
     },
     BundleFileSpec {
         rel_path: "model/genre_embeddings.npy",
@@ -317,8 +317,8 @@ pub const FULL_FILES: &[BundleFileSpec] = &[
     },
     BundleFileSpec {
         rel_path: "model/model_meta.json",
-        size: 548,
-        sha256: "439e9efa7f9f35c40ab5ac4a9e2400b61879f1b2a3b711537a01ad1f0f2ec95c",
+        size: 549,
+        sha256: "9de19f4e70b05b1dd983725d32cac913313fb3898f1ccdfe6650607084925799",
     },
     BundleFileSpec {
         rel_path: "model/rht_signs.npy",
@@ -353,7 +353,7 @@ pub const FULL_FILES: &[BundleFileSpec] = &[
     BundleFileSpec {
         rel_path: "model/tracks_b1.usearch",
         size: 464399312,
-        sha256: "e6bb8c7e2af690d45ca9965d9093571bb12b81d642ea435130977d30038b0eec",
+        sha256: "6b7478bfb7dfbd08aa8937727f09d5540f91bf8951f2fb71e897ec0f57f09703",
     },
     BundleFileSpec {
         rel_path: "model/vibe_encoder_int8.onnx",

@@ -38,9 +38,9 @@ pub enum BundleVariant {
 impl BundleVariant {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "mini" | "v8.3-mini" | "v8.2-mini" => Some(Self::Mini),
-            "lite" | "v8.3-lite" | "v8.2-lite" => Some(Self::Lite),
-            "full" | "v8.3-full" | "v8.2-full" => Some(Self::Full),
+            "mini" | "0.8.4-mini" | "v8.3-mini" | "v8.2-mini" => Some(Self::Mini),
+            "lite" | "0.8.4-lite" | "v8.3-lite" | "v8.2-lite" => Some(Self::Lite),
+            "full" | "0.8.4-full" | "v8.3-full" | "v8.2-full" => Some(Self::Full),
             _ => None,
         }
     }
@@ -55,9 +55,9 @@ impl BundleVariant {
 
     pub const fn hf_subdir(self) -> &'static str {
         match self {
-            Self::Mini => "v8.3-mini",
-            Self::Lite => "v8.3-lite",
-            Self::Full => "v8.3-full",
+            Self::Mini => "0.8.4-mini",
+            Self::Lite => "0.8.4-lite",
+            Self::Full => "0.8.4-full",
         }
     }
 
@@ -498,6 +498,12 @@ pub fn cleanup_other_bundles(base_dir: &Path, keep_variant: BundleVariant) -> Ve
         if name_str == keep_name || !is_managed_bundle_dir_name(name_str) {
             continue;
         }
+        // Only delete directories that look app-downloaded (verification stamp or bundle
+        // layout), so a pattern-matching user directory in an operator-chosen base dir is safe.
+        let path = entry.path();
+        if !path.join(VERIFIED_STAMP_FILE).is_file() && !path.join("model").is_dir() {
+            continue;
+        }
         match std::fs::remove_dir_all(entry.path()) {
             Ok(()) => {
                 tracing::info!(bundle = name_str, "removed inactive recommendation bundle");
@@ -516,9 +522,9 @@ pub fn cleanup_other_bundles(base_dir: &Path, keep_variant: BundleVariant) -> Ve
 }
 
 fn is_managed_bundle_dir_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('v') else {
-        return false;
-    };
+    // Accept both the current `0.8.4-mini` scheme and legacy `v8.3-mini` directories so
+    // upgrades clean up bundles downloaded under either naming.
+    let rest = name.strip_prefix('v').unwrap_or(name);
     let Some((ver, suffix)) = rest.rsplit_once('-') else {
         return false;
     };
@@ -564,7 +570,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(!bundle_ready(tmp.path()));
 
-        let nested = tmp.path().join("v8.2-mini");
+        let nested = tmp.path().join("0.8.4-mini");
         touch_bundle_files(&nested.join("model"), "_nf4");
         assert!(bundle_ready(&nested));
 
@@ -580,23 +586,38 @@ mod tests {
     fn cleanup_other_bundles_removes_inactive_variants_and_old_versions_only() {
         let tmp = tempfile::tempdir().unwrap();
         let keep = tmp.path().join(BundleVariant::Lite.hf_subdir());
-        let old_variant = tmp.path().join("v8.2-mini");
-        let old_version = tmp.path().join("v8.1-full");
+        let old_variant = tmp.path().join("0.8.4-mini");
+        let old_version = tmp.path().join("v8.3-full");
+        let legacy_version = tmp.path().join("v8.1-full");
         let unrelated_dir = tmp.path().join("custom-notes");
         let unrelated_file = tmp.path().join("README.txt");
+        let lookalike_user_dir = tmp.path().join("2024-mini");
 
-        for dir in [&keep, &old_variant, &old_version, &unrelated_dir] {
+        for dir in [
+            &keep,
+            &old_variant,
+            &old_version,
+            &legacy_version,
+            &unrelated_dir,
+            &lookalike_user_dir,
+        ] {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("marker"), b"ok").unwrap();
+        }
+        // Managed dirs carry bundle evidence; the lookalike user dir does not.
+        for dir in [&keep, &old_variant, &old_version, &legacy_version] {
+            std::fs::create_dir_all(dir.join("model")).unwrap();
         }
         std::fs::write(&unrelated_file, b"keep me").unwrap();
 
         let mut removed = cleanup_other_bundles(tmp.path(), BundleVariant::Lite);
         removed.sort();
-        assert_eq!(removed, vec!["v8.1-full", "v8.2-mini"]);
+        assert_eq!(removed, vec!["0.8.4-mini", "v8.1-full", "v8.3-full"]);
         assert!(keep.is_dir());
         assert!(!old_variant.exists());
         assert!(!old_version.exists());
+        assert!(!legacy_version.exists());
+        assert!(lookalike_user_dir.is_dir());
         assert!(unrelated_dir.is_dir());
         assert!(unrelated_file.is_file());
     }

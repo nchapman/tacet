@@ -1,7 +1,7 @@
 {
-  "repo": "nchapman/tacet-recommender-v8.3",
-  "revision": "6da3787257fc8a6c6605bf8ec32362d041a90624",
-  "subdir": "v8.3-mini",
+  "repo": "nchapman/tacet-recommender-0.8.4",
+  "revision": "77bd184ef897928ef09316694ea6f0c0ca73dad3",
+  "subdir": "0.8.4-mini",
   "stamp_file": ".verified-rev",
   "files": [
     {
@@ -17,7 +17,7 @@
     {
       "rel_path": "model/album_embeddings_nf4.npy",
       "size": 20480128,
-      "sha256": "aba6984fa9f3a92309132b892c8e6bcdfc13750bd68d665c4cc344ab9c0112fb"
+      "sha256": "53d08e3f83405001edeeb5deea0ed63b30a29207ec0cd943104eb06c0db7443d"
     },
     {
       "rel_path": "model/album_ids.json",
@@ -32,12 +32,12 @@
     {
       "rel_path": "model/albums_lp_b1.usearch",
       "size": 22112512,
-      "sha256": "62e11411617d62e48cc6fc4f4578cd01f11c38f7f0476f52bf979054eeabaaae"
+      "sha256": "3364f7436b5d58c21429dad4e333e7ac99194b025b421126e19eb463f71a0497"
     },
     {
       "rel_path": "model/artist_embeddings_nf4.npy",
       "size": 20480128,
-      "sha256": "0d5e21d9a9605f8222e4962bdde343e686e6c93288d243e4da646957043efff2"
+      "sha256": "ef1707b8d9fd750b1a308e121c785fa41290379bed9d4fb6e7c7022aee7217f2"
     },
     {
       "rel_path": "model/artist_graph.json",
@@ -52,7 +52,7 @@
     {
       "rel_path": "model/artists_b1.usearch",
       "size": 22112512,
-      "sha256": "1f520c136045c35eef0d9e490a3d3dc919607caa07a17ab23f0ef67324a3967d"
+      "sha256": "50e87295b6b92bd07f3a5f15bb4dd759ee5e770e5641dc451519ae8793c633be"
     },
     {
       "rel_path": "model/genre_embeddings.npy",
@@ -71,8 +71,8 @@
     },
     {
       "rel_path": "model/model_meta.json",
-      "size": 549,
-      "sha256": "f7527a5e017b445930b3709c07f58595f8f0a18f15f332b208685276f30546ca"
+      "size": 550,
+      "sha256": "5b29ed082e61c60829c8d0755fa723c94a6448d3895fa1eb45df8222b9923032"
     },
     {
       "rel_path": "model/rht_signs.npy",
@@ -102,7 +102,7 @@
     {
       "rel_path": "model/tracks_b1.usearch",
       "size": 27644812,
-      "sha256": "3fcf75ddb9e317770888355655ac735b219f77632d2c6dd3934693deea8a6fdb"
+      "sha256": "24a65b53eb8ebcad76e7bf840d0111c112c474453c1a4664730fe7a85827d89e"
     },
     {
       "rel_path": "model/vibe_encoder_int8.onnx",
