@@ -671,4 +671,28 @@ mod tests {
         }
         assert!(BundleVariant::Lite.approx_size_mb() > 1000);
     }
+
+    #[test]
+    fn docker_bake_manifest_matches_runtime_manifest() {
+        // The Docker bake (docker/model-bake.py) and the runtime downloader must agree, or a
+        // version bump silently bakes a bundle the binary never looks for. `hf_subdir()` and the
+        // stamp filename are hardcoded here rather than produced by the generator, so assert them
+        // against the checked-in bake manifest too.
+        let raw = include_str!("../../docker/model-manifest.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(v["repo"].as_str().unwrap(), HF_REPO);
+        assert_eq!(v["revision"].as_str().unwrap(), HF_REVISION);
+        assert_eq!(
+            v["subdir"].as_str().unwrap(),
+            BundleVariant::Mini.hf_subdir()
+        );
+        assert_eq!(v["stamp_file"].as_str().unwrap(), VERIFIED_STAMP_FILE);
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), MINI_FILES.len());
+        for (f, spec) in files.iter().zip(MINI_FILES) {
+            assert_eq!(f["rel_path"].as_str().unwrap(), spec.rel_path);
+            assert_eq!(f["size"].as_u64().unwrap(), spec.size);
+            assert_eq!(f["sha256"].as_str().unwrap(), spec.sha256);
+        }
+    }
 }

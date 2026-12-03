@@ -73,12 +73,12 @@ Uniform rerank via `tacet-rec` (`score_table_rows`) + whole-library `TasteProfil
 - `GET /api/v1/recommendations/status` — model/download/profile status (also pushed over SSE `recommendations.status` and included in initial snapshot).
 - `PUT /api/v1/recommendations/config` — enable/disable and switch bundle variant (`mini` / `lite` / `full`).
 - `GET /api/v1/albums/{id}/similar?mode=...` — unified Similar Albums (`personalized`, `smart`, `qobuz`).
-- `GET /api/v1/recommendations/similar-artists?name=...&qobuzId=...&mode=...` — unified Similar Artists.
-- `GET /api/v1/recommendations/similar-tracks?trackId=...&mode=...` — unified Similar Tracks (Queue → Similar).
+- `GET /api/v1/artists/similar?name=...&qobuzId=...&mode=...` — unified Similar Artists.
+- `GET /api/v1/tracks/{id}/similar?mode=...` — unified Similar Tracks (Queue → Suggested).
 
 ### UI
-- **Settings → Recommendations** (`RecommendationsSettingsSection.tsx`): **Music graph model** with a transient activity strip (`SettingsActivityStrip.tsx`).
-- **AlbumView / ArtistsView / QueueRelatedTab**: Single consolidated Similar list per surface (Queue tab renamed `Related` → `Similar`).
+- **Settings → Recommendations** (`RecommendationsSettingsSection.tsx`): enable toggle in the card header, the taste profile as the body (one weighted row per discovered interest), a transient activity strip (`SettingsActivityStrip.tsx`), and a debug-gated model-size selector.
+- **AlbumView / ArtistsView / Queue Suggested tab**: Single consolidated Similar list per surface.
 - **Settings → Developer mode**: Opt-in toggle (`web/src/lib/debugMode.ts`) gating the `<SimilarModeSelect>` (`Personalized` / `Smart` / `Qobuz`) comparison dropdown.
 
 ## 7. Future Follow-Ups

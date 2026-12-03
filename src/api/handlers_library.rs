@@ -416,7 +416,7 @@ pub async fn library_rescan(
         st.prewarm_artists();
         st.trigger_enrichment();
         if let Some(rec) = st.recommend() {
-            rec.refresh_taste_profile_if_missing();
+            rec.refresh_taste_profile_if_stale();
         }
         return Ok((
             StatusCode::OK,
@@ -431,7 +431,7 @@ pub async fn library_rescan(
             st_bg.prewarm_artists();
             st_bg.trigger_enrichment();
             if let Some(rec) = st_bg.recommend() {
-                rec.refresh_taste_profile_if_missing();
+                rec.refresh_taste_profile_if_stale();
             }
         }
     });

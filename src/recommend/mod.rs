@@ -104,6 +104,7 @@ pub struct RecommendService {
     enabled: AtomicBool,
     loading: AtomicBool,
     downloading: AtomicBool,
+    profile_refresh_in_flight: AtomicBool,
     shutdown: CancellationToken,
     op_seq: AtomicU64,
     op_cancel: Mutex<CancellationToken>,
@@ -154,6 +155,7 @@ impl RecommendService {
             enabled: AtomicBool::new(saved_enabled),
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
+            profile_refresh_in_flight: AtomicBool::new(false),
             shutdown,
             op_seq: AtomicU64::new(0),
             op_cancel: Mutex::new(op_cancel),
@@ -244,9 +246,6 @@ impl RecommendService {
             .clone()
     }
 
-    /// Returns the cached compact local-track row index for fast whole-library `tacet-rec`
-    /// scoring, rebuilding lazily when the library generation or model version changes.
-    /// Serialized via `local_track_index_build_lock` to prevent concurrent cold-cache stampedes.
     /// Cached local artist display metadata, rebuilt lazily when the library generation changes.
     /// Catalog-only (no model dependency), so it is available even without a loaded bundle.
     pub(crate) fn local_artist_meta(&self) -> Arc<HashMap<String, local_index::LocalArtistMeta>> {
@@ -302,6 +301,9 @@ impl RecommendService {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Returns the cached compact local-track row index for fast whole-library `tacet-rec`
+    /// scoring, rebuilding lazily when the library generation or model version changes.
+    /// Serialized via `local_track_index_build_lock` to prevent concurrent cold-cache stampedes.
     pub fn local_track_index(&self) -> Option<Arc<LocalTrackRowIndex>> {
         self.cached_local_index(&self.local_track_index, |eng| {
             local_index::build_local_track_row_index(&self.catalog, eng)
@@ -378,61 +380,62 @@ impl RecommendService {
         }
         let rebuilt = profile::build_library_taste_profile(&self.catalog, &eng);
         let out = rebuilt.as_ref().map(|c| Arc::clone(&c.profile));
-        let changed = {
-            let mut guard = self
-                .taste_profile
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let prev_has_clusters = guard
-                .as_ref()
-                .and_then(|s| s.built.as_ref())
-                .is_some_and(|b| !b.summary.clusters.is_empty());
-            let new_has_clusters = rebuilt
-                .as_ref()
-                .is_some_and(|b| !b.summary.clusters.is_empty());
-            *guard = Some(CachedProfileState {
-                generation: cur_gen,
-                model_version: eng.model_version.clone(),
-                built: rebuilt,
-            });
-            prev_has_clusters != new_has_clusters
-        };
-        if changed {
-            self.emit_status();
-        }
+        *self
+            .taste_profile
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(CachedProfileState {
+            generation: cur_gen,
+            model_version: eng.model_version.clone(),
+            built: rebuilt,
+        });
+        // Reaching here means the cache was stale (library generation or bundle version changed),
+        // so push a fresh snapshot: the Settings profile shows per-cluster counts/weights that must
+        // track the library, not merely whether clusters exist.
+        self.emit_status();
         out
     }
 
-    /// Rebuilds the cached whole-library `TasteProfile` on a blocking thread when the
-    /// engine is loaded and no non-empty profile is cached (e.g. after a manual library scan).
-    pub fn refresh_taste_profile_if_missing(self: &Arc<Self>) {
+    /// Rebuilds the cached whole-library `TasteProfile` on a blocking thread when the engine is
+    /// loaded and the cache is missing or stale (library generation or bundle version changed),
+    /// then pushes a fresh status snapshot so the Settings profile tracks library changes.
+    pub fn refresh_taste_profile_if_stale(self: &Arc<Self>) {
         let Some(eng) = self.engine() else {
             return;
         };
-        let has_profile = self
+        let cur_gen = self.catalog.catalog_generation();
+        let is_current = self
             .taste_profile
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|s| s.built.as_ref())
-            .is_some_and(|b| !b.summary.clusters.is_empty());
-        if has_profile {
+            .is_some_and(|s| s.generation == cur_gen && s.model_version == eng.model_version);
+        if is_current {
+            return;
+        }
+        // Dedup overlapping refreshes (e.g. a wait=true rescan racing the background rescan):
+        // only one whole-library rebuild runs at a time. The request-path `taste_profile()` still
+        // rebuilds independently, so a busy flag never blocks a needed update.
+        if self
+            .profile_refresh_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
         let svc = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            // Stamp the generation read before the build: it is <= the data actually scanned, so a
+            // scan landing mid-build leaves the cache correctly stale rather than falsely current.
             let cur_gen = svc.catalog.catalog_generation();
             let rebuilt = profile::build_library_taste_profile(&svc.catalog, &eng);
-            let built_clusters = rebuilt.as_ref().map_or(0, |b| b.summary.clusters.len());
             *svc.taste_profile.write().unwrap_or_else(|e| e.into_inner()) =
                 Some(CachedProfileState {
                     generation: cur_gen,
                     model_version: eng.model_version.clone(),
                     built: rebuilt,
                 });
-            if built_clusters > 0 {
-                svc.emit_status();
-            }
+            svc.profile_refresh_in_flight.store(false, Ordering::SeqCst);
+            svc.emit_status();
         });
     }
 

@@ -88,14 +88,19 @@ export function RecommendationsSettingsSection({
     prevRecLoadedRef.current = loaded;
   }, [rec?.loaded, queryClient]);
 
-  const handleUpdateRec = async (enabled: boolean, variant?: RecommendBundleVariant) => {
+  const handleUpdateRec = async (
+    enabled: boolean,
+    variant?: RecommendBundleVariant,
+    reason: "toggle" | "variant" | "retry" = "toggle",
+  ) => {
     setRecBusy(true);
     try {
       const next = await tacetClient.setRecommendationsConfig(enabled, variant);
       queryClient.setQueryData(queryKeys.recommendations.status, next);
-      if (enabled && !next.loaded) {
+      // Announce an enable or retry, but not a model-size switch.
+      if (enabled && !next.loaded && reason !== "variant") {
         onNotify?.(
-          "Music Graph Model Enabled",
+          "Recommendations Enabled",
           next.bundleReady
             ? "Loading recommendation model…"
             : `Downloading ${variantLabel(next.variant)} model (~${next.approxSizeMb} MB)…`,
@@ -182,7 +187,7 @@ export function RecommendationsSettingsSection({
                   aria-pressed={active}
                   disabled={recBusy || Boolean(rec?.downloading || rec?.loading)}
                   onClick={() => {
-                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value);
+                    if (!active) void handleUpdateRec(Boolean(rec?.enabled), opt.value, "variant");
                   }}
                   className={cn(
                     "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50",
@@ -215,7 +220,7 @@ export function RecommendationsSettingsSection({
               variant="ghost"
               size="sm"
               disabled={recBusy}
-              onClick={() => void handleUpdateRec(true, rec.variant)}
+              onClick={() => void handleUpdateRec(true, rec.variant, "retry")}
             >
               Retry
             </Button>

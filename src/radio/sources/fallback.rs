@@ -7,7 +7,7 @@ use crate::radio::seed::ResolvedSeed;
 use crate::radio::types::{Candidate, CandidateSource, RadioScope};
 
 /// Pure-offline SQLite fallback so radio always builds a full station even without
-/// internet access, Qobuz, or completed sonic analysis.
+/// internet access or Qobuz.
 pub fn candidates_from_fallback(
     seed: &ResolvedSeed,
     catalog: &Arc<Catalog>,
