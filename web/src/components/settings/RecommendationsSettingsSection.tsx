@@ -134,15 +134,19 @@ export function RecommendationsSettingsSection({
   }
 
   const tasteProfile = rec?.loaded && (rec.tasteProfile?.clusters.length ?? 0) > 0 ? rec.tasteProfile : null;
-  const tasteGenres = tasteProfile
-    ? Array.from(
-        new Set(
-          tasteProfile.clusters
-            .flatMap((c) => c.topGenres)
-            .map((g) => g.trim())
-            .filter(Boolean),
-        ),
-      ).slice(0, 8)
+  // Present each cluster as a distinct "taste interest", largest share first. Weights are
+  // normalized for display so the bars read as percentages regardless of how the model scales them.
+  const tasteWeightTotal = tasteProfile
+    ? tasteProfile.clusters.reduce((sum, c) => sum + Math.max(0, c.weight), 0)
+    : 0;
+  const tasteInterests = tasteProfile
+    ? [...tasteProfile.clusters]
+        .sort((a, b) => b.weight - a.weight)
+        .map((c) => ({
+          itemCount: c.itemCount,
+          genres: Array.from(new Set(c.topGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 4),
+          pct: tasteWeightTotal > 0 ? Math.round((Math.max(0, c.weight) / tasteWeightTotal) * 100) : 0,
+        }))
     : [];
 
   return (
@@ -229,29 +233,48 @@ export function RecommendationsSettingsSection({
         )}
       </div>
 
-      {/* Personal Taste Profile */}
+      {/* Personal Taste Profile: one row per discovered interest, sized by its share of taste. */}
       {tasteProfile && (
-        <div className="border-t border-white/[0.06] pt-4 space-y-2.5">
+        <div className="border-t border-white/[0.06] pt-4 space-y-3">
           <div className="min-w-0">
             <div className="text-sm font-medium text-white">Taste profile</div>
             <p className="text-xs text-muted-foreground">
-              {fmtCount(tasteProfile.itemCount)} matched{" "}
-              {tasteProfile.itemCount === 1 ? "item" : "items"} across {tasteProfile.clusters.length}{" "}
-              {tasteProfile.clusters.length === 1 ? "cluster" : "clusters"}
+              Your taste spans {tasteInterests.length}{" "}
+              {tasteInterests.length === 1 ? "style" : "styles"} · {fmtCount(tasteProfile.itemCount)}{" "}
+              matched {tasteProfile.itemCount === 1 ? "item" : "items"}
             </p>
           </div>
-          {tasteGenres.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {tasteGenres.map((genre) => (
-                <span
-                  key={genre}
-                  className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 text-[11px] text-white/70"
-                >
-                  {genre}
-                </span>
-              ))}
-            </div>
-          )}
+          <div className="space-y-2.5">
+            {tasteInterests.map((interest) => (
+              <div key={`${interest.genres.join("|")}-${interest.itemCount}`} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap gap-1">
+                    {interest.genres.length > 0 ? (
+                      interest.genres.map((genre) => (
+                        <span
+                          key={genre}
+                          className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[11px] text-white/70"
+                        >
+                          {genre}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">Mixed styles</span>
+                    )}
+                  </div>
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                    {interest.pct}% · {fmtCount(interest.itemCount)}
+                  </span>
+                </div>
+                <div className="h-1 overflow-hidden rounded-full bg-white/[0.06]">
+                  <div
+                    className="h-full rounded-full bg-indigo-400/70"
+                    style={{ width: `${interest.pct}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </SettingsCard>
