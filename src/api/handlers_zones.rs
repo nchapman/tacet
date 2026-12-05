@@ -251,13 +251,14 @@ pub async fn update_device(
             .and_then(AudioQuality::parse)
             .unwrap_or(AudioQuality::Original);
         for zone_id in st.manager.zones_for_identity(&device_id) {
-            let mgr = &st.manager;
+            // Same hide/private rules as the router guard, but applied per-zone: a remote
+            // peer must not drive a hidden/private device's live quality via this field.
             let controlled =
-                !mgr.is_zone_hidden(&zone_id) && (local || !mgr.is_zone_private(&zone_id));
+                super::access_for_zone(&st.manager, &zone_id, true, local) == super::Access::Allow;
             if !controlled {
                 continue;
             }
-            if let Err(e) = mgr.set_audio_quality(&zone_id, live_q).await {
+            if let Err(e) = st.manager.set_audio_quality(&zone_id, live_q).await {
                 tracing::debug!(zone = %zone_id, error = %e, "live quality update skipped");
             }
         }
@@ -730,19 +731,22 @@ pub async fn transfer_zone(
     // hidden/private rules on the body-supplied target so a remote peer cannot drive a
     // hidden or private device by transferring *into* it.
     let local = super::peer_is_local(connect.0.ip(), &headers);
-    if st.manager.is_zone_hidden(&to_zone_id) {
-        return Err(ApiError::not_found(
-            "ZONE_NOT_FOUND",
-            format!("zone {to_zone_id:?} not found"),
-        ));
-    }
-    if !local && st.manager.is_zone_private(&to_zone_id) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "ZONE_PRIVATE",
-            "device is private to its host machine".to_string(),
-            false,
-        ));
+    match super::access_for_zone(&st.manager, &to_zone_id, true, local) {
+        super::Access::Allow => {}
+        super::Access::NotFound => {
+            return Err(ApiError::not_found(
+                "ZONE_NOT_FOUND",
+                format!("zone {to_zone_id:?} not found"),
+            ));
+        }
+        super::Access::Forbidden => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "ZONE_PRIVATE",
+                "device is private to its host machine".to_string(),
+                false,
+            ));
+        }
     }
     let (zone, source_stopped) = st.manager.transfer(&from_zone_id, &to_zone_id).await?;
     Ok(Json(serde_json::json!({
@@ -1060,30 +1064,11 @@ pub async fn register_player(
     // proxy's address, which is the honest best available information.
     req.host = connect.0.ip().to_string();
     // Resolve a machine-meaningful default name (server-owned, identical for all
-    // viewers): desktop hostname > reverse-DNS of the peer IP > UA name. Only LAN
-    // (site-local) addresses get a PTR lookup, and it is time-boxed so a slow or
-    // misconfigured resolver can never stall registration.
-    let peer = connect.0.ip();
-    let reverse = if crate::device_naming::reverse_dns_worthwhile(peer) {
-        tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            crate::device_naming::reverse_dns(&req.host),
-        )
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    // viewers): desktop hostname (sent by the Tauri client) > UA-derived name.
     let host_hint = (!req.hostname.trim().is_empty()).then_some(req.hostname.as_str());
     let host_hint = host_hint.map(|h| h.chars().take(80).collect::<String>());
     let host_hint = host_hint.as_deref();
-    req.name = crate::device_naming::derive_player_name(
-        host_hint,
-        reverse.as_deref(),
-        &req.name,
-        &req.player_id,
-    );
+    req.name = crate::device_naming::derive_player_name(host_hint, &req.name, &req.player_id);
     let existing_token = extract_player_token(&headers, &q);
     let reg = st.players.register(req, &existing_token)?;
     let mut resp = Json(serde_json::to_value(&reg).unwrap_or_default()).into_response();

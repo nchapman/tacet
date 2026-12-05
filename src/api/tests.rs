@@ -227,8 +227,7 @@ async fn naming_precedence_hostname_then_ua_then_override() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
 
-    // Desktop hostname beats the UA-supplied name (reverse-DNS is skipped for the
-    // TEST-NET test peer, so the chain here is hostname > UA).
+    // Desktop hostname beats the UA-supplied name (the chain is hostname > UA).
     let reg = json_body(
         send(
             &app,

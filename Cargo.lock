@@ -2929,7 +2929,6 @@ dependencies = [
  "http-body-util",
  "if-addrs 0.13.4",
  "image",
- "libc",
  "lofty",
  "md-5",
  "mdns-sd",

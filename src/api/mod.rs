@@ -847,6 +847,56 @@ pub(crate) fn peer_is_local(ip: std::net::IpAddr, headers: &HeaderMap) -> bool {
         && !headers.contains_key("forwarded")
 }
 
+/// Outcome of the hide/private access rules for a zone/device action. This is the
+/// single source of truth so the router guard, the transfer-target check, and the
+/// device-settings live-quality loop cannot drift apart when the rules change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Allow,
+    /// Device is hidden — unreachable, report as not-found to every peer.
+    NotFound,
+    /// Device is private and a remote peer attempted a control (non-read) action.
+    Forbidden,
+}
+
+/// Evaluate hide/private for a device given its settings, whether the action is a
+/// control (mutating) one, and whether the peer is the host machine.
+///
+/// - hidden → `NotFound` for ALL peers and methods (the host manages hidden devices
+///   through `PATCH /api/v1/devices/{id}`, not through the zone routes).
+/// - private → `Forbidden` only for control actions from a non-local peer; reads and
+///   local control are allowed.
+pub(crate) fn access_for(
+    settings: Option<&crate::library::DeviceSettings>,
+    is_control: bool,
+    local: bool,
+) -> Access {
+    let Some(s) = settings else {
+        return Access::Allow;
+    };
+    if s.hidden {
+        return Access::NotFound;
+    }
+    if is_control && s.private && !local {
+        return Access::Forbidden;
+    }
+    Access::Allow
+}
+
+/// Resolve a zone id to its device settings and evaluate hide/private. Convenience
+/// over `access_for` for the zone-keyed call sites.
+pub(crate) fn access_for_zone(
+    mgr: &QueueManager,
+    zone_id: &str,
+    is_control: bool,
+    local: bool,
+) -> Access {
+    let settings = mgr
+        .zone_device_id(zone_id)
+        .and_then(|d| mgr.get_device_settings(&d));
+    access_for(settings.as_ref(), is_control, local)
+}
+
 async fn zone_visibility_guard(
     State(mgr): State<Arc<QueueManager>>,
     req: Request,
@@ -881,37 +931,27 @@ async fn zone_visibility_guard(
         .decode_utf8_lossy()
         .into_owned();
 
-    // Only guard real zones; unknown ids let the handler produce its own 404/204.
-    let Some(device) = mgr.zone_device_id(&zone_id) else {
-        return next.run(req).await;
-    };
-    let Some(settings) = mgr.get_device_settings(&device) else {
-        return next.run(req).await;
-    };
-
-    if settings.hidden {
-        return ApiError::not_found("ZONE_NOT_FOUND", format!("zone {zone_id:?} not found"))
-            .into_response();
-    }
-
     let is_control = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if settings.private && is_control {
-        let local = req
-            .extensions()
-            .get::<ConnectInfo<std::net::SocketAddr>>()
-            .is_some_and(|c| peer_is_local(c.0.ip(), req.headers()));
-        if !local {
-            return ApiError::new(
-                StatusCode::FORBIDDEN,
-                "ZONE_PRIVATE",
-                "device is private to its host machine".to_string(),
-                false,
-            )
-            .into_response();
-        }
-    }
+    let local = req
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|c| peer_is_local(c.0.ip(), req.headers()));
 
-    next.run(req).await
+    // Single rule set shared with the transfer-target and live-quality checks.
+    match access_for_zone(&mgr, &zone_id, is_control, local) {
+        Access::Allow => next.run(req).await,
+        Access::NotFound => {
+            ApiError::not_found("ZONE_NOT_FOUND", format!("zone {zone_id:?} not found"))
+                .into_response()
+        }
+        Access::Forbidden => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ZONE_PRIVATE",
+            "device is private to its host machine".to_string(),
+            false,
+        )
+        .into_response(),
+    }
 }
 
 async fn cors_and_csrf_middleware(
