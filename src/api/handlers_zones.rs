@@ -160,13 +160,14 @@ pub async fn update_device(
     }
     let req: UpdateDeviceRequest = parse_strict_json(&raw)?;
     let quality_changed = req.audio_quality.is_some();
+    let local = super::peer_is_local(connect.0.ip(), &headers);
 
     // Visibility/privacy flags are the mechanism that hides a device or locks control
     // to its host, so only the host itself may toggle them; a remote peer that could
     // write them would defeat `private` by simply un-privating the device first. Name,
     // icon and quality stay LAN-writable (they carry no security meaning).
     let touches_flags = req.hidden.is_some() || req.private.is_some();
-    if touches_flags && !super::peer_is_local(connect.0.ip(), &headers) {
+    if touches_flags && !local {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "DEVICE_FLAGS_LOCAL_ONLY",
@@ -228,6 +229,9 @@ pub async fn update_device(
     // the panel behaves like the picker's PUT /zones/{id}/quality instead of only
     // taking effect on the device's next registration. Null clears the override,
     // reverting live zones to the default (Original), matching startup restore.
+    // The direct zone routes are gated by hide/private, so the device endpoint must
+    // apply the SAME rules here — otherwise a remote peer could drive a private or
+    // hidden device's live state through the (LAN-writable) quality field.
     if quality_changed {
         let live_q = saved
             .audio_quality
@@ -235,13 +239,20 @@ pub async fn update_device(
             .and_then(AudioQuality::parse)
             .unwrap_or(AudioQuality::Original);
         for zone_id in st.manager.zones_for_identity(&device_id) {
-            if let Err(e) = st.manager.set_audio_quality(&zone_id, live_q).await {
+            let mgr = &st.manager;
+            let controlled =
+                !mgr.is_zone_hidden(&zone_id) && (local || !mgr.is_zone_private(&zone_id));
+            if !controlled {
+                continue;
+            }
+            if let Err(e) = mgr.set_audio_quality(&zone_id, live_q).await {
                 tracing::debug!(zone = %zone_id, error = %e, "live quality update skipped");
             }
         }
-    } else {
-        st.manager.refresh_zones();
     }
+    // Always re-emit the (visibility-filtered) zone list so open sessions pick up any
+    // name/icon/private/hidden change, even when quality was also updated in the PATCH.
+    st.manager.refresh_zones();
     Ok(Json(saved))
 }
 

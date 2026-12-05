@@ -40,7 +40,11 @@ export function PlaybackDevicesSection({
 
   // Host-only recovery list: hidden devices are absent from `zones`, so fetch them
   // separately and allow unhiding. Empty for non-host viewers (endpoint 403s).
+  // Re-fetch when the visible zone count changes so a device hidden during the
+  // session (not just before mount) surfaces here for recovery.
   const [hidden, setHidden] = useState<DeviceSettings[]>([]);
+  const [hiddenError, setHiddenError] = useState<string | null>(null);
+  const visibleCount = zones.length;
   useEffect(() => {
     let alive = true;
     tacetClient
@@ -52,14 +56,15 @@ export function PlaybackDevicesSection({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [visibleCount]);
 
   const unhide = async (id: string) => {
+    setHiddenError(null);
     try {
       await tacetClient.updateDevice(id, { hidden: false });
       setHidden((prev) => prev.filter((d) => d.id !== id));
-    } catch {
-      /* surfaced on next refresh */
+    } catch (err) {
+      setHiddenError(err instanceof Error ? err.message : "Failed to unhide device");
     }
   };
   return (
@@ -199,6 +204,11 @@ export function PlaybackDevicesSection({
               </li>
             ))}
           </ul>
+          {hiddenError ? (
+            <p className="mt-1 text-[11px] text-red-400" role="alert">
+              {hiddenError}
+            </p>
+          ) : null}
         </div>
       ) : null}
       {editing ? (

@@ -602,6 +602,73 @@ async fn hidden_devices_are_listable_only_from_the_host() {
     );
 }
 
+#[tokio::test]
+async fn remote_quality_change_does_not_reach_private_zone_live() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "PrivQ", "privq_1").await;
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+
+    // A remote peer may persist a quality preference (LAN-writable) but must NOT be
+    // able to drive the live state of a private zone through it.
+    let r = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"audioQuality":"wav"}"#,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    // Persisted preference says wav, but the live zone (readable) is untouched.
+    assert_eq!(json_body(r).await["audioQuality"].as_str(), Some("wav"));
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["audioQuality"].as_str(),
+        Some("original"),
+        "remote must not apply live quality to a private zone"
+    );
+}
+
+#[tokio::test]
+async fn patch_name_and_quality_apply_together_on_public_zone() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Bundle", "bundle_1").await;
+
+    // A public zone accepts both a rename and a live quality change in one PATCH.
+    let r = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"name":"Den","audioQuality":"wav"}"#,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["renderer"]["name"].as_str(),
+        Some("Den"),
+        "name override"
+    );
+    assert_eq!(
+        snap["audioQuality"].as_str(),
+        Some("wav"),
+        "quality applies live on a public zone"
+    );
+}
+
 fn seed_test_album(cat: &Catalog) {
     let album = Album {
         id: "local:alb1".into(),

@@ -174,8 +174,12 @@ startup restore resolve through the device id instead of zone id. The global
 - `PATCH /api/v1/devices/{id}` — body `{ hidden?, private?, name?, icon?,
   audioQuality? }`; **omitted = leave, `null` = clear** (name/icon/quality).
   Upserts one `device_settings` row. Emit `zones.updated` so open sessions
-  refresh. A changed `audioQuality` is applied to every live projection of the
-  device immediately (matching the picker), not only on next registration.
+  refresh (always, even when quality is bundled with a rename). A changed
+  `audioQuality` is applied to every live projection of the device immediately
+  (matching the picker) — but only to zones the requesting peer could control
+  directly: hidden targets are skipped and private targets only from the host,
+  so the device endpoint cannot drive a private/hidden device's live state
+  around the zone-route gate.
   `hidden`/`private` are host-only (403 to remote peers, §5).
 - `GET /api/v1/devices/hidden` — host-only recovery list of hidden devices (§4).
 
