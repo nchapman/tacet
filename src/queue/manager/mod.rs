@@ -284,6 +284,19 @@ impl Manager {
             .is_some_and(|s| s.hidden)
     }
 
+    /// Whether a stable device identity is marked hidden.
+    pub fn device_hidden(&self, device_id: &str) -> bool {
+        self.get_device_settings(device_id)
+            .is_some_and(|s| s.hidden)
+    }
+
+    /// Re-emit the current (visibility-filtered) zone list so open SSE sessions
+    /// refresh after a device's settings change (hide/unhide, rename, privacy).
+    pub fn refresh_zones(&self) {
+        let zones = self.list_zones();
+        self.emit("zones.updated", "", &serde_json::json!({ "zones": zones }));
+    }
+
     /// Whether the device behind `zone_id` restricts control to the local machine.
     pub fn is_zone_private(&self, zone_id: &str) -> bool {
         self.zone_device_id(zone_id)
@@ -674,6 +687,7 @@ impl Manager {
         let mut out: Vec<ZoneSnapshot> = zones
             .into_iter()
             .map(|(id, z)| self.snapshot_zone(&id, &z))
+            .filter(|s| !self.device_hidden(&s.device_identity))
             .collect();
         out.sort_by(|a, b| {
             a.renderer
@@ -712,7 +726,18 @@ impl Manager {
 
     pub(super) fn snapshot_zone(&self, zone_id: &str, z: &Zone) -> ZoneSnapshot {
         let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let info = zi.ctrl.info();
+        let mut info = zi.ctrl.info();
+        // Apply server-owned device overrides (name/icon) + surface identity/private.
+        let device = Self::device_identity(&info);
+        let settings = self.get_device_settings(&device);
+        if let Some(n) = settings.as_ref().and_then(|s| s.name.clone()) {
+            info.name = n;
+        }
+        let icon = settings
+            .as_ref()
+            .and_then(|s| s.icon.clone())
+            .unwrap_or_else(|| default_icon(&info).to_string());
+        let private = settings.as_ref().is_some_and(|s| s.private);
         let (cur_item_id, cur_track) = current_item_pair(&zi);
         let dur = if !zi.status.duration.is_zero() {
             zi.status.duration.as_secs_f64().round() as i32
@@ -739,6 +764,9 @@ impl Manager {
             repeat: zi.repeat,
             gapless_armed: zi.next_preloaded,
             events_active: self.events_active(zone_id, &zi.ctrl),
+            device_identity: device,
+            icon,
+            private,
         }
     }
 
@@ -1041,6 +1069,17 @@ pub(super) fn compute_next_index(zi: &ZoneInner) -> Option<i32> {
         Some(0)
     } else {
         None
+    }
+}
+
+/// Default icon key for a renderer, before any user override. Mirrors the web
+/// `PROTOCOL_ICON` mapping so the server owns the effective icon.
+fn default_icon(info: &RendererInfo) -> &'static str {
+    match info.kind.as_str() {
+        "cast" => "cast",
+        "openhome" => "home",
+        "player" => "laptop",
+        _ => "speaker", // upnp / linkplay / other physical speakers
     }
 }
 

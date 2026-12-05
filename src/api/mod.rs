@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -306,8 +307,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/info", get(info))
         .route("/api/v1/openapi.yaml", get(openapi_yaml))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
+        .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
-        .merge(zone_and_player_routes())
+        .merge(zone_and_player_routes(Arc::clone(&state.manager)))
         .merge(library_routes())
         .merge(playlist_routes())
         .merge(qobuz_and_discover_routes())
@@ -331,7 +333,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn zone_and_player_routes() -> Router<Arc<AppState>> {
+fn zone_and_player_routes(mgr: Arc<QueueManager>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/zones", get(handlers_zones::list_zones))
         .route(
@@ -430,6 +432,11 @@ fn zone_and_player_routes() -> Router<Arc<AppState>> {
             "/api/v1/players/{zoneId}/state",
             post(handlers_zones::player_state),
         )
+        // Security chokepoint for device-scoped zone routes: hidden devices are
+        // unreachable (404); private devices reject control (non-GET) from remote
+        // peers (403) while staying visible/readable. ConnectInfo is provided by
+        // into_make_service_with_connect_info on the server (and test extensions).
+        .layer(middleware::from_fn_with_state(mgr, zone_visibility_guard))
 }
 
 fn library_routes() -> Router<Arc<AppState>> {
@@ -814,6 +821,71 @@ fn is_allowed_origin(origin: &str, host: &str, custom_cors: &str) -> bool {
         }
     }
     false
+}
+
+/// Device-scoped zone guard. Parses `{zoneId}` from `/api/v1/zones/{zoneId}/...`
+/// and enforces per-device settings as a single security boundary:
+/// - **hidden** device -> 404 for any method (unreachable, not just hidden from lists).
+/// - **private** device -> 403 for control methods (anything but GET/HEAD/OPTIONS)
+///   when the request did not originate from loopback.
+///
+/// Non-zone and unknown-id paths fall through untouched.
+async fn zone_visibility_guard(
+    State(mgr): State<Arc<QueueManager>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    // /api/v1/zones/{zoneId}/...  -> segments: "", "api", "v1", "zones", zoneId
+    let zone_id = {
+        let mut segs = path.split('/');
+        match (
+            segs.next(),
+            segs.next(),
+            segs.next(),
+            segs.next(),
+            segs.next(),
+        ) {
+            (Some(""), Some("api"), Some("v1"), Some("zones"), Some(z))
+                if !z.is_empty() && z != "discover" && z != "connect" =>
+            {
+                z
+            }
+            _ => return next.run(req).await,
+        }
+    };
+
+    // Only guard real zones; unknown ids let the handler produce its own 404/204.
+    let Some(device) = mgr.zone_device_id(zone_id) else {
+        return next.run(req).await;
+    };
+    let Some(settings) = mgr.get_device_settings(&device) else {
+        return next.run(req).await;
+    };
+
+    if settings.hidden {
+        return ApiError::not_found("ZONE_NOT_FOUND", format!("zone {zone_id:?} not found"))
+            .into_response();
+    }
+
+    let is_control = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if settings.private && is_control {
+        let loopback = req
+            .extensions()
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|c| c.0.ip().is_loopback());
+        if !loopback {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "ZONE_PRIVATE",
+                "device is private to its host machine".to_string(),
+                false,
+            )
+            .into_response();
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn cors_and_csrf_middleware(

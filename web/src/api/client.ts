@@ -44,6 +44,8 @@ import type {
   PlaylistsUpdatedEvent,
   PlaylistTrackInput,
   Settings,
+  DeviceSettings,
+  UpdateDeviceRequest,
   SnapshotEvent,
   StartRadioRequest,
   StartRadioResponse,
@@ -398,6 +400,19 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<Settings> {
     return this.request("/api/v1/settings", { method: "PATCH", body: JSON.stringify(patch) }, undefined, opts);
+  }
+
+  updateDevice(
+    id: string,
+    patch: UpdateDeviceRequest,
+    opts?: RequestOptions,
+  ): Promise<DeviceSettings> {
+    return this.request(
+      `/api/v1/devices/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+      undefined,
+      opts,
+    );
   }
 
   // Zones & discovery

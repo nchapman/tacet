@@ -72,6 +72,31 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Settings" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/devices/{id}:
+    patch:
+      summary: Update a device's management settings by stable device identity
+      description: >
+        Partial update of per-device settings (hide, private, name/icon overrides,
+        preferred quality). `{id}` is the snapshot `deviceIdentity`, which is stable
+        across zone-projection swaps. Name/icon/quality use `null` to clear an override.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateDeviceRequest" }
+      responses:
+        "200":
+          description: Persisted device settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeviceSettings" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/events:
     get:
       summary: Server-Sent Events stream for multi-zone state updates
@@ -1693,6 +1718,35 @@ components:
       properties:
         itemId: { type: string }
         track: { $ref: "#/components/schemas/Track" }
+    DeviceSettings:
+      type: object
+      description: Persisted per-device management settings keyed by stable device identity.
+      required: [id, hidden, private]
+      properties:
+        id: { type: string }
+        hidden: { type: boolean }
+        private: { type: boolean }
+        name: { type: [string, "null"] }
+        icon:
+          type: [string, "null"]
+          description: One of speaker|tv|desktop|laptop|phone|cast|home|wifi, or null for derived.
+        audioQuality:
+          type: [string, "null"]
+          description: Preferred per-device quality override, or null for default.
+        lastSeen: { type: integer, format: int64 }
+        updatedAt: { type: integer, format: int64 }
+    UpdateDeviceRequest:
+      type: object
+      additionalProperties: false
+      description: Partial device-settings update. Omit a field to leave it; `null` clears name/icon/quality.
+      properties:
+        hidden: { type: boolean }
+        private: { type: boolean }
+        name: { type: [string, "null"] }
+        icon:
+          type: [string, "null"]
+          enum: [speaker, tv, desktop, laptop, phone, cast, home, wifi, "null"]
+        audioQuality: { type: [string, "null"] }
     ZoneSnapshot:
       type: object
       required: [zoneId, renderer, revision, state, positionSec, positionUpdatedAt, durationSec, volume, muted, queue, currentIndex, gaplessArmed, eventsActive]
@@ -1714,6 +1768,9 @@ components:
         currentTrack: { $ref: "#/components/schemas/Track" }
         gaplessArmed: { type: boolean }
         eventsActive: { type: boolean }
+        deviceIdentity: { type: string, description: Stable device key for PATCH /api/v1/devices/{id} }
+        icon: { type: string, description: Effective icon key (override or kind-derived) }
+        private: { type: boolean, description: Control restricted to the device's host machine }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
         activeQuality: { $ref: "#/components/schemas/AudioQuality" }
         shuffle: { type: boolean }

@@ -337,6 +337,13 @@ pub struct ZoneSnapshot {
     pub repeat: RepeatMode,
     pub gapless_armed: bool,
     pub events_active: bool,
+    /// Stable device identity — the key for `PATCH /api/v1/devices/{id}`. Survives
+    /// zone-projection swaps so per-device settings stay attached to the device.
+    pub device_identity: String,
+    /// Effective icon key (fixed picker set): override or kind/vendor-derived.
+    pub icon: String,
+    /// Whether control of this device is restricted to its host machine.
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

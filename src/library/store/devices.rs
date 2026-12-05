@@ -1,5 +1,6 @@
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
 
 use super::LibraryStore;
 use crate::library::types::{LibraryError, Result};
@@ -8,7 +9,8 @@ use crate::library::types::{LibraryError, Result};
 /// keyed by **stable device identity** (see `Manager::device_identity`), not the
 /// transient zone id. All user-facing overrides live here so a device keeps its
 /// hidden/private/name/icon/quality across protocol-projection swaps and reboots.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceSettings {
     pub id: String,
     pub hidden: bool,

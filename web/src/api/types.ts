@@ -266,6 +266,41 @@ export interface ZoneSnapshot {
   repeat?: RepeatMode;
   gaplessArmed: boolean;
   eventsActive: boolean;
+  deviceIdentity?: string;
+  icon?: string;
+  private?: boolean;
+}
+
+export const DEVICE_ICONS = [
+  "speaker",
+  "tv",
+  "desktop",
+  "laptop",
+  "phone",
+  "cast",
+  "home",
+  "wifi",
+] as const;
+export type DeviceIcon = (typeof DEVICE_ICONS)[number];
+
+export interface DeviceSettings {
+  id: string;
+  hidden: boolean;
+  private: boolean;
+  name?: string | null;
+  icon?: string | null;
+  audioQuality?: string | null;
+  lastSeen: number;
+  updatedAt: number;
+}
+
+// Partial update: omit a field to leave it unchanged; null clears name/icon/quality.
+export interface UpdateDeviceRequest {
+  hidden?: boolean;
+  private?: boolean;
+  name?: string | null;
+  icon?: string | null;
+  audioQuality?: string | null;
 }
 
 export type QueueSource =

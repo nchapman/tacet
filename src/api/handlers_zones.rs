@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::library::{PREF_MANUAL_RENDERERS, PREF_ZONE_QUALITIES, Track};
+use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, PREF_ZONE_QUALITIES, Track};
 use crate::linkplay;
 use crate::player::{RegisterRequest, StateReport, UpdateRequest};
 use crate::queue::{AudioQuality, RepeatMode};
@@ -126,6 +126,91 @@ pub async fn delete_zone(
         "removed": true,
         "zoneId": zone_id,
     })))
+}
+
+/// Fixed icon picker set (server-valid keys). The web renders these via its icon lib.
+pub const DEVICE_ICONS: &[&str] = &[
+    "speaker", "tv", "desktop", "laptop", "phone", "cast", "home", "wifi",
+];
+
+const MAX_DEVICE_NAME_LEN: usize = 64;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateDeviceRequest {
+    pub hidden: Option<bool>,
+    pub private: Option<bool>,
+    /// `Some(Some(s))` set, `Some(None)` clear (fall back to derived), `None` leave.
+    pub name: Option<Option<String>>,
+    pub icon: Option<Option<String>>,
+    pub audio_quality: Option<Option<String>>,
+}
+
+/// Update a device's management settings by stable device identity. All fields are
+/// optional (partial update). Persists to `device_settings` and refreshes zone lists.
+pub async fn update_device(
+    State(st): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    raw: Bytes,
+) -> ApiResult<Json<DeviceSettings>> {
+    if device_id.trim().is_empty() || device_id.len() > 128 {
+        return Err(ApiError::bad_request("invalid device id"));
+    }
+    let req: UpdateDeviceRequest = parse_strict_json(&raw)?;
+
+    let mut settings = st
+        .manager
+        .get_device_settings(&device_id)
+        .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
+
+    if let Some(hidden) = req.hidden {
+        settings.hidden = hidden;
+    }
+    if let Some(private) = req.private {
+        settings.private = private;
+    }
+    if let Some(name) = req.name {
+        settings.name = name.and_then(|n| {
+            let t = n.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.chars().take(MAX_DEVICE_NAME_LEN).collect())
+            }
+        });
+    }
+    if let Some(icon) = req.icon {
+        settings.icon = match icon {
+            Some(key) => {
+                if DEVICE_ICONS.contains(&key.as_str()) {
+                    Some(key)
+                } else {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid icon; expected one of {DEVICE_ICONS:?}"
+                    )));
+                }
+            }
+            None => None,
+        };
+    }
+    if let Some(quality) = req.audio_quality {
+        settings.audio_quality = match quality {
+            Some(q) => {
+                if AudioQuality::parse(&q).is_some() {
+                    Some(q)
+                } else {
+                    return Err(ApiError::bad_request(format!("invalid quality {q:?}")));
+                }
+            }
+            None => None,
+        };
+    }
+
+    let saved = st.manager.upsert_device_settings(&settings)?;
+    // Note: applying a changed preferred quality to the *live* zone (and startup
+    // restore) is wired in the quality step; here we persist the override only.
+    st.manager.refresh_zones();
+    Ok(Json(saved))
 }
 
 fn remember_manual_renderer(st: &AppState, raw_url: &str) {

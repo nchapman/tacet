@@ -12,13 +12,24 @@ fn test_connect_info() -> ConnectInfo<std::net::SocketAddr> {
 }
 
 async fn send(app: &Router, method: Method, uri: &str, body: &str) -> Response {
+    send_from(app, method, uri, body, test_connect_info()).await
+}
+
+/// Send from an explicit peer address, to exercise the private-zone loopback gate.
+async fn send_from(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: &str,
+    peer: ConnectInfo<std::net::SocketAddr>,
+) -> Response {
     let mut req = Request::builder().method(method).uri(uri);
     if !body.is_empty() {
         req = req.header(header::CONTENT_TYPE, "application/json");
     }
     app.clone()
         .oneshot(
-            req.extension(test_connect_info())
+            req.extension(peer)
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -26,9 +37,181 @@ async fn send(app: &Router, method: Method, uri: &str, body: &str) -> Response {
         .unwrap()
 }
 
+/// A loopback peer (the server's own machine), where control of private zones is allowed.
+fn loopback_info() -> ConnectInfo<std::net::SocketAddr> {
+    ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51_001)))
+}
+
 async fn json_body(resp: Response) -> serde_json::Value {
     let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Register a browser-style player zone and return (zoneId, deviceIdentity).
+async fn register_device(app: &Router, name: &str, player_id: &str) -> (String, String) {
+    let resp = send(
+        app,
+        Method::POST,
+        "/api/v1/players",
+        &format!(r#"{{"name":"{name}","playerId":"{player_id}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reg = json_body(resp).await;
+    let zone_id = reg["zoneId"].as_str().unwrap().to_string();
+    // deviceIdentity is a snapshot field; read it back from the zone.
+    let snap =
+        json_body(send(app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    let dev = snap["deviceIdentity"].as_str().unwrap().to_string();
+    (zone_id, dev)
+}
+
+#[tokio::test]
+async fn hidden_device_is_excluded_and_uncontrollable() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Hidden Dev", "hide_1").await;
+
+    // Visible to start.
+    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    assert!(
+        listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["zoneId"] == zone_id)
+    );
+
+    let hide = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":true}"#,
+    )
+    .await;
+    assert_eq!(hide.status(), StatusCode::OK);
+    assert_eq!(json_body(hide).await["hidden"], true);
+
+    // Dropped from the collection list.
+    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    assert!(
+        !listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["zoneId"] == zone_id),
+        "hidden zone must not appear in list_zones"
+    );
+
+    // And unreachable by direct id, both read and control.
+    assert_eq!(
+        send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "hidden zone read should 404"
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/zones/{zone_id}/transport/play"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "hidden zone control should 404"
+    );
+
+    // Unhide restores visibility and control (play on an empty queue may 409, never 404).
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":false}"#,
+    )
+    .await;
+    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    assert!(
+        listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["zoneId"] == zone_id)
+    );
+    assert_ne!(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/zones/{zone_id}/transport/play"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Private Dev", "priv_1").await;
+    let play = format!("/api/v1/zones/{zone_id}/transport/play");
+
+    // Opt in to private.
+    let p = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+    assert_eq!(p.status(), StatusCode::OK);
+    assert_eq!(json_body(p).await["private"], true);
+
+    // Still visible + readable to a remote peer (private blocks control only).
+    assert_eq!(
+        send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "")
+            .await
+            .status(),
+        StatusCode::OK,
+        "private zone must stay readable from remote"
+    );
+
+    // Remote control -> 403.
+    assert_eq!(
+        send(&app, Method::POST, &play, "").await.status(),
+        StatusCode::FORBIDDEN,
+        "remote control of a private zone must be 403"
+    );
+
+    // Loopback control -> allowed (not 403; may be 409 on empty queue, that's fine).
+    assert_ne!(
+        send_from(&app, Method::POST, &play, "", loopback_info())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "loopback control of a private zone must not be blocked"
+    );
+
+    // Opt out -> remote control no longer 403.
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":false}"#,
+    )
+    .await;
+    assert_ne!(
+        send(&app, Method::POST, &play, "").await.status(),
+        StatusCode::FORBIDDEN
+    );
 }
 
 fn seed_test_album(cat: &Catalog) {
