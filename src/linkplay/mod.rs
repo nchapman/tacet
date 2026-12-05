@@ -105,6 +105,7 @@ impl Controller for LinkplayRenderer {
     fn info(&self) -> RendererInfo {
         let mut info = self.base.info();
         info.supports_queue = true;
+        info.vendor_protocol = "linkplay".into();
         info
     }
 
@@ -488,5 +489,30 @@ mod tests {
         assert!(recorded[3].1.contains("<QueueName>tacet</QueueName>"));
         assert!(recorded[4].0.contains("PlayQueueWithIndex"));
         assert!(recorded[4].1.contains("<QueueName>tacet</QueueName>"));
+    }
+
+    #[test]
+    fn info_promotes_vendor_protocol_and_queue_support() {
+        // The Linkplay wrapper is the precise detection point: it must surface
+        // `vendor_protocol = "linkplay"` (and native queue support) on the info it
+        // returns, while leaving `kind` as the base UPnP discovery profile.
+        let upnp = Arc::new(crate::upnp::Renderer::new_internal(
+            crate::upnp::RendererInfo {
+                id: "upnp:lp_vendor".into(),
+                kind: "upnp".into(),
+                name: "WiiM Test".into(),
+                ..Default::default()
+            },
+            crate::upnp::renderer::RendererEndpoints {
+                local_ip: "127.0.0.1".into(),
+                play_queue_control_url: "http://127.0.0.1:1/PlayQueue".into(),
+                ..Default::default()
+            },
+        ));
+        let lp = LinkplayRenderer::new(upnp, "http://127.0.0.1:1/PlayQueue".into());
+        let info = lp.info();
+        assert_eq!(info.vendor_protocol, "linkplay");
+        assert!(info.supports_queue);
+        assert_eq!(info.kind, "upnp");
     }
 }

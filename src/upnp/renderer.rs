@@ -92,6 +92,11 @@ pub struct RendererInfo {
     pub supports_queue: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sink_protocols: Vec<String>,
+    /// Vendor service profile detected on top of the base protocol (e.g. "linkplay"
+    /// for WiiM-family devices advertising `urn:schemas-wiimu-com:service:PlayQueue:1`).
+    /// Capability extension, not a discovery identity — `kind` stays the profile.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vendor_protocol: String,
 }
 
 fn is_false(v: &bool) -> bool {

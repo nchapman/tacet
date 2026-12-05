@@ -2,7 +2,14 @@ use super::*;
 use crate::library::{Album, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
 use crate::queue::AudioQuality;
 use axum::body::to_bytes;
+use axum::extract::ConnectInfo;
 use tower::ServiceExt;
+
+/// Peer address injected into oneshot requests, mirroring what
+/// `into_make_service_with_connect_info` provides on the real server.
+fn test_connect_info() -> ConnectInfo<std::net::SocketAddr> {
+    ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 7], 51_000)))
+}
 
 async fn send(app: &Router, method: Method, uri: &str, body: &str) -> Response {
     let mut req = Request::builder().method(method).uri(uri);
@@ -10,7 +17,11 @@ async fn send(app: &Router, method: Method, uri: &str, body: &str) -> Response {
         req = req.header(header::CONTENT_TYPE, "application/json");
     }
     app.clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .oneshot(
+            req.extension(test_connect_info())
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
         .await
         .unwrap()
 }
@@ -112,6 +123,7 @@ async fn register_ack_player(
                 .method(Method::POST)
                 .uri("/api/v1/players")
                 .header(header::CONTENT_TYPE, "application/json")
+                .extension(test_connect_info())
                 .body(Body::from(format!(
                     r#"{{"name":"{name}","playerId":"{player_id}"}}"#
                 )))
@@ -137,6 +149,63 @@ async fn register_ack_player(
         }
     });
     (zone_id, token, ack_handle)
+}
+
+#[tokio::test]
+async fn player_registration_records_peer_ip_as_host() {
+    // The player's host is always derived from the registration socket (the field is
+    // server-only), so Settings can show the real address instead of the old "remote".
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+
+    let resp = send(
+        &app,
+        Method::POST,
+        "/api/v1/players",
+        r#"{"name":"Phone Browser","playerId":"ip_1"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reg = json_body(resp).await;
+    assert_eq!(reg["renderer"]["host"], "203.0.113.7");
+    assert_ne!(reg["renderer"]["host"], "remote");
+}
+
+#[tokio::test]
+async fn player_registration_works_over_real_socket_connect_info() {
+    // Pins the production wiring that oneshot tests bypass: the router must be served
+    // with into_make_service_with_connect_info, or the ConnectInfo extractor rejects
+    // every POST /api/v1/players with a 500 while the rest of the suite stays green.
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/players"))
+        .json(&serde_json::json!({ "name": "Socket Player", "playerId": "sock_1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let reg: serde_json::Value = resp.json().await.unwrap();
+    // Loopback peer address, recorded straight from the accepted socket.
+    assert_eq!(reg["renderer"]["host"], "127.0.0.1");
+
+    srv.abort();
 }
 
 #[tokio::test]

@@ -576,9 +576,12 @@ async fn serve_with_drain(
 ) {
     let shutdown_wait = shutdown_tok.clone();
     let mut server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_wait.cancelled_owned())
-            .await
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_wait.cancelled_owned())
+        .await
     });
     let wait_res = tokio::select! {
         res = &mut server => Some(res),

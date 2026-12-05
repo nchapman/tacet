@@ -1645,6 +1645,21 @@ mod tests {
                 replaced: std::sync::Mutex::new(Vec::new()),
             })
         }
+
+        /// Build a probe with a fully custom info (for dedup/registration tests that
+        /// depend on location/host/UDN matching rather than controller behaviour).
+        fn with_info(info: crate::upnp::RendererInfo) -> Arc<Self> {
+            Arc::new(Self {
+                info,
+                native: false,
+                fails_load: std::sync::atomic::AtomicBool::new(false),
+                fails_pause: std::sync::atomic::AtomicBool::new(false),
+                seeks: std::sync::Mutex::new(Vec::new()),
+                stops: std::sync::atomic::AtomicUsize::new(0),
+                pauses: std::sync::atomic::AtomicUsize::new(0),
+                replaced: std::sync::Mutex::new(Vec::new()),
+            })
+        }
     }
 
     #[async_trait::async_trait]
@@ -1864,6 +1879,145 @@ mod tests {
         let cat = Catalog::new_in_memory(vec![]);
         let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
         assert_send(mgr.transfer("upnp:x", "upnp:y"));
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn openhome_evicts_linkplay_upnp_duplicate_of_same_device() {
+        // A WiiM with OpenHome enabled advertises both profiles from one description
+        // doc; the OpenHome zone must replace the Linkplay-promoted UPnP zone instead
+        // of leaving two fighting zones. This is the case the old `!supports_queue`
+        // guard missed, since Linkplay devices report native queue support.
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let loc = "http://192.168.68.51:49152/description.xml";
+        let udn = "uuid:LINKPLAY-WIIM-UDN";
+
+        let upnp = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: udn.into(),
+            kind: "upnp".into(),
+            name: "Living Room Wiim".into(),
+            location: loc.into(),
+            host: "192.168.68.51".into(),
+            supports_queue: true,
+            vendor_protocol: "linkplay".into(),
+            ..Default::default()
+        });
+        mgr.register_renderer(upnp);
+        assert!(
+            mgr.get_zone(udn).is_some(),
+            "UPnP zone should register first"
+        );
+
+        let oh = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: format!("openhome:{udn}"),
+            kind: "openhome".into(),
+            name: "Living Room Wiim (OpenHome)".into(),
+            location: loc.into(),
+            host: "192.168.68.51".into(),
+            supports_queue: true,
+            ..Default::default()
+        });
+        mgr.register_renderer(oh);
+
+        assert!(
+            mgr.get_zone(&format!("openhome:{udn}")).is_some(),
+            "OpenHome zone should be present"
+        );
+        assert!(
+            mgr.get_zone(udn).is_none(),
+            "duplicate UPnP zone should have been evicted"
+        );
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn openhome_defers_evicting_active_upnp_twin() {
+        // Discovery must not tear down a session mid-playback: while the Linkplay UPnP
+        // twin is playing, registering OpenHome adds its zone but leaves the twin alone;
+        // a later sweep evicts it once idle.
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let loc = "http://192.168.68.55:49152/description.xml";
+        let udn = "uuid:WIIM-PLAYING";
+
+        let upnp = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: udn.into(),
+            kind: "upnp".into(),
+            name: "Kitchen Wiim".into(),
+            location: loc.into(),
+            host: "192.168.68.55".into(),
+            supports_queue: true,
+            vendor_protocol: "linkplay".into(),
+            ..Default::default()
+        });
+        mgr.register_renderer(upnp);
+        mgr.test_set_state(udn, "PLAYING");
+
+        let oh = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: format!("openhome:{udn}"),
+            kind: "openhome".into(),
+            name: "Kitchen Wiim (OpenHome)".into(),
+            location: loc.into(),
+            host: "192.168.68.55".into(),
+            supports_queue: true,
+            ..Default::default()
+        });
+        mgr.register_renderer(oh.clone());
+
+        assert!(
+            mgr.get_zone(udn).is_some(),
+            "active UPnP twin must not be evicted mid-session"
+        );
+        assert!(mgr.get_zone(&format!("openhome:{udn}")).is_some());
+
+        // Once the twin goes idle, the next sweep evicts it.
+        mgr.test_set_state(udn, "STOPPED");
+        mgr.register_renderer(oh);
+        assert!(
+            mgr.get_zone(udn).is_none(),
+            "idle UPnP twin should be evicted on a later sweep"
+        );
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn openhome_first_suppresses_later_upnp_duplicate() {
+        // Symmetric to the eviction case: registering OpenHome then UPnP for the same
+        // physical device must skip the incoming plain/vendor UPnP renderer outright.
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let loc = "http://192.168.68.53:49152/description.xml";
+        let udn = "uuid:LINKPLAY-WIIM-2";
+
+        let oh = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: format!("openhome:{udn}"),
+            kind: "openhome".into(),
+            name: "Office Wiim (OpenHome)".into(),
+            location: loc.into(),
+            host: "192.168.68.53".into(),
+            supports_queue: true,
+            ..Default::default()
+        });
+        mgr.register_renderer(oh);
+
+        let upnp = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: udn.into(),
+            kind: "upnp".into(),
+            name: "Office Wiim".into(),
+            location: loc.into(),
+            host: "192.168.68.53".into(),
+            supports_queue: true,
+            vendor_protocol: "linkplay".into(),
+            ..Default::default()
+        });
+        mgr.register_renderer(upnp);
+
+        assert!(
+            mgr.get_zone(udn).is_none(),
+            "UPnP duplicate must be skipped"
+        );
+        assert!(mgr.get_zone(&format!("openhome:{udn}")).is_some());
         mgr.close();
     }
 

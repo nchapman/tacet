@@ -346,6 +346,7 @@ async fn connect_by_url_with_local_ip(
         supports_events: endpoints.av_event_url.starts_with("http://")
             || endpoints.rc_event_url.starts_with("http://"),
         sink_protocols: Vec::new(),
+        vendor_protocol: String::new(),
     };
 
     let tmp_renderer = Renderer::new_internal(info.clone(), endpoints.clone());

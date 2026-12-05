@@ -1,4 +1,4 @@
-import { Cast, MonitorPlay, Plus, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
+import { Cast, MonitorPlay, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
 import { fmtCount } from "@/api/format";
 import type { ZoneSnapshot } from "@/api/types";
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 const PROTOCOL_ICON: Record<ProtocolGroup, LucideIcon> = {
   cast: Cast,
   openhome: Speaker,
+  linkplay: Radio,
   upnp: Wifi,
   player: MonitorPlay,
   other: Speaker,

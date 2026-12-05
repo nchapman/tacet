@@ -872,11 +872,17 @@ fn extract_player_token(headers: &HeaderMap, query: &HashMap<String, String>) ->
 
 pub async fn register_player(
     State(st): State<Arc<AppState>>,
+    connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let req: RegisterRequest = parse_strict_json(&body)?;
+    let mut req: RegisterRequest = parse_strict_json(&body)?;
+    // `host` is `#[serde(skip)]` on RegisterRequest, so it is always server-derived here:
+    // we record the peer address of the registration socket (never client-supplied, so it
+    // can't be spoofed) and strip the ephemeral port. Behind a reverse proxy this is the
+    // proxy's address, which is the honest best available information.
+    req.host = connect.0.ip().to_string();
     let existing_token = extract_player_token(&headers, &q);
     let reg = st.players.register(req, &existing_token)?;
     let mut resp = Json(serde_json::to_value(&reg).unwrap_or_default()).into_response();

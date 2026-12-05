@@ -1487,7 +1487,7 @@ components:
       required: [id, name, location, host, hasVolume, supportsSetNext, supportsSeek, supportsEvents]
       properties:
         id: { type: string }
-        kind: { type: string, enum: [upnp, player] }
+        kind: { type: string, enum: [upnp, openhome, cast, player] }
         name: { type: string }
         manufacturer: { type: string }
         model: { type: string }
@@ -1497,9 +1497,17 @@ components:
         supportsSetNext: { type: boolean }
         supportsSeek: { type: boolean }
         supportsEvents: { type: boolean }
+        supportsQueue: { type: boolean }
         sinkProtocols:
           type: array
           items: { type: string }
+        vendorProtocol:
+          type: string
+          enum: [linkplay]
+          description: >
+            Capability extension profile detected on top of the base protocol
+            (WiiM-family devices advertising the wiimu PlayQueue service). Not a
+            discovery identity: kind stays "upnp" for these devices.
     ArtistSummary:
       type: object
       required: [name, albumCount, trackCount, providers]

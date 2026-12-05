@@ -53,6 +53,16 @@ pub(super) struct RemotePlayerState {
     pub(super) grace_task: Option<JoinHandle<()>>,
 }
 
+/// Server interface used to build absolute media URLs for a player at `host`.
+/// A self-reported "remote"/empty host falls back to loopback (same-machine player).
+fn derive_local_ip(host: &str) -> String {
+    if host == "remote" || host.is_empty() {
+        "127.0.0.1".into()
+    } else {
+        local_ip_for_host(host)
+    }
+}
+
 pub struct RemotePlayer {
     pub(super) token: String,
     command_timeout: Duration,
@@ -70,11 +80,7 @@ impl RemotePlayer {
         on_event: Option<OnEventFn>,
         meta: PlayerMetadata,
     ) -> Self {
-        let local_ip = if meta.host == "remote" || meta.host.is_empty() {
-            "127.0.0.1".into()
-        } else {
-            local_ip_for_host(&meta.host)
-        };
+        let local_ip = derive_local_ip(&meta.host);
         Self {
             token,
             command_timeout,
@@ -100,6 +106,7 @@ impl RemotePlayer {
                     supports_events: true,
                     supports_queue: false,
                     sink_protocols: meta.codecs,
+                    vendor_protocol: String::new(),
                 },
                 status: TransportStatus {
                     state: "STOPPED".into(),
@@ -133,6 +140,11 @@ impl RemotePlayer {
 
     pub(super) fn update_metadata(&self, meta: PlayerMetadata) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-derive the media-serving interface when the peer address moved (Wi-Fi/LTE
+        // switch, DHCP change) so absolute media URLs stay reachable from the player.
+        if st.info.host != meta.host {
+            st.local_ip = derive_local_ip(&meta.host);
+        }
         st.info.name = meta.name;
         st.info.model = meta.model;
         st.info.manufacturer = meta.manufacturer;

@@ -6,7 +6,7 @@ import type { ZoneSnapshot } from "@/api/types";
  * server-synced playback for plain UPnP), so anything grouping-aware should
  * key off this rather than raw `renderer.kind` strings.
  */
-export type ProtocolGroup = "cast" | "openhome" | "upnp" | "player" | "other";
+export type ProtocolGroup = "cast" | "openhome" | "linkplay" | "upnp" | "player" | "other";
 
 export interface ProtocolGroupMeta {
   group: ProtocolGroup;
@@ -26,6 +26,11 @@ export const PROTOCOL_GROUPS: Record<ProtocolGroup, ProtocolGroupMeta> = {
     group: "openhome",
     label: "OpenHome",
     groupingHint: "Native multi-room grouping",
+  },
+  linkplay: {
+    group: "linkplay",
+    label: "Linkplay / WiiM",
+    groupingHint: "Native queue; vendor multi-room API",
   },
   upnp: {
     group: "upnp",
@@ -67,6 +72,9 @@ const ZONE_ID_PREFIX_GROUPS: Record<string, ProtocolGroup> = {
 };
 
 export function protocolGroupOfZone(zone: ZoneSnapshot): ProtocolGroup {
+  // Vendor capability extensions take precedence over the discovery profile:
+  // a Linkplay-promoted device groups by its vendor mechanism, not plain DLNA.
+  if (zone.renderer.vendorProtocol === "linkplay") return "linkplay";
   if (zone.renderer.kind) return protocolGroupOf(zone.renderer.kind);
   const prefix = zone.zoneId.split(":")[0]?.toLowerCase() ?? "";
   return ZONE_ID_PREFIX_GROUPS[prefix] ?? "other";

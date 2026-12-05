@@ -235,6 +235,8 @@ export interface RendererInfo {
   supportsEvents: boolean;
   supportsQueue?: boolean;
   sinkProtocols?: string[];
+  /** Capability extension profile detected on top of the base protocol (e.g. "linkplay"). */
+  vendorProtocol?: string;
 }
 
 export interface QueueItem {

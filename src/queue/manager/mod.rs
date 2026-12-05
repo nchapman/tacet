@@ -342,15 +342,17 @@ impl Manager {
         *self.stream_mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
-    /// Dual-protocol deduplication: when a device (Linn DS/DSM, Lumin, upmpdcli)
-    /// advertises both plain UPnP AVTransport and OpenHome on the same UDN or
-    /// description URL, prefer OpenHome so users don't get duplicate fighting zones.
+    /// Dual-protocol deduplication: when a device (Linn DS/DSM, Lumin, upmpdcli, WiiM
+    /// with OpenHome enabled, …) advertises both plain UPnP AVTransport and OpenHome on
+    /// the same UDN or description URL, prefer OpenHome so users don't get duplicate
+    /// fighting zones. This holds regardless of vendor queue extensions (e.g. Linkplay
+    /// PlayQueue): OpenHome is the richer, standardized profile, so it wins outright.
     /// Returns `false` if the incoming renderer should be skipped.
     fn deduplicate_dual_protocol(&self, info: &RendererInfo) -> bool {
         let mut evicted_upnp_ids: Vec<String> = Vec::new();
         {
             let g = self.zones.read().unwrap_or_else(|e| e.into_inner());
-            if info.kind == "upnp" && !info.supports_queue {
+            if info.kind == "upnp" {
                 let shadowed = g.values().any(|z| {
                     let other = z
                         .inner
@@ -370,16 +372,17 @@ impl Manager {
                 }
             } else if info.kind == "openhome" {
                 for (id, z) in g.iter() {
-                    let other = z
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .ctrl
-                        .info();
-                    if other.kind == "upnp"
-                        && !other.supports_queue
-                        && same_physical_device(info, &other)
-                    {
+                    let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let other = zi.ctrl.info();
+                    // Defer eviction while the UPnP twin is actively playing: tearing it
+                    // down mid-session would close its stream and record a spurious
+                    // interrupt. A later sweep evicts it once idle, mirroring the care
+                    // taken so discovery never interrupts live Cast sessions.
+                    let twin_active = matches!(
+                        PlaybackState::normalize(&zi.status.state),
+                        PlaybackState::Playing | PlaybackState::Buffering
+                    );
+                    if other.kind == "upnp" && same_physical_device(info, &other) && !twin_active {
                         evicted_upnp_ids.push(id.clone());
                     }
                 }
@@ -907,6 +910,14 @@ impl Manager {
                 zi.last_poll = Instant::now() - Duration::from_secs(120);
             }
             self.poll_one_zone(zone_id.to_string(), z).await;
+        }
+    }
+
+    /// Force a zone's transport state for tests that gate on active playback.
+    pub(crate) fn test_set_state(&self, zone_id: &str, state: &str) {
+        if let Some(z) = self.get_zone(zone_id) {
+            let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+            zi.status.state = state.into();
         }
     }
 }

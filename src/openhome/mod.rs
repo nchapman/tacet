@@ -280,6 +280,7 @@ impl OpenHomeRenderer {
             supports_events: false,
             supports_queue: true,
             sink_protocols: probe.sink_protocols,
+            vendor_protocol: String::new(),
         };
 
         Ok(Arc::new(Self {

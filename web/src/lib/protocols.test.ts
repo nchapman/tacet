@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ZoneSnapshot } from "@/api/types";
 import { groupZonesByProtocol, protocolGroupOf, protocolGroupOfZone } from "@/lib/protocols";
 
-function makeZone(zoneId: string, kind: string, name: string): ZoneSnapshot {
+function makeZone(zoneId: string, kind: string, name: string, vendorProtocol?: string): ZoneSnapshot {
   return {
     zoneId,
     revision: 1,
@@ -16,6 +16,7 @@ function makeZone(zoneId: string, kind: string, name: string): ZoneSnapshot {
       supportsSetNext: true,
       supportsSeek: true,
       supportsEvents: true,
+      ...(vendorProtocol ? { vendorProtocol } : {}),
     },
     state: "idle",
     positionSec: 0,
@@ -109,5 +110,28 @@ describe("groupZonesByProtocol", () => {
     delete (zone.renderer as { kind?: string }).kind;
     expect(protocolGroupOfZone(zone)).toBe("upnp");
     expect(groupZonesByProtocol([zone]).map((g) => g.meta.group)).toEqual(["upnp"]);
+  });
+
+  it("routes vendor-extended devices to their vendor family", () => {
+    const wiim = makeZone("uuid:WIIM", "upnp", "Living Room Wiim", "linkplay");
+    const plain = makeZone("uuid:OTHER", "upnp", "Z30 PRO");
+    const groups = groupZonesByProtocol([wiim, plain]);
+    expect(groups.map((g) => [g.meta.group, g.zones.map((z) => z.renderer.name)])).toEqual([
+      ["linkplay", ["Living Room Wiim"]],
+      ["upnp", ["Z30 PRO"]],
+    ]);
+  });
+
+  it("orders linkplay between openhome and other by label", () => {
+    const zones = [
+      makeZone("uuid:1", "upnp", "Plain"),
+      makeZone("uuid:2", "upnp", "WiiM", "linkplay"),
+      makeZone("oh:1", "openhome", "Linn"),
+    ];
+    expect(groupZonesByProtocol(zones).map((g) => g.meta.label)).toEqual([
+      "Linkplay / WiiM",
+      "OpenHome",
+      "UPnP / DLNA",
+    ]);
   });
 });

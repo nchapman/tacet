@@ -477,6 +477,7 @@ impl Controller for CastRenderer {
             supports_events: false,
             supports_queue: true,
             sink_protocols: CAST_SINK_PROTOCOLS.iter().map(|s| (*s).into()).collect(),
+            vendor_protocol: String::new(),
         }
     }
 
