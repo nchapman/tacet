@@ -92,7 +92,6 @@ pub struct Manager {
     public_url: RwLock<String>,
     stream_mode: RwLock<StreamMode>,
     pub(super) zones: RwLock<HashMap<String, Arc<Zone>>>,
-    saved_qualities: RwLock<HashMap<String, AudioQuality>>,
     saved_queues: RwLock<HashMap<String, PersistedZoneQueue>>,
     device_settings: RwLock<HashMap<String, DeviceSettings>>,
     gena: RwLock<Option<Arc<GenaClient>>>,
@@ -119,7 +118,6 @@ impl Manager {
             public_url: RwLock::new(String::new()),
             stream_mode: RwLock::new(stream_mode),
             zones: RwLock::new(HashMap::new()),
-            saved_qualities: RwLock::new(HashMap::new()),
             saved_queues: RwLock::new(HashMap::new()),
             device_settings: RwLock::new(HashMap::new()),
             gena: RwLock::new(None),
@@ -200,19 +198,6 @@ impl Manager {
     }
 
     pub fn load_persisted_zones(&self) {
-        if let Ok(Some(raw)) = self.catalog.get_pref(crate::library::PREF_ZONE_QUALITIES)
-            && let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw)
-        {
-            let mut g = self
-                .saved_qualities
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            for (zid, q_str) in map {
-                if let Some(q) = AudioQuality::parse(&q_str) {
-                    g.insert(zid, q);
-                }
-            }
-        }
         if let Ok(Some(raw)) = self.catalog.get_pref(crate::library::PREF_ZONE_QUEUES)
             && let Ok(map) = serde_json::from_str::<HashMap<String, PersistedZoneQueue>>(&raw)
         {
@@ -513,11 +498,9 @@ impl Manager {
                 (false, changed)
             } else {
                 let saved_q = self
-                    .saved_qualities
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&zone_id)
-                    .copied()
+                    .get_device_settings(&Self::device_identity(&info))
+                    .and_then(|s| s.audio_quality)
+                    .and_then(|q| AudioQuality::parse(&q))
                     .unwrap_or(AudioQuality::Original);
                 let restored = if info.kind != "player" {
                     self.saved_queues

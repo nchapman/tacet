@@ -12,7 +12,7 @@ use tacet::cast::{CastMonitor, CastMonitorCallbacks};
 use tacet::library::{
     AutoScanConfig, AutoScanner, Catalog, PREF_LIBRARY_SCAN_INTERVAL_MIN,
     PREF_LIBRARY_WATCH_ENABLED, PREF_MANUAL_RENDERERS, PREF_QOBUZ_MAX_QUALITY, PREF_STREAM_MODE,
-    PREF_ZONE_QUALITIES, SOURCE_QOBUZ,
+    SOURCE_QOBUZ,
 };
 use tacet::linkplay;
 use tacet::media::detect_transcoder;
@@ -20,7 +20,7 @@ use tacet::openhome::{self, OpenHomeMonitor, OpenHomeMonitorCallbacks};
 use tacet::qobuz::{
     Client as QobuzClient, Config as QobuzConfig, FORMAT_FLAC_192, PersistedCredentials,
 };
-use tacet::queue::{AudioQuality, Manager as QueueManager, StreamMode};
+use tacet::queue::{Manager as QueueManager, StreamMode};
 use tacet::resolver::{EnrichmentWorker, ResolverConfig};
 use tacet::upnp::{self, GenaClient, Monitor, MonitorCallbacks, MonitorConfig};
 
@@ -430,13 +430,6 @@ fn start_autoscan(catalog: &Arc<Catalog>, state: &Arc<AppState>) -> Arc<AutoScan
 }
 
 fn spawn_manual_renderers(catalog: &Catalog, manager: &Arc<QueueManager>, renderer_url: &str) {
-    let saved_qualities: std::collections::HashMap<String, String> = catalog
-        .get_pref(PREF_ZONE_QUALITIES)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-
     let saved_urls: Vec<String> = catalog
         .get_pref(PREF_MANUAL_RENDERERS)
         .ok()
@@ -485,13 +478,10 @@ fn spawn_manual_renderers(catalog: &Catalog, manager: &Arc<QueueManager>, render
 
             match connected {
                 Ok(ctrl) => {
-                    let id = ctrl.info().id;
+                    let _id = ctrl.info().id;
+                    // register_renderer restores the device's persisted audio quality
+                    // from device_settings (keyed by stable identity).
                     mgr_m.register_renderer(ctrl);
-                    if let Some(q_str) = saved_qualities.get(&id)
-                        && let Some(q) = AudioQuality::parse(q_str)
-                    {
-                        let _ = mgr_m.set_audio_quality(&id, q).await;
-                    }
                 }
                 Err(e) => {
                     tracing::warn!(url = %u, error = %e, "manual renderer connect failed");

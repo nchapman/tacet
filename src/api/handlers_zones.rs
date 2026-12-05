@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, PREF_ZONE_QUALITIES, Track};
+use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, Track};
 use crate::linkplay;
 use crate::player::{RegisterRequest, StateReport, UpdateRequest};
 use crate::queue::{AudioQuality, RepeatMode};
@@ -708,18 +708,6 @@ pub async fn set_zone_quality(
     let q = AudioQuality::parse(&req.quality)
         .ok_or_else(|| ApiError::bad_request(format!("invalid quality {:?}", req.quality)))?;
     let snap = st.manager.set_audio_quality(&zone_id, q).await?;
-    // Persist per-zone quality map
-    let mut map: HashMap<String, String> = st
-        .catalog
-        .get_pref(PREF_ZONE_QUALITIES)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    map.insert(zone_id, q.as_str().into());
-    if let Ok(enc) = serde_json::to_string(&map) {
-        let _ = st.catalog.set_pref(PREF_ZONE_QUALITIES, &enc);
-    }
     Ok(Json(serde_json::to_value(snap).unwrap_or_default()))
 }
 

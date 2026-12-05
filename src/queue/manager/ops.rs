@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
-use crate::library::{PlayContext, PlayEventRecord, RecentPlayRecency, SOURCE_LOCAL, Track};
+use crate::library::{
+    DeviceSettings, PlayContext, PlayEventRecord, RecentPlayRecency, SOURCE_LOCAL, Track,
+};
 use crate::upnp::Controller;
 
 use super::listen::{FlushReason, flush_active_listen, sync_active_listen};
@@ -1578,7 +1580,7 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
-        let (ctrl, need_reload, pb_ev) = {
+        let (ctrl, need_reload, pb_ev, device_id) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             zi.audio_quality = quality;
             zi.next_preloaded = false;
@@ -1593,8 +1595,17 @@ impl Manager {
                 Arc::clone(&zi.ctrl),
                 has_native_q,
                 self.make_playback_event(zone_id, &zi),
+                Self::device_identity(&zi.ctrl.info()),
             )
         };
+        // Persist per-device quality (keyed by stable identity, not zone id) so it
+        // survives a UPnP->OpenHome / protocol-projection swap and reboots. Read the
+        // existing row first to preserve hidden/private/name/icon.
+        let mut settings = self
+            .get_device_settings(&device_id)
+            .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
+        settings.audio_quality = Some(quality.as_str().to_string());
+        let _ = self.upsert_device_settings(&settings);
         if need_reload && ctrl.as_queue_controller().is_some() {
             let _ = self.start_current_locked(zone_id, &z, &ctrl, true).await;
         }
@@ -1751,4 +1762,103 @@ fn is_stream_seekable(zi: &super::ZoneInner) -> bool {
                     .as_ref()
                     .is_none_or(|t| t.source != SOURCE_LOCAL || is_dsd_track(t)))
     })
+}
+
+#[cfg(test)]
+mod quality_identity_tests {
+    use super::*;
+    use crate::library::Catalog;
+    use crate::queue::StreamMode;
+    use crate::upnp::{MediaItem, RendererInfo, TransportStatus};
+    use std::sync::Arc;
+
+    struct StubDevice {
+        info: RendererInfo,
+    }
+
+    #[async_trait::async_trait]
+    impl Controller for StubDevice {
+        fn info(&self) -> RendererInfo {
+            self.info.clone()
+        }
+        fn local_ip(&self) -> String {
+            "127.0.0.1".into()
+        }
+        async fn set_uri(&self, _: &MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_next_uri(&self, _: &MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn play(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn pause(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn seek(&self, _: Duration) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn status(&self) -> crate::upnp::Result<TransportStatus> {
+            Ok(TransportStatus::default())
+        }
+        async fn set_volume(&self, _: i32) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_mute(&self, _: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn dev(id: &str, kind: &str, loc: &str) -> Arc<StubDevice> {
+        Arc::new(StubDevice {
+            info: RendererInfo {
+                id: id.into(),
+                kind: kind.into(),
+                name: "Studio".into(),
+                location: loc.into(),
+                host: "192.168.1.5".into(),
+                ..Default::default()
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn quality_survives_upnp_to_openhome_swap() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let loc = "http://192.168.1.5:8080/desc.xml";
+
+        // Plain UPnP projection of one physical device.
+        mgr.register_renderer(dev("uuid:DEV1", "upnp", loc));
+        assert!(mgr.zone_snapshot("uuid:DEV1").is_ok());
+
+        // User picks WAV.
+        let snap = mgr
+            .set_audio_quality("uuid:DEV1", AudioQuality::Wav)
+            .await
+            .unwrap();
+        assert_eq!(snap.audio_quality, AudioQuality::Wav);
+        // Persisted under the stable identity (base UDN), not the transient zone id.
+        let ds = mgr
+            .get_device_settings("DEV1")
+            .expect("device settings by identity");
+        assert_eq!(ds.audio_quality.as_deref(), Some("wav"));
+
+        // Same physical device reappears as an OpenHome projection: dedup replaces the
+        // zone with a new id, but the quality follows the stable device identity.
+        mgr.register_renderer(dev("openhome:uuid:DEV1", "openhome", loc));
+        let snap2 = mgr
+            .zone_snapshot("openhome:uuid:DEV1")
+            .expect("openhome projection zone exists");
+        assert_eq!(snap2.device_identity, "DEV1");
+        assert_eq!(
+            snap2.audio_quality,
+            AudioQuality::Wav,
+            "per-device quality survives a protocol-projection swap"
+        );
+    }
 }
