@@ -354,6 +354,14 @@ export interface ConnectZoneResponse {
   zones: ZoneSnapshot[];
 }
 
+export interface TransferResult {
+  zone: ZoneSnapshot;
+  fromZoneId: string;
+  toZoneId: string;
+  /** False when playback moved but the previous device could not be stopped. */
+  sourceStopped?: boolean;
+}
+
 export interface PagedResponse<T> {
   items: T[];
   total: number;

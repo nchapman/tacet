@@ -540,6 +540,81 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
 }
 
 #[tokio::test]
+async fn transfer_zone_endpoint_moves_playback_between_zones() {
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_two_track_album(&cat);
+
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let players = Arc::clone(&state.players);
+    let app = build_router(state);
+
+    let (phone_id, _t1, ack_a) = register_ack_player(&app, &players, "Phone", "xfer_1").await;
+    let (kitchen_id, _t2, ack_b) = register_ack_player(&app, &players, "Kitchen", "xfer_2").await;
+
+    let rep = send(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/zones/{phone_id}/queue"),
+        r#"{"source":{"type":"tracks","trackIds":["local:t1","local:t2"]},"startIndex":1}"#,
+    )
+    .await;
+    assert_eq!(rep.status(), StatusCode::OK);
+    send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/zones/{phone_id}/transport/seek"),
+        r#"{"positionSec":25}"#,
+    )
+    .await;
+
+    let resp = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/zones/{phone_id}/transfer"),
+        &format!(r#"{{"toZoneId":"{kitchen_id}"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let j = json_body(resp).await;
+    assert_eq!(j["fromZoneId"], phone_id);
+    assert_eq!(j["toZoneId"], kitchen_id);
+    assert_eq!(j["zone"]["zoneId"], kitchen_id);
+    assert_eq!(j["zone"]["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(j["zone"]["currentIndex"], 1);
+    assert_eq!(j["zone"]["state"], "playing");
+    let pos = j["zone"]["positionSec"].as_i64().unwrap();
+    assert!((25..27).contains(&pos), "position carried over: {pos}");
+    assert_eq!(j["sourceStopped"], true);
+
+    // Source is stopped with its queue intact.
+    let src =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{phone_id}"), "").await).await;
+    assert_eq!(src["state"], "stopped");
+    assert_eq!(src["queue"].as_array().unwrap().len(), 2);
+
+    // Validation and unknown-zone mapping.
+    let bad = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/zones/{phone_id}/transfer"),
+        r#"{"toZoneId":""}"#,
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let missing = send(
+        &app,
+        Method::POST,
+        &format!("/api/v1/zones/{phone_id}/transfer"),
+        r#"{"toZoneId":"upnp:nope"}"#,
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    ack_a.abort();
+    ack_b.abort();
+}
+
+#[tokio::test]
 async fn similar_endpoints_degrade_gracefully_without_qobuz() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);

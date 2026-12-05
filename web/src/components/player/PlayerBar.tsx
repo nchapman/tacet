@@ -38,6 +38,8 @@ interface PlayerBarProps {
   onSetZoneQuality: (zoneId: string, quality: AudioQuality) => void;
   onDiscover: () => void;
   onOpenConnect: () => void;
+  /** Move playback from the active zone to another device (Spotify-Connect style transfer). */
+  onTransferZone?: (toZoneId: string) => Promise<boolean>;
   onToggleQueue: () => void;
   onJumpItem?: (itemId: string) => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -65,6 +67,7 @@ export const PlayerBar = memo(function PlayerBar({
   onSetZoneQuality,
   onDiscover,
   onOpenConnect,
+  onTransferZone,
   onToggleQueue,
   onJumpItem,
   onOpenAlbum,
@@ -112,6 +115,7 @@ export const PlayerBar = memo(function PlayerBar({
   const shownPos = scrubPos ?? Math.min(positionSec, duration || positionSec);
   const shownVol = volDraft ?? activeZone?.volume ?? 0;
   const isBrowserActive = Boolean(browserPlayer.enabled && activeZone?.zoneId === browserPlayer.zoneId);
+  const canTransfer = Boolean(activeZone?.currentItemId);
   const localPending =
     browserPlayer.enabled &&
     (browserPlayer.status === "connecting" ||
@@ -268,6 +272,8 @@ export const PlayerBar = memo(function PlayerBar({
                 onSetZoneQuality={onSetZoneQuality}
                 onDiscover={onDiscover}
                 onOpenConnect={onOpenConnect}
+                onTransferZone={onTransferZone}
+                canTransfer={canTransfer}
                 onDone={() => setDevicePopoverOpen(false)}
               />
             </PopoverContent>
@@ -426,6 +432,7 @@ export const PlayerBar = memo(function PlayerBar({
         onSetZoneQuality={onSetZoneQuality}
         onDiscover={onDiscover}
         onOpenConnect={onOpenConnect}
+        onTransferZone={onTransferZone}
         onToggleQueue={onToggleQueue}
         onJumpItem={onJumpItem}
         onOpenAlbum={onOpenAlbum}

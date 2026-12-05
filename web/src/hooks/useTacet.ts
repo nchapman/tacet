@@ -324,6 +324,33 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     });
   }, []);
 
+  /** Move playback from the active zone to another device and follow the UI to it. */
+  const transferTo = useCallback(
+    async (toZoneId: string): Promise<boolean> => {
+      // Read via ref: this callback must stay stable while the active zone changes.
+      const fromZoneId = activeZoneIdRef.current;
+      if (!fromZoneId || !toZoneId || toZoneId === fromZoneId) return false;
+      const res = await runAction(
+        () => tacetClient.zone(fromZoneId).transfer(toZoneId),
+        (data) => {
+          if (data.zone) upsertZone(data.zone);
+          selectZone(toZoneId);
+          if (data.sourceStopped === false) {
+            setError("Playback moved, but the previous device could not be stopped.");
+          }
+          // The source zone's stop arrives via SSE; refetch once as a safety net
+          // in case this client missed it (revision-guarded merge).
+          void tacetClient
+            .listZones()
+            .then((r) => replaceZones(r.zones ?? []))
+            .catch(() => {});
+        },
+      );
+      return Boolean(res);
+    },
+    [replaceZones, runAction, selectZone, upsertZone],
+  );
+
   const discoverZones = useCallback(async () => {
     setDiscovering(true);
     try {
@@ -517,6 +544,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     discovering,
     radioLoadingKey,
     selectZone,
+    transferTo,
     upsertZone,
     replaceSelectedZoneIfMatches,
     discoverZones,

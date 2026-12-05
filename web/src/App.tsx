@@ -523,6 +523,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
           onShuffle={handleShuffle}
           onRepeat={handleRepeat}
           onSelectZone={tacet.selectZone}
+          onTransferZone={tacet.transferTo}
           onSetZoneQuality={handleSetZoneQuality}
           onDiscover={handleDiscover}
           onOpenConnect={handleOpenConnect}

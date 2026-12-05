@@ -50,6 +50,7 @@ import type {
   StreamMode,
   SyncPlaylistsResponse,
   Track,
+  TransferResult,
   TransportAction,
   UnifiedAlbumsResponse,
   UnifiedArtistsResponse,
@@ -209,6 +210,16 @@ export class ZoneClient {
     return this.client.request(
       this.zonePath("/transport/seek"),
       { method: "POST", body: JSON.stringify({ positionSec: Math.max(0, Math.round(positionSec)) }) },
+      undefined,
+      opts,
+    );
+  }
+
+  /** Move playback from this zone to another device; the source stops once the target starts. */
+  transfer(toZoneId: string, opts?: RequestOptions): Promise<TransferResult> {
+    return this.client.request(
+      this.zonePath("/transfer"),
+      { method: "POST", body: JSON.stringify({ toZoneId }) },
       undefined,
       opts,
     );

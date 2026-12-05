@@ -838,6 +838,12 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
+        self.stop_locked(zone_id, &z).await
+    }
+
+    /// Stop body usable when the zone's `op_mu` is already held (e.g. transfer's
+    /// check-and-stop under a single guard).
+    async fn stop_locked(&self, zone_id: &str, z: &Zone) -> Result<ZoneSnapshot> {
         let ctrl = Arc::clone(&z.inner.lock().unwrap_or_else(|e| e.into_inner()).ctrl);
         ctrl.stop()
             .await
@@ -859,7 +865,7 @@ impl Manager {
             self.record_play_event_async(rec);
         }
         self.emit("zone.playback", zone_id, &pb);
-        Ok(self.snapshot_zone(zone_id, &z))
+        Ok(self.snapshot_zone(zone_id, z))
     }
 
     pub async fn next(&self, zone_id: &str) -> Result<ZoneSnapshot> {
@@ -998,6 +1004,309 @@ impl Manager {
         };
         self.emit("zone.playback", zone_id, &pb);
         Ok(self.snapshot_zone(zone_id, &z))
+    }
+
+    /// Move playback from one zone to another (Spotify-Connect style transfer).
+    ///
+    /// The target receives a copy of the source queue (order, shuffle order, repeat mode),
+    /// starts the current track at the source's extrapolated position, and mirrors the
+    /// source's play/pause state. The source keeps its own volume and per-device quality;
+    /// the target keeps the volume already configured for it. The source is stopped only
+    /// after the target successfully starts, so a failed transfer never silences the
+    /// currently playing device.
+    pub async fn transfer(
+        &self,
+        from_zone_id: &str,
+        to_zone_id: &str,
+    ) -> Result<(ZoneSnapshot, bool)> {
+        if from_zone_id == to_zone_id {
+            return Err(QueueError::InvalidArgument(
+                "cannot transfer a zone to itself".into(),
+            ));
+        }
+        let from = self
+            .get_zone(from_zone_id)
+            .ok_or_else(|| QueueError::ZoneNotFound(from_zone_id.into()))?;
+        let to = self
+            .get_zone(to_zone_id)
+            .ok_or_else(|| QueueError::ZoneNotFound(to_zone_id.into()))?;
+        // One physical device can surface as several zone ids (e.g. UPnP + OpenHome
+        // duplicates); stopping the "source" would then kill the just-started target.
+        {
+            let fi = from
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ctrl
+                .info();
+            let ti = to
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ctrl
+                .info();
+            if super::same_physical_device(&fi, &ti) {
+                return Err(QueueError::InvalidArgument(
+                    "source and target are the same physical device".into(),
+                ));
+            }
+        }
+
+        // Capture the source state under its op lock; mutate nothing yet so a failure on the
+        // target side leaves the source untouched.
+        let captured = {
+            let _op = from.op_mu.lock().await;
+            let zi = from.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::capture_transfer_source(&zi)
+        }?;
+
+        // Install the copied queue on the target and start it. Never hold two zone op locks at
+        // once so concurrent opposing transfers cannot deadlock.
+        {
+            let _op = to.op_mu.lock().await;
+            let (ctrl, prev) = self.install_transfer_queue(to_zone_id, &to, &captured);
+            if let Err(e) = self
+                .start_current_locked(to_zone_id, &to, &ctrl, true)
+                .await
+            {
+                // The target never switched: restore its bookkeeping so it still matches
+                // whatever the device is actually playing (polling reconciles the rest).
+                self.rollback_transfer_queue(to_zone_id, &to, prev);
+                return Err(e);
+            }
+            self.resume_transferred_target(to_zone_id, &to, &ctrl, &captured)
+                .await;
+        }
+
+        // Target is live: stop the source, but only while it still plays exactly what was
+        // captured — if it advanced, was re-queued, or went external during the (multi-RPC)
+        // start, the user's newer source playback must not be killed.
+        let source_stopped = {
+            let _op = from.op_mu.lock().await;
+            let still_matches = {
+                let zi = from.inner.lock().unwrap_or_else(|e| e.into_inner());
+                zi.external_track.is_none()
+                    && zi.current_index == captured.current_index
+                    && zi.queue.len() == captured.queue.len()
+                    && zi
+                        .queue
+                        .get(captured.current_index as usize)
+                        .is_some_and(|it| it.item_id == captured.current_item_id)
+            };
+            if !still_matches {
+                tracing::debug!(
+                    "transfer: source zone {from_zone_id} changed during transfer; not stopped"
+                );
+                // Nothing captured is playing anymore, so the move is effectively complete.
+                true
+            } else {
+                match self.stop_locked(from_zone_id, &from).await {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!("transfer: failed to stop source zone {from_zone_id}: {e}");
+                        self.emit_zone_error(
+                            from_zone_id,
+                            "TRANSFER_STOP_FAILED",
+                            format!(
+                                "playback moved, but the previous device could not be stopped: {e}"
+                            ),
+                            true,
+                        );
+                        false
+                    }
+                }
+            }
+        };
+        self.persist_zone_queues();
+
+        Ok((self.snapshot_zone(to_zone_id, &to), source_stopped))
+    }
+
+    /// Validate + snapshot the source zone's playable context. Must be called with the
+    /// source's `op_mu` held; reads only.
+    fn capture_transfer_source(zi: &super::ZoneInner) -> Result<TransferCapture> {
+        if zi.external_track.is_some() {
+            return Err(QueueError::CapabilityUnsupported(
+                "cannot transfer playback that was started on the device itself".into(),
+            ));
+        }
+        if zi.current_index < 0 || (zi.current_index as usize) >= zi.queue.len() {
+            return Err(QueueError::EmptyQueue);
+        }
+        let norm = PlaybackState::normalize(&zi.status.state);
+        let resume_playing = matches!(norm, PlaybackState::Playing | PlaybackState::Buffering);
+        let mut position = zi.status.position;
+        // Only a playing source needs the stored clock extrapolated forward; a paused one
+        // already froze its position at pause time.
+        if norm == PlaybackState::Playing
+            && let Ok(elapsed) = Utc::now()
+                .signed_duration_since(zi.position_updated_at)
+                .to_std()
+        {
+            let interp = position.saturating_add(elapsed);
+            position = if !zi.status.duration.is_zero() {
+                interp.min(zi.status.duration)
+            } else {
+                interp
+            };
+        }
+        Ok(TransferCapture {
+            queue: zi.queue.clone(),
+            original_queue: zi.original_queue.clone(),
+            current_index: zi.current_index,
+            current_item_id: zi.queue[zi.current_index as usize].item_id.clone(),
+            shuffle: zi.shuffle,
+            repeat: zi.repeat,
+            position,
+            resume_playing,
+        })
+    }
+
+    /// Replace the target zone's queue with the transferred copy, returning its controller
+    /// and the previous state for rollback. Must be called with the target's `op_mu` held.
+    /// The target's active listen is deliberately left in place: a successful start flushes
+    /// it through the normal `finish_start_locked` path, and a failed one never happened.
+    fn install_transfer_queue(
+        &self,
+        to_zone_id: &str,
+        to: &Arc<Zone>,
+        captured: &TransferCapture,
+    ) -> (Arc<dyn Controller>, PrevTargetState) {
+        let mut zi = to.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = PrevTargetState {
+            queue: zi.queue.clone(),
+            original_queue: zi.original_queue.clone(),
+            current_index: zi.current_index,
+            shuffle: zi.shuffle,
+            repeat: zi.repeat,
+            external_track: zi.external_track.clone(),
+            external_artwork_url: zi.external_artwork_url.clone(),
+            restored_unplayed: zi.restored_unplayed,
+            next_preloaded: zi.next_preloaded,
+            next_uri: zi.next_uri.clone(),
+            next_index: zi.next_index,
+            current_uri: zi.current_uri.clone(),
+            status: zi.status.clone(),
+            position_updated_at: zi.position_updated_at,
+        };
+        zi.queue = captured.queue.clone();
+        zi.original_queue = captured.original_queue.clone();
+        zi.current_index = captured.current_index;
+        zi.shuffle = captured.shuffle;
+        zi.repeat = captured.repeat;
+        zi.next_preloaded = false;
+        zi.next_uri.clear();
+        zi.next_index = -1;
+        zi.native_queue_dirty = true;
+        zi.external_track = None;
+        zi.external_artwork_url = None;
+        zi.restored_unplayed = false;
+        zi.revision += 1;
+        let q_ev = Self::make_items_event(to_zone_id, &zi);
+        let ctrl = Arc::clone(&zi.ctrl);
+        self.emit("zone.queue", to_zone_id, &q_ev);
+        (ctrl, prev)
+    }
+
+    /// Restore the target's pre-transfer state after a failed start and reconcile clients.
+    /// `native_queue_dirty` stays true: the device may have been partially reloaded, so the
+    /// next start must push the full queue regardless of what the rollback recorded.
+    /// Must be called with the target's `op_mu` held.
+    fn rollback_transfer_queue(&self, to_zone_id: &str, to: &Arc<Zone>, prev: PrevTargetState) {
+        let (q_ev, pb_ev) = {
+            let mut zi = to.inner.lock().unwrap_or_else(|e| e.into_inner());
+            zi.queue = prev.queue;
+            zi.original_queue = prev.original_queue;
+            zi.current_index = prev.current_index;
+            zi.shuffle = prev.shuffle;
+            zi.repeat = prev.repeat;
+            zi.native_queue_dirty = true;
+            zi.external_track = prev.external_track;
+            zi.external_artwork_url = prev.external_artwork_url;
+            zi.restored_unplayed = prev.restored_unplayed;
+            zi.next_preloaded = prev.next_preloaded;
+            zi.next_uri = prev.next_uri;
+            zi.next_index = prev.next_index;
+            zi.current_uri = prev.current_uri;
+            zi.status = prev.status;
+            zi.position_updated_at = prev.position_updated_at;
+            zi.revision += 1;
+            (
+                Self::make_items_event(to_zone_id, &zi),
+                self.make_playback_event(to_zone_id, &zi),
+            )
+        };
+        self.emit("zone.queue", to_zone_id, &q_ev);
+        self.emit("zone.playback", to_zone_id, &pb_ev);
+    }
+
+    /// After the target starts: jump to the source position when seekable and mirror a
+    /// paused source. Must be called with the target's `op_mu` held.
+    async fn resume_transferred_target(
+        &self,
+        to_zone_id: &str,
+        to: &Arc<Zone>,
+        ctrl: &Arc<dyn Controller>,
+        captured: &TransferCapture,
+    ) {
+        // Resolve seekability in its own scope: no std MutexGuard may be alive across the
+        // seek RPC await (it would block pollers and make the handler future non-Send).
+        let seekable = {
+            let zi = to.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.info().supports_seek && is_stream_seekable(&zi)
+        };
+        // Resume at the source position when the target can seek the loaded stream.
+        let mut seeked = false;
+        if captured.position > Duration::ZERO
+            && seekable
+            && ctrl.seek(captured.position).await.is_ok()
+        {
+            seeked = true;
+            let pb = {
+                let mut zi = to.inner.lock().unwrap_or_else(|e| e.into_inner());
+                zi.status.position = captured.position;
+                zi.position_updated_at = Utc::now();
+                let now = Instant::now();
+                zi.last_command_at = now;
+                zi.last_seek_at = now;
+                zi.revision += 1;
+                self.make_playback_event(to_zone_id, &zi)
+            };
+            self.emit("zone.playback", to_zone_id, &pb);
+        }
+
+        // Mirror a paused source. Protocols here have no "start paused" primitive, so the
+        // target plays briefly during load → seek → pause. If the pause itself fails, the
+        // target truthfully stays playing: tearing down playback that already moved would
+        // be worse than an unapplied pause, so surface it as a retryable zone error.
+        if !captured.resume_playing {
+            let pos = if seeked {
+                captured.position
+            } else {
+                Duration::ZERO
+            };
+            if ctrl.pause().await.is_ok() {
+                let pb = {
+                    let mut zi = to.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    zi.status.state = "PAUSED_PLAYBACK".into();
+                    zi.status.position = pos;
+                    zi.position_updated_at = Utc::now();
+                    zi.last_command_at = Instant::now();
+                    zi.revision += 1;
+                    let _ = sync_active_listen(&mut zi, to_zone_id, PlaybackState::Paused);
+                    self.make_playback_event(to_zone_id, &zi)
+                };
+                self.emit("zone.playback", to_zone_id, &pb);
+            } else {
+                tracing::warn!("transfer: failed to pause target zone {to_zone_id}");
+                self.emit_zone_error(
+                    to_zone_id,
+                    "TRANSFER_PAUSE_FAILED",
+                    "playback moved, but the target could not be paused".into(),
+                    true,
+                );
+            }
+        }
     }
 
     pub async fn set_volume(&self, zone_id: &str, volume: i32) -> Result<ZoneSnapshot> {
@@ -1394,6 +1703,36 @@ impl Manager {
         }
         self.emit("zone.playback", zone_id, &pb);
     }
+}
+
+/// Snapshot of the source zone's playback context captured for a zone transfer.
+struct TransferCapture {
+    queue: Vec<Item>,
+    original_queue: Vec<Item>,
+    current_index: i32,
+    current_item_id: String,
+    shuffle: bool,
+    repeat: RepeatMode,
+    position: Duration,
+    resume_playing: bool,
+}
+
+/// Target zone state saved before a transfer install, for rollback on start failure.
+struct PrevTargetState {
+    queue: Vec<Item>,
+    original_queue: Vec<Item>,
+    current_index: i32,
+    shuffle: bool,
+    repeat: RepeatMode,
+    external_track: Option<Track>,
+    external_artwork_url: Option<String>,
+    restored_unplayed: bool,
+    next_preloaded: bool,
+    next_uri: String,
+    next_index: i32,
+    current_uri: String,
+    status: crate::upnp::TransportStatus,
+    position_updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 fn is_stream_seekable(zi: &super::ZoneInner) -> bool {

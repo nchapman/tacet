@@ -397,6 +397,10 @@ fn zone_and_player_routes() -> Router<Arc<AppState>> {
             post(handlers_zones::transport_seek),
         )
         .route(
+            "/api/v1/zones/{zoneId}/transfer",
+            post(handlers_zones::transfer_zone),
+        )
+        .route(
             "/api/v1/zones/{zoneId}/volume",
             put(handlers_zones::set_volume),
         )

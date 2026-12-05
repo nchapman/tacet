@@ -1612,4 +1612,364 @@ mod tests {
 
         mgr.close();
     }
+
+    /// Recorder controller for transfer tests: tracks seek/stop/play/pause commands and
+    /// native queue loads; `fail_set_uri` simulates a target device that cannot start.
+    struct ProbeCtrl {
+        info: crate::upnp::RendererInfo,
+        native: bool,
+        fails_load: std::sync::atomic::AtomicBool,
+        fails_pause: std::sync::atomic::AtomicBool,
+        seeks: std::sync::Mutex<Vec<std::time::Duration>>,
+        stops: std::sync::atomic::AtomicUsize,
+        pauses: std::sync::atomic::AtomicUsize,
+        replaced: std::sync::Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl ProbeCtrl {
+        fn probe(id: &str, native: bool) -> Arc<Self> {
+            Arc::new(Self {
+                info: crate::upnp::RendererInfo {
+                    id: id.into(),
+                    kind: "upnp".into(),
+                    name: id.into(),
+                    supports_seek: true,
+                    ..Default::default()
+                },
+                native,
+                fails_load: std::sync::atomic::AtomicBool::new(false),
+                fails_pause: std::sync::atomic::AtomicBool::new(false),
+                seeks: std::sync::Mutex::new(Vec::new()),
+                stops: std::sync::atomic::AtomicUsize::new(0),
+                pauses: std::sync::atomic::AtomicUsize::new(0),
+                replaced: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::upnp::Controller for ProbeCtrl {
+        fn info(&self) -> crate::upnp::RendererInfo {
+            self.info.clone()
+        }
+        fn local_ip(&self) -> String {
+            "127.0.0.1".into()
+        }
+        async fn set_uri(&self, _item: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            if self.fails_load.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::upnp::UpnpError::Other("device unreachable".into()));
+            }
+            Ok(())
+        }
+        async fn set_next_uri(&self, _item: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn play(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn pause(&self) -> crate::upnp::Result<()> {
+            self.pauses
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fails_pause.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::upnp::UpnpError::Other("pause rejected".into()));
+            }
+            Ok(())
+        }
+        async fn stop(&self) -> crate::upnp::Result<()> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn seek(&self, pos: std::time::Duration) -> crate::upnp::Result<()> {
+            self.seeks.lock().unwrap().push(pos);
+            Ok(())
+        }
+        async fn status(&self) -> crate::upnp::Result<crate::upnp::TransportStatus> {
+            Ok(crate::upnp::TransportStatus::default())
+        }
+        async fn set_volume(&self, _v: i32) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_mute(&self, _m: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        fn as_queue_controller(&self) -> Option<&dyn crate::upnp::QueueController> {
+            self.native
+                .then_some(self as &dyn crate::upnp::QueueController)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::upnp::QueueController for ProbeCtrl {
+        async fn replace_queue(
+            &self,
+            items: &[crate::upnp::MediaItem],
+            start_index: usize,
+        ) -> crate::upnp::Result<()> {
+            if self.fails_load.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::upnp::UpnpError::Other("device unreachable".into()));
+            }
+            self.replaced
+                .lock()
+                .unwrap()
+                .push((items.len(), start_index));
+            Ok(())
+        }
+        async fn append_queue(&self, _items: &[crate::upnp::MediaItem]) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn remove_queue_range(&self, _s: usize, _e: usize) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn move_queue_item(&self, _from: usize, _to: usize) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn play_index(&self, _index: usize) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn next(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn previous(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_loop_mode(&self, _repeat: &str, _shuffle: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_moving_playback_copies_queue_and_position_then_stops_source() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let src = ProbeCtrl::probe("upnp:phone", true);
+        let dst = ProbeCtrl::probe("upnp:kitchen", true);
+        mgr.register_renderer(src.clone());
+        mgr.register_renderer(dst.clone());
+
+        mgr.set_queue(
+            "upnp:phone",
+            vec![test_track(1), test_track(2), test_track(3)],
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+        mgr.seek("upnp:phone", 40).await.unwrap();
+
+        let (snap, source_stopped) = mgr.transfer("upnp:phone", "upnp:kitchen").await.unwrap();
+        assert!(source_stopped);
+        assert_eq!(snap.zone_id, "upnp:kitchen");
+        assert_eq!(snap.queue.len(), 3);
+        assert_eq!(snap.current_index, 1);
+        assert_eq!(snap.current_track.unwrap().id, "local:2");
+        assert_eq!(snap.state, PlaybackState::Playing);
+        assert!(
+            (40..=41).contains(&snap.position_sec),
+            "position carried over: {}",
+            snap.position_sec
+        );
+        // Native target must reload the full copied queue starting at the current track.
+        assert_eq!(
+            *dst.replaced.lock().unwrap(),
+            vec![(3, 1)],
+            "target must replace its device queue with the copied queue at the current index"
+        );
+        // Captured position carries sub-second extrapolation; assert the whole-second band.
+        {
+            let seeks = dst.seeks.lock().unwrap();
+            assert_eq!(seeks.len(), 1);
+            assert!(
+                seeks[0] >= std::time::Duration::from_secs(40)
+                    && seeks[0] < std::time::Duration::from_secs(41),
+                "target seek out of band: {:?}",
+                seeks[0]
+            );
+        }
+
+        // Source stopped, queue left intact (user can move back later).
+        let src_snap = mgr.zone_snapshot("upnp:phone").unwrap();
+        assert_eq!(src_snap.state, PlaybackState::Stopped);
+        assert_eq!(src_snap.queue.len(), 3);
+        assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn transfer_paused_source_lands_paused_at_position_on_target() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let src = ProbeCtrl::probe("upnp:a", false);
+        let dst = ProbeCtrl::probe("upnp:b", false);
+        mgr.register_renderer(src.clone());
+        mgr.register_renderer(dst.clone());
+
+        mgr.set_queue("upnp:a", vec![test_track(1), test_track(2)], 0, true)
+            .await
+            .unwrap();
+        mgr.seek("upnp:a", 30).await.unwrap();
+        mgr.pause("upnp:a").await.unwrap();
+
+        let snap = mgr.transfer("upnp:a", "upnp:b").await.unwrap().0;
+        assert_eq!(snap.state, PlaybackState::Paused);
+        assert_eq!(snap.position_sec, 30);
+        assert_eq!(snap.current_track.unwrap().id, "local:1");
+        // Non-native target: plain load + play + seek + pause.
+        assert_eq!(dst.replaced.lock().unwrap().len(), 0);
+        {
+            let seeks = dst.seeks.lock().unwrap();
+            assert_eq!(seeks.len(), 1);
+            assert!(
+                seeks[0] >= std::time::Duration::from_secs(30)
+                    && seeks[0] < std::time::Duration::from_secs(31),
+                "target seek out of band: {:?}",
+                seeks[0]
+            );
+        }
+        assert_eq!(dst.pauses.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn transfer_pause_failure_keeps_moved_playback_alive() {
+        // A paused source whose target rejects the follow-up pause must NOT have its
+        // already-moved playback torn down: the transfer succeeds and the target
+        // truthfully reports it is playing.
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let src = ProbeCtrl::probe("upnp:a", false);
+        let dst = ProbeCtrl::probe("upnp:b", false);
+        dst.fails_pause
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        mgr.register_renderer(src.clone());
+        mgr.register_renderer(dst.clone());
+
+        mgr.set_queue("upnp:a", vec![test_track(1)], 0, true)
+            .await
+            .unwrap();
+        mgr.pause("upnp:a").await.unwrap();
+
+        let (snap, source_stopped) = mgr.transfer("upnp:a", "upnp:b").await.unwrap();
+        assert!(source_stopped);
+        assert_eq!(snap.state, PlaybackState::Playing);
+        assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn transfer_future_is_send() {
+        // The HTTP handler requires a Send future; this fails to compile if a std
+        // MutexGuard ever leaks across an await in the transfer path.
+        fn assert_send<T: Send>(_: T) {}
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        assert_send(mgr.transfer("upnp:x", "upnp:y"));
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn transfer_target_failure_leaves_source_playing() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let src = ProbeCtrl::probe("upnp:a", false);
+        let dst = ProbeCtrl::probe("upnp:b", false);
+        mgr.register_renderer(src.clone());
+        mgr.register_renderer(dst.clone());
+
+        // Give the target its own live queue first; a failed transfer must restore it.
+        mgr.set_queue("upnp:b", vec![test_track(9)], 0, true)
+            .await
+            .unwrap();
+        dst.fails_load
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        mgr.set_queue("upnp:a", vec![test_track(1)], 0, true)
+            .await
+            .unwrap();
+        let err = mgr
+            .transfer("upnp:a", "upnp:b")
+            .await
+            .expect_err("unreachable target must fail the transfer");
+        assert!(matches!(err, QueueError::Renderer(_)));
+
+        let src_snap = mgr.zone_snapshot("upnp:a").unwrap();
+        assert_eq!(
+            src_snap.state,
+            PlaybackState::Playing,
+            "failed transfer must not stop or silence the source"
+        );
+        assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Target bookkeeping rolled back to its own queue, not left with the half-applied copy.
+        let dst_snap = mgr.zone_snapshot("upnp:b").unwrap();
+        assert_eq!(dst_snap.queue.len(), 1);
+        assert_eq!(dst_snap.queue[0].track.id, "local:9");
+        assert_eq!(dst_snap.current_index, 0);
+        mgr.close();
+    }
+
+    #[tokio::test]
+    async fn transfer_validation_rejects_self_missing_and_external_source() {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+        let src = ProbeCtrl::probe("upnp:a", false);
+        let dst = ProbeCtrl::probe("upnp:b", false);
+        mgr.register_renderer(src.clone());
+        mgr.register_renderer(dst.clone());
+
+        // Empty source queue has nothing to move.
+        assert!(matches!(
+            mgr.transfer("upnp:a", "upnp:b").await,
+            Err(QueueError::EmptyQueue)
+        ));
+        // Same zone and unknown zones are invalid requests.
+        assert!(matches!(
+            mgr.transfer("upnp:a", "upnp:a").await,
+            Err(QueueError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            mgr.transfer("upnp:a", "upnp:missing").await,
+            Err(QueueError::ZoneNotFound(_))
+        ));
+
+        // Foreign (device-started) playback has no resolvable Track to hand over.
+        let _ext = setup_external_zone(&mgr, "upnp:ext").await;
+        let e = mgr
+            .transfer("upnp:ext", "upnp:b")
+            .await
+            .expect_err("external playback must not transfer");
+        assert!(matches!(e, QueueError::CapabilityUnsupported(_)));
+
+        // One device surfaced under two zone ids (e.g. UPnP + OpenHome duplicates): moving
+        // between them would stop the just-started target on the same hardware.
+        let mk_dup = |id: &str| {
+            Arc::new(ProbeCtrl {
+                info: crate::upnp::RendererInfo {
+                    id: id.into(),
+                    kind: "upnp".into(),
+                    name: id.into(),
+                    host: "10.0.0.9".into(),
+                    supports_seek: true,
+                    ..Default::default()
+                },
+                native: false,
+                fails_load: std::sync::atomic::AtomicBool::new(false),
+                fails_pause: std::sync::atomic::AtomicBool::new(false),
+                seeks: std::sync::Mutex::new(Vec::new()),
+                stops: std::sync::atomic::AtomicUsize::new(0),
+                pauses: std::sync::atomic::AtomicUsize::new(0),
+                replaced: std::sync::Mutex::new(Vec::new()),
+            })
+        };
+        mgr.register_renderer(mk_dup("uuid:dup1"));
+        mgr.register_renderer(mk_dup("openhome:uuid:dup1"));
+        mgr.set_queue("uuid:dup1", vec![test_track(1)], 0, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            mgr.transfer("uuid:dup1", "openhome:uuid:dup1").await,
+            Err(QueueError::InvalidArgument(_))
+        ));
+        mgr.close();
+    }
 }

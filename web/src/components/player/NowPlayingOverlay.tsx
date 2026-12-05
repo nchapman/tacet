@@ -43,6 +43,8 @@ interface NowPlayingOverlayProps {
   onSetZoneQuality: (zoneId: string, quality: AudioQuality) => void;
   onDiscover: () => void;
   onOpenConnect: () => void;
+  /** Move playback from the active zone to another device. */
+  onTransferZone?: (toZoneId: string) => Promise<boolean>;
   onToggleQueue: () => void;
   onJumpItem?: (itemId: string) => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -78,6 +80,7 @@ export function NowPlayingOverlay({
   onSetZoneQuality,
   onDiscover,
   onOpenConnect,
+  onTransferZone,
   onToggleQueue,
   onJumpItem,
   onOpenAlbum,
@@ -222,6 +225,8 @@ export function NowPlayingOverlay({
               onSelectZone={onSelectZone}
               onSetZoneQuality={onSetZoneQuality}
               onDiscover={onDiscover}
+              onTransferZone={onTransferZone}
+              canTransfer={Boolean(activeZone?.currentItemId)}
               onOpenConnect={() => {
                 onClose();
                 onOpenConnect();

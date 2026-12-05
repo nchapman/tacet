@@ -1,4 +1,4 @@
-import { Cast, Laptop, Plus, RefreshCw, SlidersHorizontal, Speaker, Volume2 } from "lucide-react";
+import { ArrowRightLeft, Cast, Laptop, Plus, RefreshCw, SlidersHorizontal, Speaker, Volume2 } from "lucide-react";
 import { useState } from "react";
 import { AUDIO_QUALITY_STOPS, audioQualityIndex, audioQualityStop, rendererLossyCodec } from "@/api/format";
 import type { AudioQuality, ZoneSnapshot } from "@/api/types";
@@ -18,6 +18,10 @@ interface DeviceListProps {
   onSetZoneQuality: (zoneId: string, quality: AudioQuality) => void;
   onDiscover: () => void;
   onOpenConnect: () => void;
+  /** Move playback from the active zone to the picked zone; resolves false on failure. */
+  onTransferZone?: (toZoneId: string) => Promise<boolean>;
+  /** True when the active zone holds Tacet-controlled playback that can be moved. */
+  canTransfer?: boolean;
   onDone?: () => void;
 }
 
@@ -147,9 +151,41 @@ export function DeviceList({
   onSetZoneQuality,
   onDiscover,
   onOpenConnect,
+  onTransferZone,
+  canTransfer,
   onDone,
 }: DeviceListProps) {
   const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
+  const [transferringId, setTransferringId] = useState<string | null>(null);
+
+  const runTransfer = async (toZoneId: string) => {
+    if (!onTransferZone || transferringId) return;
+    setTransferringId(toZoneId);
+    try {
+      if (await onTransferZone(toZoneId)) onDone?.();
+    } finally {
+      setTransferringId(null);
+    }
+  };
+
+  const transferButton = (zoneId: string, name: string) => (
+    <button
+      type="button"
+      disabled={transferringId !== null}
+      onClick={(e) => {
+        e.stopPropagation();
+        void runTransfer(zoneId);
+      }}
+      className={cn(
+        "flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default",
+        transferringId === zoneId ? "text-emerald-300" : "text-muted-foreground hover:bg-white/10 hover:text-foreground",
+      )}
+      title={`Move playback to ${name}`}
+      aria-label={`Move playback to ${name}`}
+    >
+      {transferringId === zoneId ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <ArrowRightLeft className="h-3.5 w-3.5" />}
+    </button>
+  );
 
   const ownLocalZoneIds = new Set<string>(browserPlayer.ownZoneIds ?? []);
   if (browserPlayer.zoneId) ownLocalZoneIds.add(browserPlayer.zoneId);
@@ -248,6 +284,7 @@ export function DeviceList({
 
           {browserPlayer.enabled && browserZone && (
             <div className="flex shrink-0 items-center">
+              {canTransfer && browserZone.zoneId !== activeZoneId && transferButton(browserZone.zoneId, localPlayerLabel)}
               <button
                 type="button"
                 onClick={() => toggleQualityEditor(browserZone.zoneId)}
@@ -338,6 +375,7 @@ export function DeviceList({
                     </button>
 
                     <div className="flex shrink-0 items-center">
+                      {canTransfer && !active && transferButton(z.zoneId, z.renderer.name)}
                       <button
                         type="button"
                         onClick={() => toggleQualityEditor(z.zoneId)}

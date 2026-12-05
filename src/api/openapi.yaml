@@ -460,6 +460,46 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/zones/{zoneId}/transfer:
+    post:
+      summary: Move playback from this zone to another zone
+      description: >
+        Starts the target zone on the source's queue, current track, position, and
+        play/pause state, then stops the source. The source is left playing if the
+        target fails to start. Playback started directly on the source device
+        (outside Tacet) cannot be transferred.
+      parameters: [$ref: "#/components/parameters/ZoneId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [toZoneId]
+              properties:
+                toZoneId: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Transfer complete; snapshot of the target zone
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zone, fromZoneId, toZoneId]
+                properties:
+                  zone: { $ref: "#/components/schemas/ZoneSnapshot" }
+                  fromZoneId: { type: string }
+                  toZoneId: { type: string }
+                  sourceStopped:
+                    type: boolean
+                    description: >
+                      False when playback moved but the previous device could not be
+                      stopped (it is still playing the transferred track).
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "409": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/zones/{zoneId}/volume:
     put:
       summary: Set zone volume (0–100)

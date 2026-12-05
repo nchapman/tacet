@@ -548,6 +548,33 @@ pub async fn transport_seek(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransferZoneReq {
+    to_zone_id: String,
+}
+
+/// Move playback from the path zone to another zone: the target starts the source's queue
+/// at the source's position and the source stops only once the target is live.
+pub async fn transfer_zone(
+    State(st): State<Arc<AppState>>,
+    Path(from_zone_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req: TransferZoneReq = parse_strict_json(&body)?;
+    let to_zone_id = req.to_zone_id.trim().to_string();
+    if to_zone_id.is_empty() {
+        return Err(ApiError::bad_request("toZoneId must not be empty"));
+    }
+    let (zone, source_stopped) = st.manager.transfer(&from_zone_id, &to_zone_id).await?;
+    Ok(Json(serde_json::json!({
+        "zone": serde_json::to_value(&zone).unwrap_or_default(),
+        "fromZoneId": from_zone_id,
+        "toZoneId": to_zone_id,
+        "sourceStopped": source_stopped,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct VolumeReq {
     volume: i32,
 }
