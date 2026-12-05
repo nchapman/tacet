@@ -1,0 +1,106 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ZoneSnapshot } from "@/api/types";
+
+vi.mock("@/api/client", () => ({ tacetClient: { updateDevice: vi.fn(async () => ({})) } }));
+
+const { PlaybackDevicesSection } = await import("./PlaybackDevicesSection");
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+let root: Root;
+let container: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+afterEach(async () => {
+  await act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+const render = (node: ReactNode) => act(() => root.render(node));
+
+function zone(zoneId: string, name: string, over: Partial<ZoneSnapshot> = {}): ZoneSnapshot {
+  return {
+    zoneId,
+    deviceIdentity: zoneId,
+    icon: "speaker",
+    private: false,
+    revision: 1,
+    renderer: {
+      id: zoneId,
+      name,
+      kind: "upnp",
+      model: "Speaker",
+      location: `http://192.168.1.10/${zoneId}.xml`,
+      host: "192.168.1.10",
+      hasVolume: true,
+      supportsSetNext: true,
+      supportsSeek: true,
+      supportsEvents: true,
+    },
+    state: "idle",
+    positionSec: 0,
+    positionUpdatedAt: "2026-12-01T00:00:00Z",
+    durationSec: 0,
+    volume: 40,
+    muted: false,
+    shuffle: false,
+    repeat: "off",
+    queue: [],
+    currentIndex: -1,
+    gaplessArmed: false,
+    eventsActive: false,
+    ...over,
+  } as ZoneSnapshot;
+}
+
+describe("PlaybackDevicesSection", () => {
+  it("shows the real device name with a 'This device' badge only on the local zone", async () => {
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("player:me", "Mac Chrome"), zone("uuid:spk", "Living Room")]}
+        localZoneIds={["player:me"]}
+        discovering={false}
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+
+    // Both real names render.
+    expect(container.textContent).toContain("Mac Chrome");
+    expect(container.textContent).toContain("Living Room");
+    // Exactly one "This device" badge, tied to the local zone.
+    const badges = Array.from(container.querySelectorAll("span")).filter(
+      (s) => s.textContent?.trim() === "This device",
+    );
+    expect(badges).toHaveLength(1);
+  });
+
+  it("opens the edit dialog for a device from its row button", async () => {
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("uuid:spk", "Living Room")]}
+        discovering={false}
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    const edit = container.querySelector<HTMLButtonElement>('[aria-label="Edit Living Room"]')!;
+    expect(edit).toBeTruthy();
+    await act(async () => {
+      edit.click();
+      await flush();
+    });
+    // Dialog is portaled to body; its title should now be present.
+    expect(document.body.textContent).toContain("Edit device");
+  });
+});

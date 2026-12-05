@@ -460,6 +460,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                 <SettingsView
                   onChangeServer={onChangeServer}
                   nativePlayer={nativePlayer}
+                  localZoneIds={[browserPlayer.zoneId].filter((z): z is string => Boolean(z))}
                   libraryStatus={tacet.libraryStatus}
                   qobuzStatus={tacet.qobuzStatus}
                   streamMode={tacet.settings.streamMode}

@@ -24,6 +24,7 @@ interface SettingsViewProps {
   discoverGenreIds: number[];
   zones: ZoneSnapshot[];
   discovering: boolean;
+  localZoneIds?: string[];
   onStreamModeChange: (mode: StreamMode) => void;
   onLibraryWatchChange: (enabled: boolean) => void;
   onLibraryScanIntervalChange: (minutes: number) => void;
@@ -48,6 +49,7 @@ export function SettingsView({
   discoverGenreIds,
   zones,
   discovering,
+  localZoneIds,
   onStreamModeChange,
   onLibraryWatchChange,
   onLibraryScanIntervalChange,
@@ -112,6 +114,7 @@ export function SettingsView({
           <PlaybackDevicesSection
             zones={zones}
             discovering={discovering}
+            localZoneIds={localZoneIds}
             onDiscover={onDiscover}
             onOpenConnect={onOpenConnect}
           />

@@ -1,8 +1,11 @@
-import { Cast, MonitorPlay, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
+import { useState } from "react";
+import { Cast, MonitorPlay, Pencil, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
 import { fmtCount } from "@/api/format";
 import type { ZoneSnapshot } from "@/api/types";
+import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
+import { deviceIconComponent } from "@/lib/deviceIcons";
 import { groupZonesByProtocol, type ProtocolGroup } from "@/lib/protocols";
 import { cn } from "@/lib/utils";
 
@@ -20,6 +23,8 @@ interface PlaybackDevicesSectionProps {
   discovering: boolean;
   onDiscover: () => void;
   onOpenConnect: () => void;
+  /** Zone ids that belong to the app's own machine — shown with a "This device" badge. */
+  localZoneIds?: string[];
 }
 
 export function PlaybackDevicesSection({
@@ -27,7 +32,10 @@ export function PlaybackDevicesSection({
   discovering,
   onDiscover,
   onOpenConnect,
+  localZoneIds = [],
 }: PlaybackDevicesSectionProps) {
+  const [editing, setEditing] = useState<ZoneSnapshot | null>(null);
+  const localSet = new Set(localZoneIds);
   return (
     <SettingsCard>
       <SettingsSectionHeader
@@ -80,6 +88,8 @@ export function PlaybackDevicesSection({
                     {groupZones.map((z, i) => {
                       const isPlaying = z.state === "playing";
                       const isPaused = z.state === "paused";
+                      const isLocal = localSet.has(z.zoneId);
+                      const DeviceIcon = deviceIconComponent(z.icon);
                       const model = [z.renderer.manufacturer, z.renderer.model].filter(Boolean).join(" ");
                       const metaLine = [model, z.renderer.host].filter(Boolean).join(" · ");
                       return (
@@ -90,20 +100,42 @@ export function PlaybackDevicesSection({
                             i > 0 && "border-t border-white/[0.05]",
                           )}
                         >
-                          <div className="min-w-0">
-                            <div className="truncate text-sm font-medium text-white">{z.renderer.name}</div>
-                            {metaLine ? (
-                              <div className="truncate text-xs text-muted-foreground">{metaLine}</div>
-                            ) : null}
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-muted-foreground">
+                              <DeviceIcon className="h-4 w-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate text-sm font-medium text-white">{z.renderer.name}</span>
+                                {isLocal ? (
+                                  <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] leading-none text-emerald-300">
+                                    This device
+                                  </span>
+                                ) : null}
+                              </div>
+                              {metaLine ? (
+                                <div className="truncate text-xs text-muted-foreground">{metaLine}</div>
+                              ) : null}
+                            </div>
                           </div>
-                          <span className="shrink-0 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <span
-                              className={cn(
-                                "h-1.5 w-1.5 rounded-full",
-                                isPlaying ? "bg-emerald-400" : isPaused ? "bg-white/60" : "bg-white/30",
-                              )}
-                            />
-                            {isPlaying ? "Playing" : isPaused ? "Paused" : "Ready"}
+                          <span className="flex shrink-0 items-center gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <span
+                                className={cn(
+                                  "h-1.5 w-1.5 rounded-full",
+                                  isPlaying ? "bg-emerald-400" : isPaused ? "bg-white/60" : "bg-white/30",
+                                )}
+                              />
+                              {isPlaying ? "Playing" : isPaused ? "Paused" : "Ready"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setEditing(z)}
+                              aria-label={`Edit ${z.renderer.name}`}
+                              className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
                           </span>
                         </li>
                       );
@@ -115,6 +147,14 @@ export function PlaybackDevicesSection({
           </div>
         )}
       </div>
+      {editing ? (
+        <DeviceEditDialog
+          zone={editing}
+          isLocal={localSet.has(editing.zoneId)}
+          open={editing !== null}
+          onOpenChange={(o) => !o && setEditing(null)}
+        />
+      ) : null}
     </SettingsCard>
   );
 }

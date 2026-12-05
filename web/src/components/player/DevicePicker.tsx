@@ -261,7 +261,12 @@ export function DeviceList({
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
-                <span className="truncate text-sm font-medium">{localPlayerLabel}</span>
+                <span className="truncate text-sm font-medium">
+                  {browserZone?.renderer?.name || localPlayerLabel}
+                </span>
+                <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] leading-none text-emerald-300">
+                  This device
+                </span>
                 {browserNonOriginal && browserQualityStop && (
                   <span className="shrink-0 rounded bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground">
                     {browserQualityStop.shortLabel}
