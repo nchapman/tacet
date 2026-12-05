@@ -70,7 +70,7 @@ quick-xml = "0.37"
 # Discovery & Cast
 socket2 = "0.6"
 if-addrs = "0.13"
-oxicast = { version = "0.0.5", default-features = false, features = ["discovery"] }
+oxicast = { version = "0.0.5", default-features = false }
 mdns-sd = "0.20"
 openhome-client = { git = "https://github.com/nchapman/openhome-rs", branch = "main" }
 openhome-core = { git = "https://github.com/nchapman/openhome-rs", branch = "main" }

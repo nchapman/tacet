@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use oxicast::{
     CastApp, CastClient, Image, MediaInfo, MediaMetadata, QueueItem, RepeatMode, StreamType,
 };
+
+mod discovery;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -932,14 +934,8 @@ impl QueueController for CastRenderer {
 
 /// Discovers Google Cast devices on the LAN via mDNS (`_googlecast._tcp.local.`).
 pub async fn discover_cast(timeout: Duration) -> Vec<Arc<CastRenderer>> {
-    let devices = match oxicast::discovery::discover_devices(timeout).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::debug!(error = %e, "cast mDNS discovery failed");
-            return Vec::new();
-        }
-    };
-    devices
+    discovery::discover_services(timeout)
+        .await
         .into_iter()
         .filter(|d| d.port >= 1024 && crate::upnp::is_allowed_renderer_ip(d.ip))
         .map(|d| {

@@ -2037,7 +2037,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55d73bcd8fa51f1c8b492f51247a653ee0672320f2f339ee1a5bea4b9eb3ec62"
 dependencies = [
  "bytes",
- "mdns-sd",
  "prost",
  "rustls",
  "rustls-native-certs",
