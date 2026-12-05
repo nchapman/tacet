@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ZoneSnapshot } from "@/api/types";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { audioQualityStop } from "@/api/format";
+import { openSelect, selectOptionByText, stubPointerCapture } from "@/test/radixSelect";
+import type { AudioQuality, ZoneSnapshot } from "@/api/types";
 
 const { updateDevice } = vi.hoisted(() => ({ updateDevice: vi.fn() }));
 vi.mock("@/api/client", () => ({ tacetClient: { updateDevice } }));
@@ -13,6 +15,26 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 
 let root: Root;
 let container: HTMLDivElement;
+
+beforeAll(() => stubPointerCapture());
+
+/** Open the audio-quality menu and return the rendered options. */
+const openQualityMenu = () => openSelect('[aria-label="Audio quality"]');
+
+/** The rendered text of a quality stop, matching the component's option label. */
+const stopText = (value: string, codec: "opus" | "aac" = "opus") => {
+  const s = audioQualityStop(value as AudioQuality, codec);
+  return `${s.label} — ${s.detail}`;
+};
+
+/** Pick a quality stop through the Radix Select menu. */
+async function selectQuality(value: string, codec: "opus" | "aac" = "opus") {
+  await selectOptionByText(await openQualityMenu(), stopText(value, codec));
+}
+
+function qualityTrigger(): HTMLElement {
+  return document.body.querySelector('[aria-label="Audio quality"]')!;
+}
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -136,13 +158,12 @@ describe("DeviceEditDialog", () => {
     await act(flush);
     const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
     const tvIcon = document.body.querySelector<HTMLButtonElement>('[aria-label="tv"]')!;
-    const quality = document.body.querySelector<HTMLSelectElement>("select")!;
     await act(async () => {
       fire(nameInput, "Kitchen");
       tvIcon.click();
-      fire(quality, "wav");
       await flush();
     });
+    await selectQuality("wav");
     const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent?.trim() === "Save",
     )!;
@@ -197,9 +218,10 @@ describe("DeviceEditDialog", () => {
 });
 
 describe("DeviceEditDialog audio quality capabilities", () => {
-  const qualitySelect = () => document.body.querySelector<HTMLSelectElement>("select")!;
-  const optionValues = () => Array.from(qualitySelect().options).map((o) => o.value);
-  const optionTexts = () => Array.from(qualitySelect().options).map((o) => o.textContent);
+  // Options only exist while the Radix Select menu is open; Radix exposes no
+  // value attribute, so assertions work on the rendered option text.
+  const optionTexts = async () => (await openQualityMenu()).map((o) => o.textContent ?? "");
+  const triggerText = () => qualityTrigger().textContent ?? "";
 
   function lossyZone(over: Partial<ZoneSnapshot> = {}, sinkProtocols?: string[]): ZoneSnapshot {
     const base = zone(over);
@@ -219,15 +241,14 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       />,
     );
     await act(flush);
-    expect(optionValues()).toEqual([
-      "opus_96",
-      "opus_128",
-      "opus_160",
-      "opus_256",
-      "original",
-      "wav",
+    expect(await optionTexts()).toEqual([
+      stopText("opus_96"),
+      stopText("opus_128"),
+      stopText("opus_160"),
+      stopText("opus_256"),
+      stopText("original"),
+      stopText("wav"),
     ]);
-    expect(optionTexts()).toContain("Standard — Opus · 128 kbps");
     expect(document.body.textContent).toContain("Applies on next track.");
   });
 
@@ -241,8 +262,9 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       />,
     );
     await act(flush);
-    expect(optionTexts()).toContain("Standard — AAC · 128 kbps");
-    expect(optionTexts().some((t) => t.includes("Opus"))).toBe(false);
+    const texts = await optionTexts();
+    expect(texts).toContain("Standard — AAC · 128 kbps");
+    expect(texts.some((t) => t!.includes("Opus"))).toBe(false);
   });
 
   it("hides lossy stops and warns when the server cannot transcode", async () => {
@@ -256,7 +278,7 @@ describe("DeviceEditDialog audio quality capabilities", () => {
     );
     await act(flush);
     // WAV requires ffmpeg; without a transcoder it would 503, so only Original is offered.
-    expect(optionValues()).toEqual(["original"]);
+    expect(await optionTexts()).toEqual([stopText("original")]);
     expect(document.body.textContent).toContain("Install ffmpeg");
     expect(document.body.textContent).not.toContain("Applies on next track.");
   });
@@ -273,7 +295,7 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       />,
     );
     await act(flush);
-    expect(optionValues()).toEqual(["original", "wav"]);
+    expect(await optionTexts()).toEqual([stopText("original"), stopText("wav")]);
     expect(document.body.textContent).toContain("Applies on next track.");
     expect(document.body.textContent).not.toContain("Install ffmpeg");
   });
@@ -291,8 +313,8 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       />,
     );
     await act(flush);
-    expect(optionValues()).toEqual(["original"]);
-    expect(qualitySelect().value).toBe("original");
+    expect(await optionTexts()).toEqual([stopText("original")]);
+    expect(triggerText()).toContain("Original");
     expect(document.body.textContent).toContain("Install ffmpeg");
     // Display-only normalization: an unrelated save must not patch the stale
     // override.
@@ -319,8 +341,8 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       />,
     );
     await act(flush);
-    expect(optionValues()).toEqual(["original"]);
-    expect(qualitySelect().value).toBe("original");
+    expect(await optionTexts()).toEqual([stopText("original")]);
+    expect(triggerText()).toContain("Original");
     expect(document.body.textContent).not.toContain("Install ffmpeg");
     expect(document.body.textContent).toContain("Applies on next track.");
   });
@@ -335,7 +357,7 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       />,
     );
     await act(flush);
-    expect(qualitySelect().value).toBe("original");
+    expect(triggerText()).toContain("Original");
     // Untouched stale setting must not be patched on an unrelated save.
     const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent?.trim() === "Save",

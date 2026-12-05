@@ -12,6 +12,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { DEVICE_ICON_COMPONENTS, deviceIconComponent, deviceKeyForZone } from "@/lib/deviceIcons";
 import { cn } from "@/lib/utils";
 
@@ -205,24 +212,28 @@ export function DeviceEditDialog({
             </div>
           </div>
 
-          <label className="block space-y-1.5">
+          <div className="space-y-1.5">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-white/60">
               Audio quality
             </span>
-            <select
+            <Select
               value={effectiveQuality}
-              onChange={(e) => setQuality(e.target.value as AudioQuality)}
-              className="h-9 w-full rounded-lg border border-white/10 bg-white/[0.04] px-2 text-sm text-white"
+              onValueChange={(value) => setQuality(value as AudioQuality)}
             >
-              {qualityStops.map((s) => {
-                const display = audioQualityStop(s.value, lossyCodec ?? "opus");
-                return (
-                  <option key={s.value} value={s.value} className="bg-zinc-900">
-                    {display.label} — {display.detail}
-                  </option>
-                );
-              })}
-            </select>
+              <SelectTrigger aria-label="Audio quality" className="h-9 w-full rounded-lg">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {qualityStops.map((s) => {
+                  const display = audioQualityStop(s.value, lossyCodec ?? "opus");
+                  return (
+                    <SelectItem key={s.value} value={s.value}>
+                      {display.label} — {display.detail}
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
             {/* The ffmpeg/libopus hint is only relevant when the renderer
                 negotiated a lossy codec: installing ffmpeg is exactly what
                 unlocks the hidden lossy stops. For a lossless-only renderer
@@ -235,7 +246,7 @@ export function DeviceEditDialog({
             ) : (
               <span className="block text-[11px] text-muted-foreground">Applies on next track.</span>
             )}
-          </label>
+          </div>
 
           <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2.5">
             <div className="min-w-0">

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { openSelect, stubPointerCapture } from "@/test/radixSelect";
 import type { ZoneSnapshot } from "@/api/types";
 
 const { listHiddenDevices, updateDevice } = vi.hoisted(() => ({
@@ -15,6 +16,8 @@ const { PlaybackDevicesSection } = await import("./PlaybackDevicesSection");
 const flush = () => new Promise((r) => setTimeout(r, 0));
 let root: Root;
 let container: HTMLDivElement;
+
+beforeAll(() => stubPointerCapture());
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -151,9 +154,12 @@ describe("PlaybackDevicesSection", () => {
       edit.click();
       await flush();
     });
-    const select = document.body.querySelector<HTMLSelectElement>("select")!;
-    expect(Array.from(select.options).map((o) => o.value)).toEqual(["original"]);
-    expect(select.value).toBe("original");
+    const options = await openSelect('[aria-label="Audio quality"]');
+    // Radix exposes no value attribute; assert on the rendered option text.
+    expect(options.map((o) => o.textContent)).toEqual(["Original — Bit-perfect source"]);
+    expect(document.body.querySelector('[aria-label="Audio quality"]')!.textContent).toContain(
+      "Original",
+    );
     expect(document.body.textContent).toContain("Install ffmpeg");
   });
 
@@ -173,14 +179,14 @@ describe("PlaybackDevicesSection", () => {
       edit.click();
       await flush();
     });
-    const select = document.body.querySelector<HTMLSelectElement>("select")!;
-    expect(Array.from(select.options).map((o) => o.value)).toEqual([
-      "opus_96",
-      "opus_128",
-      "opus_160",
-      "opus_256",
-      "original",
-      "wav",
+    const options = await openSelect('[aria-label="Audio quality"]');
+    expect(options.map((o) => o.textContent)).toEqual([
+      "Efficient — Opus · 96 kbps",
+      "Standard — Opus · 128 kbps",
+      "High — Opus · 160 kbps",
+      "Very High — Opus · 256 kbps",
+      "Original — Bit-perfect source",
+      "WAV — Uncompressed PCM",
     ]);
   });
 
