@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Check, Loader2, Sparkles } from "lucide-react";
 import { tacetClient } from "@/api/client";
-import { AUDIO_QUALITY_STOPS } from "@/api/format";
-import { DEVICE_ICONS, type UpdateDeviceRequest, type ZoneSnapshot } from "@/api/types";
+import { AUDIO_QUALITY_STOPS, audioQualityStop, normalizeAudioQuality, rendererLossyCodec } from "@/api/format";
+import { DEVICE_ICONS, type AudioQuality, type UpdateDeviceRequest, type ZoneSnapshot } from "@/api/types";
 import {
   Dialog,
   DialogContent,
@@ -22,6 +22,12 @@ interface DeviceEditDialogProps {
   zone: ZoneSnapshot;
   /** Whether this is the device the app itself is playing on ("This device"). */
   isLocal?: boolean;
+  /**
+   * Whether the server can transcode (ffmpeg available). Required so every
+   * host must state the real server capability — a silent default would let a
+   * caller accidentally bypass the quality gating.
+   */
+  transcodeAvailable: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Called after a successful save so the parent can reflect changes. */
@@ -36,6 +42,7 @@ interface DeviceEditDialogProps {
 export function DeviceEditDialog({
   zone,
   isLocal = false,
+  transcodeAvailable,
   open,
   onOpenChange,
   onSaved,
@@ -53,9 +60,29 @@ export function DeviceEditDialog({
   const [icon, setIcon] = useState<string>(initialIcon);
   const [hidden, setHidden] = useState(false);
   const [privateFlag, setPrivateFlag] = useState(initialPrivate);
-  const [quality, setQuality] = useState<string>(initialQuality);
+  const [quality, setQuality] = useState<AudioQuality>(initialQuality);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Quality capabilities: lossy stops only when the renderer negotiated a lossy
+  // codec AND the server can transcode. Labels are codec-aware (Opus vs AAC).
+  const lossyCodec = rendererLossyCodec(zone.renderer);
+  const supportsLossy = lossyCodec !== null && transcodeAvailable;
+  // Lossy stops require both a lossy renderer codec AND a transcoder. WAV
+  // streams directly when ffmpeg exists (no libopus needed); without any
+  // transcoder, only Original is guaranteed to play.
+  const qualityStops = AUDIO_QUALITY_STOPS.filter(
+    (s) => s.value === "original" || (s.value === "wav" && transcodeAvailable) || supportsLossy,
+  );
+  // Normalize any stored quality the current capabilities can't serve — a lossy
+  // stop on a lossless renderer, or WAV on a server without a transcoder — to
+  // "original" so the controlled select never renders a blank value. Display
+  // only: `quality` stays raw, so an unrelated save never patches the stale
+  // override.
+  const effectiveQuality = normalizeAudioQuality(
+    quality,
+    qualityStops.map((s) => s.value),
+  );
 
   // Re-seed from the zone whenever the dialog (re)opens for a different device.
   useEffect(() => {
@@ -183,16 +210,31 @@ export function DeviceEditDialog({
               Audio quality
             </span>
             <select
-              value={quality}
-              onChange={(e) => setQuality(e.target.value)}
+              value={effectiveQuality}
+              onChange={(e) => setQuality(e.target.value as AudioQuality)}
               className="h-9 w-full rounded-lg border border-white/10 bg-white/[0.04] px-2 text-sm text-white"
             >
-              {AUDIO_QUALITY_STOPS.map((s) => (
-                <option key={s.value} value={s.value} className="bg-zinc-900">
-                  {s.label} — {s.detail}
-                </option>
-              ))}
+              {qualityStops.map((s) => {
+                const display = audioQualityStop(s.value, lossyCodec ?? "opus");
+                return (
+                  <option key={s.value} value={s.value} className="bg-zinc-900">
+                    {display.label} — {display.detail}
+                  </option>
+                );
+              })}
             </select>
+            {/* The ffmpeg/libopus hint is only relevant when the renderer
+                negotiated a lossy codec: installing ffmpeg is exactly what
+                unlocks the hidden lossy stops. For a lossless-only renderer
+                the claim would be misleading, so fall through to the neutral
+                copy (the select above always offers a valid, applicable stop). */}
+            {lossyCodec !== null && !transcodeAvailable ? (
+              <span className="block text-[11px] text-amber-300/80">
+                Install ffmpeg with libopus on the server to enable transcoding.
+              </span>
+            ) : (
+              <span className="block text-[11px] text-muted-foreground">Applies on next track.</span>
+            )}
           </label>
 
           <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2.5">

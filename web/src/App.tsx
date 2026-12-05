@@ -236,10 +236,6 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
     (mode: Parameters<typeof tacet.setRepeat>[0]) => void tacet.setRepeat(mode),
     [tacet.setRepeat],
   );
-  const handleSetZoneQuality = useCallback(
-    (zoneId: string, quality: Parameters<typeof tacet.setZoneQuality>[1]) => void tacet.setZoneQuality(zoneId, quality),
-    [tacet.setZoneQuality],
-  );
   const handleDiscover = useCallback(() => void tacet.discoverZones(), [tacet.discoverZones]);
   const handleStreamModeChange = useCallback(
     (mode: Parameters<typeof tacet.setStreamMode>[0]) => void tacet.setStreamMode(mode),
@@ -470,6 +466,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   discoverGenreIds={discoverGenreIds}
                   zones={tacet.zones}
                   discovering={tacet.discovering}
+                  transcodeAvailable={Boolean(tacet.settings.transcodeAvailable)}
                   onStreamModeChange={handleStreamModeChange}
                   onLibraryWatchChange={handleLibraryWatchChange}
                   onLibraryScanIntervalChange={handleLibraryScanIntervalChange}
@@ -525,7 +522,6 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
           onRepeat={handleRepeat}
           onSelectZone={tacet.selectZone}
           onTransferZone={tacet.transferTo}
-          onSetZoneQuality={handleSetZoneQuality}
           onDiscover={handleDiscover}
           onOpenConnect={handleOpenConnect}
           onToggleQueue={handleToggleQueue}

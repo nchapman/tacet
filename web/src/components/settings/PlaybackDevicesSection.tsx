@@ -26,6 +26,11 @@ interface PlaybackDevicesSectionProps {
   onOpenConnect: () => void;
   /** Zone ids that belong to the app's own machine — shown with a "This device" badge. */
   localZoneIds?: string[];
+  /**
+   * Server transcode capability (ffmpeg), threaded into the device edit dialog
+   * so quality gating matches the player path instead of a silent default.
+   */
+  transcodeAvailable: boolean;
 }
 
 export function PlaybackDevicesSection({
@@ -34,6 +39,7 @@ export function PlaybackDevicesSection({
   onDiscover,
   onOpenConnect,
   localZoneIds = [],
+  transcodeAvailable,
 }: PlaybackDevicesSectionProps) {
   const [editing, setEditing] = useState<ZoneSnapshot | null>(null);
   const localSet = new Set(localZoneIds);
@@ -229,6 +235,7 @@ export function PlaybackDevicesSection({
         <DeviceEditDialog
           zone={editing}
           isLocal={localSet.has(editing.zoneId)}
+          transcodeAvailable={transcodeAvailable}
           open={editing !== null}
           onOpenChange={(o) => !o && setEditing(null)}
         />

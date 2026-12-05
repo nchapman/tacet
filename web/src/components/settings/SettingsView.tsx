@@ -25,6 +25,8 @@ interface SettingsViewProps {
   zones: ZoneSnapshot[];
   discovering: boolean;
   localZoneIds?: string[];
+  /** Server transcode capability (ffmpeg), threaded into PlaybackDevicesSection. */
+  transcodeAvailable: boolean;
   onStreamModeChange: (mode: StreamMode) => void;
   onLibraryWatchChange: (enabled: boolean) => void;
   onLibraryScanIntervalChange: (minutes: number) => void;
@@ -50,6 +52,7 @@ export function SettingsView({
   zones,
   discovering,
   localZoneIds,
+  transcodeAvailable,
   onStreamModeChange,
   onLibraryWatchChange,
   onLibraryScanIntervalChange,
@@ -115,6 +118,7 @@ export function SettingsView({
             zones={zones}
             discovering={discovering}
             localZoneIds={localZoneIds}
+            transcodeAvailable={transcodeAvailable}
             onDiscover={onDiscover}
             onOpenConnect={onOpenConnect}
           />

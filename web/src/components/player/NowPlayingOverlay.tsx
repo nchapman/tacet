@@ -1,7 +1,7 @@
 import { ChevronDown, Laptop, ListOrdered, Minimize2, Speaker } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
-import type { AudioQuality, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
@@ -24,7 +24,6 @@ interface NowPlayingOverlayProps {
   activeDeviceName: string;
   isBrowserActive: boolean;
   discovering: boolean;
-  transcodeAvailable: boolean;
   browserPlayer: BrowserPlayerController;
   streamMode?: StreamMode;
   qualLabel: string;
@@ -40,11 +39,12 @@ interface NowPlayingOverlayProps {
   onShuffle: (enabled: boolean) => void;
   onRepeat: (mode: RepeatMode) => void;
   onSelectZone: (zoneId: string) => void;
-  onSetZoneQuality: (zoneId: string, quality: AudioQuality) => void;
   onDiscover: () => void;
   onOpenConnect: () => void;
   /** Move playback from the active zone to another device. */
   onTransferZone?: (toZoneId: string) => Promise<boolean>;
+  /** Opens the device edit dialog for a picker row; host closes this surface first. */
+  onEditZone: (zone: ZoneSnapshot, isLocal: boolean) => void;
   onToggleQueue: () => void;
   onJumpItem?: (itemId: string) => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -61,7 +61,6 @@ export function NowPlayingOverlay({
   activeDeviceName,
   isBrowserActive,
   discovering,
-  transcodeAvailable,
   browserPlayer,
   streamMode,
   qualLabel,
@@ -77,10 +76,10 @@ export function NowPlayingOverlay({
   onShuffle,
   onRepeat,
   onSelectZone,
-  onSetZoneQuality,
   onDiscover,
   onOpenConnect,
   onTransferZone,
+  onEditZone,
   onToggleQueue,
   onJumpItem,
   onOpenAlbum,
@@ -220,10 +219,8 @@ export function NowPlayingOverlay({
               zones={zones}
               activeZoneId={activeZone?.zoneId ?? ""}
               discovering={discovering}
-              transcodeAvailable={transcodeAvailable}
               browserPlayer={browserPlayer}
               onSelectZone={onSelectZone}
-              onSetZoneQuality={onSetZoneQuality}
               onDiscover={onDiscover}
               onTransferZone={onTransferZone}
               canTransfer={Boolean(activeZone?.currentItemId)}
@@ -232,6 +229,7 @@ export function NowPlayingOverlay({
                 onOpenConnect();
               }}
               onDone={() => onPanelChange("player")}
+              onEditZone={onEditZone}
             />
           </div>
         </div>

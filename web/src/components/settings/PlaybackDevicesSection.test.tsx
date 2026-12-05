@@ -72,6 +72,7 @@ describe("PlaybackDevicesSection", () => {
         zones={[zone("player:me", "Mac Chrome"), zone("uuid:spk", "Living Room")]}
         localZoneIds={["player:me"]}
         discovering={false}
+        transcodeAvailable
         onDiscover={() => {}}
         onOpenConnect={() => {}}
       />,
@@ -93,6 +94,7 @@ describe("PlaybackDevicesSection", () => {
       <PlaybackDevicesSection
         zones={[zone("player:priv", "Secret Room", { private: true }), zone("uuid:open", "Living Room")]}
         discovering={false}
+        transcodeAvailable
         onDiscover={() => {}}
         onOpenConnect={() => {}}
       />,
@@ -114,6 +116,7 @@ describe("PlaybackDevicesSection", () => {
       <PlaybackDevicesSection
         zones={[zone("uuid:spk", "Living Room")]}
         discovering={false}
+        transcodeAvailable
         onDiscover={() => {}}
         onOpenConnect={() => {}}
       />,
@@ -129,6 +132,58 @@ describe("PlaybackDevicesSection", () => {
     expect(document.body.textContent).toContain("Edit device");
   });
 
+  it("threads the server transcode capability into the edit dialog (no silent default)", async () => {
+    // With transcodeAvailable=false the dialog must gate quality exactly like
+    // the player path: a lossy-capable renderer offers only Original and warns
+    // about ffmpeg — the settings path must not bypass gating via a default.
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("uuid:spk", "Living Room")]}
+        discovering={false}
+        transcodeAvailable={false}
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    const edit = container.querySelector<HTMLButtonElement>('[aria-label="Edit Living Room"]')!;
+    await act(async () => {
+      edit.click();
+      await flush();
+    });
+    const select = document.body.querySelector<HTMLSelectElement>("select")!;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(["original"]);
+    expect(select.value).toBe("original");
+    expect(document.body.textContent).toContain("Install ffmpeg");
+  });
+
+  it("offers the full quality range in the edit dialog when transcoding is available", async () => {
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("uuid:spk", "Living Room")]}
+        discovering={false}
+        transcodeAvailable
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    const edit = container.querySelector<HTMLButtonElement>('[aria-label="Edit Living Room"]')!;
+    await act(async () => {
+      edit.click();
+      await flush();
+    });
+    const select = document.body.querySelector<HTMLSelectElement>("select")!;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      "opus_96",
+      "opus_128",
+      "opus_160",
+      "opus_256",
+      "original",
+      "wav",
+    ]);
+  });
+
   it.each([
     { name: "Old name", displayName: "Kitchen", expected: "Kitchen" },
     { name: null, displayName: "uuid:gone", expected: "uuid:gone" },
@@ -138,7 +193,13 @@ describe("PlaybackDevicesSection", () => {
     const id = "uuid:gone";
     listHiddenDevices.mockResolvedValueOnce([{ id, name, displayName, hidden: true }]);
     await render(
-      <PlaybackDevicesSection zones={[]} discovering={false} onDiscover={() => {}} onOpenConnect={() => {}} />,
+      <PlaybackDevicesSection
+        zones={[]}
+        discovering={false}
+        transcodeAvailable
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
     );
     await act(flush);
     const row = container.querySelector("li");
@@ -152,6 +213,7 @@ describe("PlaybackDevicesSection", () => {
       <PlaybackDevicesSection
         zones={[]}
         discovering={false}
+        transcodeAvailable
         onDiscover={() => {}}
         onOpenConnect={() => {}}
       />,

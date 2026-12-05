@@ -85,7 +85,9 @@ describe("DeviceEditDialog", () => {
   it("seeds name/icon from the RAW overrides, not the effective values", async () => {
     // No overrides present: the name field is empty (placeholder shows derived name),
     // and the effective "speaker" icon is NOT treated as a user override.
-    await render(<DeviceEditDialog zone={zone()} isLocal open onOpenChange={() => {}} />);
+    await render(
+      <DeviceEditDialog zone={zone()} isLocal transcodeAvailable open onOpenChange={() => {}} />,
+    );
     await act(flush);
     const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
     expect(nameInput.value).toBe("");
@@ -100,6 +102,7 @@ describe("DeviceEditDialog", () => {
     await render(
       <DeviceEditDialog
         zone={zone({ nameOverride: "Studio", iconOverride: "speaker" })}
+        transcodeAvailable
         open={open}
         onOpenChange={(o) => (open = o)}
       />,
@@ -129,7 +132,7 @@ describe("DeviceEditDialog", () => {
   });
 
   it("sends each edited field and drops untouched ones", async () => {
-    await render(<DeviceEditDialog zone={zone()} open onOpenChange={() => {}} />);
+    await render(<DeviceEditDialog zone={zone()} transcodeAvailable open onOpenChange={() => {}} />);
     await act(flush);
     const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
     const tvIcon = document.body.querySelector<HTMLButtonElement>('[aria-label="tv"]')!;
@@ -156,7 +159,12 @@ describe("DeviceEditDialog", () => {
 
   it("sends a null name when an existing override is cleared (revert to derived)", async () => {
     await render(
-      <DeviceEditDialog zone={zone({ nameOverride: "Studio" })} open onOpenChange={() => {}} />,
+      <DeviceEditDialog
+        zone={zone({ nameOverride: "Studio" })}
+        transcodeAvailable
+        open
+        onOpenChange={() => {}}
+      />,
     );
     await act(flush);
     const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
@@ -175,8 +183,160 @@ describe("DeviceEditDialog", () => {
   });
 
   it("sends nothing and just closes when no field changed", async () => {
-    await render(<DeviceEditDialog zone={zone()} open onOpenChange={() => {}} />);
+    await render(<DeviceEditDialog zone={zone()} transcodeAvailable open onOpenChange={() => {}} />);
     await act(flush);
+    const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Save",
+    )!;
+    await act(async () => {
+      save.click();
+      await flush();
+    });
+    expect(updateDevice).not.toHaveBeenCalled();
+  });
+});
+
+describe("DeviceEditDialog audio quality capabilities", () => {
+  const qualitySelect = () => document.body.querySelector<HTMLSelectElement>("select")!;
+  const optionValues = () => Array.from(qualitySelect().options).map((o) => o.value);
+  const optionTexts = () => Array.from(qualitySelect().options).map((o) => o.textContent);
+
+  function lossyZone(over: Partial<ZoneSnapshot> = {}, sinkProtocols?: string[]): ZoneSnapshot {
+    const base = zone(over);
+    return {
+      ...base,
+      renderer: { ...base.renderer, sinkProtocols },
+    };
+  }
+
+  it("offers all stops with codec-aware Opus labels when transcoding is available", async () => {
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({}, ["HTTP/Getty/JPEG", "audio/opus"])}
+        transcodeAvailable
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(optionValues()).toEqual([
+      "opus_96",
+      "opus_128",
+      "opus_160",
+      "opus_256",
+      "original",
+      "wav",
+    ]);
+    expect(optionTexts()).toContain("Standard — Opus · 128 kbps");
+    expect(document.body.textContent).toContain("Applies on next track.");
+  });
+
+  it("uses AAC labels for an AAC-only renderer", async () => {
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({}, ["HTTP/Getty/JPEG", "audio/aac"])}
+        transcodeAvailable
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(optionTexts()).toContain("Standard — AAC · 128 kbps");
+    expect(optionTexts().some((t) => t.includes("Opus"))).toBe(false);
+  });
+
+  it("hides lossy stops and warns when the server cannot transcode", async () => {
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({}, ["audio/opus"])}
+        transcodeAvailable={false}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    // WAV requires ffmpeg; without a transcoder it would 503, so only Original is offered.
+    expect(optionValues()).toEqual(["original"]);
+    expect(document.body.textContent).toContain("Install ffmpeg");
+    expect(document.body.textContent).not.toContain("Applies on next track.");
+  });
+
+  it("restricts a renderer without a lossy codec to Original while keeping WAV available with ffmpeg", async () => {
+    // Non-empty sinkProtocols without opus/aac → rendererLossyCodec is null:
+    // lossy transcoding is impossible, but WAV still streams when ffmpeg exists.
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({}, ["HTTP/Getty/JPEG"])}
+        transcodeAvailable
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(optionValues()).toEqual(["original", "wav"]);
+    expect(document.body.textContent).toContain("Applies on next track.");
+    expect(document.body.textContent).not.toContain("Install ffmpeg");
+  });
+
+  it("normalizes a stale WAV quality to Original when the server cannot transcode", async () => {
+    // WAV needs a transcoder; a zone still stored at "wav" after ffmpeg went
+    // away must not render a blank select, and must not claim "Applies on
+    // next track" for a quality that cannot be served.
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({ audioQuality: "wav" }, ["audio/opus"])}
+        transcodeAvailable={false}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(optionValues()).toEqual(["original"]);
+    expect(qualitySelect().value).toBe("original");
+    expect(document.body.textContent).toContain("Install ffmpeg");
+    // Display-only normalization: an unrelated save must not patch the stale
+    // override.
+    const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Save",
+    )!;
+    await act(async () => {
+      save.click();
+      await flush();
+    });
+    expect(updateDevice).not.toHaveBeenCalled();
+  });
+
+  it("does not claim ffmpeg when a lossless-only renderer has no transcoder", async () => {
+    // The libopus hint is only relevant when the renderer negotiated a lossy
+    // codec; a lossless-only renderer gains nothing from it, so the copy must
+    // not mention ffmpeg and the (normalized) Original stop simply applies.
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({}, ["HTTP/Getty/JPEG"])}
+        transcodeAvailable={false}
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(optionValues()).toEqual(["original"]);
+    expect(qualitySelect().value).toBe("original");
+    expect(document.body.textContent).not.toContain("Install ffmpeg");
+    expect(document.body.textContent).toContain("Applies on next track.");
+  });
+
+  it("shows a stale lossy quality as Original on a lossless renderer", async () => {
+    await render(
+      <DeviceEditDialog
+        zone={lossyZone({ audioQuality: "opus_256" }, ["HTTP/Getty/JPEG"])}
+        transcodeAvailable
+        open
+        onOpenChange={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(qualitySelect().value).toBe("original");
+    // Untouched stale setting must not be patched on an unrelated save.
     const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent?.trim() === "Save",
     )!;

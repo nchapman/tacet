@@ -83,6 +83,21 @@ export function audioQualityIndex(quality?: AudioQuality): number {
   return idx >= 0 ? idx : 4;
 }
 
+/**
+ * Normalizes a stored device quality to one of the `available` stops, falling
+ * back to "original" — the only stop guaranteed to play everywhere. Keeps a
+ * controlled quality select honest when a stored override is no longer
+ * supported (e.g. a lossy stop on a lossless renderer, or WAV on a server
+ * without a transcoder) without rewriting the stored value itself.
+ */
+export function normalizeAudioQuality(
+  quality: AudioQuality | undefined | null,
+  available: readonly AudioQuality[],
+): AudioQuality {
+  if (quality && available.includes(quality)) return quality;
+  return available.includes("original") ? "original" : AUDIO_QUALITY_STOPS[4].value;
+}
+
 export type LossyCodec = "opus" | "aac";
 
 /**

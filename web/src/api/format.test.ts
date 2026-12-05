@@ -5,6 +5,7 @@ import {
   fmtCount,
   fmtOutputQuality,
   isHiResOutput,
+  normalizeAudioQuality,
   truncateAtSentence,
 } from "./format";
 
@@ -37,6 +38,23 @@ describe("audio quality helpers", () => {
     expect(audioQualityIndex(undefined)).toBe(4);
     expect(audioQualityIndex("original")).toBe(4);
     expect(audioQualityIndex("wav")).toBe(5);
+  });
+
+  it("normalizes stale qualities to Original when the stop is unavailable", () => {
+    const full = AUDIO_QUALITY_STOPS.map((s) => s.value);
+    const losslessWithTranscode = ["original", "wav"] as const;
+    const originalOnly = ["original"] as const;
+    // Supported values pass through untouched.
+    expect(normalizeAudioQuality("opus_256", full)).toBe("opus_256");
+    expect(normalizeAudioQuality("wav", full)).toBe("wav");
+    expect(normalizeAudioQuality("original", losslessWithTranscode)).toBe("original");
+    // Stale lossy stop on a lossless renderer → Original.
+    expect(normalizeAudioQuality("opus_256", losslessWithTranscode)).toBe("original");
+    // Stale WAV on a server without a transcoder → Original (never blank).
+    expect(normalizeAudioQuality("wav", originalOnly)).toBe("original");
+    // Missing values fall back to Original.
+    expect(normalizeAudioQuality(undefined, full)).toBe("original");
+    expect(normalizeAudioQuality(null, originalOnly)).toBe("original");
   });
 
   it("formats Opus output pills without showing the original source format", () => {

@@ -2,9 +2,10 @@ import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker } from "l
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
-import type { AudioQuality, RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
+import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
 import { RadioIconButton } from "@/components/RadioButton";
@@ -35,7 +36,6 @@ interface PlayerBarProps {
   onShuffle: (enabled: boolean) => void;
   onRepeat: (mode: RepeatMode) => void;
   onSelectZone: (zoneId: string) => void;
-  onSetZoneQuality: (zoneId: string, quality: AudioQuality) => void;
   onDiscover: () => void;
   onOpenConnect: () => void;
   /** Move playback from the active zone to another device (Spotify-Connect style transfer). */
@@ -64,7 +64,6 @@ export const PlayerBar = memo(function PlayerBar({
   onShuffle,
   onRepeat,
   onSelectZone,
-  onSetZoneQuality,
   onDiscover,
   onOpenConnect,
   onTransferZone,
@@ -78,6 +77,11 @@ export const PlayerBar = memo(function PlayerBar({
   const [scrubPos, setScrubPos] = useState<number | null>(null);
   const [volDraft, setVolDraft] = useState<number | null>(null);
   const [devicePopoverOpen, setDevicePopoverOpen] = useState(false);
+  // Device edit dialog host: rendered OUTSIDE the popover/overlay so the Radix
+  // modal is never nested inside another floating layer. Opened via the picker's
+  // pencil buttons after the host surface has been closed.
+  const [editZone, setEditZone] = useState<{ zone: ZoneSnapshot; isLocal: boolean } | null>(null);
+  const openDeviceEditor = (zone: ZoneSnapshot, isLocal: boolean) => setEditZone({ zone, isLocal });
   const [searchParams, setSearchParams] = useSearchParams();
   const playerParam = searchParams.get("player");
   const expanded = playerParam === "1" || playerParam === "devices";
@@ -266,15 +270,14 @@ export const PlayerBar = memo(function PlayerBar({
                 zones={zones}
                 activeZoneId={activeZone?.zoneId ?? ""}
                 discovering={discovering}
-                transcodeAvailable={transcodeAvailable}
                 browserPlayer={browserPlayer}
                 onSelectZone={onSelectZone}
-                onSetZoneQuality={onSetZoneQuality}
                 onDiscover={onDiscover}
                 onOpenConnect={onOpenConnect}
                 onTransferZone={onTransferZone}
                 canTransfer={canTransfer}
                 onDone={() => setDevicePopoverOpen(false)}
+                onEditZone={openDeviceEditor}
               />
             </PopoverContent>
           </Popover>
@@ -413,7 +416,6 @@ export const PlayerBar = memo(function PlayerBar({
         activeDeviceName={activeDeviceName}
         isBrowserActive={isBrowserActive}
         discovering={discovering}
-        transcodeAvailable={transcodeAvailable}
         browserPlayer={browserPlayer}
         streamMode={streamMode}
         qualLabel={qualLabel}
@@ -429,7 +431,6 @@ export const PlayerBar = memo(function PlayerBar({
         onShuffle={onShuffle}
         onRepeat={onRepeat}
         onSelectZone={onSelectZone}
-        onSetZoneQuality={onSetZoneQuality}
         onDiscover={onDiscover}
         onOpenConnect={onOpenConnect}
         onTransferZone={onTransferZone}
@@ -437,7 +438,25 @@ export const PlayerBar = memo(function PlayerBar({
         onJumpItem={onJumpItem}
         onOpenAlbum={onOpenAlbum}
         onOpenArtist={onOpenArtist}
+        onEditZone={(zone, isLocal) => {
+          // Close the full-screen surface first, then open the dialog (same
+          // close-then-act pattern as onOpenConnect).
+          closeOverlay();
+          openDeviceEditor(zone, isLocal);
+        }}
       />
+
+      {editZone ? (
+        <DeviceEditDialog
+          zone={editZone.zone}
+          isLocal={editZone.isLocal}
+          open
+          onOpenChange={(o) => {
+            if (!o) setEditZone(null);
+          }}
+          transcodeAvailable={transcodeAvailable}
+        />
+      ) : null}
     </>
   );
 });
