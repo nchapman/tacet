@@ -13,7 +13,7 @@ import {
   type NativeAudioConfig,
   type NativeAudioDevice,
 } from "@/lib/nativeAudio";
-import { desktop } from "@/lib/platform";
+import { desktop, desktopHostname } from "@/lib/platform";
 
 export type NativePlayerStatus = "off" | "starting" | "connected" | "fallback";
 
@@ -119,11 +119,17 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     const run = async () => {
       if (gen !== genRef.current) return;
       try {
+        // Name the native endpoint after the machine's hostname so it is distinct per
+        // install instead of the colliding "Tacet Desktop". This is the DMR friendlyName
+        // (the native path registers via UPnP, so server-side name derivation never runs
+        // for it). Falls back to the generic label off-desktop / on lookup failure.
+        const host = await desktopHostname();
+        if (gen !== genRef.current) return;
         const started = await startNativeAudio({
           serverUrl,
           device: config.device,
           exclusive: effectiveExclusive,
-          name: "Tacet Desktop",
+          name: host || "Tacet Desktop",
           uuid: uuidRef.current,
         });
         if (gen !== genRef.current) return;

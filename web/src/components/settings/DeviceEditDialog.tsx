@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Check, Loader2 } from "lucide-react";
+import { Check, Loader2, Sparkles } from "lucide-react";
 import { tacetClient } from "@/api/client";
 import { AUDIO_QUALITY_STOPS } from "@/api/format";
-import { DEVICE_ICONS, type ZoneSnapshot } from "@/api/types";
+import { DEVICE_ICONS, type UpdateDeviceRequest, type ZoneSnapshot } from "@/api/types";
 import {
   Dialog,
   DialogContent,
@@ -14,6 +14,9 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { DEVICE_ICON_COMPONENTS, deviceIconComponent, deviceKeyForZone } from "@/lib/deviceIcons";
 import { cn } from "@/lib/utils";
+
+/** Sentinel for "no icon override — derive from the device kind". */
+const AUTO_ICON = "auto";
 
 interface DeviceEditDialogProps {
   zone: ZoneSnapshot;
@@ -38,19 +41,27 @@ export function DeviceEditDialog({
   onSaved,
 }: DeviceEditDialogProps) {
   const device = deviceKeyForZone(zone);
-  const [name, setName] = useState(zone.renderer.name ?? "");
-  const [icon, setIcon] = useState<string>(zone.icon ?? "speaker");
+  // Seed from the RAW overrides, not the effective values: an empty name means "no
+  // override" (fall back to the derived name), and AUTO means the icon is derived.
+  // This keeps an unrelated save from pinning a derived name/icon as a permanent
+  // override, which would silently defeat the precedence rule.
+  const initialName = zone.nameOverride ?? "";
+  const initialIcon = zone.iconOverride ?? AUTO_ICON;
+  const initialPrivate = zone.private ?? false;
+  const initialQuality = zone.audioQuality ?? "original";
+  const [name, setName] = useState(initialName);
+  const [icon, setIcon] = useState<string>(initialIcon);
   const [hidden, setHidden] = useState(false);
-  const [privateFlag, setPrivateFlag] = useState(zone.private ?? false);
-  const [quality, setQuality] = useState<string>(zone.audioQuality ?? "original");
+  const [privateFlag, setPrivateFlag] = useState(initialPrivate);
+  const [quality, setQuality] = useState<string>(initialQuality);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Re-seed from the zone whenever the dialog (re)opens for a different device.
   useEffect(() => {
     if (!open) return;
-    setName(zone.renderer.name ?? "");
-    setIcon(zone.icon ?? "speaker");
+    setName(zone.nameOverride ?? "");
+    setIcon(zone.iconOverride ?? AUTO_ICON);
     setHidden(false);
     setPrivateFlag(zone.private ?? false);
     setQuality(zone.audioQuality ?? "original");
@@ -58,16 +69,25 @@ export function DeviceEditDialog({
   }, [open, device, zone]);
 
   const save = async () => {
+    // Send ONLY the fields the user actually changed: honors the partial-update
+    // contract, never clobbers untouched settings, and only touches the host-only
+    // hide/private flags when the toggle was really flipped.
+    const trimmed = name.trim();
+    const patch: UpdateDeviceRequest = {};
+    if (trimmed !== initialName.trim()) patch.name = trimmed || null;
+    if (icon !== initialIcon) patch.icon = icon === AUTO_ICON ? null : icon;
+    if (privateFlag !== initialPrivate) patch.private = privateFlag;
+    if (hidden) patch.hidden = true; // a listed zone is visible, so hiding is the only change
+    if (quality !== initialQuality) patch.audioQuality = quality;
+
+    if (Object.keys(patch).length === 0) {
+      onOpenChange(false);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
-      await tacetClient.updateDevice(device, {
-        name: name.trim() || null,
-        icon,
-        hidden,
-        private: privateFlag,
-        audioQuality: quality,
-      });
+      await tacetClient.updateDevice(device, patch);
       onSaved?.();
       onOpenChange(false);
     } catch (err) {
@@ -102,9 +122,14 @@ export function DeviceEditDialog({
             <Input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Override the device name"
-              maxLength={80}
+              placeholder={zone.renderer.name || "Override the device name"}
+              maxLength={64}
             />
+            {!name.trim() && zone.renderer.name ? (
+              <span className="block text-[11px] text-muted-foreground">
+                Using derived name: {zone.renderer.name}
+              </span>
+            ) : null}
           </label>
 
           <div className="space-y-1.5">
@@ -112,6 +137,22 @@ export function DeviceEditDialog({
               Icon
             </span>
             <div role="radiogroup" aria-label="Icon" className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={icon === AUTO_ICON}
+                aria-label="Auto"
+                title="Auto (derive from device type)"
+                onClick={() => setIcon(AUTO_ICON)}
+                className={cn(
+                  "flex h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer",
+                  icon === AUTO_ICON
+                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                    : "border-white/10 bg-white/[0.03] text-muted-foreground hover:bg-white/[0.07]",
+                )}
+              >
+                <Sparkles className="h-4 w-4" />
+              </button>
               {DEVICE_ICONS.map((key) => {
                 const Icon = DEVICE_ICON_COMPONENTS[key];
                 const selected = icon === key;

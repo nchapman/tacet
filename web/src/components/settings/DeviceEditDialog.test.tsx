@@ -82,32 +82,39 @@ function fire(el: HTMLInputElement | HTMLSelectElement, value: string) {
 }
 
 describe("DeviceEditDialog", () => {
-  it("writes the edited name, icon, private and quality through the PATCH API", async () => {
+  it("seeds name/icon from the RAW overrides, not the effective values", async () => {
+    // No overrides present: the name field is empty (placeholder shows derived name),
+    // and the effective "speaker" icon is NOT treated as a user override.
+    await render(<DeviceEditDialog zone={zone()} isLocal open onOpenChange={() => {}} />);
+    await act(flush);
+    const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
+    expect(nameInput.value).toBe("");
+    expect(nameInput.getAttribute("placeholder")).toBe("Studio");
+    expect(
+      document.body.querySelector<HTMLButtonElement>('[aria-label="Auto"]')?.getAttribute("aria-checked"),
+    ).toBe("true");
+  });
+
+  it("sends ONLY the changed field: toggling private does not pin name or icon", async () => {
     let open = true;
     await render(
-      <DeviceEditDialog zone={zone()} isLocal open={open} onOpenChange={(o) => (open = o)} />,
+      <DeviceEditDialog
+        zone={zone({ nameOverride: "Studio", iconOverride: "speaker" })}
+        open={open}
+        onOpenChange={(o) => (open = o)}
+      />,
     );
     await act(flush);
+    // Seed reflects the existing overrides.
+    expect(document.body.querySelector<HTMLInputElement>("input")!.value).toBe("Studio");
 
-    // Dialog content is portaled onto document.body.
-    const nameInput = document.body.querySelector<HTMLInputElement>(
-      'input[placeholder="Override the device name"]',
+    const privateSwitch = document.body.querySelector<HTMLButtonElement>(
+      '[aria-label="Private device"]',
     )!;
-    expect(nameInput).toBeTruthy();
-    expect(nameInput.value).toBe("Studio");
-
-    const privateSwitch = document.body.querySelector<HTMLButtonElement>('[aria-label="Private device"]')!;
-    const tvIcon = document.body.querySelector<HTMLButtonElement>('[aria-label="tv"]')!;
-    const quality = document.body.querySelector<HTMLSelectElement>("select")!;
-
     await act(async () => {
-      fire(nameInput, "Kitchen");
-      tvIcon.click();
       privateSwitch.click();
-      fire(quality, "wav");
       await flush();
     });
-
     const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent?.trim() === "Save",
     )!;
@@ -115,23 +122,44 @@ describe("DeviceEditDialog", () => {
       save.click();
       await flush();
     });
-
     expect(updateDevice).toHaveBeenCalledTimes(1);
+    // The whole point: an unrelated save must not rewrite name/icon/hidden.
+    expect(updateDevice).toHaveBeenCalledWith("DEV1", { private: true });
+    expect(open).toBe(false);
+  });
+
+  it("sends each edited field and drops untouched ones", async () => {
+    await render(<DeviceEditDialog zone={zone()} open onOpenChange={() => {}} />);
+    await act(flush);
+    const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
+    const tvIcon = document.body.querySelector<HTMLButtonElement>('[aria-label="tv"]')!;
+    const quality = document.body.querySelector<HTMLSelectElement>("select")!;
+    await act(async () => {
+      fire(nameInput, "Kitchen");
+      tvIcon.click();
+      fire(quality, "wav");
+      await flush();
+    });
+    const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Save",
+    )!;
+    await act(async () => {
+      save.click();
+      await flush();
+    });
     expect(updateDevice).toHaveBeenCalledWith("DEV1", {
       name: "Kitchen",
       icon: "tv",
-      hidden: false,
-      private: true,
       audioQuality: "wav",
     });
   });
 
-  it("sends a null name when the field is cleared (revert to server-derived name)", async () => {
-    await render(<DeviceEditDialog zone={zone()} open onOpenChange={() => {}} />);
+  it("sends a null name when an existing override is cleared (revert to derived)", async () => {
+    await render(
+      <DeviceEditDialog zone={zone({ nameOverride: "Studio" })} open onOpenChange={() => {}} />,
+    );
     await act(flush);
-    const nameInput = document.body.querySelector<HTMLInputElement>(
-      'input[placeholder="Override the device name"]',
-    )!;
+    const nameInput = document.body.querySelector<HTMLInputElement>("input")!;
     await act(async () => {
       fire(nameInput, "   ");
       await flush();
@@ -144,5 +172,18 @@ describe("DeviceEditDialog", () => {
       await flush();
     });
     expect(updateDevice.mock.calls[0][1].name).toBeNull();
+  });
+
+  it("sends nothing and just closes when no field changed", async () => {
+    await render(<DeviceEditDialog zone={zone()} open onOpenChange={() => {}} />);
+    await act(flush);
+    const save = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Save",
+    )!;
+    await act(async () => {
+      save.click();
+      await flush();
+    });
+    expect(updateDevice).not.toHaveBeenCalled();
   });
 });

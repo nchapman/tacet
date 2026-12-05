@@ -268,6 +268,11 @@ export interface ZoneSnapshot {
   eventsActive: boolean;
   deviceIdentity?: string;
   icon?: string;
+  // Raw overrides (distinct from the effective `renderer.name` / `icon`): null/absent
+  // means "no override, derived". The edit panel seeds from these to avoid pinning a
+  // derived value as a permanent override on an unrelated save.
+  nameOverride?: string | null;
+  iconOverride?: string | null;
   private?: boolean;
 }
 

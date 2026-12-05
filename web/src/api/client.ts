@@ -415,6 +415,11 @@ export class TacetClient {
     );
   }
 
+  /** Host-only: list devices flagged hidden so they can be un-hidden from the UI. */
+  listHiddenDevices(opts?: RequestOptions): Promise<DeviceSettings[]> {
+    return this.request("/api/v1/devices/hidden", { method: "GET" }, undefined, opts);
+  }
+
   // Zones & discovery
   listZones(opts?: RequestOptions): Promise<ZonesResponse> {
     return this.request("/api/v1/zones", {}, undefined, opts);

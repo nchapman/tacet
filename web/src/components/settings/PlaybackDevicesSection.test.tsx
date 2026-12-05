@@ -4,7 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ZoneSnapshot } from "@/api/types";
 
-vi.mock("@/api/client", () => ({ tacetClient: { updateDevice: vi.fn(async () => ({})) } }));
+const { listHiddenDevices, updateDevice } = vi.hoisted(() => ({
+  listHiddenDevices: vi.fn(async () => [] as unknown[]),
+  updateDevice: vi.fn(async () => ({})),
+}));
+vi.mock("@/api/client", () => ({ tacetClient: { updateDevice, listHiddenDevices } }));
 
 const { PlaybackDevicesSection } = await import("./PlaybackDevicesSection");
 
@@ -102,5 +106,30 @@ describe("PlaybackDevicesSection", () => {
     });
     // Dialog is portaled to body; its title should now be present.
     expect(document.body.textContent).toContain("Edit device");
+  });
+
+  it("lists host-hidden devices for recovery and unhides on demand", async () => {
+    listHiddenDevices.mockResolvedValueOnce([{ id: "uuid:gone", name: "Garage", hidden: true }]);
+    await render(
+      <PlaybackDevicesSection
+        zones={[]}
+        discovering={false}
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    expect(container.textContent).toContain("Hidden devices (1)");
+    expect(container.textContent).toContain("Garage");
+
+    const unhide = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Unhide",
+    )!;
+    expect(unhide).toBeTruthy();
+    await act(async () => {
+      unhide.click();
+      await flush();
+    });
+    expect(updateDevice).toHaveBeenCalledWith("uuid:gone", { hidden: false });
   });
 });

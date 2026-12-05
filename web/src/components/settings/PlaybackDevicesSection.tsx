@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { Cast, MonitorPlay, Pencil, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Cast, EyeOff, MonitorPlay, Pencil, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
 import { fmtCount } from "@/api/format";
-import type { ZoneSnapshot } from "@/api/types";
+import { tacetClient } from "@/api/client";
+import type { DeviceSettings, ZoneSnapshot } from "@/api/types";
 import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,31 @@ export function PlaybackDevicesSection({
 }: PlaybackDevicesSectionProps) {
   const [editing, setEditing] = useState<ZoneSnapshot | null>(null);
   const localSet = new Set(localZoneIds);
+
+  // Host-only recovery list: hidden devices are absent from `zones`, so fetch them
+  // separately and allow unhiding. Empty for non-host viewers (endpoint 403s).
+  const [hidden, setHidden] = useState<DeviceSettings[]>([]);
+  useEffect(() => {
+    let alive = true;
+    tacetClient
+      .listHiddenDevices()
+      .then((d) => alive && setHidden(d))
+      .catch(() => {
+        /* non-host or offline: nothing to recover here */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const unhide = async (id: string) => {
+    try {
+      await tacetClient.updateDevice(id, { hidden: false });
+      setHidden((prev) => prev.filter((d) => d.id !== id));
+    } catch {
+      /* surfaced on next refresh */
+    }
+  };
   return (
     <SettingsCard>
       <SettingsSectionHeader
@@ -147,6 +173,34 @@ export function PlaybackDevicesSection({
           </div>
         )}
       </div>
+      {hidden.length > 0 ? (
+        <div className="mt-3 border-t border-white/[0.06] pt-3">
+          <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-white/60">
+            <EyeOff className="h-3.5 w-3.5" />
+            Hidden devices ({hidden.length})
+          </div>
+          <ul className="space-y-1">
+            {hidden.map((d) => (
+              <li
+                key={d.id}
+                className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-sm text-white/80">{d.name || d.id}</div>
+                  <div className="truncate text-[11px] text-muted-foreground">{d.id}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => unhide(d.id)}
+                  className="shrink-0 rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground cursor-pointer"
+                >
+                  Unhide
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {editing ? (
         <DeviceEditDialog
           zone={editing}
