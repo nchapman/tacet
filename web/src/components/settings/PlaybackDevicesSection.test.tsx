@@ -88,6 +88,27 @@ describe("PlaybackDevicesSection", () => {
     expect(badges).toHaveLength(1);
   });
 
+  it("marks private devices with a Private badge and leaves open devices unmarked", async () => {
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("player:priv", "Secret Room", { private: true }), zone("uuid:open", "Living Room")]}
+        discovering={false}
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+
+    const privateBadges = Array.from(container.querySelectorAll("span")).filter(
+      (s) => s.textContent?.trim() === "Private",
+    );
+    // Exactly one Private badge, only on the private zone — the open device is unmarked.
+    expect(privateBadges).toHaveLength(1);
+    const badgeRow = privateBadges[0].closest("li");
+    expect(badgeRow?.textContent).toContain("Secret Room");
+    expect(badgeRow?.textContent).not.toContain("Living Room");
+  });
+
   it("opens the edit dialog for a device from its row button", async () => {
     await render(
       <PlaybackDevicesSection

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Cast, EyeOff, MonitorPlay, Pencil, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
+import { Cast, EyeOff, Lock, MonitorPlay, Pencil, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
 import { fmtCount } from "@/api/format";
 import { tacetClient } from "@/api/client";
 import type { DeviceSettings, ZoneSnapshot } from "@/api/types";
@@ -141,6 +141,15 @@ export function PlaybackDevicesSection({
                                 {isLocal ? (
                                   <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] leading-none text-emerald-300">
                                     This device
+                                  </span>
+                                ) : null}
+                                {z.private ? (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground"
+                                    title="Private — control only from this machine (reads stay open)"
+                                  >
+                                    <Lock className="h-2.5 w-2.5" />
+                                    Private
                                   </span>
                                 ) : null}
                               </div>
