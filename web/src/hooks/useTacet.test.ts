@@ -224,13 +224,8 @@ describe("isRetryableRegistrationError", () => {
 
 describe("expectedNativeZoneIds", () => {
   it("matches src/openhome/mod.rs normalization (openhome:<udn>)", () => {
-    expect(expectedNativeZoneIds("abc-123")).toEqual(["openhome:abc-123", "uuid:abc-123"]);
-    expect(expectedNativeZoneIds("uuid:ABC-123")).toEqual([
-      "openhome:abc-123",
-      "openhome:ABC-123",
-      "uuid:abc-123",
-      "uuid:ABC-123",
-    ]);
+    expect(expectedNativeZoneIds("abc-123")).toEqual(["openhome:abc-123"]);
+    expect(expectedNativeZoneIds("uuid:ABC-123")).toEqual(["openhome:abc-123"]);
     expect(expectedNativeZoneIds("  ")).toEqual([]);
   });
 
@@ -238,14 +233,17 @@ describe("expectedNativeZoneIds", () => {
     restoreWindow();
   });
 
-  it("persists and deduplicates observed native zone IDs (including derived UPnP UDN)", () => {
+  it("persists and deduplicates observed native zone IDs across rotations", () => {
     const localStorage = makeStorage();
     (globalThis as { window?: unknown }).window = { localStorage, sessionStorage: makeStorage() };
 
     expect(loadKnownNativeZoneIds()).toEqual([]);
-    rememberNativeZoneIds(["openhome:abc-123", "uuid:v5-derived"]);
-    expect(rememberNativeZoneIds(["openhome:abc-123"])).toEqual(["openhome:abc-123", "uuid:v5-derived"]);
-    expect(loadKnownNativeZoneIds()).toEqual(["openhome:abc-123", "uuid:v5-derived"]);
+    rememberNativeZoneIds(["openhome:abc-123", "openhome:rotated"]);
+    expect(rememberNativeZoneIds(["openhome:abc-123"])).toEqual([
+      "openhome:abc-123",
+      "openhome:rotated",
+    ]);
+    expect(loadKnownNativeZoneIds()).toEqual(["openhome:abc-123", "openhome:rotated"]);
   });
 });
 

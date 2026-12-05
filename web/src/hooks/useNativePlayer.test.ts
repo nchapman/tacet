@@ -17,7 +17,6 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 const UUID = "ABC-123";
 const DESC_URL = "http://127.0.0.1:9000/desc.xml";
-const UPNP_URL = "http://127.0.0.1:9000/upnp.xml";
 
 function makeZone(zoneId: string): ZoneSnapshot {
   return {
@@ -49,8 +48,6 @@ function makeZone(zoneId: string): ZoneSnapshot {
 function startResult(overrides: Partial<EndpointStartResult> = {}): EndpointStartResult {
   return {
     descriptionUrl: DESC_URL,
-    upnpUrl: UPNP_URL,
-    upnpUdn: "uuid:v5-derived",
     localIp: "127.0.0.1",
     controllerIp: "127.0.0.1",
     ...overrides,
@@ -144,30 +141,9 @@ describe("useNativePlayer (hook, desktop)", () => {
     expect(onZoneConnected).toHaveBeenCalledWith(expect.objectContaining({ zoneId: "openhome:abc-123" }));
     expect(onZoneRotated).not.toHaveBeenCalled();
 
-    // Own zone IDs cover the deterministic UUID derivations plus observed IDs.
-    expect(state!.ownZoneIds).toEqual(
-      expect.arrayContaining([
-        "openhome:abc-123",
-        "openhome:ABC-123",
-        "uuid:abc-123",
-        "uuid:ABC-123",
-        "uuid:v5-derived",
-      ]),
-    );
-    expect(loadKnownNativeZoneIds()).toEqual(expect.arrayContaining(["uuid:v5-derived", "openhome:abc-123"]));
-  });
-
-  it("falls back to the UPnP description when the OpenHome connect fails", async () => {
-    vi.spyOn(tacetClient, "connectZone")
-      .mockRejectedValueOnce(new Error("openhome refused"))
-      .mockResolvedValue({ zone: makeZone("uuid:v5-derived"), zones: [] });
-    await render({ onZoneConnected });
-
-    expect(tacetClient.connectZone).toHaveBeenNthCalledWith(1, DESC_URL);
-    expect(tacetClient.connectZone).toHaveBeenNthCalledWith(2, UPNP_URL);
-    expect(state!.status).toBe("connected");
-    expect(state!.zoneId).toBe("uuid:v5-derived");
-    expect(onZoneConnected).toHaveBeenCalledWith(expect.objectContaining({ zoneId: "uuid:v5-derived" }));
+    // Own zone IDs: the deterministic OpenHome UDN derivation and the observed zone.
+    expect(state!.ownZoneIds).toEqual(["openhome:abc-123"]);
+    expect(loadKnownNativeZoneIds()).toEqual(["openhome:abc-123"]);
   });
 
   it("enters fallback with a reason and stops the renderer when connect fails entirely", async () => {
@@ -189,7 +165,6 @@ describe("useNativePlayer (hook, desktop)", () => {
 
   it("retryNative re-runs the start/connect cycle after a fallback", async () => {
     vi.spyOn(tacetClient, "connectZone")
-      .mockRejectedValueOnce(new Error("booting"))
       .mockRejectedValueOnce(new Error("booting"))
       .mockResolvedValue({ zone: makeZone("openhome:abc-123"), zones: [] });
     await render();

@@ -22,8 +22,6 @@ export interface EndpointStartRequest {
 
 export interface EndpointStartResult {
   descriptionUrl: string;
-  upnpUrl?: string | null;
-  upnpUdn?: string | null;
   localIp: string;
   controllerIp: string;
 }

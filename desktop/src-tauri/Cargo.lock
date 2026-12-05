@@ -4134,7 +4134,7 @@ dependencies = [
 [[package]]
 name = "tacet-audio"
 version = "0.3.3"
-source = "git+https://github.com/nchapman/tacet-endpoint?rev=bee9268#bee92680aec4050226ee3d3e24cf8b59c0e37896"
+source = "git+https://github.com/nchapman/tacet-endpoint?rev=d10b31d#d10b31dd4e596c281544777f79e3c80f2f125986"
 dependencies = [
  "alsa",
  "core-foundation 0.10.1",
@@ -4170,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "tacet-endpoint"
 version = "0.3.3"
-source = "git+https://github.com/nchapman/tacet-endpoint?rev=bee9268#bee92680aec4050226ee3d3e24cf8b59c0e37896"
+source = "git+https://github.com/nchapman/tacet-endpoint?rev=d10b31d#d10b31dd4e596c281544777f79e3c80f2f125986"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -4181,7 +4181,6 @@ dependencies = [
  "openhome-core",
  "openhome-server",
  "openhome-songcast",
- "quick-xml 0.37.5",
  "socket2",
  "tacet-audio",
  "tokio",

@@ -44,15 +44,14 @@ export interface UseNativePlayerOptions {
 }
 
 /**
- * Derives deterministic server zone IDs for this desktop's embedded endpoint:
- * `tacet-endpoint::resolve_udn` canonicalizes UUIDs to lowercase and
+ * Derives the deterministic server zone ID for this desktop's embedded
+ * endpoint: `tacet-endpoint::resolve_udn` canonicalizes UUIDs to lowercase and
  * `src/openhome/mod.rs` strips `uuid:`/`UUID:` and formats `openhome:<udn>`.
  */
 export function expectedNativeZoneIds(uuid: string): string[] {
   const raw = uuid.trim().replace(/^(?:uuid|UUID):/, "");
   if (!raw) return [];
-  const lower = raw.toLowerCase();
-  return Array.from(new Set([`openhome:${lower}`, `openhome:${raw}`, `uuid:${lower}`, `uuid:${raw}`]));
+  return [`openhome:${raw.toLowerCase()}`];
 }
 
 function errorMessage(err: unknown): string {
@@ -120,9 +119,9 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
       if (gen !== genRef.current) return;
       try {
         // Name the native endpoint after the machine's hostname so it is distinct per
-        // install instead of the colliding "Tacet Desktop". This is the DMR friendlyName
-        // (the native path registers via UPnP, so server-side name derivation never runs
-        // for it). Falls back to the generic label off-desktop / on lookup failure.
+        // install instead of the colliding "Tacet Desktop". The endpoint advertises it
+        // as its OpenHome friendly name. Falls back to the generic label off-desktop /
+        // on lookup failure.
         const host = await desktopHostname();
         if (gen !== genRef.current) return;
         const started = await startNativeAudio({
@@ -133,27 +132,15 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
           uuid: uuidRef.current,
         });
         if (gen !== genRef.current) return;
-        if (started.upnpUdn) {
-          setKnownZoneIds(rememberNativeZoneIds([started.upnpUdn]));
-        }
-        let connectedUrl = started.descriptionUrl;
-        let connected;
-        try {
-          connected = await tacetClient.connectZone(started.descriptionUrl);
-        } catch (openHomeErr) {
-          if (!started.upnpUrl) throw openHomeErr;
-          if (gen !== genRef.current) return;
-          connectedUrl = started.upnpUrl;
-          connected = await tacetClient.connectZone(started.upnpUrl);
-        }
+        const connected = await tacetClient.connectZone(started.descriptionUrl);
         if (gen !== genRef.current) return;
-        descriptionUrlRef.current = connectedUrl;
+        descriptionUrlRef.current = started.descriptionUrl;
 
         const prevZid = zoneIdRef.current;
         const nextZid = connected.zone.zoneId;
         zoneIdRef.current = nextZid;
         lastReconnectRef.current = Date.now();
-        setKnownZoneIds(rememberNativeZoneIds(started.upnpUdn ? [started.upnpUdn, nextZid] : [nextZid]));
+        setKnownZoneIds(rememberNativeZoneIds([nextZid]));
         onZoneConnectedRef.current?.(connected.zone);
         setZoneId(nextZid);
         setStatus("connected");
