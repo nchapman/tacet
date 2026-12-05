@@ -101,6 +101,9 @@ impl From<QueueError> for ApiError {
             QueueError::Renderer(m) => {
                 ApiError::new(StatusCode::BAD_GATEWAY, "RENDERER_ERROR", m, true)
             }
+            QueueError::Store(m) => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "STORE_ERROR", m, true)
+            }
         }
     }
 }

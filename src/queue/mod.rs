@@ -7,7 +7,7 @@ pub use types::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::{Catalog, SOURCE_LOCAL, Track};
+    use crate::library::{Catalog, DeviceSettings, SOURCE_LOCAL, Track};
     use crate::player::{RegisterRequest, Registry, StateReport};
     use std::sync::Arc;
 
@@ -1978,6 +1978,99 @@ mod tests {
             mgr.get_zone(udn).is_none(),
             "idle UPnP twin should be evicted on a later sweep"
         );
+        mgr.close();
+    }
+
+    #[test]
+    fn device_identity_collapses_projections_and_keeps_native_ids() {
+        // UPnP / Linkplay / OpenHome of the same box must share one settings key;
+        // cast and player keep their own already-stable ids untouched.
+        let upnp = crate::upnp::RendererInfo {
+            id: "uuid:WIIM-1".into(),
+            kind: "upnp".into(),
+            ..Default::default()
+        };
+        let oh = crate::upnp::RendererInfo {
+            id: "openhome:uuid:WIIM-1".into(),
+            kind: "openhome".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            Manager::device_identity(&upnp),
+            Manager::device_identity(&oh)
+        );
+        assert_eq!(Manager::device_identity(&upnp), "WIIM-1");
+
+        let cast = crate::upnp::RendererInfo {
+            id: "abcd1234cast".into(),
+            kind: "cast".into(),
+            ..Default::default()
+        };
+        let player = crate::upnp::RendererInfo {
+            id: "macbook".into(),
+            kind: "player".into(),
+            ..Default::default()
+        };
+        assert_eq!(Manager::device_identity(&cast), "abcd1234cast");
+        assert_eq!(Manager::device_identity(&player), "macbook");
+    }
+
+    #[tokio::test]
+    async fn device_flags_follow_identity_across_zone_swap() {
+        // Hide/private attach to device identity, not the transient zone id: after dedup
+        // swaps the live zone from plain UPnP to its OpenHome twin, the new zone is still
+        // hidden/private because it resolves to the same settings key.
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        let loc = "http://192.168.68.55:49152/description.xml";
+        let udn = "uuid:WIIM-FLAGS";
+
+        mgr.register_renderer(ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: udn.into(),
+            kind: "upnp".into(),
+            name: "Wiim".into(),
+            location: loc.into(),
+            host: "192.168.68.55".into(),
+            supports_queue: true,
+            vendor_protocol: "linkplay".into(),
+            ..Default::default()
+        }));
+        assert!(mgr.get_zone(udn).is_some());
+
+        // Mark the device hidden + private by its stable identity.
+        let dev = mgr
+            .list_renderers()
+            .into_iter()
+            .find(|r| r.id == udn)
+            .map(|r| Manager::device_identity(&r))
+            .expect("upnp zone should be present");
+        let mut s = DeviceSettings::new(dev);
+        s.hidden = true;
+        s.private = true;
+        mgr.upsert_device_settings(&s).unwrap();
+
+        assert!(mgr.is_zone_hidden(udn));
+        assert!(mgr.is_zone_private(udn));
+
+        // OpenHome sweep evicts the idle UPnP twin; the surviving OpenHome zone has a
+        // different zone id but the SAME device identity, so the flags still apply.
+        let oh_id = format!("openhome:{udn}");
+        mgr.register_renderer(ProbeCtrl::with_info(crate::upnp::RendererInfo {
+            id: oh_id.clone(),
+            kind: "openhome".into(),
+            name: "Wiim (OpenHome)".into(),
+            location: loc.into(),
+            host: "192.168.68.55".into(),
+            supports_queue: true,
+            ..Default::default()
+        }));
+        assert!(mgr.get_zone(udn).is_none(), "UPnP twin should be evicted");
+        assert!(mgr.get_zone(&oh_id).is_some());
+        assert!(
+            mgr.is_zone_hidden(&oh_id),
+            "hidden must follow the device across the zone swap"
+        );
+        assert!(mgr.is_zone_private(&oh_id));
         mgr.close();
     }
 

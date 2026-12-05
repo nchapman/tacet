@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::library::{Catalog, PlayContext, PlayEventRecord, SOURCE_LOCAL, SOURCE_QOBUZ, Track};
+use crate::library::{
+    Catalog, DeviceSettings, PlayContext, PlayEventRecord, SOURCE_LOCAL, SOURCE_QOBUZ, Track,
+};
 use crate::media::detect_transcoder;
 use crate::qobuz::Client as QobuzClient;
 use crate::upnp::{Controller, GenaClient, MediaItem, RendererInfo, TransportStatus};
@@ -92,6 +94,7 @@ pub struct Manager {
     pub(super) zones: RwLock<HashMap<String, Arc<Zone>>>,
     saved_qualities: RwLock<HashMap<String, AudioQuality>>,
     saved_queues: RwLock<HashMap<String, PersistedZoneQueue>>,
+    device_settings: RwLock<HashMap<String, DeviceSettings>>,
     gena: RwLock<Option<Arc<GenaClient>>>,
     item_seq: AtomicU64,
     event_seq: AtomicU64,
@@ -118,6 +121,7 @@ impl Manager {
             zones: RwLock::new(HashMap::new()),
             saved_qualities: RwLock::new(HashMap::new()),
             saved_queues: RwLock::new(HashMap::new()),
+            device_settings: RwLock::new(HashMap::new()),
             gena: RwLock::new(None),
             item_seq: AtomicU64::new(0),
             event_seq: AtomicU64::new(0),
@@ -214,6 +218,77 @@ impl Manager {
         {
             *self.saved_queues.write().unwrap_or_else(|e| e.into_inner()) = map;
         }
+    }
+
+    /// Stable device identity for a renderer: the key used for `device_settings`.
+    /// UPnP / Linkplay / OpenHome all collapse to the base UDN (so a device keeps
+    /// its settings when dedup swaps which zone-projection is live); cast and
+    /// player use their own already-stable id.
+    pub fn device_identity(info: &RendererInfo) -> String {
+        match info.kind.as_str() {
+            "upnp" | "openhome" => normalized_device_udn(&info.id).to_string(),
+            _ => info.id.clone(),
+        }
+    }
+
+    /// Load the persisted device-settings table into the Manager cache.
+    pub fn load_device_settings(&self) {
+        if let Ok(rows) = self.catalog.list_device_settings() {
+            let mut g = self
+                .device_settings
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for s in rows {
+                g.insert(s.id.clone(), s);
+            }
+        }
+    }
+
+    pub fn get_device_settings(&self, id: &str) -> Option<DeviceSettings> {
+        self.device_settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Persist a full device-settings row and refresh the cache.
+    pub fn upsert_device_settings(&self, s: &DeviceSettings) -> Result<DeviceSettings> {
+        let saved = self
+            .catalog
+            .upsert_device_settings(s)
+            .map_err(|e| QueueError::Store(e.to_string()))?;
+        self.device_settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(saved.id.clone(), saved.clone());
+        Ok(saved)
+    }
+
+    /// Resolve a zone id to its stable device identity (via the live renderer).
+    pub fn zone_device_id(&self, zone_id: &str) -> Option<String> {
+        let z = self.get_zone(zone_id)?;
+        let info = z
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ctrl
+            .info();
+        Some(Self::device_identity(&info))
+    }
+
+    /// Whether the device behind `zone_id` is hidden from listings and control.
+    pub fn is_zone_hidden(&self, zone_id: &str) -> bool {
+        self.zone_device_id(zone_id)
+            .and_then(|id| self.get_device_settings(&id))
+            .is_some_and(|s| s.hidden)
+    }
+
+    /// Whether the device behind `zone_id` restricts control to the local machine.
+    pub fn is_zone_private(&self, zone_id: &str) -> bool {
+        self.zone_device_id(zone_id)
+            .and_then(|id| self.get_device_settings(&id))
+            .is_some_and(|s| s.private)
     }
 
     pub(super) fn persist_zone_queues(&self) {

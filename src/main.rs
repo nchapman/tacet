@@ -133,6 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         manager.set_public_url(cli.public_url.trim());
     }
     manager.load_persisted_zones();
+    manager.load_device_settings();
     configure_event_log(&manager, &cli.event_log)?;
 
     let mgr_gena = Arc::clone(&manager);

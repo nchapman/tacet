@@ -11,9 +11,9 @@ use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
 
 use super::store::{
-    AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, LibraryStore, ListeningStats,
-    PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecQobuzMapEntry, RecentCooldowns,
-    RecentPlayRecency, TrackFeedback,
+    AlbumEnrichmentUpdate, DeviceSettings, EnrichmentStats, EntityTag, LibraryStore,
+    ListeningStats, PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecQobuzMapEntry,
+    RecentCooldowns, RecentPlayRecency, TrackFeedback,
 };
 use super::types::{
     Album, AlbumFilter, ArtistSummary, FacetFilter, GenreSummary, HeavyRotationAlbum, LibraryError,
@@ -534,6 +534,14 @@ impl Catalog {
 
     pub fn list_prefs(&self) -> Result<HashMap<String, String>> {
         self.store.list_prefs()
+    }
+
+    pub fn list_device_settings(&self) -> Result<Vec<DeviceSettings>> {
+        self.store.list_device_settings()
+    }
+
+    pub fn upsert_device_settings(&self, s: &DeviceSettings) -> Result<DeviceSettings> {
+        self.store.upsert_device_settings(s)
     }
 
     pub fn get_provider_credentials<T: DeserializeOwned>(

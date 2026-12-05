@@ -424,7 +424,32 @@ DELETE FROM entity_tags WHERE source IN ('effnet', 'head');
 DELETE FROM app_prefs WHERE key = 'sonic_analysis_enabled';
 "#,
     },
+    Migration {
+        version: 8,
+        name: "device_settings",
+        sql: r#"
+-- Per-device management settings (hide / private / rename / re-icon / quality).
+-- Keyed by stable device identity (base UDN for UPnP/OpenHome/Linkplay, cast id,
+-- player id), NOT the transient zone id, so settings survive protocol-projection
+-- swaps and reboots.
+CREATE TABLE IF NOT EXISTS device_settings (
+    id            TEXT PRIMARY KEY,
+    hidden        INTEGER NOT NULL DEFAULT 0,
+    private       INTEGER NOT NULL DEFAULT 0,
+    name          TEXT,
+    icon          TEXT,
+    audio_quality TEXT,
+    last_seen     INTEGER NOT NULL DEFAULT 0,
+    updated_at    INTEGER NOT NULL DEFAULT 0
+);
+"#,
+    },
 ];
+
+/// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).
+pub fn latest_version() -> i32 {
+    MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
+}
 
 pub fn run_migrations(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(

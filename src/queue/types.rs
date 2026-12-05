@@ -21,6 +21,8 @@ pub enum QueueError {
     CapabilityUnsupported(String),
     #[error("renderer error: {0}")]
     Renderer(String),
+    #[error("storage error: {0}")]
+    Store(String),
 }
 
 pub type Result<T> = std::result::Result<T, QueueError>;

@@ -9,7 +9,7 @@ pub use autoscan::{AutoScanConfig, AutoScanner};
 pub use probe::{AudioProps, probe_audio};
 pub use scanner::Catalog;
 pub use store::{
-    AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, ListeningStats, PlayContext,
+    AlbumEnrichmentUpdate, DeviceSettings, EnrichmentStats, EntityTag, ListeningStats, PlayContext,
     PlayEventRecord, PlayHistoryEntry, PlayOutcome, PlaylistDetail, PlaylistItem, PlaylistSummary,
     PlaylistTrackInput, RecQobuzMapEntry, RecentCooldowns, RecentPlayRecency, SyncedRemotePlaylist,
     SyncedRemotePlaylistItem, TopArtistEntry, TrackEnrichmentPatch, TrackFeedback,
@@ -38,7 +38,10 @@ mod tests {
     #[test]
     fn store_prefs_credentials_and_search() {
         let cat = Catalog::new_in_memory(vec![]);
-        assert_eq!(cat.schema_version().unwrap(), 7);
+        assert_eq!(
+            cat.schema_version().unwrap(),
+            crate::library::migrations::latest_version()
+        );
 
         cat.set_pref(PREF_STREAM_MODE, "direct").unwrap();
         assert_eq!(

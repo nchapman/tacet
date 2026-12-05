@@ -1,3 +1,4 @@
+mod devices;
 mod enrichment;
 mod history;
 mod ingest;
@@ -19,6 +20,7 @@ use rusqlite::{Connection, params};
 use super::migrations::run_migrations;
 use super::types::{LibraryError, ProviderSyncStatus, Result, Track};
 
+pub use devices::DeviceSettings;
 pub use enrichment::{AlbumEnrichmentUpdate, EnrichmentStats, EntityTag, TrackEnrichmentPatch};
 pub use history::{
     ListeningStats, PlayContext, PlayEventRecord, PlayHistoryEntry, PlayOutcome, RecentCooldowns,
