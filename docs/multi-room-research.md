@@ -15,12 +15,15 @@ time-aligned across several speakers, grouped by the user. (Multi-*zone* —
 independent content per device — already exists and is not what this doc is
 about.)
 
+Cast deep-dive (capabilities + network survey, 2026-12-05):
+`docs/cast-group-capabilities.md`. First implementation target: Cast groups.
+
 ## 1. The structural fact: no single protocol spans all devices
 
 | Device | Linkplay group | Songcast | Cast group | AirPlay 2 | Snapcast |
 |---|---|---|---|---|---|
 | WiiM Ultra | ✓ (leader-capable) | ✗ | ✓ | ✗ (hardware limitation) | ✗ |
-| C10 speaker | ✓ (if Audio Pro/Linkplay — verify) | ✗ | ✗ | ? | ✗ |
+| C10 speaker | ✓ (confirmed Audio Pro/Linkplay) | ✗ | ✓ (Cast built-in; joining unverified) | ? | ✗ |
 | Chromecast-class devices | ✗ | ✗ | ✓ (Google Home-managed) | ✗ | ✗ |
 | Xbox | ✗ | ✗ | ✗ | ✗ | ✗ |
 | Mac desktop app | ✗ | ✓ (embedded tacet-endpoint) | ✗ | ✗ | not shipped |
@@ -73,7 +76,8 @@ slave volume, join via `ConnectMasterAp:JoinGroupMaster:<host_ip>` sent to the
 guest. The maintained `python-linkplay` library (Home Assistant) implements
 full leader/follower orchestration with these exact commands, proving a
 control point can create/manage/dissolve groups without the WiiM app.
-- Covers: WiiM Ultra, C10 (if Audio Pro), other Linkplay gear.
+- Covers: WiiM Ultra, C10 (confirmed Audio Pro/Linkplay — manufacturer
+  "Audio Pro AB", `vendorProtocol: linkplay`), other Linkplay gear.
 - Sync: vendor-managed; WiiM firmware adds per-source group delay adjustment.
   Millisecond-level, user-trimmable — not advertised as sample-accurate.
 - Lossless: leader decodes and re-streams. **Group sample-rate ceiling is
@@ -100,15 +104,17 @@ control point can create/manage/dissolve groups without the WiiM app.
 - Sync accuracy: designed for sample-level alignment; real-world skew over
   WiFi is **unmeasured on our stack** — validate before shipping claims.
 
-### Rank 3 (opportunistic) — Google Cast groups: consume, don't manage
-- Cast groups appear as virtual mDNS devices (`MULTIZONE_GROUP` capability,
-  port ≠ 8009); casting to one is ordinary CASTv2. Group creation/management
-  exists **only** in the Google Home app — no public Cast SDK group API
-  (confirmed by the pychromecast maintainer).
-- Worth it only if `oxicast` discovery already surfaces group devices; then
-  list them as castable, labeled "managed in Google Home". No group CRUD.
-- Grouped playback reportedly resamples to 48 kHz and can drift on leader
-  change (community reports, unverified).
+### Google Cast groups: consume, don't manage — FIRST TARGET (decided 2026-12-05)
+- Cast groups appear as virtual mDNS devices (`Google-Cast-Group-*`,
+  `md=Google Cast Group`, port ≠ 8009); casting to one is ordinary CASTv2.
+  Group creation/management exists **only** in the Google Home app — no
+  public Cast SDK group API, no local API (Cast team confirmation;
+  GHLocalApi has no group endpoints).
+- Validated on our network 2026-12-05: `oxicast` already surfaces groups
+  ("Downstairs" is a normal cast zone) and existing code plays to them
+  unchanged. Groups cap at 96 kHz (Music Assistant); the "resamples to
+  48 kHz" claim is unconfirmed. Full capabilities + network survey:
+  `docs/cast-group-capabilities.md`.
 
 ### Do not build
 - **AirPlay 2 source**: AP2 needs HomeKit-style pairing (pyatv's RAOP is
@@ -174,15 +180,18 @@ control point can create/manage/dissolve groups without the WiiM app.
   appears as an output you select and play to; tacet never offers to manage
   its membership.
 
-### Suggested phasing
-1. **Validate on hardware first** (no UX commitment): Linkplay group join/kick
-   on Ultra + C10, measure group sample-rate ceiling; measure Songcast skew
-   between two endpoints over WiFi; check `oxicast` group surfacing.
-2. **Songcast groups** (smallest true-sync win, all our own code): server
+### Phasing (updated 2026-12-05: Cast first)
+1. **Cast groups** (first target — decided): consume existing groups; fix
+   the oxicast IP-dedupe leader-flap and discovery-window gaps; validate
+   playback, per-member volume, and hi-res behavior on a test group
+   (Master Bathroom + Upstairs). See `docs/cast-group-capabilities.md`.
+2. **Validate Linkplay/Songcast on hardware** (no UX commitment): Linkplay
+   group join/kick on Ultra + C10, group sample-rate ceiling; Songcast skew
+   between two endpoints over WiFi.
+3. **Songcast groups** (smallest true-sync win, all our own code): server
    orchestration via `set_sender`, group API + picker multi-select.
-3. **Linkplay groups** (widest device coverage): HTTP API wrapper, group
+4. **Linkplay groups** (widest device coverage): HTTP API wrapper, group
    state polling, UI.
-4. **Cast-group consumption** if discovery already surfaces groups.
 
 ## 5. Open product decisions
 
@@ -195,8 +204,9 @@ control point can create/manage/dissolve groups without the WiiM app.
    hi-res in groups? Songcast groups remain the hi-res answer.
 3. ~~Cross-technology groups~~ — **decided 2026-12-05**: per-technology
    grouping only, labeled honestly in the UI (see Product decision above).
-4. **Is the C10 actually an Audio Pro C10 (Linkplay)?** Verify before counting
-   it as covered.
+4. ~~Is the C10 actually an Audio Pro C10 (Linkplay)?~~ — **resolved
+   2026-12-05**: yes (Audio Pro AB, `vendorProtocol: linkplay`). It also has
+   Cast built-in; joining Google Home groups is unverified.
 5. **Xbox**: browser-player participation is unsynced — under the product
    decision it simply gets no grouping affordance; document as out of scope.
 6. **Plain-UPnP "group control" without sync** (question 1 above): the
@@ -214,7 +224,9 @@ control point can create/manage/dissolve groups without the WiiM app.
       keeps groups stable.
 - [ ] Songcast: inter-endpoint skew over WiFi (log `playout_at` vs actual
       playout); `Receiver:1` presence check; leader-stop/promotion paths.
-- [ ] `oxicast` discovery: does it surface `MULTIZONE_GROUP` virtual devices?
+- [x] `oxicast` discovery surfaces group devices — **yes** (2026-12-05,
+      "Downstairs"); gaps found: IP-dedupe leader-flap, slow-responder
+      devices missed by the 2–3 s window. See `docs/cast-group-capabilities.md`.
 - [ ] Unicast bandwidth budget for hi-res Songcast groups on target WiFi.
 
 ## Sources
@@ -240,7 +252,8 @@ control point can create/manage/dissolve groups without the WiiM app.
 - Snapcast (architecture, <0.2 ms typical deviation, GPL-3.0): https://github.com/badaix/snapcast
 - SoCo (Sonos join/party mode, unofficial): https://github.com/SoCo/SoCo
 
-Explicitly unverified (flagged in text): Cast-group 48 kHz resampling; Linkplay
-group sample-rate ceiling; Sonos S2 format limits; numeric Songcast sync
-accuracy on our stack. The first two shape the grouping UX and should be
-resolved with an afternoon of hardware measurement.
+Explicitly unverified (flagged in text): hi-res behavior inside Cast groups
+(cap 96 kHz per Music Assistant); Linkplay group sample-rate ceiling; Sonos
+S2 format limits; numeric Songcast sync accuracy on our stack. The first two
+shape the grouping UX and should be resolved with an afternoon of hardware
+measurement.
