@@ -102,13 +102,15 @@ oxicast scan, and the running tacet server.
    as a normal cast zone (`cast:FA9FFC78-…`, host .55:32066) and the existing
    `CastRenderer` connects to whatever host:port mDNS yields — no special
    group code exists or is needed for playback.
-2. **Leader zone instability (real bug-class issue).** oxicast discovery
-   dedupes by IP (`seen.insert(ip)`), but a group shares the leader's IP.
-   On .55 the individual entry and the group entry race: the daemon log shows
-   Kitchen Display's individual zone removed six times in 40 minutes
-   ("removing unreachable Cast renderer"), reappearing when it wins a sweep.
-   Any grouping design must not assume the leader stays a stable standalone
-   zone; members (own IPs) are unaffected.
+2. **Leader zone instability — FIXED 2026-12-05.** oxicast discovery
+   deduped by bare IP (`seen.insert(ip)`), but a group shares the leader's
+   IP: on .55 and .104 the individual entry and the group entry raced, and
+   only one survived each sweep (Kitchen Display's zone was removed six
+   times in 40 minutes). Fix: `src/cast/discovery.rs` browses
+   `_googlecast._tcp` directly (mdns-sd, already a dependency) and dedupes
+   by service instance name, which is unique per device and per group.
+   Verified live: all 8 cast zones coexist, both entries per leader IP
+   stable across sweeps. oxicast's `discovery` feature dropped from Cargo.toml.
 3. **Slow-responding Cast devices are missed.** The Q990F resolves with a
    15 s oxicast scan but not with the server's 2 s (`/zones/discover`) or 3 s
    (monitor sweep) windows. Improvement candidate: longer window or a
@@ -152,22 +154,29 @@ oxicast scan, and the running tacet server.
   happen in the Google Home app. No grouping affordance is offered for
   standalone Cast speakers beyond "play to this speaker".
 
-## 4. Test session plan (Master Bathroom + Upstairs)
+## 4. Test session results (2026-12-05, "Tacet Test" = Master Bathroom + Upstairs)
 
-Blocked on one user step: create the group in the Google Home app
-(Home app → select the two speakers → group; phone/tablet only). Then:
+Group created in the Google Home app; leader elected: Upstairs speaker (.104),
+`cast_port: 32220`. Tested through the tacet API against the live group.
 
-1. **Discovery**: confirm a new group zone appears; confirm both members
-   remain individually listed; watch for leader-zone flapping (expected).
-2. **Playback**: queue + play to the group via the tacet API; listen for
-   sync; test pause/stop/seek/next; per-member volume via CASTv2.
-3. **Format ceiling**: play hi-res (24/96 or 24/192) to the group; observe
-   downsample vs stop vs passthrough.
-4. **Leader handover**: power-cycle the leader; observe group UUID stability,
-   mDNS entry changes, playback continuation.
-5. **Dissolve**: remove the group in the Home app; confirm zones normalize.
-6. Optionally: try adding the idle C10 to a group in the Home app (test
-   finding 4); WiiMs are in use — defer.
+| Test | Result |
+|---|---|
+| Discovery | ✅ Group zone registered (`cast:<group-uuid>` @ leader:32220); coexists with leader's individual entry; stable across sweeps after the dedupe fix |
+| Playback 44.1/16 | ✅ Plays, position advances |
+| Playback 96/24 (ceiling) | ✅ Plays at `original` quality — passthrough, no transcode. (>96 kHz PCM untested: library has none; DSD decodes to 24/88.2 anyway.) |
+| Transport | ✅ Pause / seek / resume all work on the group channel |
+| Volume | ✅ `SET_VOLUME` on the group accepted (39 → 70); **both** speakers changed (user-confirmed). Per-member independent levels remain a Home-app feature |
+| Sync | ✅ Both speakers played together, no echo/drift (user-confirmed) |
+| Leader loss | ⚠️ **Playback stops.** Unplugging the leader stopped the member after 5–10 s (buffer exhaustion). No seamless failover, no auto-resume on the new leader — inherent to Cast groups, not a tacet bug |
+| Group identity across leader loss | ✅ UUID stable; mDNS instance gained a `-1` suffix and the host moved to the surviving member during the outage; returning leader re-took the group; tacet's zone ID (from the `id` TXT) stayed stable and the zone location auto-updated |
+| Recovery | ✅ After the leader returned, ordinary play resumed the group |
+| Dissolve | pending (Home app) |
+| C10 group participation | pending (optional, finding 4) |
+
+**Product takeaway**: Cast groups are fragile to leader loss — the group
+*entity* survives (same UUID, membership intact) but playback stops and must
+be restarted. UX should treat a stopped group as a stopped zone, not as an
+error state.
 
 ## Sources
 
@@ -199,6 +208,11 @@ Blocked on one user step: create the group in the Google Home app
 - Google Cast Supported Media (FLAC ≤ 96 kHz/24-bit):
   https://developers.google.com/cast/docs/media
 
-Unverified / flagged: group SET_VOLUME semantics; hi-res behavior inside
-groups; whether WiiM/C10/Q990F can join Google Home groups; "Downstairs"
-membership; units of `audio_output_delay_oem`.
+Verified 2026-12-05 (test session above): group playback end-to-end, sync,
+group-level SET_VOLUME affecting all members, 96/24 passthrough, leader-loss
+behavior, zone stability after the discovery fix.
+
+Unverified / flagged: per-member independent volume levels (Home-app side);
+>96 kHz PCM inside groups (no such library content); whether WiiM/C10/Q990F
+can join Google Home groups; "Downstairs" membership; units of
+`audio_output_delay_oem`.
