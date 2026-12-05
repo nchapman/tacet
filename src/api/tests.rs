@@ -214,6 +214,115 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     );
 }
 
+#[tokio::test]
+async fn naming_precedence_hostname_then_ua_then_override() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+
+    // Desktop hostname beats the UA-supplied name (reverse-DNS is skipped for the
+    // TEST-NET test peer, so the chain here is hostname > UA).
+    let reg = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/players",
+            r#"{"name":"Mac Chrome","playerId":"name_1","hostname":"studio-mac"}"#,
+        )
+        .await,
+    )
+    .await;
+    let zone_id = reg["zoneId"].as_str().unwrap().to_string();
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["renderer"]["name"].as_str().unwrap(),
+        "studio-mac",
+        "hostname beats UA"
+    );
+    let dev = snap["deviceIdentity"].as_str().unwrap().to_string();
+
+    // No hostname -> the UA-derived name is the fallback.
+    let reg2 = json_body(
+        send(
+            &app,
+            Method::POST,
+            "/api/v1/players",
+            r#"{"name":"Browser Person","playerId":"name_2"}"#,
+        )
+        .await,
+    )
+    .await;
+    let z2 = reg2["zoneId"].as_str().unwrap().to_string();
+    let snap2 = json_body(send(&app, Method::GET, &format!("/api/v1/zones/{z2}"), "").await).await;
+    assert_eq!(
+        snap2["renderer"]["name"].as_str().unwrap(),
+        "Browser Person",
+        "UA is fallback"
+    );
+
+    // An explicit override wins over the derived name.
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"name":"Living Room"}"#,
+    )
+    .await;
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["renderer"]["name"].as_str().unwrap(),
+        "Living Room",
+        "override wins"
+    );
+}
+
+#[tokio::test]
+async fn icon_default_and_override() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Icon Dev", "icon_1").await;
+
+    // Default icon for a player zone, and it is always from the fixed set.
+    let valid = [
+        "speaker", "tv", "desktop", "laptop", "phone", "cast", "home", "wifi",
+    ];
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["icon"].as_str().unwrap(),
+        "laptop",
+        "player default icon"
+    );
+
+    // Override with a valid icon.
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"icon":"phone"}"#,
+    )
+    .await;
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(snap["icon"].as_str().unwrap(), "phone");
+    assert!(valid.contains(&snap["icon"].as_str().unwrap()));
+
+    // An icon outside the fixed set is rejected.
+    let bad = send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"icon":"totem"}"#,
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+}
+
 fn seed_test_album(cat: &Catalog) {
     let album = Album {
         id: "local:alb1".into(),

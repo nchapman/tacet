@@ -968,6 +968,31 @@ pub async fn register_player(
     // can't be spoofed) and strip the ephemeral port. Behind a reverse proxy this is the
     // proxy's address, which is the honest best available information.
     req.host = connect.0.ip().to_string();
+    // Resolve a machine-meaningful default name (server-owned, identical for all
+    // viewers): desktop hostname > reverse-DNS of the peer IP > UA name. Only LAN
+    // (site-local) addresses get a PTR lookup, and it is time-boxed so a slow or
+    // misconfigured resolver can never stall registration.
+    let peer = connect.0.ip();
+    let reverse = if crate::device_naming::reverse_dns_worthwhile(peer) {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            crate::device_naming::reverse_dns(&req.host),
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let host_hint = (!req.hostname.trim().is_empty()).then_some(req.hostname.as_str());
+    let host_hint = host_hint.map(|h| h.chars().take(80).collect::<String>());
+    let host_hint = host_hint.as_deref();
+    req.name = crate::device_naming::derive_player_name(
+        host_hint,
+        reverse.as_deref(),
+        &req.name,
+        &req.player_id,
+    );
     let existing_token = extract_player_token(&headers, &q);
     let reg = st.players.register(req, &existing_token)?;
     let mut resp = Json(serde_json::to_value(&reg).unwrap_or_default()).into_response();

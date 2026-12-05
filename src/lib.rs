@@ -2,6 +2,7 @@ pub mod advertise;
 pub mod api;
 pub mod cache;
 pub mod cast;
+pub mod device_naming;
 pub mod library;
 pub mod linkplay;
 pub mod media;

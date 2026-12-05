@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { localPlayerModel } from "../lib/platform";
+import { desktopHostname, localPlayerModel } from "../lib/platform";
 import { TacetAPIError, tacetClient } from "../api/client";
 import type { PlayerStateReport } from "../api/types";
 import { canonicalServerKey } from "../lib/serverConnection";
@@ -225,11 +225,14 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
         engineRef.current = engine;
       }
 
+      // Desktop can supply the OS hostname for a stable device name; browsers get null.
+      const hostname = await desktopHostname();
       const registerOnce = (pid: string, tok: string) =>
         tacetClient.registerPlayer(
           {
             playerId: pid,
             name: playerName,
+            hostname: hostname ?? undefined,
             model: localPlayerModel,
             codecs,
             preferRelativeMedia: true,

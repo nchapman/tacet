@@ -48,6 +48,27 @@ fn media_update_state(app: tauri::AppHandle, state: media::MediaStateUpdate) {
     app.state::<media::MediaController>().update(state);
 }
 
+/// OS hostname of the machine running the desktop app. The web layer sends this on
+/// player registration so the server can show a stable, machine-meaningful device
+/// name (browsers can't read it and fall back to reverse-DNS / UA).
+#[tauri::command]
+fn hostname() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().trim_end_matches('.').to_string())
+            .unwrap_or_default()
+    }
+}
+
 #[tauri::command]
 async fn desktop_check_update(app: tauri::AppHandle) -> Result<updater::UpdateCheckResult, String> {
     updater::check(&app).await
@@ -85,6 +106,7 @@ fn main() {
             endpoint_start,
             endpoint_stop,
             media_update_state,
+            hostname,
             desktop_check_update,
             desktop_install_update,
         ])

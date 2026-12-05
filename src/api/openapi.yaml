@@ -1782,6 +1782,10 @@ components:
           type: string
           pattern: "^(player:)?[A-Za-z0-9_-]{1,64}$"
         name: { type: string, maxLength: 80, default: Remote Player }
+        hostname:
+          type: string
+          maxLength: 253
+          description: OS hostname from the desktop app's Tauri hostname() command; browsers omit it and the server falls back to reverse-DNS / UA.
         model: { type: string, maxLength: 80 }
         manufacturer: { type: string, maxLength: 80 }
         codecs:

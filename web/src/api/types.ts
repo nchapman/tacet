@@ -439,6 +439,8 @@ export interface QobuzSearchResult {
 export interface RegisterPlayerRequest {
   playerId?: string;
   name: string;
+  /** OS hostname from the desktop app's Tauri hostname() command; browsers omit it. */
+  hostname?: string;
   model?: string;
   manufacturer?: string;
   codecs?: string[];

@@ -730,9 +730,11 @@ impl Manager {
         // Apply server-owned device overrides (name/icon) + surface identity/private.
         let device = Self::device_identity(&info);
         let settings = self.get_device_settings(&device);
-        if let Some(n) = settings.as_ref().and_then(|s| s.name.clone()) {
-            info.name = n;
-        }
+        info.name = crate::device_naming::effective_name(
+            settings.as_ref().and_then(|s| s.name.as_deref()),
+            &info.name,
+            zone_id,
+        );
         let icon = settings
             .as_ref()
             .and_then(|s| s.icon.clone())

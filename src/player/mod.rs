@@ -47,6 +47,10 @@ pub struct RegisterRequest {
     pub player_id: String,
     #[serde(default)]
     pub name: String,
+    /// OS hostname, sent by the desktop app (via the Tauri `hostname()` command).
+    /// Browsers can't read it, so they omit it; the server then tries reverse-DNS.
+    #[serde(default)]
+    pub hostname: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
