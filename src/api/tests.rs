@@ -323,6 +323,86 @@ async fn icon_default_and_override() {
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn private_zone_blocks_percent_encoded_control() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Enc Dev", "enc_1").await;
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+
+    // A percent-encoded zone segment must still be gated: the guard decodes it to the
+    // same id the handler sees, so a non-loopback control request is 403, not a bypass.
+    let enc = zone_id.replace(':', "%3A");
+    assert_ne!(enc, zone_id, "test relies on an encodable separator");
+    assert_eq!(
+        send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/zones/{enc}/transport/play"),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+        "encoded private-zone control must be blocked"
+    );
+}
+
+#[tokio::test]
+async fn transfer_into_hidden_or_private_target_is_blocked() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (src_zone, _) = register_device(&app, "Source", "xfer_src").await;
+    let (tgt_zone, tgt_dev) = register_device(&app, "Target", "xfer_tgt").await;
+    let transfer = format!("/api/v1/zones/{src_zone}/transfer");
+    let body = format!(r#"{{"toZoneId":"{tgt_zone}"}}"#);
+
+    // Private target: remote transfer is blocked, loopback is not.
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{tgt_dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+    assert_eq!(
+        send(&app, Method::POST, &transfer, &body).await.status(),
+        StatusCode::FORBIDDEN,
+        "remote transfer into a private target must be 403"
+    );
+    assert_ne!(
+        send_from(&app, Method::POST, &transfer, &body, loopback_info())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "loopback transfer into a private target must not be blocked"
+    );
+
+    // Hidden target: unreachable -> 404.
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{tgt_dev}"),
+        r#"{"private":false,"hidden":true}"#,
+    )
+    .await;
+    assert_eq!(
+        send(&app, Method::POST, &transfer, &body).await.status(),
+        StatusCode::NOT_FOUND,
+        "transfer into a hidden target must be 404"
+    );
+}
+
 fn seed_test_album(cat: &Catalog) {
     let album = Album {
         id: "local:alb1".into(),

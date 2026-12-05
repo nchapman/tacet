@@ -44,6 +44,7 @@ export function DeviceEditDialog({
   const [privateFlag, setPrivateFlag] = useState(zone.private ?? false);
   const [quality, setQuality] = useState<string>(zone.audioQuality ?? "original");
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Re-seed from the zone whenever the dialog (re)opens for a different device.
   useEffect(() => {
@@ -53,10 +54,12 @@ export function DeviceEditDialog({
     setHidden(false);
     setPrivateFlag(zone.private ?? false);
     setQuality(zone.audioQuality ?? "original");
+    setError(null);
   }, [open, device, zone]);
 
   const save = async () => {
     setSaving(true);
+    setError(null);
     try {
       await tacetClient.updateDevice(device, {
         name: name.trim() || null,
@@ -67,6 +70,8 @@ export function DeviceEditDialog({
       });
       onSaved?.();
       onOpenChange(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save device settings");
     } finally {
       setSaving(false);
     }
@@ -171,6 +176,11 @@ export function DeviceEditDialog({
         </div>
 
         <div className="flex justify-end gap-2 pt-2">
+          {error ? (
+            <span className="mr-auto self-center text-xs text-red-400" role="alert">
+              {error}
+            </span>
+          ) : null}
           <Button type="button" variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>

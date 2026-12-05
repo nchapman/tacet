@@ -641,6 +641,7 @@ struct TransferZoneReq {
 /// at the source's position and the source stops only once the target is live.
 pub async fn transfer_zone(
     State(st): State<Arc<AppState>>,
+    connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
     Path(from_zone_id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -648,6 +649,24 @@ pub async fn transfer_zone(
     let to_zone_id = req.to_zone_id.trim().to_string();
     if to_zone_id.is_empty() {
         return Err(ApiError::bad_request("toZoneId must not be empty"));
+    }
+    // The router-level guard only sees the source zone in the path; enforce the same
+    // hidden/private rules on the body-supplied target so a remote peer cannot drive a
+    // hidden or private device by transferring *into* it.
+    let loopback = connect.0.ip().is_loopback();
+    if st.manager.is_zone_hidden(&to_zone_id) {
+        return Err(ApiError::not_found(
+            "ZONE_NOT_FOUND",
+            format!("zone {to_zone_id:?} not found"),
+        ));
+    }
+    if !loopback && st.manager.is_zone_private(&to_zone_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ZONE_PRIVATE",
+            "device is private to its host machine".to_string(),
+            false,
+        ));
     }
     let (zone, source_stopped) = st.manager.transfer(&from_zone_id, &to_zone_id).await?;
     Ok(Json(serde_json::json!({

@@ -823,7 +823,7 @@ fn is_allowed_origin(origin: &str, host: &str, custom_cors: &str) -> bool {
     false
 }
 
-/// Device-scoped zone guard. Parses `{zoneId}` from `/api/v1/zones/{zoneId}/...`
+/// Device-scoped zone guard. Resolves `{zoneId}` from `/api/v1/zones/{zoneId}/...`
 /// and enforces per-device settings as a single security boundary:
 /// - **hidden** device -> 404 for any method (unreachable, not just hidden from lists).
 /// - **private** device -> 403 for control methods (anything but GET/HEAD/OPTIONS)
@@ -836,7 +836,7 @@ async fn zone_visibility_guard(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    // /api/v1/zones/{zoneId}/...  -> segments: "", "api", "v1", "zones", zoneId
+    // /api/v1/zones/{zoneId}/... -> segments: "", "api", "v1", "zones", zoneId
     let zone_id = {
         let mut segs = path.split('/');
         match (
@@ -849,14 +849,23 @@ async fn zone_visibility_guard(
             (Some(""), Some("api"), Some("v1"), Some("zones"), Some(z))
                 if !z.is_empty() && z != "discover" && z != "connect" =>
             {
-                z
+                Some(z)
             }
-            _ => return next.run(req).await,
+            _ => None,
         }
     };
+    let Some(zone_id) = zone_id else {
+        return next.run(req).await;
+    };
+    // Handlers receive a percent-DECODED id via axum's `Path` extractor, so resolve the
+    // decoded form here too; otherwise an encoded id (e.g. %70layer:abc) would miss this
+    // lookup and fall through ungated while the handler still acts on the decoded zone.
+    let zone_id = percent_encoding::percent_decode_str(zone_id)
+        .decode_utf8_lossy()
+        .into_owned();
 
     // Only guard real zones; unknown ids let the handler produce its own 404/204.
-    let Some(device) = mgr.zone_device_id(zone_id) else {
+    let Some(device) = mgr.zone_device_id(&zone_id) else {
         return next.run(req).await;
     };
     let Some(settings) = mgr.get_device_settings(&device) else {

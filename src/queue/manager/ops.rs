@@ -1605,7 +1605,10 @@ impl Manager {
             .get_device_settings(&device_id)
             .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
         settings.audio_quality = Some(quality.as_str().to_string());
-        let _ = self.upsert_device_settings(&settings);
+        if let Err(e) = self.upsert_device_settings(&settings) {
+            // Live quality is already applied; only persistence failed (surfaces on restart).
+            tracing::warn!(zone_id, %device_id, error = %e, "failed to persist device audio quality");
+        }
         if need_reload && ctrl.as_queue_controller().is_some() {
             let _ = self.start_current_locked(zone_id, &z, &ctrl, true).await;
         }
