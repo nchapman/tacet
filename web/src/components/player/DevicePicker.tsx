@@ -1,8 +1,9 @@
-import { ArrowRightLeft, Cast, Laptop, Pencil, Plus, RefreshCw, Speaker, Volume2 } from "lucide-react";
+import { ArrowRightLeft, Laptop, Pencil, Plus, RefreshCw, Volume2 } from "lucide-react";
 import { useState } from "react";
 import { audioQualityStop } from "@/api/format";
 import type { ZoneSnapshot } from "@/api/types";
 import { Button } from "@/components/ui/button";
+import { deviceIconComponent } from "@/lib/deviceIcons";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
 import { localPlayerLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -208,6 +209,9 @@ export function DeviceList({
               const playing = z.state === "playing";
               const qStop = audioQualityStop(z.audioQuality);
               const nonOriginal = Boolean(z.audioQuality && z.audioQuality !== "original");
+              // Server-owned effective icon (user override ?? protocol default),
+              // so cast groups and custom icons render consistently here.
+              const DeviceIcon = deviceIconComponent(z.icon);
 
               return (
                 <div key={z.zoneId}>
@@ -237,10 +241,8 @@ export function DeviceList({
                       >
                         {playing ? (
                           <Volume2 className="h-4 w-4 animate-pulse" />
-                        ) : z.renderer.kind === "cast" ? (
-                          <Cast className="h-4 w-4" />
                         ) : (
-                          <Speaker className="h-4 w-4" />
+                          <DeviceIcon className="h-4 w-4" />
                         )}
                       </div>
                       <div className="min-w-0 flex-1">

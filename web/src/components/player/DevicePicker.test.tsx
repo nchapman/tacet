@@ -193,4 +193,24 @@ describe("DeviceList output selector", () => {
     });
     expect(transferred).toEqual(["uuid:spk"]);
   });
+
+  it("renders the server icon glyph, giving cast groups their own icon", async () => {
+    const castZone = (id: string, name: string, icon: string, model: string): ZoneSnapshot => {
+      const base = zone(id, name);
+      return { ...base, icon, renderer: { ...base.renderer, kind: "cast", model } };
+    };
+    await render(
+      harness({
+        zones: [
+          castZone("cast:grp", "Tacet Test", "group", "Google Cast Group"),
+          castZone("cast:spk", "Upstairs speaker", "cast", "Nest Audio"),
+        ],
+      }),
+    );
+    await act(flush);
+    // The icon field is server-owned: a cast group row shows the group glyph
+    // while a single Cast device keeps the cast glyph.
+    expect(container.querySelector(".lucide-users")).toBeTruthy();
+    expect(container.querySelector(".lucide-cast")).toBeTruthy();
+  });
 });

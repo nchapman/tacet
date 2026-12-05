@@ -6,6 +6,7 @@ import {
   Smartphone,
   Speaker,
   Tv,
+  Users,
   Wifi,
   type LucideIcon,
 } from "lucide-react";
@@ -25,6 +26,7 @@ export const DEVICE_ICON_COMPONENTS: Record<DeviceIcon, LucideIcon> = {
   cast: Cast,
   home: Home,
   wifi: Wifi,
+  group: Users,
 };
 
 const FALLBACK_ICON: LucideIcon = Speaker;

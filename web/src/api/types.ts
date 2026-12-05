@@ -285,6 +285,7 @@ export const DEVICE_ICONS = [
   "cast",
   "home",
   "wifi",
+  "group",
 ] as const;
 export type DeviceIcon = (typeof DEVICE_ICONS)[number];
 

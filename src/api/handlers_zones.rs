@@ -130,7 +130,7 @@ pub async fn delete_zone(
 
 /// Fixed icon picker set (server-valid keys). The web renders these via its icon lib.
 pub const DEVICE_ICONS: &[&str] = &[
-    "speaker", "tv", "desktop", "laptop", "phone", "cast", "home", "wifi",
+    "speaker", "tv", "desktop", "laptop", "phone", "cast", "home", "wifi", "group",
 ];
 
 const MAX_DEVICE_NAME_LEN: usize = 64;

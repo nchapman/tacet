@@ -1133,11 +1133,18 @@ pub(super) fn compute_next_index(zi: &ZoneInner) -> Option<i32> {
 /// `PROTOCOL_ICON` mapping so the server owns the effective icon.
 fn default_icon(info: &RendererInfo) -> &'static str {
     match info.kind.as_str() {
+        "cast" if is_cast_group(info) => "group",
         "cast" => "cast",
         "openhome" => "home",
         "player" => "laptop",
         _ => "speaker", // upnp / linkplay / other physical speakers
     }
+}
+
+/// A Cast group is a virtual device hosted by its leader, advertised via
+/// mDNS with `md=Google Cast Group` (docs/cast-group-capabilities.md).
+fn is_cast_group(info: &RendererInfo) -> bool {
+    info.model.eq_ignore_ascii_case("Google Cast Group")
 }
 
 fn normalized_device_udn(id: &str) -> &str {
@@ -1168,4 +1175,36 @@ fn same_physical_device(a: &RendererInfo, b: &RendererInfo) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renderer(kind: &str, model: &str) -> RendererInfo {
+        RendererInfo {
+            kind: kind.into(),
+            model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cast_groups_get_the_group_icon() {
+        assert_eq!(default_icon(&renderer("cast", "Google Cast Group")), "group");
+        // Case-insensitive: the mDNS `md` value is firmware-defined.
+        assert_eq!(default_icon(&renderer("cast", "google cast group")), "group");
+    }
+
+    #[test]
+    fn single_cast_devices_keep_the_cast_icon() {
+        assert_eq!(default_icon(&renderer("cast", "Nest Audio")), "cast");
+        assert_eq!(default_icon(&renderer("cast", "")), "cast");
+    }
+
+    #[test]
+    fn other_kinds_are_unaffected() {
+        assert_eq!(default_icon(&renderer("openhome", "Google Cast Group")), "home");
+        assert_eq!(default_icon(&renderer("upnp", "WiiM Ultra Receiver")), "speaker");
+    }
 }
