@@ -5,10 +5,10 @@ Date: 2026-12-05.
 
 **Product decision (2026-12-05):** grouping works **only per protocol** — a
 group exists only where a native sync protocol provides it (Linkplay
-multiroom, Songcast, Cast groups). The UI must state this plainly: every
-group is labeled with its sync technology, and devices without a native sync
-protocol simply have no grouping affordance. tacet does not pretend to offer
-anything more.
+multiroom, Songcast, Cast groups). The boundary is made clear where it
+matters — in the grouping flow — without verbose labeling everywhere: you
+group from the currently playing speaker and are offered only compatible
+speakers, under one clear label of the group type.
 
 Multi-room here means **synchronized playback**: the same content playing
 time-aligned across several speakers, grouped by the user. (Multi-*zone* —
@@ -157,28 +157,22 @@ control point can create/manage/dissolve groups without the WiiM app.
   followers follow automatically per technology).
 - Existing per-zone routes stay untouched — groups layer on top.
 
-### UX requirements (per the product decision above)
-- **Technology is always visible**: every group is labeled with its sync
-  technology — e.g. "Linkplay multiroom", "Songcast", "Cast group (managed
-  in Google Home)". No bare "Group" label anywhere; a user should never have
-  to guess what kind of grouping a row offers.
-- **Device picker multi-select**: checkboxes next to devices; "Play together"
-  only offered when ≥2 devices share a sync technology. Mixing technologies
-  in one selection is disabled with a short explanation ("Songcast groups
-  can't include WiiM devices"), not silently split.
-- **Ungroupable devices say so**: a device with no native sync protocol shows
-  no grouping affordance at all (not a disabled "Group" button that implies
-  it almost works). The device list simply presents it as a normal output.
-- **Group row in the device list**: a group renders as its own output row
-  (like a virtual device) with the technology label and member avatars;
-  selecting it makes it the active zone-equivalent; transfer moves the whole
-  group. Cast groups are marked read-only for membership (Google Home owns
-  it).
-- **Settings**: groups managed in a "Multi-room" settings section (members,
-  leader, per-room volume, remove), each entry showing its technology and
-  whether hi-res is preserved inside the group.
-- **No cross-technology promises**: nothing in the UI implies a group spans
-  protocols or that unsynchronized devices can be grouped.
+### UX (per the product decision above)
+- **Grouping is anchored on the currently playing speaker.** A "Group"
+  action on the active output opens the list of speakers it can be grouped
+  with.
+- **Only compatible speakers are offered, under one clear label of the group
+  type** — the current speaker's sync protocol, e.g. "Linkplay multiroom"
+  or "Songcast endpoints". Nothing incompatible is listed: no disabled rows,
+  no checkboxes to fumble with.
+- **No scattered technology labels.** The device list stays clean: groups are
+  ordinary output rows named after their members. The type is stated once,
+  in the grouping context where it matters.
+- **Speakers without a native sync protocol simply have no grouping action**
+  — the absence is the message; no disabled affordances or explanatory copy.
+- Cast groups follow the same pattern: a Cast group (created in Google Home)
+  appears as an output you select and play to; tacet never offers to manage
+  its membership.
 
 ### Suggested phasing
 1. **Validate on hardware first** (no UX commitment): Linkplay group join/kick
