@@ -162,6 +162,18 @@ pub async fn update_device(
     let quality_changed = req.audio_quality.is_some();
     let local = super::peer_is_local(connect.0.ip(), &headers);
 
+    // Hidden devices are unreachable to non-local peers everywhere else (the zone
+    // guard 404s them); this endpoint sits outside that guard, so mirror it —
+    // otherwise a remote peer could mutate or probe a hidden device's settings by
+    // identity even though it cannot see or control the zone. The host keeps access
+    // so it can un-hide (via the recovery list).
+    if !local && st.manager.device_hidden(&device_id) {
+        return Err(ApiError::not_found(
+            "DEVICE_NOT_FOUND",
+            format!("device {device_id:?} not found"),
+        ));
+    }
+
     // Visibility/privacy flags are the mechanism that hides a device or locks control
     // to its host, so only the host itself may toggle them; a remote peer that could
     // write them would defeat `private` by simply un-privating the device first. Name,

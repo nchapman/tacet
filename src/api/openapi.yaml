@@ -120,6 +120,9 @@ paths:
         "403":
           description: Hide/private flag change attempted from a non-host peer
           $ref: "#/components/responses/ErrorResponse"
+        "404":
+          description: Target device is hidden and the peer is not the host
+          $ref: "#/components/responses/ErrorResponse"
         "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/events:
     get:

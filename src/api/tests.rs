@@ -669,6 +669,47 @@ async fn patch_name_and_quality_apply_together_on_public_zone() {
     );
 }
 
+#[tokio::test]
+async fn hidden_device_unreachable_via_patch_for_remote() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (_, dev) = register_device(&app, "Sneaky", "sneaky_1").await;
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":true}"#,
+    )
+    .await;
+
+    // A remote peer cannot mutate (or thereby probe) a hidden device: same 404 the
+    // zone guard gives for a hidden zone's control routes.
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"name":"Hijack"}"#
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "remote PATCH of a hidden device must 404"
+    );
+
+    // The host can still reach it, which is how it unhides.
+    let un = send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":false}"#,
+    )
+    .await;
+    assert_eq!(un.status(), StatusCode::OK, "host must be able to un-hide");
+}
+
 fn seed_test_album(cat: &Catalog) {
     let album = Album {
         id: "local:alb1".into(),
