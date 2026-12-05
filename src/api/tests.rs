@@ -53,8 +53,27 @@ async fn json_body(resp: Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// Register a browser-style player zone and return (zoneId, deviceIdentity).
-async fn register_device(app: &Router, name: &str, player_id: &str) -> (String, String) {
+/// Send from a non-loopback peer that presents a zone's player token, i.e. the
+/// zone's OWNER. This mirrors what the web client does (`x-player-token`) and lets a
+/// browser tab drive its own private zone from a remote address.
+async fn send_owner(app: &Router, method: Method, uri: &str, body: &str, token: &str) -> Response {
+    let mut req = Request::builder().method(method).uri(uri);
+    if !body.is_empty() {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+    }
+    app.clone()
+        .oneshot(
+            req.header("x-player-token", token)
+                .extension(test_connect_info())
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// Register a browser-style player zone and return (zoneId, deviceIdentity, token).
+async fn register_device(app: &Router, name: &str, player_id: &str) -> (String, String, String) {
     let resp = send(
         app,
         Method::POST,
@@ -65,11 +84,12 @@ async fn register_device(app: &Router, name: &str, player_id: &str) -> (String, 
     assert_eq!(resp.status(), StatusCode::OK);
     let reg = json_body(resp).await;
     let zone_id = reg["zoneId"].as_str().unwrap().to_string();
+    let token = reg["token"].as_str().unwrap().to_string();
     // deviceIdentity is a snapshot field; read it back from the zone.
     let snap =
         json_body(send(app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
     let dev = snap["deviceIdentity"].as_str().unwrap().to_string();
-    (zone_id, dev)
+    (zone_id, dev, token)
 }
 
 #[tokio::test]
@@ -78,7 +98,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Hidden Dev", "hide_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "Hidden Dev", "hide_1").await;
 
     // Visible to start.
     let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
@@ -167,7 +187,7 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Private Dev", "priv_1").await;
+    let (zone_id, dev, token) = register_device(&app, "Private Dev", "priv_1").await;
     let play = format!("/api/v1/zones/{zone_id}/transport/play");
 
     // Opt in to private.
@@ -206,6 +226,26 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
         "loopback control of a private zone must not be blocked"
     );
 
+    // The zone's OWNER can control it remotely by presenting its player token — this is
+    // how a browser tab drives its own (private-by-default) output from any peer address.
+    assert_ne!(
+        send_owner(&app, Method::POST, &play, "", &token)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "owner token must control a private zone from a remote peer"
+    );
+
+    // A *different* zone's token must not unlock this one (ownership is per zone).
+    let (_, _, other_token) = register_device(&app, "Other Priv", "priv_other").await;
+    assert_eq!(
+        send_owner(&app, Method::POST, &play, "", &other_token)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "a foreign token must not control someone else's private zone"
+    );
+
     // Opt out -> remote control no longer 403.
     send_loopback(
         &app,
@@ -217,6 +257,75 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     assert_ne!(
         send(&app, Method::POST, &play, "").await.status(),
         StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn browser_players_are_private_on_registration_without_opt_in() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+
+    // A freshly registered browser player seeds a private row automatically: no explicit
+    // opt-in. Remote (non-owner) control is 403, but the owner token still drives it.
+    let (zone_id, _dev, token) = register_device(&app, "Auto Priv", "autopriv_1").await;
+    let play = format!("/api/v1/zones/{zone_id}/transport/play");
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["private"], true,
+        "a new browser player must be private by default"
+    );
+    assert_eq!(
+        send(&app, Method::POST, &play, "").await.status(),
+        StatusCode::FORBIDDEN,
+        "remote peer must not control the default-private browser zone"
+    );
+    assert_ne!(
+        send_owner(&app, Method::POST, &play, "", &token)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "the owner token must control its own default-private zone"
+    );
+
+    // The default is idempotent and never clobbers an explicit opt-out across reloads.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{_dev}"),
+        r#"{"private":false}"#,
+    )
+    .await;
+    // A reload re-registers the SAME playerId presenting its persisted token; the seed
+    // only runs when no settings row exists, so the opt-out must survive.
+    let re = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/players")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .extension(test_connect_info())
+                .body(Body::from(
+                    r#"{"name":"Auto Priv","playerId":"autopriv_1"}"#.to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        re.status(),
+        StatusCode::OK,
+        "reload re-registration must succeed"
+    );
+    let snap2 =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap2["private"], false,
+        "an explicit opt-out must survive re-registration (seed only when unset)"
     );
 }
 
@@ -290,7 +399,7 @@ async fn icon_default_and_override() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Icon Dev", "icon_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "Icon Dev", "icon_1").await;
 
     // Default icon for a player zone, and it is always from the fixed set.
     let valid = [
@@ -334,7 +443,7 @@ async fn private_zone_blocks_percent_encoded_control() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Enc Dev", "enc_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "Enc Dev", "enc_1").await;
     send_loopback(
         &app,
         Method::PATCH,
@@ -367,8 +476,8 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (src_zone, _) = register_device(&app, "Source", "xfer_src").await;
-    let (tgt_zone, tgt_dev) = register_device(&app, "Target", "xfer_tgt").await;
+    let (src_zone, _, src_token) = register_device(&app, "Source", "xfer_src").await;
+    let (tgt_zone, tgt_dev, _tgt_token) = register_device(&app, "Target", "xfer_tgt").await;
     let transfer = format!("/api/v1/zones/{src_zone}/transfer");
     let body = format!(r#"{{"toZoneId":"{tgt_zone}"}}"#);
 
@@ -381,7 +490,9 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     )
     .await;
     assert_eq!(
-        send(&app, Method::POST, &transfer, &body).await.status(),
+        send_owner(&app, Method::POST, &transfer, &body, &src_token)
+            .await
+            .status(),
         StatusCode::FORBIDDEN,
         "remote transfer into a private target must be 403"
     );
@@ -402,7 +513,9 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     )
     .await;
     assert_eq!(
-        send(&app, Method::POST, &transfer, &body).await.status(),
+        send_owner(&app, Method::POST, &transfer, &body, &src_token)
+            .await
+            .status(),
         StatusCode::NOT_FOUND,
         "transfer into a hidden target must be 404"
     );
@@ -414,7 +527,7 @@ async fn remote_peer_cannot_change_device_flags() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Flag Dev", "flag_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "Flag Dev", "flag_1").await;
     let play = format!("/api/v1/zones/{zone_id}/transport/play");
 
     // A remote peer cannot opt a device INTO private.
@@ -486,7 +599,7 @@ async fn loopback_behind_forwarding_proxy_counts_as_remote() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Proxy Dev", "proxy_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "Proxy Dev", "proxy_1").await;
     send_loopback(
         &app,
         Method::PATCH,
@@ -524,16 +637,19 @@ async fn panel_quality_change_applies_to_live_zone() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Quality Dev", "qlive_1").await;
+    let (zone_id, dev, token) = register_device(&app, "Quality Dev", "qlive_1").await;
 
     // Setting a preferred quality through the management endpoint must take effect on
     // the live zone immediately (not only on next registration), matching the picker.
+    // Presenting the browser's player token marks the caller as the zone owner, so the
+    // private-by-default zone accepts the live update (a token-less remote peer would not).
     assert_eq!(
-        send(
+        send_owner(
             &app,
             Method::PATCH,
             &format!("/api/v1/devices/{dev}"),
-            r#"{"audioQuality":"wav"}"#
+            r#"{"audioQuality":"wav"}"#,
+            &token,
         )
         .await
         .status(),
@@ -554,7 +670,7 @@ async fn hidden_devices_are_listable_only_from_the_host() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (_, dev) = register_device(&app, "Ghost", "ghost_1").await;
+    let (_, dev, _) = register_device(&app, "Ghost", "ghost_1").await;
     send_loopback(
         &app,
         Method::PATCH,
@@ -607,7 +723,7 @@ async fn remote_quality_change_does_not_reach_private_zone_live() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "PrivQ", "privq_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "PrivQ", "privq_1").await;
     send_loopback(
         &app,
         Method::PATCH,
@@ -643,7 +759,15 @@ async fn patch_name_and_quality_apply_together_on_public_zone() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (zone_id, dev) = register_device(&app, "Bundle", "bundle_1").await;
+    let (zone_id, dev, _token) = register_device(&app, "Bundle", "bundle_1").await;
+    // Browsers are private by default; this test exercises the public path, so opt out.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":false}"#,
+    )
+    .await;
 
     // A public zone accepts both a rename and a live quality change in one PATCH.
     let r = send(
@@ -674,7 +798,7 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
-    let (_, dev) = register_device(&app, "Sneaky", "sneaky_1").await;
+    let (_, dev, _) = register_device(&app, "Sneaky", "sneaky_1").await;
     send_loopback(
         &app,
         Method::PATCH,
@@ -959,13 +1083,13 @@ async fn api_wire_contract_regression() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
 
-    let resp = send(&app, Method::GET, "/api/v1/info", "").await;
+    let resp = send_loopback(&app, Method::GET, "/api/v1/info", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let info_json = json_body(resp).await;
     assert_eq!(info_json["apiVersion"], 1);
     assert!(info_json["capabilities"].is_object());
 
-    let reg_resp = send(
+    let reg_resp = send_loopback(
         &app,
         Method::POST,
         "/api/v1/players",
@@ -1007,7 +1131,7 @@ async fn api_wire_contract_regression() {
         ),
     ] {
         assert_eq!(
-            send(&app, Method::PUT, &uri, body).await.status(),
+            send_loopback(&app, Method::PUT, &uri, body).await.status(),
             StatusCode::OK
         );
     }
@@ -1189,7 +1313,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
 
     let (zone_id, _token, ack_handle) = register_ack_player(&app, &players, "Desk", "desk_1").await;
 
-    let rep = send(
+    let rep = send_loopback(
         &app,
         Method::POST,
         &format!("/api/v1/zones/{zone_id}/queue/items"),
@@ -1205,7 +1329,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
 
     let z_url = format!("/api/v1/zones/{zone_id}");
     assert_eq!(
-        send(
+        send_loopback(
             &app,
             Method::POST,
             &format!("{z_url}/queue/items/{item1}/move"),
@@ -1216,7 +1340,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
         StatusCode::OK
     );
     assert_eq!(
-        send(
+        send_loopback(
             &app,
             Method::DELETE,
             &format!("{z_url}/queue/items/{item0}"),
@@ -1226,7 +1350,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
         .status(),
         StatusCode::OK
     );
-    let rm_missing = send(
+    let rm_missing = send_loopback(
         &app,
         Method::DELETE,
         &format!("{z_url}/queue/items/no_such_item"),
@@ -1239,14 +1363,14 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
         "QUEUE_ITEM_NOT_FOUND"
     );
     // Remote player zones cannot be deleted via DELETE /api/v1/zones/{id}.
-    let del_player = send(&app, Method::DELETE, &z_url, "").await;
+    let del_player = send_loopback(&app, Method::DELETE, &z_url, "").await;
     assert_eq!(del_player.status(), StatusCode::CONFLICT);
     assert_eq!(
         json_body(del_player).await["error"]["code"],
         "PLAYER_MANAGED_ZONE"
     );
     assert_eq!(
-        send(&app, Method::GET, "/api/v1/zones/zone:nonexistent", "")
+        send_loopback(&app, Method::GET, "/api/v1/zones/zone:nonexistent", "")
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -1264,13 +1388,13 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
     ] {
         let uri = format!("{z_url}{path}");
         assert_eq!(
-            send(&app, method, &uri, body).await.status(),
+            send_loopback(&app, method, &uri, body).await.status(),
             StatusCode::OK,
             "{uri}"
         );
     }
 
-    let sse_resp = send(
+    let sse_resp = send_loopback(
         &app,
         Method::GET,
         &format!("/api/v1/events?zone={zone_id}"),
@@ -1299,7 +1423,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     let (phone_id, _t1, ack_a) = register_ack_player(&app, &players, "Phone", "xfer_1").await;
     let (kitchen_id, _t2, ack_b) = register_ack_player(&app, &players, "Kitchen", "xfer_2").await;
 
-    let rep = send(
+    let rep = send_loopback(
         &app,
         Method::PUT,
         &format!("/api/v1/zones/{phone_id}/queue"),
@@ -1307,7 +1431,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     )
     .await;
     assert_eq!(rep.status(), StatusCode::OK);
-    send(
+    send_loopback(
         &app,
         Method::POST,
         &format!("/api/v1/zones/{phone_id}/transport/seek"),
@@ -1315,7 +1439,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     )
     .await;
 
-    let resp = send(
+    let resp = send_loopback(
         &app,
         Method::POST,
         &format!("/api/v1/zones/{phone_id}/transfer"),
@@ -1336,12 +1460,13 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
 
     // Source is stopped with its queue intact.
     let src =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{phone_id}"), "").await).await;
+        json_body(send_loopback(&app, Method::GET, &format!("/api/v1/zones/{phone_id}"), "").await)
+            .await;
     assert_eq!(src["state"], "stopped");
     assert_eq!(src["queue"].as_array().unwrap().len(), 2);
 
     // Validation and unknown-zone mapping.
-    let bad = send(
+    let bad = send_loopback(
         &app,
         Method::POST,
         &format!("/api/v1/zones/{phone_id}/transfer"),
@@ -1349,7 +1474,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     )
     .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-    let missing = send(
+    let missing = send_loopback(
         &app,
         Method::POST,
         &format!("/api/v1/zones/{phone_id}/transfer"),
@@ -1629,7 +1754,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
         register_ack_player(&app, &state.players, "Radio Test", "radio_1").await;
 
     // 1. Validation errors
-    let bad_kind = send(
+    let bad_kind = send_loopback(
         &app,
         Method::POST,
         "/api/v1/radio/preview",
@@ -1638,7 +1763,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
     .await;
     assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
 
-    let missing = send(
+    let missing = send_loopback(
         &app,
         Method::POST,
         "/api/v1/radio/preview",
@@ -1649,7 +1774,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
 
     // 2. Preview Track Radio
     let preview = json_body(
-        send(
+        send_loopback(
             &app,
             Method::POST,
             "/api/v1/radio/preview",
@@ -1665,7 +1790,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
 
     // 3. Start Zone Track Radio -> seed at index 0, queue populated
     let started = json_body(
-        send(
+        send_loopback(
             &app,
             Method::POST,
             &format!("/api/v1/zones/{zone_id}/radio"),
@@ -1685,7 +1810,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
         .unwrap()
         .to_string();
     let seamless = json_body(
-        send(
+        send_loopback(
             &app,
             Method::POST,
             &format!("/api/v1/zones/{zone_id}/radio"),
@@ -1912,7 +2037,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
     let app = build_router(Arc::clone(&state));
 
     let created = json_body(
-        send(
+        send_loopback(
             &app,
             Method::POST,
             "/api/v1/playlists",
@@ -1927,7 +2052,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
         register_ack_player(&app, &state.players, "Test Player", "pl-test-1").await;
 
     let play_snap = json_body(
-        send(
+        send_loopback(
             &app,
             Method::PUT,
             &format!("/api/v1/zones/{zone_id}/queue"),
@@ -1944,8 +2069,10 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
     assert_eq!(play_snap["currentIndex"], 1);
     assert_eq!(play_snap["currentTrack"]["id"], "local:t1");
 
-    let fetched =
-        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+    let fetched = json_body(
+        send_loopback(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await,
+    )
+    .await;
     assert!(fetched["lastPlayedAt"].is_string());
 
     ack_handle.abort();

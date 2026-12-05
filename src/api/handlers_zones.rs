@@ -253,8 +253,9 @@ pub async fn update_device(
         for zone_id in st.manager.zones_for_identity(&device_id) {
             // Same hide/private rules as the router guard, but applied per-zone: a remote
             // peer must not drive a hidden/private device's live quality via this field.
+            let owner = super::is_owner(&st, &zone_id, &headers, local);
             let controlled =
-                super::access_for_zone(&st.manager, &zone_id, true, local) == super::Access::Allow;
+                super::access_for_zone(&st.manager, &zone_id, true, owner) == super::Access::Allow;
             if !controlled {
                 continue;
             }
@@ -731,7 +732,8 @@ pub async fn transfer_zone(
     // hidden/private rules on the body-supplied target so a remote peer cannot drive a
     // hidden or private device by transferring *into* it.
     let local = super::peer_is_local(connect.0.ip(), &headers);
-    match super::access_for_zone(&st.manager, &to_zone_id, true, local) {
+    let owner = super::is_owner(&st, &to_zone_id, &headers, local);
+    match super::access_for_zone(&st.manager, &to_zone_id, true, owner) {
         super::Access::Allow => {}
         super::Access::NotFound => {
             return Err(ApiError::not_found(
@@ -1027,7 +1029,7 @@ fn append_player_cookies(resp: &mut Response, zone_id: &str, token: Option<&str>
     }
 }
 
-fn extract_player_token(headers: &HeaderMap, query: &HashMap<String, String>) -> String {
+pub(crate) fn extract_player_token(headers: &HeaderMap, query: &HashMap<String, String>) -> String {
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
         && let Some((scheme, tok)) = auth.trim().split_once(' ')
         && scheme.eq_ignore_ascii_case("bearer")

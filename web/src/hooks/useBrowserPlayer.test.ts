@@ -368,6 +368,7 @@ describe("useBrowserPlayer (hook)", () => {
     const register = vi
       .spyOn(tacetClient, "registerPlayer")
       .mockRejectedValue(new TacetAPIError(503, { code: "UNAVAILABLE", message: "down", retryable: false }));
+    const setToken = vi.spyOn(tacetClient, "setPlayerToken");
     await render();
     // Exhaust the budget: initial attempt + 6 retries (500/1000/2000/4000/4000/4000ms).
     for (const delay of [500, 1000, 2000, 4000, 4000, 4000]) {
@@ -378,6 +379,8 @@ describe("useBrowserPlayer (hook)", () => {
     expect(register).toHaveBeenCalledTimes(7);
     expect(state!.status).toBe("off");
     expect(state!.enabled).toBe(false);
+    // The off-transition must clear the ambient token, like every other teardown path.
+    expect(setToken).toHaveBeenLastCalledWith("");
 
     // Fresh SSE snapshot too soon after the last attempt: still rate-limited.
     await act(async () => {
@@ -394,6 +397,8 @@ describe("useBrowserPlayer (hook)", () => {
     });
     expect(register).toHaveBeenCalledTimes(8);
     expect(state!.enabled).toBe(true);
+    // Recovery re-seeds the freshly issued token onto the client.
+    expect(setToken).toHaveBeenLastCalledWith("tok-2");
     await connectSession();
     expect(state!.status).toBe("connected");
   });
@@ -597,6 +602,34 @@ describe("useBrowserPlayer (hook)", () => {
       vi.advanceTimersByTime(10000);
     });
     expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(1);
+  });
+
+  it("seeds the client's player token from the persisted session before registration completes", async () => {
+    // Regression: with browser zones private-by-default, a control click during the
+    // reload/grace window (before re-registration resolves) must already carry the
+    // persisted token on the API client, or the tab's own zone rejects it with 403.
+    window.localStorage.setItem(TOKEN_KEY, "persisted-token");
+    const setToken = vi.spyOn(tacetClient, "setPlayerToken");
+    let resolveReg!: (reg: PlayerRegistration) => void;
+    vi.spyOn(tacetClient, "registerPlayer").mockImplementation(
+      () =>
+        new Promise<PlayerRegistration>((resolve) => {
+          resolveReg = resolve;
+        }),
+    );
+
+    await render();
+    expect(state!.status).toBe("connecting");
+    // Seeded from the persisted token at connect start, independent of the pending call…
+    expect(setToken).toHaveBeenCalledWith("persisted-token");
+    // …and not yet overwritten, since registration hasn't resolved.
+    expect(setToken).not.toHaveBeenCalledWith("tok-new");
+
+    await act(async () => {
+      resolveReg(registration("player:abc", "tok-new"));
+    });
+    // On success the client is refreshed with the newly issued token.
+    expect(setToken).toHaveBeenCalledWith("tok-new");
   });
 
   it("discards a successful registration that was superseded by disable", async () => {

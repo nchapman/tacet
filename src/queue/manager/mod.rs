@@ -613,6 +613,33 @@ impl Manager {
         }
 
         if is_new {
+            // Browser players are private by default: their zone belongs to one tab
+            // session, not the shared room, so other LAN devices must not drive it. The
+            // owner still controls its own zone via the player token (see the API gate).
+            // Identity is per browser profile (`player:<id>`), so this is one row per
+            // browser, not per tab. Only seeded when the browser has no settings yet, so
+            // an explicit opt-out (a later `private=false`) survives reloads.
+            if info.kind == "player" {
+                let identity = Self::device_identity(&info);
+                if self.get_device_settings(&identity).is_none() {
+                    let mut s = DeviceSettings::new(identity);
+                    s.private = true;
+                    // Fail CLOSED: the control gate reads the in-memory cache, so if the
+                    // catalog write fails we still seed it here — a storage error must not
+                    // silently leave a browser zone public. The row is retried on the next
+                    // registration (this only runs when no settings exist yet).
+                    if let Err(e) = self.upsert_device_settings(&s) {
+                        self.device_settings
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(s.id.clone(), s);
+                        tracing::warn!(
+                            error = %e,
+                            "failed to persist browser privacy default; enforced in-memory for this session"
+                        );
+                    }
+                }
+            }
             let zones = self.list_zones();
             self.emit("zones.updated", "", &serde_json::json!({ "zones": zones }));
         }

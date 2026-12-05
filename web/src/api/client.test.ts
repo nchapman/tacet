@@ -201,6 +201,34 @@ describe("TacetClient v1", () => {
     }
   });
 
+  it("attaches the browser player token to /api/v1/ calls, and omits it when unset or overridden", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(
+      async () => new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    const client = new TacetClient({ baseUrl: "http://localhost:8080", fetchImpl: fetchMock });
+    const headerOf = (call: number) => new Headers(fetchMock.mock.calls[call]?.[1]?.headers);
+
+    // No player token set -> zone API calls carry no x-player-token.
+    await client.listZones();
+    expect(headerOf(0).get("x-player-token")).toBeNull();
+
+    // Once set, /api/v1/ calls present the token so the server can authorize control
+    // of the tab's own (private-by-default) zone.
+    client.setPlayerToken("browser-token");
+    await client.listZones();
+    expect(headerOf(1).get("x-player-token")).toBe("browser-token");
+
+    // An explicit Authorization header wins; the ambient token is not layered on top.
+    await client.request("/api/v1/zones", { headers: { Authorization: "Bearer other" } });
+    expect(headerOf(2).get("Authorization")).toBe("Bearer other");
+    expect(headerOf(2).get("x-player-token")).toBeNull();
+
+    // Clearing the token (player disabled) stops attaching it.
+    client.setPlayerToken("");
+    await client.listZones();
+    expect(headerOf(3).get("x-player-token")).toBeNull();
+  });
+
   it("encodes unified library filters, version controls, and remote sync calls", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
       new Response(JSON.stringify({ items: [], total: 0 }), {

@@ -313,7 +313,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
-        .merge(zone_and_player_routes(Arc::clone(&state.manager)))
+        .merge(zone_and_player_routes(Arc::clone(&state)))
         .merge(library_routes())
         .merge(playlist_routes())
         .merge(qobuz_and_discover_routes())
@@ -337,7 +337,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn zone_and_player_routes(mgr: Arc<QueueManager>) -> Router<Arc<AppState>> {
+fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/zones", get(handlers_zones::list_zones))
         .route(
@@ -440,7 +440,7 @@ fn zone_and_player_routes(mgr: Arc<QueueManager>) -> Router<Arc<AppState>> {
         // unreachable (404); private devices reject control (non-GET) from remote
         // peers (403) while staying visible/readable. ConnectInfo is provided by
         // into_make_service_with_connect_info on the server (and test extensions).
-        .layer(middleware::from_fn_with_state(mgr, zone_visibility_guard))
+        .layer(middleware::from_fn_with_state(st, zone_visibility_guard))
 }
 
 fn library_routes() -> Router<Arc<AppState>> {
@@ -860,16 +860,18 @@ pub(crate) enum Access {
 }
 
 /// Evaluate hide/private for a device given its settings, whether the action is a
-/// control (mutating) one, and whether the peer is the host machine.
+/// control (mutating) one, and whether the peer is the zone's OWNER.
 ///
 /// - hidden → `NotFound` for ALL peers and methods (the host manages hidden devices
 ///   through `PATCH /api/v1/devices/{id}`, not through the zone routes).
-/// - private → `Forbidden` only for control actions from a non-local peer; reads and
-///   local control are allowed.
+/// - private → `Forbidden` only for control actions by a non-owner peer; reads and
+///   owner control are allowed. `owner` = the host machine OR the holder of that
+///   zone's player token, so a browser tab still drives its own (private) output from
+///   anywhere while other LAN devices cannot.
 pub(crate) fn access_for(
     settings: Option<&crate::library::DeviceSettings>,
     is_control: bool,
-    local: bool,
+    owner: bool,
 ) -> Access {
     let Some(s) = settings else {
         return Access::Allow;
@@ -877,7 +879,7 @@ pub(crate) fn access_for(
     if s.hidden {
         return Access::NotFound;
     }
-    if is_control && s.private && !local {
+    if is_control && s.private && !owner {
         return Access::Forbidden;
     }
     Access::Allow
@@ -889,16 +891,33 @@ pub(crate) fn access_for_zone(
     mgr: &QueueManager,
     zone_id: &str,
     is_control: bool,
-    local: bool,
+    owner: bool,
 ) -> Access {
     let settings = mgr
         .zone_device_id(zone_id)
         .and_then(|d| mgr.get_device_settings(&d));
-    access_for(settings.as_ref(), is_control, local)
+    access_for(settings.as_ref(), is_control, owner)
+}
+
+/// Whether a peer may control `zone_id`: the host machine (`local`), or the holder of
+/// the zone's player token presented in the request headers. The token check means a
+/// remote browser tab owns its own private output without granting that token's peer
+/// control of any *other* device's zones.
+///
+/// Ownership is read from headers only (`Authorization`/`x-player-token`/cookie), not the
+/// `?token=` query the *player* endpoints also accept. That is intentional: control must
+/// arrive on a header so it can't leak via URLs/logs, and the web client always sends the
+/// header. A query-token-only caller therefore fails closed (403), never open.
+pub(crate) fn is_owner(st: &AppState, zone_id: &str, headers: &HeaderMap, local: bool) -> bool {
+    if local {
+        return true;
+    }
+    let token = handlers_zones::extract_player_token(headers, &HashMap::new());
+    !token.is_empty() && st.players.get(zone_id, &token).is_ok()
 }
 
 async fn zone_visibility_guard(
-    State(mgr): State<Arc<QueueManager>>,
+    State(st): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -936,9 +955,11 @@ async fn zone_visibility_guard(
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .is_some_and(|c| peer_is_local(c.0.ip(), req.headers()));
-
-    // Single rule set shared with the transfer-target and live-quality checks.
-    match access_for_zone(&mgr, &zone_id, is_control, local) {
+    // Owner = host machine OR the holder of this zone's player token, so a remote
+    // browser tab can still drive its own (private) output. Single rule set shared
+    // with the transfer-target and live-quality checks.
+    let owner = is_owner(&st, &zone_id, req.headers(), local);
+    match access_for_zone(&st.manager, &zone_id, is_control, owner) {
         Access::Allow => next.run(req).await,
         Access::NotFound => {
             ApiError::not_found("ZONE_NOT_FOUND", format!("zone {zone_id:?} not found"))

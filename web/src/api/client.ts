@@ -279,12 +279,24 @@ export class TacetClient {
   private readonly fetchImpl: typeof fetch;
   private readonly eventSourceImpl?: typeof EventSource;
   private readonly defaultTimeoutMs?: number;
+  /**
+   * The local browser player's session token, attached to API calls as
+   * `x-player-token`. The server validates it per target zone, so it lets a
+   * (private-by-default) browser tab drive its OWN output from anywhere without
+   * granting any peer control of other devices. Cleared when the player is off.
+   */
+  private playerToken = "";
 
   constructor(opts: ClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? "").replace(/\/+$/, "");
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.eventSourceImpl = opts.eventSourceImpl;
     this.defaultTimeoutMs = opts.defaultTimeoutMs;
+  }
+
+  /** Sets the browser player's ownership token used to authorize control of its own zone. */
+  setPlayerToken(token: string): void {
+    this.playerToken = token ?? "";
   }
 
   /**
@@ -330,6 +342,16 @@ export class TacetClient {
     const headers = new Headers(init.headers);
     if (init.body !== undefined && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
+    }
+    // Present the browser player's token so the server can authorize control of the
+    // tab's own (private) zone. Skipped when a caller already set an explicit token.
+    if (
+      this.playerToken &&
+      path.startsWith("/api/v1/") &&
+      !headers.has("Authorization") &&
+      !headers.has("x-player-token")
+    ) {
+      headers.set("x-player-token", this.playerToken);
     }
 
     const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;

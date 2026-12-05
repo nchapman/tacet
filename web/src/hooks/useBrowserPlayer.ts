@@ -194,6 +194,12 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
       lastConnectAttemptAtRef.current = Date.now();
       setStatus("connecting");
       setError(null);
+      // Seed the client's ambient player token from the persisted session BEFORE the
+      // (re)registration round-trip. During the reload/grace window the server still
+      // holds this zone under the persisted token, so control clicks made before
+      // registration completes must still carry it or the private-by-default zone
+      // would reject the tab's own control. Registration refreshes the token below.
+      tacetClient.setPlayerToken(tokenRef.current);
 
       const codecs = detectBrowserCodecs();
       let engine: BrowserAudioEngine | null = null;
@@ -272,6 +278,9 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
 
         tokenRef.current = reg.token;
         savePlayerToken(reg.token);
+        // Let the API client present this token so the server authorizes control of
+        // the tab's own (private-by-default) zone from any peer address.
+        tacetClient.setPlayerToken(reg.token);
         zoneIdRef.current = reg.zoneId;
         lastRegisteredAtRef.current = Date.now();
         setZoneId(reg.zoneId);
@@ -309,6 +318,10 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
             setStatus("off");
             setZoneId(null);
             zoneIdRef.current = null;
+            // This tab no longer owns the zone; stop presenting its (now-replaced)
+            // token on API calls. The persisted token in localStorage is left intact
+            // so the active tab keeps it.
+            tacetClient.setPlayerToken("");
           },
           onError: () => {
             if (gen !== connectGenRef.current) return;
@@ -361,6 +374,10 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           setStatus("off");
           setZoneId(null);
           zoneIdRef.current = null;
+          // Match the other teardown paths: while the tab believes its player is off it
+          // must not keep attaching a token. tokenRef/localStorage are kept so recovery
+          // (syncWithServerZones → connect) re-seeds the ambient token when the zone returns.
+          tacetClient.setPlayerToken("");
         }
         return null;
       }
@@ -381,6 +398,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
       setNeedsUnlock(false);
       setZoneId(null);
       zoneIdRef.current = null;
+      tacetClient.setPlayerToken("");
       if (zid) {
         void tacetClient.unregisterPlayer(zid, tok || undefined).catch(() => {});
       }
@@ -434,6 +452,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     zoneIdRef.current = null;
     tokenRef.current = "";
     savePlayerToken("");
+    tacetClient.setPlayerToken("");
     try {
       window.localStorage.setItem(PLAYER_ENABLED_KEY, "0");
     } catch {
