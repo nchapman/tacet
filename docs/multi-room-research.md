@@ -3,6 +3,13 @@
 Status: research / decision input. No implementation committed.
 Date: 2026-12-05.
 
+**Product decision (2026-12-05):** grouping works **only per protocol** — a
+group exists only where a native sync protocol provides it (Linkplay
+multiroom, Songcast, Cast groups). The UI must state this plainly: every
+group is labeled with its sync technology, and devices without a native sync
+protocol simply have no grouping affordance. tacet does not pretend to offer
+anything more.
+
 Multi-room here means **synchronized playback**: the same content playing
 time-aligned across several speakers, grouped by the user. (Multi-*zone* —
 independent content per device — already exists and is not what this doc is
@@ -150,16 +157,28 @@ control point can create/manage/dissolve groups without the WiiM app.
   followers follow automatically per technology).
 - Existing per-zone routes stay untouched — groups layer on top.
 
-### UX sketch (options, not decisions)
+### UX requirements (per the product decision above)
+- **Technology is always visible**: every group is labeled with its sync
+  technology — e.g. "Linkplay multiroom", "Songcast", "Cast group (managed
+  in Google Home)". No bare "Group" label anywhere; a user should never have
+  to guess what kind of grouping a row offers.
 - **Device picker multi-select**: checkboxes next to devices; "Play together"
-  action appears when ≥2 same-technology devices are selected.
+  only offered when ≥2 devices share a sync technology. Mixing technologies
+  in one selection is disabled with a short explanation ("Songcast groups
+  can't include WiiM devices"), not silently split.
+- **Ungroupable devices say so**: a device with no native sync protocol shows
+  no grouping affordance at all (not a disabled "Group" button that implies
+  it almost works). The device list simply presents it as a normal output.
 - **Group row in the device list**: a group renders as its own output row
-  (like a virtual device) with member avatars; selecting it makes it the
-  active zone-equivalent; transfer moves the whole group.
+  (like a virtual device) with the technology label and member avatars;
+  selecting it makes it the active zone-equivalent; transfer moves the whole
+  group. Cast groups are marked read-only for membership (Google Home owns
+  it).
 - **Settings**: groups managed in a "Multi-room" settings section (members,
-  leader, per-room volume, remove).
-- Honest labeling everywhere: show each group's sync technology and whether
-  hi-res is preserved inside the group.
+  leader, per-room volume, remove), each entry showing its technology and
+  whether hi-res is preserved inside the group.
+- **No cross-technology promises**: nothing in the UI implies a group spans
+  protocols or that unsynchronized devices can be grouped.
 
 ### Suggested phasing
 1. **Validate on hardware first** (no UX commitment): Linkplay group join/kick
@@ -180,12 +199,16 @@ control point can create/manage/dissolve groups without the WiiM app.
 2. **Is hi-res required inside groups?** If Linkplay groups cap at 48 kHz
    (unverified), do we downsample transparently with a badge, or refuse
    hi-res in groups? Songcast groups remain the hi-res answer.
-3. **Cross-technology groups**: accept per-technology grouping (recommended)
-   or invest in a federation UX?
+3. ~~Cross-technology groups~~ — **decided 2026-12-05**: per-technology
+   grouping only, labeled honestly in the UI (see Product decision above).
 4. **Is the C10 actually an Audio Pro C10 (Linkplay)?** Verify before counting
    it as covered.
-5. **Xbox**: browser-player participation is unsynced — document as out of
-   scope or leave it silently ungroupable?
+5. **Xbox**: browser-player participation is unsynced — under the product
+   decision it simply gets no grouping affordance; document as out of scope.
+6. **Plain-UPnP "group control" without sync** (question 1 above): the
+   per-protocol decision implies this is out of scope — devices without a
+   native sync protocol get no grouping UI. Confirm when scoping the first
+   implementation.
 
 ## 6. Validation checklist before implementation
 
