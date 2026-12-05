@@ -342,6 +342,13 @@ pub struct ZoneSnapshot {
     pub device_identity: String,
     /// Effective icon key (fixed picker set): override or kind/vendor-derived.
     pub icon: String,
+    /// Raw user-set name override (None = none). The effective/re-derived name lives
+    /// on `renderer.name`; exposing the raw override lets a management UI distinguish
+    /// "no override" from an override equal to the derived name, and avoid pinning a
+    /// derived value as a permanent override on an unrelated save.
+    pub name_override: Option<String>,
+    /// Raw user-set icon override (None = none); effective icon is `icon`.
+    pub icon_override: Option<String>,
     /// Whether control of this device is restricted to its host machine.
     pub private: bool,
 }

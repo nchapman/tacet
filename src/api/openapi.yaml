@@ -72,6 +72,22 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Settings" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/devices/hidden:
+    get:
+      summary: List hidden devices (host-only recovery)
+      description: >
+        Returns device settings for every device flagged hidden, so the host UI can
+        un-hide a device it filtered out of the zone listings. Rejected (403) for
+        non-loopback peers so a remote client cannot enumerate hidden devices.
+      responses:
+        "200":
+          description: Hidden device settings
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/DeviceSettings" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/devices/{id}:
     patch:
       summary: Update a device's management settings by stable device identity
@@ -79,6 +95,11 @@ paths:
         Partial update of per-device settings (hide, private, name/icon overrides,
         preferred quality). `{id}` is the snapshot `deviceIdentity`, which is stable
         across zone-projection swaps. Name/icon/quality use `null` to clear an override.
+        The `hidden` and `private` flags are host-only: they may be changed only from a
+        loopback peer (the desktop webview or the host's own browser); a same-host reverse
+        proxy must not forward them (a forwarding header marks the peer as remote). A
+        changed preferred quality is applied to every live projection of the device
+        immediately, and `null` reverts live zones to the default (`original`).
       parameters:
         - name: id
           in: path
@@ -96,6 +117,9 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/DeviceSettings" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+        "403":
+          description: Hide/private flag change attempted from a non-host peer
+          $ref: "#/components/responses/ErrorResponse"
         "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/events:
     get:
@@ -104,6 +128,8 @@ paths:
         Emits named SSE events: snapshot, zone.playback, zone.volume, zone.queue,
         zone.error, zones.updated, settings.updated, qobuz.status, library.updated,
         and resync. Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
+        Events for hidden devices are never emitted (the snapshot, zones.updated and all
+        per-zone events omit them), so a hidden device leaks nothing over this stream.
       parameters:
         - name: zone
           in: query
@@ -1745,7 +1771,7 @@ components:
         name: { type: [string, "null"] }
         icon:
           type: [string, "null"]
-          enum: [speaker, tv, desktop, laptop, phone, cast, home, wifi, "null"]
+          enum: [speaker, tv, desktop, laptop, phone, cast, home, wifi, null]
         audioQuality: { type: [string, "null"] }
     ZoneSnapshot:
       type: object
@@ -1770,6 +1796,12 @@ components:
         eventsActive: { type: boolean }
         deviceIdentity: { type: string, description: Stable device key for PATCH /api/v1/devices/{id} }
         icon: { type: string, description: Effective icon key (override or kind-derived) }
+        nameOverride:
+          type: [string, "null"]
+          description: Raw user-set name override (null = none; the effective renderer.name is derived)
+        iconOverride:
+          type: [string, "null"]
+          description: Raw user-set icon override (null = none; the effective icon is kind-derived)
         private: { type: boolean, description: Control restricted to the device's host machine }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
         activeQuality: { $ref: "#/components/schemas/AudioQuality" }

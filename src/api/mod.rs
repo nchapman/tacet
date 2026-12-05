@@ -307,6 +307,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/info", get(info))
         .route("/api/v1/openapi.yaml", get(openapi_yaml))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
+        .route(
+            "/api/v1/devices/hidden",
+            get(handlers_zones::list_hidden_devices),
+        )
         .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
         .merge(zone_and_player_routes(Arc::clone(&state.manager)))
@@ -830,6 +834,19 @@ fn is_allowed_origin(origin: &str, host: &str, custom_cors: &str) -> bool {
 ///   when the request did not originate from loopback.
 ///
 /// Non-zone and unknown-id paths fall through untouched.
+/// Whether the request genuinely originates from the host machine.
+///
+/// `private` devices are meant to be controllable only locally, so the loopback
+/// test must not be fooled by a same-host reverse proxy (`tailscale serve`,
+/// nginx, Caddy), which always connects to the backend from 127.0.0.1. A genuine
+/// local client never sends a forwarding header, so if one is present the real
+/// peer is remote and we fail closed.
+pub(crate) fn peer_is_local(ip: std::net::IpAddr, headers: &HeaderMap) -> bool {
+    ip.is_loopback()
+        && !headers.contains_key("x-forwarded-for")
+        && !headers.contains_key("forwarded")
+}
+
 async fn zone_visibility_guard(
     State(mgr): State<Arc<QueueManager>>,
     req: Request,
@@ -879,11 +896,11 @@ async fn zone_visibility_guard(
 
     let is_control = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if settings.private && is_control {
-        let loopback = req
+        let local = req
             .extensions()
             .get::<ConnectInfo<std::net::SocketAddr>>()
-            .is_some_and(|c| c.0.ip().is_loopback());
-        if !loopback {
+            .is_some_and(|c| peer_is_local(c.0.ip(), req.headers()));
+        if !local {
             return ApiError::new(
                 StatusCode::FORBIDDEN,
                 "ZONE_PRIVATE",

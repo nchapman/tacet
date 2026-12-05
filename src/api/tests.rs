@@ -42,6 +42,12 @@ fn loopback_info() -> ConnectInfo<std::net::SocketAddr> {
     ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51_001)))
 }
 
+/// Send from loopback. Device hide/private flags are host-only, so tests that set
+/// them must originate from the host peer just like the desktop webview does.
+async fn send_loopback(app: &Router, method: Method, uri: &str, body: &str) -> Response {
+    send_from(app, method, uri, body, loopback_info()).await
+}
+
 async fn json_body(resp: Response) -> serde_json::Value {
     let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
@@ -84,7 +90,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
             .any(|z| z["zoneId"] == zone_id)
     );
 
-    let hide = send(
+    let hide = send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{dev}"),
@@ -127,7 +133,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
     );
 
     // Unhide restores visibility and control (play on an empty queue may 409, never 404).
-    send(
+    send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{dev}"),
@@ -165,7 +171,7 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     let play = format!("/api/v1/zones/{zone_id}/transport/play");
 
     // Opt in to private.
-    let p = send(
+    let p = send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{dev}"),
@@ -201,7 +207,7 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     );
 
     // Opt out -> remote control no longer 403.
-    send(
+    send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{dev}"),
@@ -330,7 +336,7 @@ async fn private_zone_blocks_percent_encoded_control() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev) = register_device(&app, "Enc Dev", "enc_1").await;
-    send(
+    send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{dev}"),
@@ -368,7 +374,7 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     let body = format!(r#"{{"toZoneId":"{tgt_zone}"}}"#);
 
     // Private target: remote transfer is blocked, loopback is not.
-    send(
+    send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{tgt_dev}"),
@@ -389,7 +395,7 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     );
 
     // Hidden target: unreachable -> 404.
-    send(
+    send_loopback(
         &app,
         Method::PATCH,
         &format!("/api/v1/devices/{tgt_dev}"),
@@ -400,6 +406,199 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
         send(&app, Method::POST, &transfer, &body).await.status(),
         StatusCode::NOT_FOUND,
         "transfer into a hidden target must be 404"
+    );
+}
+
+#[tokio::test]
+async fn remote_peer_cannot_change_device_flags() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Flag Dev", "flag_1").await;
+    let play = format!("/api/v1/zones/{zone_id}/transport/play");
+
+    // A remote peer cannot opt a device INTO private.
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"private":true}"#
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+        "remote must not set the private flag"
+    );
+
+    // Host opts in; control is then remote-blocked.
+    assert_eq!(
+        send_loopback(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"private":true}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+    );
+    assert_eq!(
+        send(&app, Method::POST, &play, "").await.status(),
+        StatusCode::FORBIDDEN,
+    );
+
+    // The crux: a remote peer cannot DEFEAT private by opting back out.
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"private":false}"#
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        send(&app, Method::POST, &play, "").await.status(),
+        StatusCode::FORBIDDEN,
+        "private must survive a remote opt-out attempt"
+    );
+
+    // Name/icon/quality carry no security meaning and stay LAN-writable.
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"name":"Renamed","icon":"tv"}"#,
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+    );
+}
+
+#[tokio::test]
+async fn loopback_behind_forwarding_proxy_counts_as_remote() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Proxy Dev", "proxy_1").await;
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+
+    // A same-host reverse proxy (tailscale serve / nginx) reaches the backend from
+    // 127.0.0.1, so loopback alone would wrongly treat its clients as local. The
+    // presence of a forwarding header marks the peer as remote -> control is 403.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/zones/{zone_id}/transport/play"))
+                .header("x-forwarded-for", "100.64.0.1")
+                .extension(loopback_info())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "proxied (X-Forwarded-For) loopback control of a private zone must be blocked"
+    );
+}
+
+#[tokio::test]
+async fn panel_quality_change_applies_to_live_zone() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev) = register_device(&app, "Quality Dev", "qlive_1").await;
+
+    // Setting a preferred quality through the management endpoint must take effect on
+    // the live zone immediately (not only on next registration), matching the picker.
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"audioQuality":"wav"}"#
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+    );
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["audioQuality"].as_str(),
+        Some("wav"),
+        "panel quality must apply live"
+    );
+}
+
+#[tokio::test]
+async fn hidden_devices_are_listable_only_from_the_host() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (_, dev) = register_device(&app, "Ghost", "ghost_1").await;
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":true}"#,
+    )
+    .await;
+
+    // Remote peers cannot enumerate hidden devices (would confirm their existence).
+    assert_eq!(
+        send(&app, Method::GET, "/api/v1/devices/hidden", "")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+    );
+
+    // The host can, so it can recover from an accidental hide.
+    let hidden =
+        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    let ids: Vec<&str> = hidden
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&dev.as_str()),
+        "host must see its hidden devices"
+    );
+
+    // Unhide -> no longer listed.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":false}"#,
+    )
+    .await;
+    let hidden =
+        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    assert!(
+        hidden.as_array().unwrap().iter().all(|d| d["id"] != dev),
+        "unhidden device must leave the list"
     );
 }
 

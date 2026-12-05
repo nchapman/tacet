@@ -150,6 +150,8 @@ pub struct UpdateDeviceRequest {
 /// optional (partial update). Persists to `device_settings` and refreshes zone lists.
 pub async fn update_device(
     State(st): State<Arc<AppState>>,
+    connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Path(device_id): Path<String>,
     raw: Bytes,
 ) -> ApiResult<Json<DeviceSettings>> {
@@ -157,6 +159,21 @@ pub async fn update_device(
         return Err(ApiError::bad_request("invalid device id"));
     }
     let req: UpdateDeviceRequest = parse_strict_json(&raw)?;
+    let quality_changed = req.audio_quality.is_some();
+
+    // Visibility/privacy flags are the mechanism that hides a device or locks control
+    // to its host, so only the host itself may toggle them; a remote peer that could
+    // write them would defeat `private` by simply un-privating the device first. Name,
+    // icon and quality stay LAN-writable (they carry no security meaning).
+    let touches_flags = req.hidden.is_some() || req.private.is_some();
+    if touches_flags && !super::peer_is_local(connect.0.ip(), &headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DEVICE_FLAGS_LOCAL_ONLY",
+            "hide/private can only be changed from the host machine".to_string(),
+            false,
+        ));
+    }
 
     let mut settings = st
         .manager
@@ -207,10 +224,45 @@ pub async fn update_device(
     }
 
     let saved = st.manager.upsert_device_settings(&settings)?;
-    // Note: applying a changed preferred quality to the *live* zone (and startup
-    // restore) is wired in the quality step; here we persist the override only.
-    st.manager.refresh_zones();
+    // Apply a changed preferred quality to every live projection of this identity so
+    // the panel behaves like the picker's PUT /zones/{id}/quality instead of only
+    // taking effect on the device's next registration. Null clears the override,
+    // reverting live zones to the default (Original), matching startup restore.
+    if quality_changed {
+        let live_q = saved
+            .audio_quality
+            .as_deref()
+            .and_then(AudioQuality::parse)
+            .unwrap_or(AudioQuality::Original);
+        for zone_id in st.manager.zones_for_identity(&device_id) {
+            if let Err(e) = st.manager.set_audio_quality(&zone_id, live_q).await {
+                tracing::debug!(zone = %zone_id, error = %e, "live quality update skipped");
+            }
+        }
+    } else {
+        st.manager.refresh_zones();
+    }
     Ok(Json(saved))
+}
+
+/// Host-only recovery list of hidden devices so they can be un-hidden from the UI.
+/// Hidden devices are deliberately absent from every zone listing, so without this
+/// the only escape is a raw API call. Returns 403 to non-local peers, which also
+/// avoids confirming the existence of hidden devices to remote clients.
+pub async fn list_hidden_devices(
+    State(st): State<Arc<AppState>>,
+    connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<DeviceSettings>>> {
+    if !super::peer_is_local(connect.0.ip(), &headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DEVICE_FLAGS_LOCAL_ONLY",
+            "hidden devices are listed only to the host machine".to_string(),
+            false,
+        ));
+    }
+    Ok(Json(st.manager.list_hidden_device_settings()))
 }
 
 fn remember_manual_renderer(st: &AppState, raw_url: &str) {
@@ -642,6 +694,7 @@ struct TransferZoneReq {
 pub async fn transfer_zone(
     State(st): State<Arc<AppState>>,
     connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Path(from_zone_id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
@@ -653,14 +706,14 @@ pub async fn transfer_zone(
     // The router-level guard only sees the source zone in the path; enforce the same
     // hidden/private rules on the body-supplied target so a remote peer cannot drive a
     // hidden or private device by transferring *into* it.
-    let loopback = connect.0.ip().is_loopback();
+    let local = super::peer_is_local(connect.0.ip(), &headers);
     if st.manager.is_zone_hidden(&to_zone_id) {
         return Err(ApiError::not_found(
             "ZONE_NOT_FOUND",
             format!("zone {to_zone_id:?} not found"),
         ));
     }
-    if !loopback && st.manager.is_zone_private(&to_zone_id) {
+    if !local && st.manager.is_zone_private(&to_zone_id) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "ZONE_PRIVATE",
@@ -780,6 +833,11 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
         })
         .unwrap_or_default();
     let rx = st.manager.subscribe();
+    // Hidden devices must be "unreachable, not cosmetic": drop their per-zone events
+    // at the SSE boundary so a hidden-but-still-playing device does not leak its
+    // now-playing/volume/queue metadata to subscribers. list_zones already omits it
+    // from the initial snapshot and zones.updated payloads.
+    let mgr = st.manager.clone();
 
     // Build initial snapshot event matching OpenAPI SnapshotEvent
     let zones = if zone_filters.is_empty() {
@@ -817,8 +875,8 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
     let shutdown = st.shutdown.clone();
     let stream = futures_util::stream::once(async move { Ok::<_, Infallible>(init_event) }).chain(
         futures_util::stream::unfold(
-            (rx, zone_filters, shutdown, false),
-            |(mut rx, filters, shutdown, done)| async move {
+            (rx, zone_filters, shutdown, mgr, false),
+            |(mut rx, filters, shutdown, mgr, done)| async move {
                 if done {
                     return None;
                 }
@@ -828,6 +886,9 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
                         _ = shutdown.cancelled() => return None,
                         res = rx.recv() => match res {
                             Ok(ev) => {
+                                if !ev.zone_id.is_empty() && mgr.is_zone_hidden(&ev.zone_id) {
+                                    continue;
+                                }
                                 if !filters.is_empty()
                                     && !ev.zone_id.is_empty()
                                     && !filters.iter().any(|f| f == &ev.zone_id)
@@ -839,13 +900,13 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
                                     .id(ev.id.to_string())
                                     .event(ev.event_type)
                                     .data(data_str);
-                                return Some((Ok(sse_ev), (rx, filters, shutdown, false)));
+                                return Some((Ok(sse_ev), (rx, filters, shutdown, mgr, false)));
                             }
                             Err(RecvError::Lagged(_)) => {
                                 let resync = SseEvent::default()
                                     .event("resync")
                                     .data(serde_json::json!({ "reason": "subscriber_lagged" }).to_string());
-                                return Some((Ok(resync), (rx, filters, shutdown, true)));
+                                return Some((Ok(resync), (rx, filters, shutdown, mgr, true)));
                             }
                             Err(RecvError::Closed) => return None,
                         }

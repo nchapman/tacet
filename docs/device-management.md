@@ -85,25 +85,46 @@ survive protocol-projection swaps and reboots.
 - **Hard, not cosmetic:** hidden devices are dropped from `list_zones` /
   snapshots **and** control routes reject them (404). If it can still be
   addressed, it isn't really hidden.
+- **Events are gated too:** the SSE stream drops every per-zone event whose zone
+  resolves to a hidden device (the initial snapshot and `zones.updated` already
+  use the filtered `list_zones`). Otherwise a hidden-but-still-playing device
+  would leak its now-playing / volume / queue metadata to subscribers.
 - Discovery still runs (cheap, so it reappears if unhidden) but the zone is
   filtered at the snapshot boundary and gated at the control boundary by
   `device_settings(id).hidden`.
+- **Recovery is host-only:** since hidden devices vanish from every listing, a
+  device could otherwise never be un-hidden from the UI. `GET
+  /api/v1/devices/hidden` returns the hidden rows **only to a loopback peer**
+  (403 otherwise, so it never confirms existence to remote clients); the
+  settings panel surfaces them with an **Unhide** action.
 
 ## 5. Private
 
-- **What it means:** control of a private zone is accepted **only from loopback**
-  (the machine running the server). Read/visibility unchanged — others still see
-  it but can't command it.
+- **What it means:** control of a private zone is accepted **only from the host
+  machine**. Read/visibility unchanged — others still see it but can't command it.
 - **Opt-in:** `private` defaults to **off** — every device just works as an
   endpoint out of the box; the user turns it on per local player.
-- **Why it's feasible now:** we just wired `ConnectInfo<SocketAddr>`. The control
-  routes read the request's source IP; if the target zone's device is `private`
-  and the source isn't loopback → **403**.
-- **Caveat (accept for v1):** strict loopback also blocks your *own* phone/
-  laptop reaching that desktop player over Tailscale. That's correct per
-  "same machine," but document it. A later "owner identity" concept could relax
-  it; no such concept exists today (tacet is single-user LAN-trust — only
-  CORS/CSRF middleware, no per-zone auth).
+- **Why it's feasible now:** `ConnectInfo<SocketAddr>` gives the peer address.
+  If a zone's device is `private` and the control source isn't the host → **403**.
+  This is enforced at a single router chokepoint (`zone_visibility_guard`) that
+  percent-decodes the path id to match the handler, **plus** on the transfer
+  endpoint, whose target zone arrives in the **body** (so it can't be caught by a
+  path-segment guard) — transferring *into* a hidden/private target is 404/403.
+- **Host means host, not "looks local":** a same-host reverse proxy
+  (`tailscale serve`, nginx, Caddy) always connects to the backend from
+  127.0.0.1, so raw loopback would wrongly treat its remote clients as local.
+  The `peer_is_local` test therefore fails closed: a loopback peer carrying
+  `X-Forwarded-For` / `Forwarded` is treated as **remote**.
+- **The flags protect themselves:** if any LAN peer could flip `private`/`hidden`
+  off, they could simply un-private a device and then control it — so changing
+  those two fields via `PATCH /api/v1/devices/{id}` is also restricted to the
+  host (`peer_is_local`), 403 otherwise. Name/icon/quality stay LAN-writable (no
+  security meaning). This is what makes `private` an actual boundary rather than
+  a hint for honest clients.
+- **Caveat (accept for v1):** strict host-only also blocks your *own* phone/
+  laptop from managing or commanding that desktop player over Tailscale. That's
+  correct per "same machine." A later "owner identity" concept could relax it;
+  no such concept exists today (tacet is single-user LAN-trust — CORS/CSRF only).
 
 ## 6. Naming (the actual network-ugly part)
 
@@ -144,13 +165,19 @@ startup restore resolve through the device id instead of zone id. The global
 
 ## 7. API
 
-- Surface on the existing zone snapshot: add the **effective** `name`/`icon`
-  (post-override), the `hidden`/`private` booleans, and the raw `id` used as the
-  settings key. None of these exist today — this is new snapshot state.
+- Surface on the existing zone snapshot: the **effective** `name`/`icon`
+  (post-override), the `hidden`/`private` booleans, the raw `id` used as the
+  settings key (`deviceIdentity`), and the **raw** `nameOverride`/`iconOverride`
+  (null when there is none). The raw overrides let the panel seed from what the
+  user actually set — seeding from the *effective* value would pin a derived
+  name/icon as a permanent override on any unrelated save.
 - `PATCH /api/v1/devices/{id}` — body `{ hidden?, private?, name?, icon?,
-  audioQuality? }`, upserts one `device_settings` row. Emit `zones.updated` so
-  open sessions refresh.
-- No new GET needed (the snapshot carries it); no new discovery plumbing.
+  audioQuality? }`; **omitted = leave, `null` = clear** (name/icon/quality).
+  Upserts one `device_settings` row. Emit `zones.updated` so open sessions
+  refresh. A changed `audioQuality` is applied to every live projection of the
+  device immediately (matching the picker), not only on next registration.
+  `hidden`/`private` are host-only (403 to remote peers, §5).
+- `GET /api/v1/devices/hidden` — host-only recovery list of hidden devices (§4).
 
 ---
 

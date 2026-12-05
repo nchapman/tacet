@@ -275,6 +275,40 @@ impl Manager {
             .is_some_and(|s| s.hidden)
     }
 
+    /// All devices flagged hidden, from the authoritative settings cache. Used by the
+    /// host-only recovery endpoint so a device can be un-hidden from the UI (hidden
+    /// devices are otherwise filtered out of every zone listing).
+    pub fn list_hidden_device_settings(&self) -> Vec<DeviceSettings> {
+        self.device_settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| s.hidden)
+            .cloned()
+            .collect()
+    }
+
+    /// All currently-registered zone ids whose stable identity matches `identity`.
+    /// A single physical device can project more than one zone (UPnP + OpenHome);
+    /// used to apply a preferred quality change to every live projection.
+    pub fn zones_for_identity(&self, identity: &str) -> Vec<String> {
+        self.zones
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, z)| {
+                let info = z
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ctrl
+                    .info();
+                Self::device_identity(&info) == identity
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Re-emit the current (visibility-filtered) zone list so open SSE sessions
     /// refresh after a device's settings change (hide/unhide, rename, privacy).
     pub fn refresh_zones(&self) {
@@ -751,6 +785,8 @@ impl Manager {
             events_active: self.events_active(zone_id, &zi.ctrl),
             device_identity: device,
             icon,
+            name_override: settings.as_ref().and_then(|s| s.name.clone()),
+            icon_override: settings.as_ref().and_then(|s| s.icon.clone()),
             private,
         }
     }
