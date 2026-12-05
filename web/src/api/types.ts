@@ -299,6 +299,11 @@ export interface DeviceSettings {
   updatedAt: number;
 }
 
+export interface HiddenDevice extends DeviceSettings {
+  /** Resolved by the server; absent on older servers. */
+  displayName?: string;
+}
+
 // Partial update: omit a field to leave it unchanged; null clears name/icon/quality.
 export interface UpdateDeviceRequest {
   hidden?: boolean;

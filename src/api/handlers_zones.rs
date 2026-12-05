@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, Track};
@@ -141,9 +141,15 @@ pub struct UpdateDeviceRequest {
     pub hidden: Option<bool>,
     pub private: Option<bool>,
     /// `Some(Some(s))` set, `Some(None)` clear (fall back to derived), `None` leave.
+    #[serde(default, deserialize_with = "nullable_name")]
     pub name: Option<Option<String>>,
     pub icon: Option<Option<String>>,
     pub audio_quality: Option<Option<String>>,
+}
+
+// Serde otherwise treats both explicit null and a missing field as outer None.
+fn nullable_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 /// Update a device's management settings by stable device identity. All fields are
@@ -194,6 +200,9 @@ pub async fn update_device(
         .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
 
     if let Some(hidden) = req.hidden {
+        if hidden && let Some(name) = st.manager.live_device_names().remove(&device_id) {
+            settings.last_known_name = Some(name);
+        }
         settings.hidden = hidden;
     }
     if let Some(private) = req.private {
@@ -270,6 +279,14 @@ pub async fn update_device(
     Ok(Json(saved))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenDevice {
+    #[serde(flatten)]
+    settings: DeviceSettings,
+    display_name: String,
+}
+
 /// Host-only recovery list of hidden devices so they can be un-hidden from the UI.
 /// Hidden devices are deliberately absent from every zone listing, so without this
 /// the only escape is a raw API call. Returns 403 to non-local peers, which also
@@ -278,7 +295,7 @@ pub async fn list_hidden_devices(
     State(st): State<Arc<AppState>>,
     connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
-) -> ApiResult<Json<Vec<DeviceSettings>>> {
+) -> ApiResult<Json<Vec<HiddenDevice>>> {
     if !super::peer_is_local(connect.0.ip(), &headers) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -287,7 +304,25 @@ pub async fn list_hidden_devices(
             false,
         ));
     }
-    Ok(Json(st.manager.list_hidden_device_settings()))
+    let live = st.manager.live_device_names();
+    Ok(Json(
+        st.manager
+            .list_hidden_device_settings()
+            .into_iter()
+            .map(|settings| {
+                let derived = live.get(&settings.id).or(settings.last_known_name.as_ref());
+                let display_name = crate::device_naming::effective_name(
+                    settings.name.as_deref(),
+                    derived.map_or("", String::as_str),
+                    &settings.id,
+                );
+                HiddenDevice {
+                    settings,
+                    display_name,
+                }
+            })
+            .collect(),
+    ))
 }
 
 fn remember_manual_renderer(st: &AppState, raw_url: &str) {

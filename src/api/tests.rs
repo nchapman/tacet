@@ -701,6 +701,8 @@ async fn hidden_devices_are_listable_only_from_the_host() {
         "host must see its hidden devices"
     );
 
+    assert_eq!(hidden[0]["displayName"], "Ghost");
+
     // Unhide -> no longer listed.
     send_loopback(
         &app,
@@ -715,6 +717,78 @@ async fn hidden_devices_are_listable_only_from_the_host() {
         hidden.as_array().unwrap().iter().all(|d| d["id"] != dev),
         "unhidden device must leave the list"
     );
+}
+
+async fn hidden_list(app: &Router) -> serde_json::Value {
+    let resp = send_loopback(app, Method::GET, "/api/v1/devices/hidden", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    json_body(resp).await
+}
+
+#[tokio::test]
+async fn hidden_display_name_survives_disconnect_without_pinning_override() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let app = || {
+        let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+        mgr.load_device_settings();
+        build_router(AppState::new(
+            Arc::clone(&cat),
+            None,
+            mgr,
+            None,
+            String::new(),
+        ))
+    };
+    let online = app();
+    let (_, dev, _) = register_device(&online, "Studio", "studio_1").await;
+    let uri = format!("/api/v1/devices/{dev}");
+    send_loopback(&online, Method::PATCH, &uri, r#"{"name":"Office"}"#).await;
+    let saved = send_loopback(
+        &online,
+        Method::PATCH,
+        &uri,
+        r#"{"hidden":true,"icon":"tv"}"#,
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let mut expected = json_body(saved).await;
+    assert_eq!(expected["name"], "Office");
+    expected["displayName"] = "Office".into();
+    assert_eq!(hidden_list(&online).await[0], expected);
+
+    // Reload settings from SQLite into a manager with no live renderers.
+    let restored = app();
+    assert_eq!(hidden_list(&restored).await[0], expected);
+    send_loopback(&restored, Method::PATCH, &uri, r#"{"name":null}"#).await;
+    let hidden = hidden_list(&restored).await;
+    assert!(hidden[0]["name"].is_null());
+    assert_eq!(hidden[0]["displayName"], "Studio");
+
+    // A returning (still hidden) renderer's current name beats the stored one.
+    let resp = send(
+        &restored,
+        Method::POST,
+        "/api/v1/players",
+        r#"{"name":"New Studio","playerId":"studio_1"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(hidden_list(&restored).await[0]["displayName"], "New Studio");
+}
+
+#[tokio::test]
+async fn hidden_device_without_known_name_falls_back_to_id() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    send_loopback(
+        &app,
+        Method::PATCH,
+        "/api/v1/devices/missing",
+        r#"{"hidden":true}"#,
+    )
+    .await;
+    assert_eq!(hidden_list(&app).await[0]["displayName"], "missing");
 }
 
 #[tokio::test]

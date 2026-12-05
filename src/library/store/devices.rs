@@ -23,6 +23,9 @@ pub struct DeviceSettings {
     pub audio_quality: Option<String>,
     pub last_seen: i64,
     pub updated_at: i64,
+    /// Derived renderer name at hide time, never a user override.
+    #[serde(skip)]
+    pub last_known_name: Option<String>,
 }
 
 impl DeviceSettings {
@@ -36,6 +39,7 @@ impl DeviceSettings {
             audio_quality: None,
             last_seen: 0,
             updated_at: 0,
+            last_known_name: None,
         }
     }
 }
@@ -45,7 +49,7 @@ impl LibraryStore {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
         let mut stmt = conn.prepare(
-            "SELECT id, hidden, private, name, icon, audio_quality, last_seen, updated_at
+            "SELECT id, hidden, private, name, icon, audio_quality, last_seen, updated_at, last_known_name
              FROM device_settings",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -58,6 +62,7 @@ impl LibraryStore {
                 audio_quality: r.get(5)?,
                 last_seen: r.get(6)?,
                 updated_at: r.get(7)?,
+                last_known_name: r.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -72,7 +77,7 @@ impl LibraryStore {
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
         let row = conn
             .query_row(
-                "SELECT id, hidden, private, name, icon, audio_quality, last_seen, updated_at
+                "SELECT id, hidden, private, name, icon, audio_quality, last_seen, updated_at, last_known_name
                  FROM device_settings WHERE id = ?1",
                 params![id],
                 |r| {
@@ -85,6 +90,7 @@ impl LibraryStore {
                         audio_quality: r.get(5)?,
                         last_seen: r.get(6)?,
                         updated_at: r.get(7)?,
+                        last_known_name: r.get(8)?,
                     })
                 },
             )
@@ -98,8 +104,8 @@ impl LibraryStore {
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
         let now = Utc::now().timestamp();
         conn.execute(
-            "INSERT INTO device_settings(id, hidden, private, name, icon, audio_quality, last_seen, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO device_settings(id, hidden, private, name, icon, audio_quality, last_seen, updated_at, last_known_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                  hidden = excluded.hidden,
                  private = excluded.private,
@@ -107,7 +113,8 @@ impl LibraryStore {
                  icon = excluded.icon,
                  audio_quality = excluded.audio_quality,
                  last_seen = excluded.last_seen,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at,
+                 last_known_name = excluded.last_known_name",
             params![
                 s.id,
                 i64::from(s.hidden),
@@ -117,6 +124,7 @@ impl LibraryStore {
                 s.audio_quality,
                 s.last_seen,
                 now,
+                s.last_known_name,
             ],
         )?;
         let mut saved = s.clone();
@@ -128,6 +136,30 @@ impl LibraryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_hidden_row_survives_last_known_name_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let path = db.to_str().unwrap();
+        drop(LibraryStore::open(path).unwrap());
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("ALTER TABLE device_settings DROP COLUMN last_known_name;
+            DELETE FROM schema_migrations WHERE version = 9;
+            PRAGMA user_version = 8;
+            INSERT INTO device_settings(id, hidden, private, name, icon, audio_quality, last_seen, updated_at)
+            VALUES ('legacy', 1, 1, 'Office', 'tv', 'wav', 10, 20);").unwrap();
+        drop(conn);
+
+        let store = LibraryStore::open(path).unwrap();
+        let row = store.get_device_settings("legacy").unwrap().unwrap();
+        assert!(row.hidden && row.private);
+        assert_eq!(row.name.as_deref(), Some("Office"));
+        assert_eq!(row.icon.as_deref(), Some("tv"));
+        assert_eq!(row.audio_quality.as_deref(), Some("wav"));
+        assert_eq!((row.last_seen, row.updated_at), (10, 20));
+        assert_eq!(row.last_known_name, None);
+    }
 
     #[test]
     fn device_settings_round_trip_and_overwrite() {

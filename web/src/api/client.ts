@@ -45,6 +45,7 @@ import type {
   PlaylistTrackInput,
   Settings,
   DeviceSettings,
+  HiddenDevice,
   UpdateDeviceRequest,
   SnapshotEvent,
   StartRadioRequest,
@@ -438,7 +439,7 @@ export class TacetClient {
   }
 
   /** Host-only: list devices flagged hidden so they can be un-hidden from the UI. */
-  listHiddenDevices(opts?: RequestOptions): Promise<DeviceSettings[]> {
+  listHiddenDevices(opts?: RequestOptions): Promise<HiddenDevice[]> {
     return this.request("/api/v1/devices/hidden", { method: "GET" }, undefined, opts);
   }
 

@@ -288,6 +288,15 @@ impl Manager {
             .collect()
     }
 
+    /// Raw friendly names, including hidden renderers and excluding user overrides.
+    pub fn live_device_names(&self) -> HashMap<String, String> {
+        self.list_renderers()
+            .into_iter()
+            .filter(|info| !info.name.trim().is_empty())
+            .map(|info| (Self::device_identity(&info), info.name.trim().to_owned()))
+            .collect()
+    }
+
     /// All currently-registered zone ids whose stable identity matches `identity`.
     /// A single physical device can project more than one zone (UPnP + OpenHome);
     /// used to apply a preferred quality change to every live projection.

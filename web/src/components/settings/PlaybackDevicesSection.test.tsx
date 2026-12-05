@@ -129,6 +129,23 @@ describe("PlaybackDevicesSection", () => {
     expect(document.body.textContent).toContain("Edit device");
   });
 
+  it.each([
+    { name: "Old name", displayName: "Kitchen", expected: "Kitchen" },
+    { name: null, displayName: "uuid:gone", expected: "uuid:gone" },
+    { name: "Garage", displayName: undefined, expected: "Garage" },
+    { name: null, displayName: undefined, expected: "uuid:gone" },
+  ])("labels a hidden device with displayName=$displayName and name=$name", async ({ name, displayName, expected }) => {
+    const id = "uuid:gone";
+    listHiddenDevices.mockResolvedValueOnce([{ id, name, displayName, hidden: true }]);
+    await render(
+      <PlaybackDevicesSection zones={[]} discovering={false} onDiscover={() => {}} onOpenConnect={() => {}} />,
+    );
+    await act(flush);
+    const row = container.querySelector("li");
+    expect(row?.textContent).toContain(expected);
+    expect(row?.textContent?.split(id)).toHaveLength(2); // ID appears once, as label or secondary text.
+  });
+
   it("lists host-hidden devices for recovery and unhides on demand", async () => {
     listHiddenDevices.mockResolvedValueOnce([{ id: "uuid:gone", name: "Garage", hidden: true }]);
     await render(

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Cast, EyeOff, Lock, MonitorPlay, Pencil, Plus, Radio, RefreshCw, Speaker, Wifi, type LucideIcon } from "lucide-react";
 import { fmtCount } from "@/api/format";
 import { tacetClient } from "@/api/client";
-import type { DeviceSettings, ZoneSnapshot } from "@/api/types";
+import type { HiddenDevice, ZoneSnapshot } from "@/api/types";
 import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
@@ -42,7 +42,7 @@ export function PlaybackDevicesSection({
   // separately and allow unhiding. Empty for non-host viewers (endpoint 403s).
   // Re-fetch when the visible zone count changes so a device hidden during the
   // session (not just before mount) surfaces here for recovery.
-  const [hidden, setHidden] = useState<DeviceSettings[]>([]);
+  const [hidden, setHidden] = useState<HiddenDevice[]>([]);
   const [hiddenError, setHiddenError] = useState<string | null>(null);
   const visibleCount = zones.length;
   useEffect(() => {
@@ -194,24 +194,29 @@ export function PlaybackDevicesSection({
             Hidden devices ({hidden.length})
           </div>
           <ul className="space-y-1">
-            {hidden.map((d) => (
-              <li
-                key={d.id}
-                className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-sm text-white/80">{d.name || d.id}</div>
-                  <div className="truncate text-[11px] text-muted-foreground">{d.id}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => unhide(d.id)}
-                  className="shrink-0 rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground cursor-pointer"
+            {hidden.map((d) => {
+              const label = d.displayName || d.name || d.id;
+              return (
+                <li
+                  key={d.id}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2"
                 >
-                  Unhide
-                </button>
-              </li>
-            ))}
+                  <div className="min-w-0">
+                    <div className="truncate text-sm text-white/80">{label}</div>
+                    {label !== d.id ? (
+                      <div className="truncate text-[11px] text-muted-foreground">{d.id}</div>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => unhide(d.id)}
+                    className="shrink-0 rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground cursor-pointer"
+                  >
+                    Unhide
+                  </button>
+                </li>
+              );
+            })}
           </ul>
           {hiddenError ? (
             <p className="mt-1 text-[11px] text-red-400" role="alert">

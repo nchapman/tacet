@@ -444,6 +444,11 @@ CREATE TABLE IF NOT EXISTS device_settings (
 );
 "#,
     },
+    Migration {
+        version: 9,
+        name: "device_last_known_name",
+        sql: "ALTER TABLE device_settings ADD COLUMN last_known_name TEXT;",
+    },
 ];
 
 /// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).
