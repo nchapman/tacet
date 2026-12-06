@@ -2,7 +2,7 @@ import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker } from "l
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
-import type { RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { Group, RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
 import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
@@ -46,6 +46,12 @@ interface PlayerBarProps {
   onOpenArtist?: (artist: string) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
   radioLoadingKey?: string | null;
+  /** Existing Songcast groups + orchestration, rendered inside the device picker. */
+  groups: Group[];
+  onCreateGroup: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
+  onDeleteGroup: (groupId: string) => Promise<boolean>;
+  onRelinkGroup: (groupId: string) => Promise<boolean>;
+  onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
 }
 
 export const PlayerBar = memo(function PlayerBar({
@@ -73,6 +79,11 @@ export const PlayerBar = memo(function PlayerBar({
   onOpenArtist,
   onStartRadio,
   radioLoadingKey,
+  groups,
+  onCreateGroup,
+  onDeleteGroup,
+  onRelinkGroup,
+  onSetZoneVolume,
 }: PlayerBarProps) {
   const [scrubPos, setScrubPos] = useState<number | null>(null);
   const [volDraft, setVolDraft] = useState<number | null>(null);
@@ -278,6 +289,11 @@ export const PlayerBar = memo(function PlayerBar({
                 canTransfer={canTransfer}
                 onDone={() => setDevicePopoverOpen(false)}
                 onEditZone={openDeviceEditor}
+                groups={groups}
+                onCreateGroup={onCreateGroup}
+                onDeleteGroup={onDeleteGroup}
+                onRelinkGroup={onRelinkGroup}
+                onSetZoneVolume={onSetZoneVolume}
               />
             </PopoverContent>
           </Popover>
@@ -438,6 +454,11 @@ export const PlayerBar = memo(function PlayerBar({
         onJumpItem={onJumpItem}
         onOpenAlbum={onOpenAlbum}
         onOpenArtist={onOpenArtist}
+        groups={groups}
+        onCreateGroup={onCreateGroup}
+        onDeleteGroup={onDeleteGroup}
+        onRelinkGroup={onRelinkGroup}
+        onSetZoneVolume={onSetZoneVolume}
         onEditZone={(zone, isLocal) => {
           // Close the full-screen surface first, then open the dialog (same
           // close-then-act pattern as onOpenConnect).

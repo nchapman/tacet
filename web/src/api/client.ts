@@ -64,6 +64,10 @@ import type {
   ZoneSnapshot,
   ZonesResponse,
   ZonesUpdatedEvent,
+  CreateGroupRequest,
+  GroupsResponse,
+  GroupResponse,
+  GroupsUpdatedEvent,
 } from "./types";
 
 export class TacetAPIError extends Error {
@@ -89,6 +93,7 @@ export interface EventHandlers {
   onQueue?: (ev: QueueEvent) => void;
   onZoneError?: (ev: ZoneErrorEvent) => void;
   onZonesUpdated?: (ev: ZonesUpdatedEvent) => void;
+  onGroupsUpdated?: (ev: GroupsUpdatedEvent) => void;
   onSettingsUpdated?: (ev: Settings) => void;
   onQobuzStatus?: (ev: QobuzStatus) => void;
   onLibraryUpdated?: (ev: LibraryStatus) => void;
@@ -460,6 +465,23 @@ export class TacetClient {
     return this.request(`/api/v1/zones/${encodeURIComponent(zoneId)}`, { method: "DELETE" }, undefined, opts);
   }
 
+  // Multi-room groups (Songcast)
+  listGroups(opts?: RequestOptions): Promise<GroupsResponse> {
+    return this.request("/api/v1/groups", {}, undefined, opts);
+  }
+
+  createGroup(body: CreateGroupRequest, opts?: RequestOptions): Promise<GroupResponse> {
+    return this.request("/api/v1/groups", { method: "POST", body: JSON.stringify(body) }, undefined, opts);
+  }
+
+  deleteGroup(groupId: string, opts?: RequestOptions): Promise<GroupResponse> {
+    return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }, undefined, opts);
+  }
+
+  relinkGroup(groupId: string, opts?: RequestOptions): Promise<GroupsResponse> {
+    return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}/relink`, { method: "POST" }, undefined, opts);
+  }
+
   // Live SSE stream
   subscribeEvents(handlers: EventHandlers, zoneIds?: string[]): () => void {
     const ES = this.eventSourceImpl ?? globalThis.EventSource;
@@ -485,6 +507,7 @@ export class TacetClient {
     bind<QueueEvent>("zone.queue", handlers.onQueue);
     bind<ZoneErrorEvent>("zone.error", handlers.onZoneError);
     bind<ZonesUpdatedEvent>("zones.updated", handlers.onZonesUpdated);
+    bind<GroupsUpdatedEvent>("groups.updated", handlers.onGroupsUpdated);
     bind<Settings>("settings.updated", handlers.onSettingsUpdated);
     bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);

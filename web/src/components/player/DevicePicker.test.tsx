@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ZoneSnapshot } from "@/api/types";
+import type { Group, ZoneSnapshot } from "@/api/types";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
 
 const { DeviceList } = await import("./DevicePicker");
@@ -79,6 +79,43 @@ function browserPlayer(over: Partial<BrowserPlayerController> = {}): BrowserPlay
   };
 }
 
+function songcastZone(
+  zoneId: string,
+  name: string,
+  caps: { sender?: boolean; receiver?: boolean },
+): ZoneSnapshot {
+  const base = zone(zoneId, name);
+  return {
+    ...base,
+    renderer: {
+      ...base.renderer,
+      kind: "openhome",
+      songcastSender: caps.sender ?? false,
+      songcastReceiver: caps.receiver ?? false,
+    },
+  };
+}
+
+function makeGroup(
+  id: string,
+  name: string,
+  leaderZoneId: string,
+  members: Array<[string, string, boolean]>,
+): Group {
+  return {
+    id,
+    name,
+    technology: "songcast",
+    leaderZoneId,
+    members: members.map(([zoneId, memberName, leader]) => ({
+      zoneId,
+      deviceIdentity: zoneId,
+      name: memberName,
+      leader,
+    })),
+  };
+}
+
 interface HarnessProps {
   zones: ZoneSnapshot[];
   browserPlayer?: BrowserPlayerController;
@@ -86,6 +123,8 @@ interface HarnessProps {
   onEditZone?: (zone: ZoneSnapshot, isLocal: boolean) => void;
   onTransferZone?: (toZoneId: string) => Promise<boolean>;
   canTransfer?: boolean;
+  groups?: Group[];
+  onCreateGroup?: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
 }
 
 function harness({
@@ -95,6 +134,8 @@ function harness({
   onEditZone,
   onTransferZone,
   canTransfer,
+  groups,
+  onCreateGroup,
 }: HarnessProps) {
   return (
     <DeviceList
@@ -109,6 +150,11 @@ function harness({
       canTransfer={canTransfer}
       onDone={onDone}
       onEditZone={onEditZone ?? (() => {})}
+      groups={groups ?? []}
+      onCreateGroup={onCreateGroup ?? (async () => undefined)}
+      onDeleteGroup={async () => true}
+      onRelinkGroup={async () => true}
+      onSetZoneVolume={async () => undefined}
     />
   );
 }
@@ -212,5 +258,115 @@ describe("DeviceList output selector", () => {
     // while a single Cast device keeps the cast glyph.
     expect(container.querySelector(".lucide-users")).toBeTruthy();
     expect(container.querySelector(".lucide-cast")).toBeTruthy();
+  });
+
+  it("offers a Group action only on sender-capable speakers", async () => {
+    await render(
+      harness({
+        zones: [
+          songcastZone("openhome:lead", "Kitchen", { sender: true, receiver: true }),
+          songcastZone("openhome:follow", "Office", { receiver: true }),
+          zone("uuid:plain", "Hallway"),
+        ],
+      }),
+    );
+    await act(flush);
+    // The clicked zone leads a Songcast group, so only senders get the grouping
+    // action: a receiver-only speaker (still offered as a follower in the picker)
+    // and a plain UPnP renderer have none — absence is the message.
+    expect(container.querySelector('[aria-label="Group Kitchen with other speakers"]')).toBeTruthy();
+    expect(container.querySelector('[aria-label="Group Office with other speakers"]')).toBeNull();
+    expect(container.querySelector('[aria-label^="Group Hallway"]')).toBeNull();
+  });
+
+  it("renders existing groups as output rows named after their members", async () => {
+    await render(
+      harness({
+        zones: [
+          songcastZone("openhome:lead", "Kitchen", { sender: true }),
+          songcastZone("openhome:follow", "Office", { receiver: true }),
+        ],
+        groups: [
+          makeGroup("songcast:1", "Kitchen + Office", "openhome:lead", [
+            ["openhome:lead", "Kitchen", true],
+            ["openhome:follow", "Office", false],
+          ]),
+        ],
+      }),
+    );
+    await act(flush);
+    expect(container.textContent).toContain("Groups");
+    expect(container.textContent).toContain("Kitchen + Office");
+  });
+
+  it("opens the grouping picker listing only ungrouped Songcast receivers", async () => {
+    await render(
+      harness({
+        zones: [
+          songcastZone("openhome:lead", "Kitchen", { sender: true, receiver: true }),
+          songcastZone("openhome:follow", "Office", { receiver: true }),
+          songcastZone("openhome:grouped", "Bedroom", { receiver: true }),
+        ],
+        groups: [
+          makeGroup("songcast:1", "Kitchen + Bedroom", "openhome:lead", [
+            ["openhome:lead", "Kitchen", true],
+            ["openhome:grouped", "Bedroom", false],
+          ]),
+        ],
+      }),
+    );
+    await act(flush);
+    const grp = container.querySelector<HTMLButtonElement>('[aria-label="Group Kitchen with other speakers"]');
+    expect(grp).toBeTruthy();
+    await act(async () => {
+      grp!.click();
+      await flush();
+    });
+    // The picker states the group type once and offers the ungrouped receiver (Office);
+    // the already-grouped Bedroom is not listed.
+    expect(container.textContent).toContain("Songcast endpoints");
+    expect(container.textContent).toContain("Office");
+    expect(container.textContent).not.toContain("Bedroom");
+  });
+
+  it("creates a group from the leader and the selected candidates", async () => {
+    const created: Array<[string[], string]> = [];
+    await render(
+      harness({
+        zones: [
+          songcastZone("openhome:lead", "Kitchen", { sender: true, receiver: true }),
+          songcastZone("openhome:follow", "Office", { receiver: true }),
+        ],
+        onCreateGroup: async (memberZoneIds, leaderZoneId) => {
+          created.push([memberZoneIds, leaderZoneId ?? ""]);
+          return makeGroup("songcast:new", "Kitchen + Office", leaderZoneId ?? "openhome:lead", []);
+        },
+      }),
+    );
+    await act(flush);
+    const grp = container.querySelector<HTMLButtonElement>('[aria-label="Group Kitchen with other speakers"]');
+    await act(async () => {
+      grp!.click();
+      await flush();
+    });
+    const office = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Office"),
+    );
+    expect(office).toBeTruthy();
+    await act(async () => {
+      office!.click();
+      await flush();
+    });
+    const createBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Create group"),
+    );
+    expect(createBtn).toBeTruthy();
+    await act(async () => {
+      createBtn!.click();
+      await flush();
+    });
+    expect(created.length).toBe(1);
+    expect(created[0][0]).toEqual(["openhome:lead", "openhome:follow"]);
+    expect(created[0][1]).toEqual("openhome:lead");
   });
 });

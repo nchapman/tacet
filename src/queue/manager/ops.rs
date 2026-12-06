@@ -751,6 +751,54 @@ impl Manager {
         }
     }
 
+    /// The Songcast leader URI for a zone, if the device exposes `Sender:1`.
+    pub async fn songcast_presentation_url(&self, zone_id: &str) -> Result<Option<String>> {
+        let z = self
+            .get_zone(zone_id)
+            .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
+        let ctrl = Arc::clone(&z.inner.lock().unwrap_or_else(|e| e.into_inner()).ctrl);
+        let sc = ctrl
+            .as_songcast_controller()
+            .ok_or_else(|| {
+                QueueError::CapabilityUnsupported(format!("zone {zone_id:?} has no Songcast"))
+            })?;
+        sc.presentation_url()
+            .await
+            .map_err(|e| QueueError::Renderer(e.to_string()))
+    }
+
+    /// Point a zone's Songcast receiver at `sender_uri` and start following it (join).
+    pub async fn songcast_join(&self, zone_id: &str, sender_uri: &str) -> Result<()> {
+        let z = self
+            .get_zone(zone_id)
+            .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
+        let _op = z.op_mu.lock().await;
+        let ctrl = Arc::clone(&z.inner.lock().unwrap_or_else(|e| e.into_inner()).ctrl);
+        let sc = ctrl
+            .as_songcast_controller()
+            .ok_or_else(|| {
+                QueueError::CapabilityUnsupported(format!("zone {zone_id:?} has no Songcast"))
+            })?;
+        sc.join(sender_uri)
+            .await
+            .map_err(|e| QueueError::Renderer(e.to_string()))
+    }
+
+    /// Clear a zone's Songcast receiver (leave its group). No-op if not Songcast.
+    pub async fn songcast_leave(&self, zone_id: &str) -> Result<()> {
+        let z = self
+            .get_zone(zone_id)
+            .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
+        let _op = z.op_mu.lock().await;
+        let ctrl = Arc::clone(&z.inner.lock().unwrap_or_else(|e| e.into_inner()).ctrl);
+        let Some(sc) = ctrl.as_songcast_controller() else {
+            return Ok(());
+        };
+        sc.leave()
+            .await
+            .map_err(|e| QueueError::Renderer(e.to_string()))
+    }
+
     pub async fn play(&self, zone_id: &str) -> Result<ZoneSnapshot> {
         let z = self
             .get_zone(zone_id)

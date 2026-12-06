@@ -31,6 +31,10 @@ pub struct EndpointStartRequest {
     pub exclusive: bool,
     pub name: String,
     pub uuid: String,
+    /// Opt-in multicast Songcast sender: lets this computer act as a group
+    /// leader. Off by default because binding the sender's multicast socket can
+    /// fail on Tailscale/point-to-point links.
+    pub songcast_sender: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +43,8 @@ pub struct EndpointStartResult {
     pub description_url: String,
     pub local_ip: String,
     pub controller_ip: String,
+    /// Songcast sender URI when the sender is enabled; `None` otherwise.
+    pub songcast_url: Option<String>,
 }
 
 struct ActiveEndpoint {
@@ -122,9 +128,16 @@ impl EndpointManager {
             name,
             uuid,
             no_ssdp: true,
-            // Desktop is a local playback endpoint; disabling the multicast
-            // Songcast sender avoids bind errors on Tailscale/point-to-point links.
-            no_sender: true,
+            // The Songcast sender is opt-in: when enabled, this computer
+            // advertises a leader presentation URI so it can host a multi-room
+            // group. Unicast is fine — the backend's SongcastController accepts
+            // either ohu:// (unicast) or ohm:// (multicast) leader URIs.
+            no_sender: !req.songcast_sender,
+            // Advertise and bind the sender on the resolved bind IP (the
+            // interface routing to the server); no channel means unicast.
+            advertise_host: None,
+            songcast_interface: None,
+            songcast_channel: None,
             allow_local_files: false,
             audio_device,
             exclusive: req.exclusive,
@@ -137,6 +150,8 @@ impl EndpointManager {
             .map_err(|_| "Timed out waiting for local audio endpoint to start.".to_string())??;
 
         let description_url = endpoint.openhome_url().to_string();
+        // Read before `endpoint` is moved into the shutdown task below.
+        let songcast_url = endpoint.sender_uri().map(|u| u.to_string());
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (done_tx_async, done_rx_async) = mpsc::channel::<()>();
@@ -171,6 +186,7 @@ impl EndpointManager {
             description_url,
             local_ip: local_ip.to_string(),
             controller_ip: controller_ip.to_string(),
+            songcast_url,
         })
     }
 

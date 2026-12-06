@@ -1,4 +1,5 @@
 pub mod errors;
+pub mod handlers_groups;
 pub mod handlers_library;
 pub mod handlers_playlists;
 pub mod handlers_radio;
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::Cache;
+use crate::groups::GroupManager;
 use crate::library::{
     AutoScanConfig, AutoScanner, Catalog, PREF_LIBRARY_SCAN_INTERVAL_MIN,
     PREF_LIBRARY_WATCH_ENABLED, PREF_QOBUZ_MAX_QUALITY, PREF_STREAM_MODE,
@@ -66,6 +68,7 @@ pub struct AppState {
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
+    pub groups: Arc<GroupManager>,
     pub players: Arc<PlayerRegistry>,
     pub media: Arc<MediaHandler>,
     pub gena: Option<Arc<GenaClient>>,
@@ -110,6 +113,8 @@ impl AppState {
         let server_id = hex::encode(sid_bytes);
         let hostname = crate::advertise::system_hostname();
 
+        let groups = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
+
         Arc::new(Self {
             catalog,
             cache: RwLock::new(None),
@@ -119,6 +124,7 @@ impl AppState {
             radio: RwLock::new(radio),
             qobuz,
             manager,
+            groups,
             players,
             media,
             gena,
@@ -340,6 +346,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/zones", get(handlers_zones::list_zones))
+        .route(
+            "/api/v1/groups",
+            get(handlers_groups::list_groups).post(handlers_groups::create_group),
+        )
+        .route(
+            "/api/v1/groups/{id}",
+            get(handlers_groups::get_group).delete(handlers_groups::delete_group),
+        )
+        .route(
+            "/api/v1/groups/{id}/relink",
+            post(handlers_groups::relink_group),
+        )
         .route(
             "/api/v1/zones/discover",
             post(handlers_zones::discover_zones),

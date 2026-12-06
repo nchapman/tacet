@@ -171,6 +171,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     spawn_manual_renderers(&catalog, &manager, &cli.renderer_url);
     let (upnp_monitor, cast_monitor, openhome_monitor) = start_device_monitors(&manager);
 
+    // Re-point persisted Songcast groups at their leaders as devices appear during
+    // discovery (best-effort; runs over the discovery window in the background).
+    {
+        let groups = Arc::clone(&state.groups);
+        tokio::spawn(async move {
+            groups.startup_relink().await;
+        });
+    }
+
     // 6. Start Axum HTTP server with coordinated shutdown token so SSE/media streams close promptly
     let router = build_router(Arc::clone(&state));
     let addr = SocketAddr::from(([0, 0, 0, 0], cli.port));

@@ -237,6 +237,10 @@ export interface RendererInfo {
   sinkProtocols?: string[];
   /** Capability extension profile detected on top of the base protocol (e.g. "linkplay"). */
   vendorProtocol?: string;
+  /** OpenHome Songcast: device exposes a Sender service and can lead a group. */
+  songcastSender?: boolean;
+  /** OpenHome Songcast: device exposes a Receiver service and can follow a leader. */
+  songcastReceiver?: boolean;
 }
 
 export interface QueueItem {
@@ -274,6 +278,44 @@ export interface ZoneSnapshot {
   nameOverride?: string | null;
   iconOverride?: string | null;
   private?: boolean;
+}
+
+/** Grouping technology. Songcast is the only family tacet orchestrates end-to-end. */
+export type GroupTechnology = "songcast";
+
+/**
+ * One member of a multi-room group. `zoneId` is the live zone used for control;
+ * `deviceIdentity` is a stable key that survives zone-projection swaps.
+ */
+export interface GroupMember {
+  zoneId: string;
+  deviceIdentity: string;
+  name: string;
+  leader: boolean;
+}
+
+/** A persisted multi-room group: one leader zone plus Songcast followers. */
+export interface Group {
+  id: string;
+  name: string;
+  technology: GroupTechnology;
+  leaderZoneId: string;
+  members: GroupMember[];
+}
+
+export interface GroupsResponse {
+  groups: Group[];
+}
+
+export interface GroupResponse {
+  group: Group;
+  groups?: Group[];
+}
+
+export interface CreateGroupRequest {
+  memberZoneIds: string[];
+  leaderZoneId?: string;
+  name?: string;
 }
 
 export const DEVICE_ICONS = [
@@ -536,6 +578,7 @@ export interface SnapshotEvent {
   library: LibraryStatus;
   enrichment?: EnrichmentStatus | null;
   recommendations?: RecommendStatus | null;
+  groups?: Group[];
 }
 
 export type QobuzDelivery = "auto" | "force" | "direct";
@@ -584,6 +627,10 @@ export interface ZoneErrorEvent {
 
 export interface ZonesUpdatedEvent {
   zones: ZoneSnapshot[];
+}
+
+export interface GroupsUpdatedEvent {
+  groups: Group[];
 }
 
 export interface DiscoverGenre {

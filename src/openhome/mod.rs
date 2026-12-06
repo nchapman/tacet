@@ -7,16 +7,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
 use openhome_client::{
-    ClientError, HttpClient, InfoClient, OpenHomeDevice, PlaylistClient, ProductClient, TimeClient,
-    VolumeClient,
+    ClientError, HttpClient, InfoClient, OpenHomeDevice, PlaylistClient, ProductClient,
+    ReceiverClient, SenderClient, TimeClient, VolumeClient,
 };
 use openhome_core::{DeviceDescription, SourceType, TransportState};
 use url::Url;
 
 use crate::upnp::discovery::msearch_locations;
 use crate::upnp::{
-    Controller, MediaItem, QueueController, RendererInfo, Result, TransportStatus, UpnpError,
-    build_didl, local_ip_for_host, validate_renderer_url,
+    Controller, MediaItem, QueueController, RendererInfo, Result, SongcastController,
+    TransportStatus, UpnpError, build_didl, local_ip_for_host, validate_renderer_url,
 };
 
 pub use monitor::{OpenHomeMonitor, OpenHomeMonitorCallbacks};
@@ -63,6 +63,10 @@ pub struct OpenHomeRenderer {
     playlist_cache: Mutex<PlaylistCache>,
     /// Last resolved `(track_id, uri)` from `Info::Track()` to avoid redundant RPCs.
     last_track: Mutex<LastTrackCache>,
+    /// Songcast `Receiver:1` service, when the device exposes it (can join a group).
+    receiver: Option<ReceiverClient>,
+    /// Songcast `Sender:1` service, when the device exposes it (can lead a group).
+    sender: Option<SenderClient>,
 }
 
 struct DeviceProbe {
@@ -245,6 +249,10 @@ impl OpenHomeRenderer {
         let info_svc = device.info().ok();
         let time = device.time().ok();
         let raw_volume = device.volume().ok();
+        // Songcast grouping capability = presence of the Receiver:1 / Sender:1 services
+        // in the device description (the same check Linn's control point and upmpdcli use).
+        let receiver = device.receiver().ok();
+        let sender = device.sender().ok();
 
         let location = device.location().to_string();
         let host = extract_host(&location);
@@ -281,6 +289,8 @@ impl OpenHomeRenderer {
             supports_queue: true,
             sink_protocols: probe.sink_protocols,
             vendor_protocol: String::new(),
+            songcast_sender: sender.is_some(),
+            songcast_receiver: receiver.is_some(),
         };
 
         Ok(Arc::new(Self {
@@ -297,6 +307,8 @@ impl OpenHomeRenderer {
             playlist_mu: tokio::sync::Mutex::new(()),
             playlist_cache: Mutex::new(probe.initial_cache),
             last_track: Mutex::new(LastTrackCache::default()),
+            receiver,
+            sender,
         }))
     }
 
@@ -516,6 +528,53 @@ impl Controller for OpenHomeRenderer {
 
     fn as_queue_controller(&self) -> Option<&dyn QueueController> {
         Some(self)
+    }
+
+    fn as_songcast_controller(&self) -> Option<&dyn SongcastController> {
+        // Only offer Songcast control when the device advertises a Receiver or Sender.
+        if self.receiver.is_some() || self.sender.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+#[async_trait]
+impl SongcastController for OpenHomeRenderer {
+    async fn presentation_url(&self) -> Result<Option<String>> {
+        match &self.sender {
+            Some(s) => {
+                let url = s.presentation_url().await.map_err(map_client_err)?;
+                if url.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(url))
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn join(&self, sender_uri: &str) -> Result<()> {
+        let rx = self
+            .receiver
+            .as_ref()
+            .ok_or(UpnpError::ActionUnsupported)?;
+        // Point the receiver at the leader, then switch the device to its Receiver
+        // source so it starts following the stream (SetSender alone only stores the URI).
+        rx.set_sender(sender_uri, "").await.map_err(map_client_err)?;
+        rx.play().await.map_err(map_client_err)?;
+        Ok(())
+    }
+
+    async fn leave(&self) -> Result<()> {
+        let Some(rx) = &self.receiver else {
+            return Ok(());
+        };
+        // An empty sender URI clears the stored sender and stops an active receiver.
+        rx.set_sender("", "").await.map_err(map_client_err)?;
+        Ok(())
     }
 }
 

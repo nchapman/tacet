@@ -2756,3 +2756,116 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
     .await;
     assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn groups_routes_wire_and_validate() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+
+    // Empty list returns an empty array.
+    let list = json_body(send(&app, Method::GET, "/api/v1/groups", "").await).await;
+    assert!(list["groups"].as_array().unwrap().is_empty());
+
+    // Creating with fewer than two zones is a bad request.
+    let few = send(
+        &app,
+        Method::POST,
+        "/api/v1/groups",
+        r#"{"memberZoneIds":["only-one"]}"#,
+    )
+    .await;
+    assert_eq!(few.status(), StatusCode::BAD_REQUEST);
+
+    // Creating with an unknown zone reports ZONE_NOT_FOUND.
+    let unknown = send(
+        &app,
+        Method::POST,
+        "/api/v1/groups",
+        r#"{"memberZoneIds":["a","b"]}"#,
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let body = json_body(unknown).await;
+    assert_eq!(body["error"]["code"], "ZONE_NOT_FOUND");
+
+    // Unknown group lookups and deletes are 404 GROUP_NOT_FOUND.
+    let get404 = send(&app, Method::GET, "/api/v1/groups/nope", "").await;
+    assert_eq!(get404.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        json_body(get404).await["error"]["code"],
+        "GROUP_NOT_FOUND"
+    );
+    let del404 = send(&app, Method::DELETE, "/api/v1/groups/nope", "").await;
+    assert_eq!(del404.status(), StatusCode::NOT_FOUND);
+
+    // Unknown-field payloads are rejected (strict JSON).
+    let strict = send(
+        &app,
+        Method::POST,
+        "/api/v1/groups",
+        r#"{"memberZoneIds":["a","b"],"bogus":1}"#,
+    )
+    .await;
+    assert_eq!(strict.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn group_create_rejects_private_member_for_remote_peer() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev, _token) = register_device(&app, "Private Dev", "priv_grp").await;
+    let set = send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+    assert_eq!(set.status(), StatusCode::OK);
+
+    // A remote peer that is not the owner may not build a group around a private
+    // zone; the access guard rejects before any group is formed (the group routes
+    // are not covered by the zone router guard, so they enforce it themselves).
+    let resp = send(
+        &app,
+        Method::POST,
+        "/api/v1/groups",
+        &format!(r#"{{"memberZoneIds":["{zone_id}"]}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(resp).await["error"]["code"], "ZONE_PRIVATE");
+}
+
+#[tokio::test]
+async fn group_create_rejects_hidden_member() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev, _token) = register_device(&app, "Hidden Dev", "hide_grp").await;
+    let set = send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":true}"#,
+    )
+    .await;
+    assert_eq!(set.status(), StatusCode::OK);
+
+    // Hidden zones are not-found to every peer, owner included, matching the
+    // zone router guard — so a group may not be built around one.
+    let resp = send_loopback(
+        &app,
+        Method::POST,
+        "/api/v1/groups",
+        &format!(r#"{{"memberZoneIds":["{zone_id}"]}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(resp).await["error"]["code"], "ZONE_NOT_FOUND");
+}

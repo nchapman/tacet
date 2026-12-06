@@ -1,7 +1,7 @@
 import { ChevronDown, Laptop, ListOrdered, Minimize2, Speaker } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
-import type { RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { Group, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
@@ -49,6 +49,12 @@ interface NowPlayingOverlayProps {
   onJumpItem?: (itemId: string) => void;
   onOpenAlbum?: (albumId: string) => void;
   onOpenArtist?: (artist: string) => void;
+  /** Existing Songcast groups + orchestration, rendered inside the device picker. */
+  groups: Group[];
+  onCreateGroup: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
+  onDeleteGroup: (groupId: string) => Promise<boolean>;
+  onRelinkGroup: (groupId: string) => Promise<boolean>;
+  onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
 }
 
 export function NowPlayingOverlay({
@@ -84,6 +90,11 @@ export function NowPlayingOverlay({
   onJumpItem,
   onOpenAlbum,
   onOpenArtist,
+  groups,
+  onCreateGroup,
+  onDeleteGroup,
+  onRelinkGroup,
+  onSetZoneVolume,
 }: NowPlayingOverlayProps) {
   const [showQueue, setShowQueue] = useState(false);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
@@ -230,6 +241,11 @@ export function NowPlayingOverlay({
               }}
               onDone={() => onPanelChange("player")}
               onEditZone={onEditZone}
+              groups={groups}
+              onCreateGroup={onCreateGroup}
+              onDeleteGroup={onDeleteGroup}
+              onRelinkGroup={onRelinkGroup}
+              onSetZoneVolume={onSetZoneVolume}
             />
           </div>
         </div>

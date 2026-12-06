@@ -1,10 +1,13 @@
-import { ArrowRightLeft, Laptop, Pencil, Plus, RefreshCw, Volume2 } from "lucide-react";
+import { ArrowRightLeft, Laptop, Pencil, Plus, RefreshCw, Users, Volume2 } from "lucide-react";
 import { useState } from "react";
 import { audioQualityStop } from "@/api/format";
-import type { ZoneSnapshot } from "@/api/types";
+import type { Group, ZoneSnapshot } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { deviceIconComponent } from "@/lib/deviceIcons";
+import { GroupPicker } from "@/components/player/GroupPicker";
+import { GroupRows } from "@/components/player/GroupRows";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
+import { canFollowSongcast, canLeadSongcast } from "@/lib/grouping";
 import { localPlayerLabel } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +31,12 @@ interface DeviceListProps {
    * as onOpenConnect + onDone.
    */
   onEditZone: (zone: ZoneSnapshot, isLocal: boolean) => void;
+  /** Existing Songcast groups, rendered as output rows and managed inline. */
+  groups: Group[];
+  onCreateGroup: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
+  onDeleteGroup: (groupId: string) => Promise<boolean>;
+  onRelinkGroup: (groupId: string) => Promise<boolean>;
+  onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
 }
 
 /**
@@ -47,8 +56,14 @@ export function DeviceList({
   canTransfer,
   onDone,
   onEditZone,
+  groups,
+  onCreateGroup,
+  onDeleteGroup,
+  onRelinkGroup,
+  onSetZoneVolume,
 }: DeviceListProps) {
   const [transferringId, setTransferringId] = useState<string | null>(null);
+  const [groupingZoneId, setGroupingZoneId] = useState<string | null>(null);
 
   const runTransfer = async (toZoneId: string) => {
     if (!onTransferZone || transferringId) return;
@@ -104,6 +119,49 @@ export function DeviceList({
   const browserQualityStop = browserZone ? audioQualityStop(browserZone.audioQuality) : null;
   const browserNonOriginal = Boolean(browserZone?.audioQuality && browserZone.audioQuality !== "original");
 
+  // Grouping mode: pick followers for one leader among Songcast receivers that
+  // are not already grouped. Only compatible speakers are offered (GroupPicker).
+  const groupedZoneIds = new Set(groups.flatMap((g) => g.members.map((m) => m.zoneId)));
+  const groupingLeader = groupingZoneId ? zones.find((z) => z.zoneId === groupingZoneId) : undefined;
+  const groupCandidates = groupingLeader
+    ? zones.filter(
+        (z) =>
+          canFollowSongcast(z) &&
+          !groupedZoneIds.has(z.zoneId) &&
+          z.zoneId !== groupingLeader.zoneId &&
+          !ownLocalZoneIds.has(z.zoneId),
+      )
+    : [];
+
+  if (groupingLeader) {
+    return (
+      <GroupPicker
+        leader={groupingLeader}
+        candidates={groupCandidates}
+        onCreate={async (memberZoneIds, leaderZoneId) => {
+          const created = await onCreateGroup(memberZoneIds, leaderZoneId);
+          return Boolean(created);
+        }}
+        onCancel={() => setGroupingZoneId(null)}
+      />
+    );
+  }
+
+  const groupButton = (zoneId: string, name: string) => (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        setGroupingZoneId(zoneId);
+      }}
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors cursor-pointer text-muted-foreground hover:bg-white/10 hover:text-foreground"
+      title={`Group ${name} with other speakers`}
+      aria-label={`Group ${name} with other speakers`}
+    >
+      <Users className="h-3.5 w-3.5" />
+    </button>
+  );
+
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between px-2.5 pt-1.5 pb-1">
@@ -121,6 +179,17 @@ export function DeviceList({
           <span>{discovering ? "Scanning" : "Scan"}</span>
         </button>
       </div>
+
+      <GroupRows
+        groups={groups}
+        zones={zones}
+        activeZoneId={activeZoneId}
+        onSelectZone={onSelectZone}
+        onDone={onDone}
+        onDeleteGroup={onDeleteGroup}
+        onRelinkGroup={onRelinkGroup}
+        onSetZoneVolume={onSetZoneVolume}
+      />
 
       {/* Local browser player endpoint */}
       <div>
@@ -264,6 +333,7 @@ export function DeviceList({
                     </button>
 
                     <div className="flex shrink-0 items-center">
+                      {canLeadSongcast(z) && groupButton(z.zoneId, z.renderer.name)}
                       {canTransfer && !active && transferButton(z.zoneId, z.renderer.name)}
                       {editButton(z.renderer.name, z, false)}
                     </div>

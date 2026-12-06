@@ -34,8 +34,11 @@ export interface NativePlayerController {
   refreshDevices: () => Promise<void>;
   setDevice: (device: string) => void;
   setExclusive: (exclusive: boolean) => void;
+  setSongcastSender: (songcastSender: boolean) => void;
   retryNative: () => void;
   reconnectNow: () => void;
+  /** Songcast sender URI while this computer leads a group; null otherwise. */
+  songcastUrl: string | null;
 }
 
 export interface UseNativePlayerOptions {
@@ -62,7 +65,7 @@ function errorMessage(err: unknown): string {
 
 export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerController {
   const [config, setConfig] = useState<NativeAudioConfig>(() =>
-    desktop ? loadNativeAudioConfig() : { device: "", exclusive: false },
+    desktop ? loadNativeAudioConfig() : { device: "", exclusive: false, songcastSender: false },
   );
   const [devices, setDevices] = useState<NativeAudioDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
@@ -71,6 +74,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
   const [zoneId, setZoneId] = useState<string | null>(null);
   const [knownZoneIds, setKnownZoneIds] = useState<string[]>(() => (desktop ? loadKnownNativeZoneIds() : []));
   const [fallbackReason, setFallbackReason] = useState<string | null>(null);
+  const [songcastUrl, setSongcastUrl] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
   const uuidRef = useRef<string>(desktop ? loadOrCreateNativeAudioUuid() : "");
@@ -130,11 +134,13 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
           exclusive: effectiveExclusive,
           name: host || "Tacet Desktop",
           uuid: uuidRef.current,
+          songcastSender: config.songcastSender,
         });
         if (gen !== genRef.current) return;
         const connected = await tacetClient.connectZone(started.descriptionUrl);
         if (gen !== genRef.current) return;
         descriptionUrlRef.current = started.descriptionUrl;
+        setSongcastUrl(started.songcastUrl ?? null);
 
         const prevZid = zoneIdRef.current;
         const nextZid = connected.zone.zoneId;
@@ -151,6 +157,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         if (gen !== genRef.current) return;
         descriptionUrlRef.current = null;
         zoneIdRef.current = null;
+        setSongcastUrl(null);
         setZoneId(null);
         setStatus("fallback");
         setFallbackReason(errorMessage(err));
@@ -159,7 +166,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     };
 
     transitionQueueRef.current = transitionQueueRef.current.then(run, run);
-  }, [config.device, config.exclusive, retryNonce]);
+  }, [config.device, config.exclusive, config.songcastSender, retryNonce]);
 
   // Stop the embedded renderer if the React root unmounts (e.g. server switch).
   useEffect(() => {
@@ -177,6 +184,7 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
       const normalized: NativeAudioConfig = {
         device: next.device,
         exclusive: Boolean(next.device) && next.exclusive,
+        songcastSender: next.songcastSender,
       };
       saveNativeAudioConfig(normalized);
       return normalized;
@@ -200,6 +208,13 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
         ...prev,
         exclusive: Boolean(prev.device) && exclusive,
       }));
+    },
+    [updateConfig],
+  );
+
+  const setSongcastSender = useCallback(
+    (songcastSender: boolean) => {
+      updateConfig((prev) => ({ ...prev, songcastSender }));
     },
     [updateConfig],
   );
@@ -267,7 +282,9 @@ export function useNativePlayer(options?: UseNativePlayerOptions): NativePlayerC
     refreshDevices,
     setDevice,
     setExclusive,
+    setSongcastSender,
     retryNative,
     reconnectNow,
+    songcastUrl,
   };
 }

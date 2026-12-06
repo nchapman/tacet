@@ -4,6 +4,7 @@ import { tacetClient } from "../api/client";
 import { radioSeedKey } from "../components/RadioButton";
 import type {
   AudioQuality,
+  Group,
   LibraryStatus,
   QobuzQuality,
   QobuzStatus,
@@ -90,6 +91,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const onSnapshotZonesRef = useRef(onSnapshotZones);
   onSnapshotZonesRef.current = onSnapshotZones;
   const [zones, setZones] = useState<ZoneSnapshot[]>([]);
+  const [groups, setGroups] = useState<Group[]>([]);
   const [selectedZoneId, setSelectedZoneId] = useState<string>(readSavedZoneId);
   const [settings, setSettings] = useState<Settings>({
     streamMode: "relay",
@@ -187,6 +189,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         if (snap.settings) setSettings(snap.settings);
         if (snap.qobuz) setQobuzStatus(snap.qobuz);
         if (snap.library) setLibraryStatus(snap.library);
+        if (snap.groups) setGroups(snap.groups);
         if (snap.enrichment) queryClient.setQueryData(queryKeys.enrichment.status, snap.enrichment);
         if (snap.recommendations) {
           queryClient.setQueryData(queryKeys.recommendations.status, snap.recommendations);
@@ -196,6 +199,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       },
       onZonesUpdated: (ev) => {
         replaceZones(ev.zones ?? []);
+      },
+      onGroupsUpdated: (ev) => {
+        setGroups(ev.groups ?? []);
       },
       onPlayback: (ev) => {
         syncClockOffset(ev.serverTime);
@@ -377,6 +383,36 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     [replaceZones, runAction],
   );
 
+  /** Create a Songcast group; `memberZoneIds` follow the (auto- or explicit) leader. */
+  const createGroup = useCallback(
+    async (memberZoneIds: string[], leaderZoneId?: string, name?: string): Promise<Group | undefined> => {
+      const res = await runAction(() => tacetClient.createGroup({ memberZoneIds, leaderZoneId, name }));
+      if (res?.groups) setGroups(res.groups);
+      return res?.group;
+    },
+    [runAction],
+  );
+
+  /** Dissolve a group; followers leave and the group is dropped. */
+  const deleteGroup = useCallback(
+    async (groupId: string): Promise<boolean> => {
+      const res = await runAction(() => tacetClient.deleteGroup(groupId));
+      if (res?.groups) setGroups(res.groups);
+      return Boolean(res);
+    },
+    [runAction],
+  );
+
+  /** Re-point a group's followers at its leader (after a device reconnects). */
+  const relinkGroup = useCallback(
+    async (groupId: string): Promise<boolean> => {
+      const res = await runAction(() => tacetClient.relinkGroup(groupId));
+      if (res?.groups) setGroups(res.groups);
+      return Boolean(res);
+    },
+    [runAction],
+  );
+
   const setStreamMode = useCallback(
     async (mode: StreamMode) => {
       await runAction(() => tacetClient.patchSettings({ streamMode: mode }), setSettings);
@@ -514,6 +550,15 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     [runAction, upsertZone],
   );
 
+  /** Set volume on a specific zone (used for per-member volume inside a group). */
+  const setZoneVolume = useCallback(
+    (zoneId: string, vol: number) => {
+      const targetVol = Math.max(0, Math.min(100, Math.round(vol)));
+      return runAction(() => tacetClient.zone(zoneId).setVolume(targetVol), upsertZone);
+    },
+    [runAction, upsertZone],
+  );
+
   const setShuffle = useCallback(
     (enabled: boolean) => {
       if (!activeZoneId) return Promise.resolve(undefined);
@@ -532,6 +577,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
 
   return {
     zones,
+    groups,
     activeZone,
     getClockOffsetMs,
     settings,
@@ -549,6 +595,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     replaceSelectedZoneIfMatches,
     discoverZones,
     connectZone,
+    createGroup,
+    deleteGroup,
+    relinkGroup,
     setStreamMode,
     setQobuzMaxQuality,
     setLibraryAutoScan,
@@ -563,6 +612,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     setVolume,
     setMute,
     setZoneQuality,
+    setZoneVolume,
     setShuffle,
     setRepeat,
   };

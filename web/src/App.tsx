@@ -530,6 +530,11 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
           onOpenArtist={openArtist}
           onStartRadio={handleStartRadio}
           radioLoadingKey={tacet.radioLoadingKey}
+          groups={tacet.groups}
+          onCreateGroup={tacet.createGroup}
+          onDeleteGroup={tacet.deleteGroup}
+          onRelinkGroup={tacet.relinkGroup}
+          onSetZoneVolume={tacet.setZoneVolume}
         />
 
         <MobileBottomNav

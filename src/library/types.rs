@@ -19,6 +19,8 @@ pub const PREF_STREAM_MODE: &str = "stream_mode";
 pub const PREF_QOBUZ_MAX_QUALITY: &str = "qobuz_max_quality";
 pub const PREF_MANUAL_RENDERERS: &str = "manual_renderers";
 pub const PREF_ZONE_QUEUES: &str = "zone_queues";
+/// Persisted multi-room groups (JSON array of `crate::groups::Group`).
+pub const PREF_GROUPS: &str = "groups";
 pub const PREF_LIBRARY_WATCH_ENABLED: &str = "library_watch_enabled";
 pub const PREF_LIBRARY_SCAN_INTERVAL_MIN: &str = "library_scan_interval_min";
 pub const PREF_REC_ENABLED: &str = "recommendations_enabled";

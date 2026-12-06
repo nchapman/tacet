@@ -10,6 +10,8 @@ export interface NativeAudioDevice {
 export interface NativeAudioConfig {
   device: string;
   exclusive: boolean;
+  /** Opt-in Songcast sender so this computer can lead a multi-room group. */
+  songcastSender: boolean;
 }
 
 export interface EndpointStartRequest {
@@ -18,16 +20,20 @@ export interface EndpointStartRequest {
   exclusive: boolean;
   name: string;
   uuid: string;
+  songcastSender: boolean;
 }
 
 export interface EndpointStartResult {
   descriptionUrl: string;
   localIp: string;
   controllerIp: string;
+  /** Songcast sender URI when the sender is enabled; null otherwise. */
+  songcastUrl: string | null;
 }
 
 const DEVICE_KEY = "tacet.nativeAudioDevice";
 const EXCLUSIVE_KEY = "tacet.nativeAudioExclusive";
+const SONGCAST_SENDER_KEY = "tacet.nativeAudioSongcastSender";
 const UUID_KEY = "tacet.nativeAudioUuid";
 const KNOWN_ZONE_IDS_KEY = "tacet.nativeAudioZoneIds";
 const MAX_KNOWN_ZONE_IDS = 8;
@@ -36,9 +42,10 @@ export function loadNativeAudioConfig(): NativeAudioConfig {
   try {
     const device = window.localStorage.getItem(DEVICE_KEY) ?? "";
     const exclusive = Boolean(device) && window.localStorage.getItem(EXCLUSIVE_KEY) === "1";
-    return { device, exclusive };
+    const songcastSender = window.localStorage.getItem(SONGCAST_SENDER_KEY) === "1";
+    return { device, exclusive, songcastSender };
   } catch {
-    return { device: "", exclusive: false };
+    return { device: "", exclusive: false, songcastSender: false };
   }
 }
 
@@ -47,6 +54,7 @@ export function saveNativeAudioConfig(config: NativeAudioConfig): void {
     if (config.device) window.localStorage.setItem(DEVICE_KEY, config.device);
     else window.localStorage.removeItem(DEVICE_KEY);
     window.localStorage.setItem(EXCLUSIVE_KEY, config.device && config.exclusive ? "1" : "0");
+    window.localStorage.setItem(SONGCAST_SENDER_KEY, config.songcastSender ? "1" : "0");
   } catch {
     // Ignore storage errors; config still applies for this session.
   }

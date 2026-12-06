@@ -1,7 +1,7 @@
 # Multi-room speaker support — research
 
-Status: research / decision input. No implementation committed.
-Date: 2026-12-05.
+Status: research / decision input. **Songcast grouping implementation in progress (2026-12-06).**
+Date: 2026-12-05 (updated 2026-12-06).
 
 **Product decision (2026-12-05):** grouping works **only per protocol** — a
 group exists only where a native sync protocol provides it (Linkplay
@@ -76,6 +76,19 @@ slave volume, join via `ConnectMasterAp:JoinGroupMaster:<host_ip>` sent to the
 guest. The maintained `python-linkplay` library (Home Assistant) implements
 full leader/follower orchestration with these exact commands, proving a
 control point can create/manage/dissolve groups without the WiiM app.
+
+> **⚠️ Blocked on current WiiM firmware (2026-12-06).** The join command above —
+> `ConnectMasterAp:JoinGroupMaster:<host_ip>:wifi0.0.0.0`, the exact router-mode
+> string pywiim sends — returns **`unknown command`** on WiiM Ultra firmware
+> `Linkplay.5.2.836052` (`wmrm_version 4.3`), verified byte-for-byte on the wire.
+> The whole `ConnectMasterAp` family and `setMultiroomSrc` are absent from this
+> firmware's httpapi dispatcher, while read-only `getStatusEx` /
+> `multiroom:getSlaveList` still answer. WiiM's MRM FAQ says grouping now runs over
+> a private TLS ("mutual certificate authentication") protocol, so the plaintext
+> httpapi join is gone on current firmware — pywiim / Home Assistant grouping is
+> broken the same way. **Linkplay groups are not viable on current WiiM hardware**
+> (grouping there = the WiiM Home app or Cast). This promotes **Songcast (Rank 2)
+> to the primary programmatic grouping path.**
 - Covers: WiiM Ultra, C10 (confirmed Audio Pro/Linkplay — manufacturer
   "Audio Pro AB", `vendorProtocol: linkplay`), other Linkplay gear.
 - Sync: vendor-managed; WiiM firmware adds per-source group delay adjustment.
@@ -203,18 +216,17 @@ control point can create/manage/dissolve groups without the WiiM app.
   appears as an output you select and play to; tacet never offers to manage
   its membership.
 
-### Phasing (updated 2026-12-05: Cast first)
-1. **Cast groups** (first target — decided): consume existing groups; fix
-   the oxicast IP-dedupe leader-flap and discovery-window gaps; validate
-   playback, per-member volume, and hi-res behavior on a test group
-   (Master Bathroom + Upstairs). See `docs/cast-group-capabilities.md`.
-2. **Validate Linkplay/Songcast on hardware** (no UX commitment): Linkplay
-   group join/kick on Ultra + C10, group sample-rate ceiling; Songcast skew
-   between two endpoints over WiFi.
-3. **Songcast groups** (smallest true-sync win, all our own code): server
-   orchestration via `set_sender`, group API + picker multi-select.
-4. **Linkplay groups** (widest device coverage): HTTP API wrapper, group
-   state polling, UI.
+### Phasing (updated 2026-12-06)
+1. **Cast groups** (done — consume-only): membership via Google Home; tacet
+   surfaces groups as outputs and plays to them. See `docs/cast-group-capabilities.md`.
+2. **Songcast groups** (current target — all our own code, bit-perfect hi-res):
+   server orchestration via `ReceiverClient::set_sender`, group API + picker
+   multi-select. The openhome-rs / tacet-endpoint Songcast sender+receiver were
+   hardened 2026-12-06 (resend storms, WiFi jitter, clock-drift recovery), so the
+   transport is ready; tacet wiring is in progress.
+3. ~~**Linkplay groups**~~ — **blocked on current WiiM firmware** (see the Rank 1
+   update): `ConnectMasterAp` join is gone from firmware 5.2.836052. Only revisited
+   if WiiM restores the httpapi join or on older firmware. Deprioritized.
 
 ## 5. Open product decisions
 
@@ -243,11 +255,9 @@ control point can create/manage/dissolve groups without the WiiM app.
       `https://<ip>:443/httpapi.asp`, `getPlayerStatus` +
       `multiroom:getSlaveList`; `wmrm_version` 4.3 across the fleet (no
       mismatch to handle). See Rank 1 recon.
-- [ ] WiiM Ultra + C10: group join/kick/ungroup execution; followers that
-      silently drop; group sample-rate ceiling; role detection for
-      app-created groups.
-- [ ] Linkplay group sample-rate ceiling: play 24/96 and 24/192, inspect
-      follower output.
+- [x] WiiM Ultra + C10: group join — **blocked 2026-12-06**: `ConnectMasterAp`
+      returns `unknown command` on firmware 5.2.836052 (see Rank 1 update). Join /
+      kick / ungroup / sample-rate ceiling are untestable until WiiM restores it.
 - [ ] Leader playing tacet HTTP stream vs native queue — which drive mode
       keeps groups stable.
 - [ ] Songcast: inter-endpoint skew over WiFi (log `playout_at` vs actual

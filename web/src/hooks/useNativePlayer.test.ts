@@ -50,6 +50,7 @@ function startResult(overrides: Partial<EndpointStartResult> = {}): EndpointStar
     descriptionUrl: DESC_URL,
     localIp: "127.0.0.1",
     controllerIp: "127.0.0.1",
+    songcastUrl: null,
     ...overrides,
   };
 }
@@ -135,6 +136,7 @@ describe("useNativePlayer (hook, desktop)", () => {
         exclusive: false,
         name: "Tacet Desktop",
         uuid: UUID,
+        songcastSender: false,
       },
     });
     expect(tacetClient.connectZone).toHaveBeenCalledWith(DESC_URL);
@@ -208,9 +210,23 @@ describe("useNativePlayer (hook, desktop)", () => {
     await act(async () => {
       state!.setDevice("");
     });
-    expect(state!.config).toEqual({ device: "", exclusive: false });
+    expect(state!.config).toEqual({ device: "", exclusive: false, songcastSender: false });
     expect(state!.activeDeviceLabel).toBe("System Default");
     expect(window.localStorage.getItem("tacet.nativeAudioDevice")).toBeNull();
+  });
+
+  it("toggling the Songcast sender restarts the endpoint and persists the preference", async () => {
+    await render();
+    const before = startRequests().length;
+    await act(async () => {
+      state!.setSongcastSender(true);
+    });
+    // The sender flag is part of the start config, so changing it restarts the endpoint.
+    expect(startRequests().length).toBeGreaterThan(before);
+    expect(startRequests().at(-1)).toEqual({
+      req: expect.objectContaining({ songcastSender: true }),
+    });
+    expect(window.localStorage.getItem("tacet.nativeAudioSongcastSender")).toBe("1");
   });
 
   it("ignores exclusive mode while no device is selected and labels unknown devices by id", async () => {

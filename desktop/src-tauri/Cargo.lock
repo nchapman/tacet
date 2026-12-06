@@ -2712,7 +2712,7 @@ dependencies = [
 [[package]]
 name = "openhome-core"
 version = "0.1.0"
-source = "git+https://github.com/nchapman/openhome-rs#1e7042a7e56ab1b890fc75ece3f4e36448312190"
+source = "git+https://github.com/nchapman/openhome-rs#c7adc35c5d184bef39d8bb11e4937c54abb04dcb"
 dependencies = [
  "quick-xml 0.37.5",
  "thiserror 2.0.21",
@@ -2721,7 +2721,7 @@ dependencies = [
 [[package]]
 name = "openhome-server"
 version = "0.1.0"
-source = "git+https://github.com/nchapman/openhome-rs#1e7042a7e56ab1b890fc75ece3f4e36448312190"
+source = "git+https://github.com/nchapman/openhome-rs#c7adc35c5d184bef39d8bb11e4937c54abb04dcb"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2737,7 +2737,7 @@ dependencies = [
 [[package]]
 name = "openhome-songcast"
 version = "0.1.0"
-source = "git+https://github.com/nchapman/openhome-rs#1e7042a7e56ab1b890fc75ece3f4e36448312190"
+source = "git+https://github.com/nchapman/openhome-rs#c7adc35c5d184bef39d8bb11e4937c54abb04dcb"
 dependencies = [
  "openhome-core",
  "socket2",
@@ -4134,7 +4134,7 @@ dependencies = [
 [[package]]
 name = "tacet-audio"
 version = "0.3.3"
-source = "git+https://github.com/nchapman/tacet-endpoint?rev=d10b31d#d10b31dd4e596c281544777f79e3c80f2f125986"
+source = "git+https://github.com/nchapman/tacet-endpoint?rev=1392af3#1392af333c5b66f098c626e1a1a86ac0f3830c6b"
 dependencies = [
  "alsa",
  "core-foundation 0.10.1",
@@ -4170,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "tacet-endpoint"
 version = "0.3.3"
-source = "git+https://github.com/nchapman/tacet-endpoint?rev=d10b31d#d10b31dd4e596c281544777f79e3c80f2f125986"
+source = "git+https://github.com/nchapman/tacet-endpoint?rev=1392af3#1392af333c5b66f098c626e1a1a86ac0f3830c6b"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -4558,7 +4558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

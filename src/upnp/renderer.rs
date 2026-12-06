@@ -97,6 +97,14 @@ pub struct RendererInfo {
     /// Capability extension, not a discovery identity — `kind` stays the profile.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vendor_protocol: String,
+    /// Exposes an OpenHome Songcast `Sender:1` service: can lead a Songcast group
+    /// (bit-perfect sync source). Detected from the device description at connect time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub songcast_sender: bool,
+    /// Exposes an OpenHome Songcast `Receiver:1` service: can join a Songcast group
+    /// as a follower. Detected from the device description at connect time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub songcast_receiver: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -164,6 +172,11 @@ pub trait Controller: Send + Sync {
     fn as_queue_controller(&self) -> Option<&dyn QueueController> {
         None
     }
+    /// Songcast (OpenHome multi-room sync) control, for renderers exposing the
+    /// `Receiver:1` / `Sender:1` services. `None` for every other profile.
+    fn as_songcast_controller(&self) -> Option<&dyn SongcastController> {
+        None
+    }
     /// Gracefully closes any persistent device session (e.g. Cast TLS socket).
     async fn close_session(&self) {}
 }
@@ -202,6 +215,25 @@ pub trait QueueController: Send + Sync {
     fn supports_repeat_one(&self) -> bool {
         true
     }
+}
+
+/// Songcast (OpenHome multi-room sync) control for renderers that expose the
+/// `Receiver:1` / `Sender:1` services — see [`Controller::as_songcast_controller`].
+///
+/// A Songcast group has one leader (a `Sender`) and up to four unicast followers
+/// (each a `Receiver`). [`SongcastController::join`] points a follower's receiver at
+/// the leader's Songcast presentation URI and starts playout; [`Self::leave`] clears
+/// the sender. While the leader plays its own playlist it rebroadcasts the PCM, so a
+/// group's transport is simply the leader's transport and followers follow on their own.
+#[async_trait]
+pub trait SongcastController: Send + Sync {
+    /// The device's Songcast sender presentation URI (`ohu://…` unicast or `ohm://…`
+    /// multicast), or `None` when the device cannot lead a group.
+    async fn presentation_url(&self) -> Result<Option<String>>;
+    /// Point this device's receiver at `sender_uri` and start following it (join).
+    async fn join(&self, sender_uri: &str) -> Result<()>;
+    /// Clear the sender and stop following it (leave the group).
+    async fn leave(&self) -> Result<()>;
 }
 
 /// Returns a reqwest client for UPnP XML GETs (device description, SCPD, probes):

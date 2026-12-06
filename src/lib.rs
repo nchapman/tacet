@@ -3,6 +3,7 @@ pub mod api;
 pub mod cache;
 pub mod cast;
 pub mod device_naming;
+pub mod groups;
 pub mod library;
 pub mod linkplay;
 pub mod media;

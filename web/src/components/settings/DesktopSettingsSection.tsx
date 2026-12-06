@@ -262,6 +262,23 @@ export function LocalAudioOutputSection({ nativePlayer }: LocalAudioOutputSectio
             onCheckedChange={nativePlayer.setExclusive}
           />
         </div>
+
+        <div className="flex items-center justify-between gap-4 border-t border-white/[0.06] pt-4">
+          <div className="min-w-0">
+            <label htmlFor="native-songcast-switch" className="text-sm font-medium text-white cursor-pointer">
+              Songcast Group Leader
+            </label>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Let other speakers join this computer and play in sync as one group. Changing this
+              restarts the local endpoint.
+            </p>
+          </div>
+          <Switch
+            id="native-songcast-switch"
+            checked={nativePlayer.config.songcastSender}
+            onCheckedChange={nativePlayer.setSongcastSender}
+          />
+        </div>
       </div>
     </SettingsCard>
   );

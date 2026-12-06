@@ -347,6 +347,8 @@ async fn connect_by_url_with_local_ip(
             || endpoints.rc_event_url.starts_with("http://"),
         sink_protocols: Vec::new(),
         vendor_protocol: String::new(),
+        songcast_sender: false,
+        songcast_receiver: false,
     };
 
     let tmp_renderer = Renderer::new_internal(info.clone(), endpoints.clone());

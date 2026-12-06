@@ -107,6 +107,8 @@ impl RemotePlayer {
                     supports_queue: false,
                     sink_protocols: meta.codecs,
                     vendor_protocol: String::new(),
+                    songcast_sender: false,
+                    songcast_receiver: false,
                 },
                 status: TransportStatus {
                     state: "STOPPED".into(),

@@ -930,6 +930,7 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
         "library": st.catalog.status(),
         "enrichment": st.enrichment().map(|w| w.status()),
         "recommendations": st.recommend().map(|r| r.status()),
+        "groups": st.groups.list(),
     });
     let init_event = SseEvent::default()
         .retry(Duration::from_secs(3))

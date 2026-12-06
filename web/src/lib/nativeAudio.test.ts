@@ -11,6 +11,7 @@ describe("nativeAudio config persistence", () => {
     expect(loadNativeAudioConfig()).toEqual({
       device: "",
       exclusive: false,
+      songcastSender: false,
     });
   });
 
@@ -18,17 +19,20 @@ describe("nativeAudio config persistence", () => {
     saveNativeAudioConfig({
       device: "coreaudio/BuiltInSpeakerDevice",
       exclusive: true,
+      songcastSender: false,
     });
     expect(loadNativeAudioConfig()).toEqual({
       device: "coreaudio/BuiltInSpeakerDevice",
       exclusive: true,
+      songcastSender: false,
     });
 
     // Clearing the device disables exclusive mode automatically.
-    saveNativeAudioConfig({ device: "", exclusive: true });
+    saveNativeAudioConfig({ device: "", exclusive: true, songcastSender: false });
     expect(loadNativeAudioConfig()).toEqual({
       device: "",
       exclusive: false,
+      songcastSender: false,
     });
   });
 

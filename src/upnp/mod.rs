@@ -21,10 +21,10 @@ pub use gena::{
 };
 pub use monitor::{Monitor, MonitorCallbacks, MonitorConfig};
 pub use renderer::{
-    Controller, QueueController, Renderer, RendererInfo, Result, TransportStatus,
-    TransportTrackMeta, URN_AV_TRANSPORT_1, URN_CONNECTION_MANAGER_1, URN_LINKPLAY_PLAYQUEUE_1,
-    URN_RENDERING_CONTROL_1, UpnpError, extract_xml_text, new_soap_http_client,
-    parse_didl_track_meta,
+    Controller, QueueController, Renderer, RendererInfo, Result, SongcastController,
+    TransportStatus, TransportTrackMeta, URN_AV_TRANSPORT_1, URN_CONNECTION_MANAGER_1,
+    URN_LINKPLAY_PLAYQUEUE_1, URN_RENDERING_CONTROL_1, UpnpError, extract_xml_text,
+    new_soap_http_client, parse_didl_track_meta,
 };
 
 #[cfg(test)]

@@ -45,7 +45,7 @@ describe("useNativePlayer (hook, browser)", () => {
     expect(state!.supported).toBe(false);
     expect(state!.status).toBe("off");
     expect(state!.suppressBrowser).toBe(false);
-    expect(state!.config).toEqual({ device: "", exclusive: false });
+    expect(state!.config).toEqual({ device: "", exclusive: false, songcastSender: false });
     expect(state!.devices).toEqual([]);
     expect(state!.ownZoneIds).toEqual([]);
     expect(state!.zoneId).toBeNull();
