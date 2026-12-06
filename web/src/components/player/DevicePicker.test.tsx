@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Group, ZoneSnapshot } from "@/api/types";
+import type { Group, SavedRenderer, ZoneSnapshot } from "@/api/types";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
 
 const { DeviceList } = await import("./DevicePicker");
@@ -126,6 +126,8 @@ interface HarnessProps {
   canTransfer?: boolean;
   groups?: Group[];
   onCreateGroup?: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
+  savedRenderers?: SavedRenderer[];
+  onForgetRenderer?: (url: string) => Promise<void>;
 }
 
 function harness({
@@ -138,6 +140,8 @@ function harness({
   canTransfer,
   groups,
   onCreateGroup,
+  savedRenderers,
+  onForgetRenderer,
 }: HarnessProps) {
   return (
     <DeviceList
@@ -157,6 +161,8 @@ function harness({
       onDeleteGroup={async () => true}
       onRelinkGroup={async () => true}
       onSetZoneVolume={async () => undefined}
+      savedRenderers={savedRenderers}
+      onForgetRenderer={onForgetRenderer}
     />
   );
 }
@@ -393,5 +399,40 @@ describe("DeviceList output selector", () => {
     const text = container.textContent ?? "";
     expect(text.indexOf("Living Room Wiim")).toBeLessThan(text.indexOf("This device"));
     expect(text.indexOf("This device")).toBeLessThan(text.indexOf("Office Wiim"));
+  });
+
+  it("shows offline saved renderers as removable rows, and a forget action on live manual zones", async () => {
+    const forgot: string[] = [];
+    const offline = { url: "http://192.168.68.71:51786/description.xml", zoneId: null };
+    const live = { url: "http://192.168.1.10/uuid%3Aspk.xml", zoneId: "uuid:spk" };
+    await render(
+      harness({
+        zones: [zone("uuid:spk", "Living Room")],
+        savedRenderers: [offline, live],
+        onForgetRenderer: async (url) => {
+          forgot.push(url);
+        },
+      }),
+    );
+    await act(flush);
+    // The unreachable entry is visible and labelled, even though it is not a zone.
+    expect(container.textContent).toContain("192.168.68.71:51786");
+    expect(container.textContent).toContain("Not reachable");
+    const forgetOffline = container.querySelector<HTMLButtonElement>(
+      '[aria-label="Forget 192.168.68.71:51786"]',
+    );
+    expect(forgetOffline).toBeTruthy();
+    await act(async () => {
+      forgetOffline!.click();
+      await flush();
+    });
+    // The live manually-added zone gets its own forget action next to edit.
+    const forgetLive = container.querySelector<HTMLButtonElement>('[aria-label="Forget Living Room"]');
+    expect(forgetLive).toBeTruthy();
+    await act(async () => {
+      forgetLive!.click();
+      await flush();
+    });
+    expect(forgot).toEqual([offline.url, live.url]);
   });
 });

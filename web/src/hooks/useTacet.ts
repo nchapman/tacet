@@ -13,6 +13,7 @@ import type {
   RadioSeedKind,
   RadioStartOptions,
   RepeatMode,
+  SavedRenderer,
   Settings,
   StreamMode,
   TransportAction,
@@ -92,6 +93,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   onSnapshotZonesRef.current = onSnapshotZones;
   const [zones, setZones] = useState<ZoneSnapshot[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
+  // Manually added renderers (host-only). Unlike zones this includes entries whose
+  // device is offline, so they can be seen and removed from the picker.
+  const [savedRenderers, setSavedRenderers] = useState<SavedRenderer[]>([]);
   const [selectedZoneId, setSelectedZoneId] = useState<string>(readSavedZoneId);
   const [settings, setSettings] = useState<Settings>({
     streamMode: "relay",
@@ -175,10 +179,19 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         .listZones()
         .then((res) => replaceZones(res.zones ?? [], true))
         .catch(() => {});
+      void tacetClient
+        .listSavedRenderers()
+        .then((res) => setSavedRenderers(res.savedRenderers ?? []))
+        // 403 for remote (non-host) viewers: there is nothing to manage there.
+        .catch(() => {});
     };
 
     const unsubscribe = tacetClient.subscribeEvents({
-      onOpen: () => setConnection("live"),
+      onOpen: () => {
+        setConnection("live");
+        // The SSE snapshot carries zones/groups but not the host-only saved list.
+        resyncAll();
+      },
       onError: () => setConnection("reconnecting"),
       onResync: resyncAll,
       onSnapshot: (snap) => {
@@ -372,6 +385,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         () => tacetClient.connectZone(url),
         (data) => {
           replaceZones(data.zones ?? []);
+          if (data.savedRenderers) setSavedRenderers(data.savedRenderers);
           if (data.zone?.zoneId) {
             setSelectedZoneId(data.zone.zoneId);
             saveZoneId(data.zone.zoneId);
@@ -401,6 +415,20 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       return Boolean(res);
     },
     [runAction],
+  );
+
+  /** Forget a manually added renderer by URL (works while the device is offline). */
+  const forgetRenderer = useCallback(
+    async (url: string): Promise<void> => {
+      await runAction(
+        () => tacetClient.forgetSavedRenderer(url),
+        (data) => {
+          setSavedRenderers(data.savedRenderers ?? []);
+          replaceZones(data.zones ?? []);
+        },
+      );
+    },
+    [runAction, replaceZones],
   );
 
   /** Edit a group's membership in place (add/remove followers); the group keeps its id. */
@@ -616,6 +644,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     deleteGroup,
     relinkGroup,
     patchGroup,
+    savedRenderers,
+    forgetRenderer,
     setStreamMode,
     setQobuzMaxQuality,
     setLibraryAutoScan,

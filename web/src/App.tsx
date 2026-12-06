@@ -535,6 +535,8 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
           onDeleteGroup={tacet.deleteGroup}
           onRelinkGroup={tacet.relinkGroup}
           onPatchGroup={tacet.patchGroup}
+          savedRenderers={tacet.savedRenderers}
+          onForgetRenderer={tacet.forgetRenderer}
           onSetZoneVolume={tacet.setZoneVolume}
           onSetZoneMute={tacet.setZoneMute}
         />

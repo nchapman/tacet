@@ -347,6 +347,12 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/zones", get(handlers_zones::list_zones))
         .route(
+            "/api/v1/zones/connect",
+            get(handlers_zones::list_saved_renderers)
+                .post(handlers_zones::connect_zone)
+                .delete(handlers_zones::forget_saved_renderer),
+        )
+        .route(
             "/api/v1/groups",
             get(handlers_groups::list_groups).post(handlers_groups::create_group),
         )
@@ -364,7 +370,6 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/zones/discover",
             post(handlers_zones::discover_zones),
         )
-        .route("/api/v1/zones/connect", post(handlers_zones::connect_zone))
         .route(
             "/api/v1/zones/{zoneId}",
             get(handlers_zones::get_zone).delete(handlers_zones::delete_zone),

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, RawQuery, State};
+use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -79,6 +79,8 @@ struct ConnectZoneReq {
 
 pub async fn connect_zone(
     State(st): State<Arc<AppState>>,
+    connect: ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: ConnectZoneReq = parse_strict_json(&body)?;
@@ -87,8 +89,8 @@ pub async fn connect_zone(
     }
     let ctrl: Arc<dyn upnp::Controller> =
         match crate::openhome::try_connect_by_url(&req.url).await? {
-            Some(oh) => oh,
-            None => linkplay::wrap(upnp::connect_by_url(&req.url).await?),
+        Some(oh) => oh,
+        None => linkplay::wrap(upnp::connect_by_url(&req.url).await?),
         };
     let info = ctrl.info();
     let loc = if info.location.is_empty() {
@@ -97,10 +99,135 @@ pub async fn connect_zone(
         info.location.clone()
     };
     st.manager.register_renderer(ctrl);
-    remember_manual_renderer(&st, &loc);
+    remember_manual_renderer(&st, &loc)?;
     let zone = st.manager.zone_snapshot(&info.id)?;
-    Ok(Json(serde_json::json!({
+    // The saved-renderers list is host-only (see `list_saved_renderers`); this
+    // route is reachable by any peer, so include it only for the host.
+    let local = super::peer_is_local(connect.0.ip(), &headers);
+    let mut body = serde_json::json!({
         "zone": zone,
+        "zones": st.manager.list_zones(),
+    });
+    if local {
+        body["savedRenderers"] = serde_json::to_value(saved_renderers(&st)).unwrap_or_default();
+    }
+    Ok(Json(body))
+}
+
+/// A renderer the user added by URL. Always listed, whether or not it is currently
+/// reachable, so a saved connection can be seen and removed even when the device
+/// is offline (a dead URL never becomes a zone, so it has no row to delete).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedRenderer {
+    url: String,
+    /// Zone id when the renderer is connected right now, else None.
+    zone_id: Option<String>,
+}
+
+fn saved_manual_urls(st: &AppState) -> Vec<String> {
+    st.catalog
+        .get_pref(PREF_MANUAL_RENDERERS)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect()
+}
+
+fn saved_renderers(st: &AppState) -> Vec<SavedRenderer> {
+    // Match a saved URL to a live renderer by description location; the connect
+    // handler normalises to `info.location` when the device advertises one.
+    let live: Vec<(String, String)> = st
+        .manager
+        .list_renderers()
+        .into_iter()
+        .map(|i| (i.location, i.id))
+        .collect();
+    saved_manual_urls(st)
+        .into_iter()
+        .map(|url| {
+            let zone_id = live
+                .iter()
+                .find(|(loc, _)| *loc == url)
+                .map(|(_, id)| id.clone());
+            SavedRenderer { url, zone_id }
+        })
+        .collect()
+}
+
+/// Host-only list of manually added renderers (see [`SavedRenderer`]).
+pub async fn list_saved_renderers(
+    State(st): State<Arc<AppState>>,
+    connect: ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !super::peer_is_local(connect.0.ip(), &headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DEVICE_FLAGS_LOCAL_ONLY",
+            "saved renderers are listed only to the host machine".to_string(),
+            false,
+        ));
+    }
+    Ok(Json(serde_json::json!({ "savedRenderers": saved_renderers(&st) })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForgetRendererReq {
+    url: String,
+}
+
+/// Forget a manually added renderer by URL. Works whether or not the device is
+/// currently reachable: the saved entry is dropped and, if it is connected, its
+/// zone is removed too (which also unregisters the controller).
+pub async fn forget_saved_renderer(
+    State(st): State<Arc<AppState>>,
+    connect: ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !super::peer_is_local(connect.0.ip(), &headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DEVICE_FLAGS_LOCAL_ONLY",
+            "saved renderers are managed only by the host machine".to_string(),
+            false,
+        ));
+    }
+    let req: ForgetRendererReq = parse_strict_json(&body)?;
+    let url = req.url.trim().to_string();
+    if url.is_empty() {
+        return Err(ApiError::bad_request("url is required"));
+    }
+    // Resolve the live zone (if connected) before forgetting, so the zone can be
+    // dropped too — otherwise it lingers until the next reconnect cycle.
+    let live_zone = st
+        .manager
+        .list_renderers()
+        .into_iter()
+        .find(|i| i.location == url)
+        .map(|i| i.id);
+    if !forget_manual_renderer(&st, &url)? {
+        return Err(ApiError::not_found(
+            "RENDERER_NOT_FOUND",
+            format!("no saved renderer with url {url:?}"),
+        ));
+    }
+    // Drop the live zone so it disappears from every listing immediately; if the
+    // device is still discoverable by SSDP it will come back on its own.
+    if let Some(zone_id) = live_zone
+        && st.manager.zone_snapshot(&zone_id).is_ok()
+    {
+        st.manager.remove_renderer(&zone_id);
+    }
+    Ok(Json(serde_json::json!({
+        "forgot": url,
+        "savedRenderers": saved_renderers(&st),
         "zones": st.manager.list_zones(),
     })))
 }
@@ -119,7 +246,8 @@ pub async fn delete_zone(
         ));
     }
     if !snap.renderer.location.is_empty() {
-        forget_manual_renderer(&st, &snap.renderer.location);
+        // Best-effort: a discovered (not manually added) zone simply has no entry.
+        let _ = forget_manual_renderer(&st, &snap.renderer.location);
     }
     st.manager.remove_renderer(&zone_id);
     Ok(Json(serde_json::json!({
@@ -325,40 +453,37 @@ pub async fn list_hidden_devices(
     ))
 }
 
-fn remember_manual_renderer(st: &AppState, raw_url: &str) {
-    let mut urls: Vec<String> = st
-        .catalog
-        .get_pref(PREF_MANUAL_RENDERERS)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if !urls.iter().any(|u| u == raw_url) {
-        urls.push(raw_url.to_string());
-        if urls.len() > 16 {
-            urls = urls[urls.len() - 16..].to_vec();
-        }
-        if let Ok(enc) = serde_json::to_string(&urls) {
-            let _ = st.catalog.set_pref(PREF_MANUAL_RENDERERS, &enc);
-        }
-    }
+fn save_manual_urls(st: &AppState, urls: Vec<String>) -> ApiResult<()> {
+    let enc = serde_json::to_string(&urls)
+        .map_err(|e| ApiError::internal("SERIALIZE_FAILED", format!("serialize saved renderers: {e}")))?;
+    st.catalog
+        .set_pref(PREF_MANUAL_RENDERERS, &enc)
+        .map_err(|e| ApiError::internal("PREF_WRITE_FAILED", format!("persist saved renderers: {e}")))
 }
 
-fn forget_manual_renderer(st: &AppState, loc: &str) {
-    let mut urls: Vec<String> = st
-        .catalog
-        .get_pref(PREF_MANUAL_RENDERERS)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+fn remember_manual_renderer(st: &AppState, raw_url: &str) -> ApiResult<()> {
+    let mut urls = saved_manual_urls(st);
+    if urls.iter().any(|u| u == raw_url) {
+        return Ok(());
+    }
+    urls.push(raw_url.to_string());
+    if urls.len() > 16 {
+        urls = urls[urls.len() - 16..].to_vec();
+    }
+    save_manual_urls(st, urls)
+}
+
+/// Remove `loc` from the saved list. Returns false (and persists nothing) when
+/// it was not saved, so callers can report not-found instead of a hollow success.
+fn forget_manual_renderer(st: &AppState, loc: &str) -> ApiResult<bool> {
+    let mut urls = saved_manual_urls(st);
     let before = urls.len();
     urls.retain(|u| u != loc);
-    if urls.len() != before
-        && let Ok(enc) = serde_json::to_string(&urls)
-    {
-        let _ = st.catalog.set_pref(PREF_MANUAL_RENDERERS, &enc);
+    if urls.len() == before {
+        return Ok(false);
     }
+    save_manual_urls(st, urls)?;
+    Ok(true)
 }
 
 // --- Queue Management ---

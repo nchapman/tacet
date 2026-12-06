@@ -66,6 +66,8 @@ import type {
   ZonesUpdatedEvent,
   CreateGroupRequest,
   PatchGroupRequest,
+  SavedRenderer,
+  SavedRenderersResponse,
   GroupsResponse,
   GroupResponse,
   GroupsUpdatedEvent,
@@ -460,6 +462,15 @@ export class TacetClient {
 
   connectZone(url: string, opts?: RequestOptions): Promise<ConnectZoneResponse> {
     return this.request("/api/v1/zones/connect", { method: "POST", body: JSON.stringify({ url }) }, undefined, opts);
+  }
+
+  listSavedRenderers(opts?: RequestOptions): Promise<SavedRenderersResponse> {
+    return this.request("/api/v1/zones/connect", {}, undefined, opts);
+  }
+
+  /** Forget a manually added renderer by URL, whether or not it is currently reachable. */
+  forgetSavedRenderer(url: string, opts?: RequestOptions): Promise<{ forgot: string; savedRenderers: SavedRenderer[]; zones: ZoneSnapshot[] }> {
+    return this.request("/api/v1/zones/connect", { method: "DELETE", body: JSON.stringify({ url }) }, undefined, opts);
   }
 
   removeZone(zoneId: string, opts?: RequestOptions): Promise<{ removed: boolean; zoneId: string }> {

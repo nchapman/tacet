@@ -2,7 +2,7 @@ import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker, Users } 
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
-import type { Group, RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { Group, RadioSeedKind, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { computeRelativeGroupVolumes, groupAverageVolume, groupRowLabel } from "@/lib/grouping";
 import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
@@ -58,6 +58,8 @@ interface PlayerBarProps {
   ) => Promise<Group | undefined>;
   onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
   onSetZoneMute?: (zoneId: string, muted: boolean) => Promise<unknown>;
+  savedRenderers?: SavedRenderer[];
+  onForgetRenderer?: (url: string) => Promise<void>;
 }
 
 export const PlayerBar = memo(function PlayerBar({
@@ -92,6 +94,8 @@ export const PlayerBar = memo(function PlayerBar({
   onPatchGroup,
   onSetZoneVolume,
   onSetZoneMute,
+  savedRenderers,
+  onForgetRenderer,
 }: PlayerBarProps) {
   const [scrubPos, setScrubPos] = useState<number | null>(null);
   const [volDraft, setVolDraft] = useState<number | null>(null);
@@ -334,6 +338,8 @@ export const PlayerBar = memo(function PlayerBar({
                 onPatchGroup={onPatchGroup}
                 onSetZoneVolume={onSetZoneVolume}
                 onSetZoneMute={onSetZoneMute}
+                savedRenderers={savedRenderers}
+                onForgetRenderer={onForgetRenderer}
               />
             </PopoverContent>
           </Popover>
@@ -501,6 +507,8 @@ export const PlayerBar = memo(function PlayerBar({
         onPatchGroup={onPatchGroup}
         onSetZoneVolume={onSetZoneVolume}
         onSetZoneMute={onSetZoneMute}
+        savedRenderers={savedRenderers}
+        onForgetRenderer={onForgetRenderer}
         onEditZone={(zone, isLocal) => {
           // Close the full-screen surface first, then open the dialog (same
           // close-then-act pattern as onOpenConnect).

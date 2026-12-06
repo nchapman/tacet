@@ -318,6 +318,17 @@ export interface CreateGroupRequest {
   name?: string;
 }
 
+/** A renderer the user added by URL. Listed whether or not it is currently reachable. */
+export interface SavedRenderer {
+  url: string;
+  /** Zone id when connected right now, else null. */
+  zoneId: string | null;
+}
+
+export interface SavedRenderersResponse {
+  savedRenderers: SavedRenderer[];
+}
+
 /** In-place membership edit; the group keeps its id. Removing the last follower dissolves it. */
 export interface PatchGroupRequest {
   addZoneIds?: string[];
@@ -449,6 +460,7 @@ export interface DiscoverZonesResponse {
 export interface ConnectZoneResponse {
   zone: ZoneSnapshot;
   zones: ZoneSnapshot[];
+  savedRenderers?: SavedRenderer[];
 }
 
 export interface TransferResult {

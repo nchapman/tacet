@@ -2842,6 +2842,87 @@ async fn group_create_rejects_private_member_for_remote_peer() {
 }
 
 #[tokio::test]
+async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
+    let cat = Catalog::new_in_memory(vec![]);
+    // Seed two saved manual URLs; neither device is reachable, so neither is a
+    // zone. They must still be listable and removable — that is the whole point.
+    let urls = vec![
+        "http://192.168.68.71:51786/description.xml".to_string(),
+        "http://192.168.68.71:60690/description.xml".to_string(),
+    ];
+    cat.set_pref(
+        crate::library::PREF_MANUAL_RENDERERS,
+        &serde_json::to_string(&urls).unwrap(),
+    )
+    .unwrap();
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(Arc::clone(&cat), None, mgr, None, String::new()));
+
+    let list = json_body(send_loopback(&app, Method::GET, "/api/v1/zones/connect", "").await).await;
+    let saved = list["savedRenderers"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0]["url"], urls[0]);
+    assert!(saved[0]["zoneId"].is_null(), "offline renderer has no zone");
+
+    // Forgetting by URL removes exactly that entry.
+    let forgot = send_loopback(
+        &app,
+        Method::DELETE,
+        "/api/v1/zones/connect",
+        &format!(r#"{{"url":"{}"}}"#, urls[0]),
+    )
+    .await;
+    assert_eq!(forgot.status(), StatusCode::OK);
+    let body = json_body(forgot).await;
+    assert_eq!(body["forgot"], urls[0]);
+    let saved = body["savedRenderers"].as_array().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["url"], urls[1]);
+    // Persisted, not just in-memory.
+    let stored: Vec<String> = serde_json::from_str(
+        &cat.get_pref(crate::library::PREF_MANUAL_RENDERERS).unwrap().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored, vec![urls[1].clone()]);
+
+    // Forgetting an unknown URL is 404.
+    let missing = send_loopback(
+        &app,
+        Method::DELETE,
+        "/api/v1/zones/connect",
+        &format!(r#"{{"url":"{}"}}"#, urls[0]),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(missing).await["error"]["code"], "RENDERER_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn saved_renderers_are_host_only() {
+    let cat = Catalog::new_in_memory(vec![]);
+    cat.set_pref(
+        crate::library::PREF_MANUAL_RENDERERS,
+        &serde_json::to_string(&vec!["http://10.0.0.5:49152/description.xml".to_string()]).unwrap(),
+    )
+    .unwrap();
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(Arc::clone(&cat), None, mgr, None, String::new()));
+
+    // Like hidden devices, saved connections are the host's business only.
+    let list = send(&app, Method::GET, "/api/v1/zones/connect", "").await;
+    assert_eq!(list.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(list).await["error"]["code"], "DEVICE_FLAGS_LOCAL_ONLY");
+    let del = send(
+        &app,
+        Method::DELETE,
+        "/api/v1/zones/connect",
+        r#"{"url":"http://10.0.0.5:49152/description.xml"}"#,
+    )
+    .await;
+    assert_eq!(del.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn group_patch_unknown_group_is_404() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);

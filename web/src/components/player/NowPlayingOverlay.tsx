@@ -1,7 +1,7 @@
 import { ChevronDown, Laptop, ListOrdered, Minimize2, Speaker } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
-import type { Group, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { Group, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
@@ -60,6 +60,8 @@ interface NowPlayingOverlayProps {
   ) => Promise<Group | undefined>;
   onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
   onSetZoneMute?: (zoneId: string, muted: boolean) => Promise<unknown>;
+  savedRenderers?: SavedRenderer[];
+  onForgetRenderer?: (url: string) => Promise<void>;
 }
 
 export function NowPlayingOverlay({
@@ -102,6 +104,8 @@ export function NowPlayingOverlay({
   onPatchGroup,
   onSetZoneVolume,
   onSetZoneMute,
+  savedRenderers,
+  onForgetRenderer,
 }: NowPlayingOverlayProps) {
   const [showQueue, setShowQueue] = useState(false);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
@@ -255,6 +259,8 @@ export function NowPlayingOverlay({
               onPatchGroup={onPatchGroup}
               onSetZoneVolume={onSetZoneVolume}
               onSetZoneMute={onSetZoneMute}
+              savedRenderers={savedRenderers}
+              onForgetRenderer={onForgetRenderer}
             />
           </div>
         </div>
