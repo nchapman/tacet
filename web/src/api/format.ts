@@ -95,7 +95,10 @@ export function normalizeAudioQuality(
   available: readonly AudioQuality[],
 ): AudioQuality {
   if (quality && available.includes(quality)) return quality;
-  return available.includes("original") ? "original" : AUDIO_QUALITY_STOPS[4].value;
+  if (available.includes("original")) return "original";
+  // Never hand back a stop the device does not offer; only fall back to a
+  // constant when the caller passed no candidates at all.
+  return available[0] ?? AUDIO_QUALITY_STOPS[4].value;
 }
 
 export type LossyCodec = "opus" | "aac";

@@ -269,14 +269,18 @@ pub struct UpdateDeviceRequest {
     pub hidden: Option<bool>,
     pub private: Option<bool>,
     /// `Some(Some(s))` set, `Some(None)` clear (fall back to derived), `None` leave.
-    #[serde(default, deserialize_with = "nullable_name")]
+    #[serde(default, deserialize_with = "null_clears")]
     pub name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "null_clears")]
     pub icon: Option<Option<String>>,
+    #[serde(default, deserialize_with = "null_clears")]
     pub audio_quality: Option<Option<String>>,
 }
 
-// Serde otherwise treats both explicit null and a missing field as outer None.
-fn nullable_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+// Serde otherwise treats both explicit null and a missing field as outer None,
+// making the documented "null = clear" unreachable. Wrapping the inner Option
+// in Some distinguishes an explicit null (clear) from an absent field (leave).
+fn null_clears<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(d).map(Some)
 }
 

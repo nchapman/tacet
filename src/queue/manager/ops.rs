@@ -1147,8 +1147,11 @@ impl Manager {
                 tracing::debug!(
                     "transfer: source zone {from_zone_id} changed during transfer; not stopped"
                 );
-                // Nothing captured is playing anymore, so the move is effectively complete.
-                true
+                // The source moved on to something newer (skipped, re-queued), so it
+                // was deliberately not stopped — it is very likely still playing its
+                // own track. Report that honestly: `false` means the previous device
+                // did not go silent, which is exactly what happened here.
+                false
             } else {
                 match self.stop_locked(from_zone_id, &from).await {
                     Ok(_) => true,

@@ -435,6 +435,93 @@ async fn icon_default_and_override() {
     )
     .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit null clears the override back to the derived default; an omitted
+    // field leaves it. Without the null_clears deserializer both behaved as
+    // "leave" and a custom icon could never be reverted.
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"icon":null}"#,
+    )
+    .await;
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(
+        snap["icon"].as_str().unwrap(),
+        "laptop",
+        "null clears the icon override"
+    );
+
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"icon":"phone"}"#,
+    )
+    .await;
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"name":"Renamed"}"#,
+    )
+    .await;
+    let snap =
+        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+    assert_eq!(snap["icon"].as_str().unwrap(), "phone");
+    assert_eq!(snap["renderer"]["name"].as_str().unwrap(), "Renamed");
+
+    // Quality override: set, clear with null, and confirm omitted leaves it.
+    // (PATCH responses carry the full DeviceSettings, so no GET is needed.)
+    let set = json_body(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"audioQuality":"opus_256"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(set["audioQuality"].as_str().unwrap(), "opus_256");
+    let cleared = json_body(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"audioQuality":null}"#,
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        cleared["audioQuality"].is_null(),
+        "null clears the quality override"
+    );
+    send(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"audioQuality":"opus_256"}"#,
+    )
+    .await;
+    let touched = json_body(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"name":"Renamed again"}"#,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        touched["audioQuality"].as_str().unwrap(),
+        "opus_256",
+        "omitted field leaves the quality override"
+    );
 }
 
 #[tokio::test]

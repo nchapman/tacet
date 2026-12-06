@@ -210,6 +210,9 @@ impl Manager {
                     _ = mgr.stop.cancelled() => break,
                     _ = tick.tick() => {
                         mgr.poll_all_zones().await;
+                        // Zone state is fresh after polling: retry any dual-protocol
+                        // evictions deferred while the UPnP twin was still playing.
+                        mgr.retry_deferred_evictions();
                     }
                 }
             }

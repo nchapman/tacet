@@ -863,9 +863,14 @@ fn is_allowed_origin(origin: &str, host: &str, custom_cors: &str) -> bool {
 ///
 /// `private` devices are meant to be controllable only locally, so the loopback
 /// test must not be fooled by a same-host reverse proxy (`tailscale serve`,
-/// nginx, Caddy), which always connects to the backend from 127.0.0.1. A genuine
-/// local client never sends a forwarding header, so if one is present the real
-/// peer is remote and we fail closed.
+/// Caddy), which always connects to the backend from 127.0.0.1 and adds a
+/// forwarding header by default. A genuine local client never sends a forwarding
+/// header, so if one is present the real peer is remote and we fail closed.
+///
+/// Caveat: a header-less proxy (e.g. a default nginx `proxy_pass`) still defeats
+/// this — every remote client would look local. Operators exposing the backend
+/// through such a proxy must configure forwarding headers (`proxy_set_header
+/// X-Forwarded-For $proxy_add_x_forwarded_for`) or not proxy it at all.
 pub(crate) fn peer_is_local(ip: std::net::IpAddr, headers: &HeaderMap) -> bool {
     ip.is_loopback()
         && !headers.contains_key("x-forwarded-for")

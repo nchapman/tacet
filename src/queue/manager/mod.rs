@@ -98,6 +98,10 @@ pub struct Manager {
     item_seq: AtomicU64,
     event_seq: AtomicU64,
     err_seq: AtomicU64,
+    /// UPnP twins whose eviction was deferred while they were still playing
+    /// (see `deduplicate_dual_protocol`). Re-checked by the poll loop via
+    /// `retry_deferred_evictions` so duplicates do not persist for the session.
+    deferred_twin_evictions: Mutex<Vec<(String, String)>>,
     events_tx: broadcast::Sender<Event>,
     event_log: Mutex<Option<Box<dyn Write + Send>>>,
     pub(super) stop: CancellationToken,
@@ -124,6 +128,7 @@ impl Manager {
             item_seq: AtomicU64::new(0),
             event_seq: AtomicU64::new(0),
             err_seq: AtomicU64::new(0),
+            deferred_twin_evictions: Mutex::new(Vec::new()),
             events_tx,
             event_log: Mutex::new(None),
             stop: CancellationToken::new(),
@@ -498,8 +503,16 @@ impl Manager {
                         PlaybackState::normalize(&zi.status.state),
                         PlaybackState::Playing | PlaybackState::Buffering
                     );
-                    if other.kind == "upnp" && same_physical_device(info, &other) && !twin_active {
-                        evicted_upnp_ids.push(id.clone());
+                    if other.kind == "upnp" && same_physical_device(info, &other) {
+                        if twin_active {
+                            // Remember it: the poll loop retries once the twin goes idle.
+                            self.deferred_twin_evictions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((info.id.clone(), id.clone()));
+                        } else {
+                            evicted_upnp_ids.push(id.clone());
+                        }
                     }
                 }
             }
@@ -654,10 +667,71 @@ impl Manager {
         }
     }
 
+    /// Evict a deferred UPnP twin once it has gone idle. Called from the poll
+    /// loop, which keeps zone state fresh; without this retry a twin that was
+    /// actively playing when its OpenHome twin arrived would never be evicted
+    /// (nothing else re-enters `deduplicate_dual_protocol` for an already-registered
+    /// renderer). Pairs referencing a vanished zone are forgotten.
+    pub(super) fn retry_deferred_evictions(&self) {
+        let pending: Vec<(String, String)> = {
+            let mut d = self.deferred_twin_evictions.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *d)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut evict: Vec<String> = Vec::new();
+        let mut requeue: Vec<(String, String)> = Vec::new();
+        {
+            let g = self.zones.read().unwrap_or_else(|e| e.into_inner());
+            for (oh_id, upnp_id) in pending {
+                // A vanished zone (either side) means the pair is moot.
+                let (Some(oz), Some(uz)) = (g.get(&oh_id), g.get(&upnp_id)) else {
+                    continue;
+                };
+                let ok = {
+                    let zi = oz.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let oh_info = zi.ctrl.info();
+                    let zu = uz.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let upnp_info = zu.ctrl.info();
+                    upnp_info.kind == "upnp"
+                        && oh_info.kind == "openhome"
+                        && same_physical_device(&oh_info, &upnp_info)
+                        && !matches!(
+                            PlaybackState::normalize(&zu.status.state),
+                            PlaybackState::Playing | PlaybackState::Buffering
+                        )
+                };
+                if ok {
+                    evict.push(upnp_id);
+                } else {
+                    requeue.push((oh_id, upnp_id));
+                }
+            }
+        }
+        if !requeue.is_empty() {
+            self.deferred_twin_evictions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(requeue);
+        }
+        for upnp_id in evict {
+            tracing::info!(
+                upnp_id = %upnp_id,
+                "evicting duplicate plain UPnP renderer once idle (deferred)"
+            );
+            self.remove_renderer(&upnp_id);
+        }
+    }
+
     pub fn remove_renderer(&self, zone_id: &str) {
         if let Some(gena) = self.gena.read().unwrap_or_else(|e| e.into_inner()).clone() {
             gena.unwatch_renderer(zone_id);
         }
+        self.deferred_twin_evictions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(oh, upnp)| oh != zone_id && upnp != zone_id);
         let removed = self
             .zones
             .write()
@@ -1206,5 +1280,127 @@ mod tests {
     fn other_kinds_are_unaffected() {
         assert_eq!(default_icon(&renderer("openhome", "Google Cast Group")), "home");
         assert_eq!(default_icon(&renderer("upnp", "WiiM Ultra Receiver")), "speaker");
+    }
+
+    /// A dual-protocol device registered while its UPnP twin is playing must not
+    /// keep both zones forever: the eviction is deferred and the poll-loop retry
+    /// drops the twin once it goes idle.
+    #[tokio::test]
+    async fn deferred_twin_eviction_retries_once_the_upnp_twin_goes_idle() {
+        use crate::upnp::{Controller, MediaItem, TransportStatus, UpnpError};
+        use async_trait::async_trait;
+        use std::time::Duration;
+
+        /// Test renderer with a controller-reported transport state, so the
+        /// 2s poll loop reads the same state the test sets (no racing).
+        struct StateStub {
+            info: RendererInfo,
+            state: Mutex<String>,
+        }
+        #[async_trait]
+        impl Controller for StateStub {
+            fn info(&self) -> RendererInfo {
+                self.info.clone()
+            }
+            fn local_ip(&self) -> String {
+                "127.0.0.1".into()
+            }
+            async fn set_uri(&self, _: &MediaItem) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn set_next_uri(&self, _: &MediaItem) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn play(&self) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn pause(&self) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn stop(&self) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn seek(&self, _: Duration) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn set_volume(&self, _: i32) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn set_mute(&self, _: bool) -> std::result::Result<(), UpnpError> {
+                Ok(())
+            }
+            async fn status(&self) -> std::result::Result<TransportStatus, UpnpError> {
+                Ok(TransportStatus {
+                    state: self.state.lock().unwrap().clone(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = Manager::new(cat, None, 4320, StreamMode::Direct);
+        // Same location => same_physical_device across the two protocols.
+        let loc = "http://192.168.1.50:8090/desc.xml";
+        let upnp = Arc::new(StateStub {
+            info: RendererInfo {
+                id: "upnp1".into(),
+                kind: "upnp".into(),
+                name: "WiiM".into(),
+                location: loc.into(),
+                ..Default::default()
+            },
+            state: Mutex::new("PLAYING".into()),
+        });
+        let oh = StateStub {
+            info: RendererInfo {
+                id: "oh1".into(),
+                kind: "openhome".into(),
+                name: "WiiM".into(),
+                location: loc.into(),
+                ..Default::default()
+            },
+            state: Mutex::new(String::new()),
+        };
+
+        mgr.register_renderer(Arc::clone(&upnp) as _);
+        // The UPnP twin is actively playing: registering the OpenHome renderer
+        // must defer eviction, keeping both zones.
+        mgr.apply_device_event(crate::upnp::DeviceEvent {
+            renderer_id: "upnp1".into(),
+            service: "AVTransport".into(),
+            has_state: true,
+            state: "PLAYING".into(),
+            ..Default::default()
+        });
+        mgr.register_renderer(Arc::new(oh));
+        assert!(
+            mgr.get_zone("upnp1").is_some(),
+            "playing twin must not be evicted"
+        );
+        assert!(mgr.get_zone("oh1").is_some());
+
+        // The twin goes idle; the next retry evicts it (this is what the poll
+        // loop does every tick — nothing else re-enters dedup). Setting the
+        // controller state and replaying the state event mirrors what polling
+        // does between ticks.
+        upnp.state.lock().unwrap().clear();
+        mgr.apply_device_event(crate::upnp::DeviceEvent {
+            renderer_id: "upnp1".into(),
+            service: "AVTransport".into(),
+            has_state: true,
+            state: "STOPPED".into(),
+            ..Default::default()
+        });
+        mgr.retry_deferred_evictions();
+        assert!(
+            mgr.get_zone("upnp1").is_none(),
+            "idle twin is evicted on retry"
+        );
+        assert!(mgr.get_zone("oh1").is_some());
+
+        // Nothing pending: a further retry is a harmless no-op.
+        mgr.retry_deferred_evictions();
+        assert!(mgr.get_zone("oh1").is_some());
+        mgr.close();
     }
 }

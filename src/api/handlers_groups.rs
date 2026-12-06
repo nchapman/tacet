@@ -242,7 +242,7 @@ pub async fn patch_group(
     if let Some(name) = req.name {
         let name = name.trim().to_string();
         if !name.is_empty() && name != group.name && st.groups.get(&id).is_some() {
-            st.groups.rename(&id, &name);
+            st.groups.rename(&id, &name).await;
             group.name = name;
         }
     }

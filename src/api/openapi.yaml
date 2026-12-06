@@ -86,7 +86,7 @@ paths:
             application/json:
               schema:
                 type: array
-                items: { $ref: "#/components/schemas/DeviceSettings" }
+                items: { $ref: "#/components/schemas/HiddenDevice" }
         "403": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/devices/{id}:
     patch:
@@ -1758,12 +1758,21 @@ components:
         name: { type: [string, "null"] }
         icon:
           type: [string, "null"]
-          description: One of speaker|tv|desktop|laptop|phone|cast|home|wifi, or null for derived.
+          description: One of speaker|tv|desktop|laptop|phone|cast|home|wifi|group, or null for derived.
         audioQuality:
           type: [string, "null"]
           description: Preferred per-device quality override, or null for default.
         lastSeen: { type: integer, format: int64 }
         updatedAt: { type: integer, format: int64 }
+    HiddenDevice:
+      type: object
+      description: DeviceSettings plus the display name captured when the device was hidden.
+      allOf:
+        - $ref: "#/components/schemas/DeviceSettings"
+        - type: object
+          required: [displayName]
+          properties:
+            displayName: { type: string }
     UpdateDeviceRequest:
       type: object
       additionalProperties: false
@@ -1774,7 +1783,7 @@ components:
         name: { type: [string, "null"] }
         icon:
           type: [string, "null"]
-          enum: [speaker, tv, desktop, laptop, phone, cast, home, wifi, null]
+          enum: [speaker, tv, desktop, laptop, phone, cast, home, wifi, group, null]
         audioQuality: { type: [string, "null"] }
     ZoneSnapshot:
       type: object

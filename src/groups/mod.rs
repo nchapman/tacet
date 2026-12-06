@@ -392,7 +392,11 @@ impl GroupManager {
             )));
         }
 
-        if let Err(e) = self.manager.songcast_leave(zone_id).await {
+        // Hidden members must not be controlled (same rule as relink): skip the
+        // leave command but still drop the member from the record.
+        if self.manager.is_zone_hidden(zone_id) {
+            tracing::debug!(zone = %zone_id, "skipping leave for hidden member on group remove");
+        } else if let Err(e) = self.manager.songcast_leave(zone_id).await {
             tracing::warn!(
                 zone = %zone_id,
                 error = %e,
@@ -400,6 +404,15 @@ impl GroupManager {
             );
         }
 
+        self.remove_member_record(id, zone_id).await
+    }
+
+    /// Record the removal (dissolving the group when the last follower goes).
+    /// Split from `remove_member` so the hidden-member path shares it.
+    async fn remove_member_record(&self, id: &str, zone_id: &str) -> Result<Group> {
+        let group = self
+            .get(id)
+            .ok_or_else(|| GroupError::GroupNotFound(id.to_string()))?;
         let followers: Vec<&GroupMember> = group
             .members
             .iter()
@@ -423,8 +436,11 @@ impl GroupManager {
         Ok(updated)
     }
 
-    /// Update a group's display name in place.
-    pub fn rename(&self, id: &str, name: &str) {
+    /// Update a group's display name in place. Serialized with the membership
+    /// mutations so a rename cannot be clobbered by a concurrent clone-modify-replace
+    /// (add/remove members snapshot the group first).
+    pub async fn rename(&self, id: &str, name: &str) {
+        let _guard = self.mutation_lock.lock().await;
         let mut g = self.groups.write().unwrap_or_else(|e| e.into_inner());
         let Some(group) = g.get_mut(id) else {
             return;
@@ -457,6 +473,12 @@ impl GroupManager {
             .get(id)
             .ok_or_else(|| GroupError::GroupNotFound(id.to_string()))?;
         for m in group.members.iter().filter(|m| !m.leader) {
+            // Hidden members are never commanded (same rule as relink); they stay
+            // attached to the leader, which is the boundary the hide flag promises.
+            if self.manager.is_zone_hidden(&m.zone_id) {
+                tracing::debug!(zone = %m.zone_id, "skipping leave for hidden member on group delete");
+                continue;
+            }
             // Best-effort dissolve: log a follower that fails to leave so a
             // "successful" delete that left a device attached to the leader is
             // diagnosable rather than silently wrong.
@@ -952,6 +974,58 @@ mod tests {
         assert_eq!(dissolved.members.len(), 1);
         assert!(gm.get(&group.id).is_none());
         assert!(gm.list().is_empty());
+    }
+
+    /// Hidden = unreachable. Dissolving or editing a group must never send the
+    /// hidden follower a Songcast command, even though the record operation succeeds.
+    #[tokio::test]
+    async fn delete_and_remove_never_command_a_hidden_member() {
+        let catalog = Arc::new(Catalog::new_in_memory(vec![]));
+        let leader = SongcastStub::new("leader", "Kitchen", true, true, Some("ohu://leader/sc"));
+        let first = SongcastStub::new("first", "Office", false, true, None);
+        let second = SongcastStub::new("second", "Den", false, true, None);
+        let manager = manager_with(
+            &catalog,
+            &[Arc::clone(&leader), Arc::clone(&first), Arc::clone(&second)],
+        );
+        let gm = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
+
+        // Groups cannot be *created* with hidden members; the rule under test is
+        // that a member hidden after joining must not be commanded either.
+        let group = gm
+            .create(vec!["leader".into(), "first".into(), "second".into()], None, None)
+            .await
+            .unwrap();
+        assert_eq!(first.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(second.joins.load(Ordering::SeqCst), 1);
+
+        let hide = |zone: &str, manager: &QueueManager| {
+            let dev = manager.zone_device_id(zone).expect("zone");
+            let mut settings = crate::library::DeviceSettings::new(dev);
+            settings.hidden = true;
+            manager.upsert_device_settings(&settings).unwrap();
+            assert!(manager.is_zone_hidden(zone));
+        };
+        hide("first", &manager);
+        hide("second", &manager);
+
+        // Removing a hidden follower still updates the record but never leaves.
+        let updated = gm.remove_member(&group.id, "first").await.unwrap();
+        assert_eq!(updated.members.len(), 2, "record update still happens");
+        assert_eq!(
+            first.leaves.load(Ordering::SeqCst),
+            0,
+            "hidden member must not be commanded on remove"
+        );
+
+        // Dissolving a group whose remaining follower is hidden: same rule.
+        gm.delete(&group.id).await.unwrap();
+        assert_eq!(
+            second.leaves.load(Ordering::SeqCst),
+            0,
+            "hidden member must not be commanded on delete"
+        );
+        assert!(gm.get(&group.id).is_none());
     }
 
     #[tokio::test]
