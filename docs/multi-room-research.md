@@ -87,6 +87,29 @@ control point can create/manage/dissolve groups without the WiiM app.
   Linkplay module + group-state polling (no GENA event for topology).
 - Risks: unofficial-but-stable API; `wmrm_version` incompatibility between
   mixed-vintage Linkplay fleets must error gracefully.
+- Recon (2026-12-05, read-only probes of WiiM Ultra ×2 + Audio Pro C10):
+  - **Endpoint**: `https://<ip>:443/httpapi.asp` (HTTPS; port 80 is closed on
+    WiiM firmware — the old HTTP URL is a dead end). Token-free.
+  - **Working commands**: `getPlayerStatus` (JSON: state, volume, mute,
+    vendor source) and `multiroom:getSlaveList` (host-side group state:
+    `slaves`, `wmrm_version`, `slave_list[]` with name/uuid/ip/volume/mute).
+    Standalone devices report `{"slaves": 0, "wmrm_version": "4.3", ...}`.
+  - **Caveat**: WiiM firmware answers *any* `multiroom:<subcommand>` with a
+    bare `OK` — only `getSlaveList` returns data. Don't treat `OK` as proof
+    a subcommand is implemented.
+  - **Orchestration (documented, not yet executed)**: join =
+    `ConnectMasterAp:JoinGroupMaster:<host_ip>` sent to the guest → `OK`;
+    kick = `multiroom:SlaveKickout:<ip>` on the host; ungroup =
+    `multiroom:Ungroup` on the host; per-member volume =
+    `multiroom:SlaveVolume:<ip>:<vol>`, per-member mute =
+    `multiroom:SlaveMute:<ip>:<flag>`; group-wide volume = host volume.
+  - **Fleet**: all three Linkplay devices report `wmrm_version: 4.3` — no
+    mixed-version fleet on this network. The C10 (Audio Pro firmware) speaks
+    the identical API, so vendor mixing is protocol-compatible.
+  - **Gap**: no working master/slave/standalone role discriminator found
+    (metadata commands unknown on WiiM; `getSlaveList` cannot tell a slave
+    from standalone). Roles are known when tacet orchestrates; detection of
+    app-created groups needs the join test to settle.
 
 ### Rank 2 — Songcast via the openhome-rs stack
 - Covers: every tacet-endpoint instance (the Mac desktop app embeds
@@ -216,8 +239,13 @@ control point can create/manage/dissolve groups without the WiiM app.
 
 ## 6. Validation checklist before implementation
 
-- [ ] WiiM Ultra + C10: group join/kick/ungroup on current firmware;
-      `wmrm_version` mismatch handling; followers that silently drop.
+- [x] WiiM/C10 API endpoint + read surface — resolved 2026-12-05:
+      `https://<ip>:443/httpapi.asp`, `getPlayerStatus` +
+      `multiroom:getSlaveList`; `wmrm_version` 4.3 across the fleet (no
+      mismatch to handle). See Rank 1 recon.
+- [ ] WiiM Ultra + C10: group join/kick/ungroup execution; followers that
+      silently drop; group sample-rate ceiling; role detection for
+      app-created groups.
 - [ ] Linkplay group sample-rate ceiling: play 24/96 and 24/192, inspect
       follower output.
 - [ ] Leader playing tacet HTTP stream vs native queue — which drive mode
@@ -253,7 +281,8 @@ control point can create/manage/dissolve groups without the WiiM app.
 - SoCo (Sonos join/party mode, unofficial): https://github.com/SoCo/SoCo
 
 Explicitly unverified (flagged in text): hi-res behavior inside Cast groups
-(cap 96 kHz per Music Assistant); Linkplay group sample-rate ceiling; Sonos
-S2 format limits; numeric Songcast sync accuracy on our stack. The first two
-shape the grouping UX and should be resolved with an afternoon of hardware
-measurement.
+(cap 96 kHz per Music Assistant); Linkplay group join/kick/ungroup execution
+and group sample-rate ceiling (endpoint + read surface verified 2026-12-05,
+see Rank 1 recon); Sonos S2 format limits; numeric Songcast sync accuracy on
+our stack. The first two shape the grouping UX and should be resolved with an
+afternoon of hardware measurement.
