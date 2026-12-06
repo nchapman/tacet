@@ -51,3 +51,41 @@ export function groupRowLabel(group: Group, zones: ZoneSnapshot[]): string {
 export function memberZone(zones: ZoneSnapshot[], memberZoneId: string): ZoneSnapshot | undefined {
   return zones.find((z) => z.zoneId === memberZoneId);
 }
+
+/** Rounded average volume across all live members of a group (0–100). */
+export function groupAverageVolume(group: Group, zones: ZoneSnapshot[]): number {
+  const vols = group.members
+    .map((m) => memberZone(zones, m.zoneId)?.volume)
+    .filter((v): v is number => typeof v === "number");
+  if (vols.length === 0) return 0;
+  return Math.round(vols.reduce((sum, v) => sum + v, 0) / vols.length);
+}
+
+/**
+ * Sonos-style relative group volume: shifts every live member by the same delta
+ * from the group's current average, preserving their relative balance. Dragging
+ * to 0 or 100 brings every member all the way to the floor or ceiling.
+ */
+export function computeRelativeGroupVolumes(
+  group: Group,
+  zones: ZoneSnapshot[],
+  targetAvg: number,
+): Array<{ zoneId: string; volume: number }> {
+  const clampedTarget = Math.max(0, Math.min(100, Math.round(targetAvg)));
+  const currentAvg = groupAverageVolume(group, zones);
+  const delta = clampedTarget - currentAvg;
+
+  const updates: Array<{ zoneId: string; volume: number }> = [];
+  for (const m of group.members) {
+    const z = memberZone(zones, m.zoneId);
+    if (!z) continue;
+    const next =
+      clampedTarget === 0
+        ? 0
+        : clampedTarget === 100
+          ? 100
+          : Math.max(0, Math.min(100, Math.round(z.volume + delta)));
+    updates.push({ zoneId: m.zoneId, volume: next });
+  }
+  return updates;
+}

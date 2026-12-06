@@ -318,6 +318,13 @@ export interface CreateGroupRequest {
   name?: string;
 }
 
+/** In-place membership edit; the group keeps its id. Removing the last follower dissolves it. */
+export interface PatchGroupRequest {
+  addZoneIds?: string[];
+  removeZoneIds?: string[];
+  name?: string;
+}
+
 export const DEVICE_ICONS = [
   "speaker",
   "tv",

@@ -54,7 +54,12 @@ interface NowPlayingOverlayProps {
   onCreateGroup: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
   onDeleteGroup: (groupId: string) => Promise<boolean>;
   onRelinkGroup: (groupId: string) => Promise<boolean>;
+  onPatchGroup?: (
+    groupId: string,
+    patch: { addZoneIds?: string[]; removeZoneIds?: string[]; name?: string },
+  ) => Promise<Group | undefined>;
   onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
+  onSetZoneMute?: (zoneId: string, muted: boolean) => Promise<unknown>;
 }
 
 export function NowPlayingOverlay({
@@ -94,7 +99,9 @@ export function NowPlayingOverlay({
   onCreateGroup,
   onDeleteGroup,
   onRelinkGroup,
+  onPatchGroup,
   onSetZoneVolume,
+  onSetZoneMute,
 }: NowPlayingOverlayProps) {
   const [showQueue, setShowQueue] = useState(false);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
@@ -245,7 +252,9 @@ export function NowPlayingOverlay({
               onCreateGroup={onCreateGroup}
               onDeleteGroup={onDeleteGroup}
               onRelinkGroup={onRelinkGroup}
+              onPatchGroup={onPatchGroup}
               onSetZoneVolume={onSetZoneVolume}
+              onSetZoneMute={onSetZoneMute}
             />
           </div>
         </div>

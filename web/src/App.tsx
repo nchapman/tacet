@@ -534,7 +534,9 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
           onCreateGroup={tacet.createGroup}
           onDeleteGroup={tacet.deleteGroup}
           onRelinkGroup={tacet.relinkGroup}
+          onPatchGroup={tacet.patchGroup}
           onSetZoneVolume={tacet.setZoneVolume}
+          onSetZoneMute={tacet.setZoneMute}
         />
 
         <MobileBottomNav

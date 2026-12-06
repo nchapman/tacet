@@ -160,6 +160,105 @@ pub async fn delete_group(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PatchGroupReq {
+    /// Followers to add to the group (ignored if already a member).
+    #[serde(default)]
+    add_zone_ids: Vec<String>,
+    /// Followers to remove from the group. Removing the last follower dissolves it.
+    #[serde(default)]
+    remove_zone_ids: Vec<String>,
+    /// Optional display name.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Edit a group's membership in place, preserving its id so clients can keep
+/// their UI state (expanded drawer, selection) anchored to a stable identity.
+pub async fn patch_group(
+    State(st): State<Arc<AppState>>,
+    connect: ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req: PatchGroupReq = parse_strict_json(&body)?;
+    // Resolve first so each touched zone can be access-controlled before any
+    // Songcast join/leave command is issued.
+    let existing = st
+        .groups
+        .get(&id)
+        .ok_or_else(|| {
+            ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found"))
+        })?;
+    let local = peer_is_local(connect.0.ip(), &headers);
+    // Mirror create/delete: every member is guarded, including the leader, so a
+    // hidden or private leader blocks edits from non-owner peers (otherwise a
+    // remote peer could attach its own speaker to a private device's stream,
+    // dissolve the group, or rename it).
+    for m in &existing.members {
+        deny_private_member(&st, &m.zone_id, &headers, local)?;
+    }
+    for zid in &req.add_zone_ids {
+        let zid = zid.trim();
+        if !zid.is_empty() {
+            deny_uncontrolled_member(&st, zid, &headers, local)?;
+        }
+    }
+    // Validate removal semantics up front so a 400 cannot leave the additions
+    // half-applied: the leader can never be removed from its own group.
+    for zid in &req.remove_zone_ids {
+        if zid.trim() == existing.leader_zone_id {
+            return Err(ApiError::bad_request(
+                "the leader cannot be removed from its own group",
+            ));
+        }
+    }
+
+    let mut group = existing;
+    if !req.add_zone_ids.is_empty() {
+        group = st
+            .groups
+            .add_members(&id, req.add_zone_ids)
+            .await
+            .map_err(group_error_to_api)?;
+    }
+    for zid in &req.remove_zone_ids {
+        let zid = zid.trim();
+        if zid.is_empty() || !group.members.iter().any(|m| m.zone_id == zid) {
+            continue;
+        }
+        group = st
+            .groups
+            .remove_member(&id, zid)
+            .await
+            .map_err(group_error_to_api)?;
+        // Removing the last follower dissolves the group; nothing left to edit.
+        if !group.members.iter().any(|m| !m.leader) {
+            break;
+        }
+    }
+    if let Some(name) = req.name {
+        let name = name.trim().to_string();
+        if !name.is_empty() && name != group.name && st.groups.get(&id).is_some() {
+            st.groups.rename(&id, &name);
+            group.name = name;
+        }
+    }
+    // The group may have been dissolved by the last removal; echo the final
+    // membership (hidden members stripped) alongside the full list.
+    let visible = st.groups.visible_view(&group).unwrap_or_else(|| {
+        let mut g = group;
+        g.members = Vec::new();
+        g
+    });
+    Ok(Json(serde_json::json!({
+        "group": visible,
+        "groups": st.groups.list(),
+    })))
+}
+
 pub async fn relink_group(
     State(st): State<Arc<AppState>>,
     connect: ConnectInfo<std::net::SocketAddr>,

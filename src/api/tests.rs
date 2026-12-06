@@ -2842,6 +2842,136 @@ async fn group_create_rejects_private_member_for_remote_peer() {
 }
 
 #[tokio::test]
+async fn group_patch_unknown_group_is_404() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+
+    // PATCH on a missing group is GROUP_NOT_FOUND, mirroring GET/DELETE.
+    let resp = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/groups/nope",
+        r#"{"addZoneIds":["a"]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(resp).await["error"]["code"], "GROUP_NOT_FOUND");
+
+    // Unknown fields are rejected like the other group routes.
+    let strict = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/groups/nope",
+        r#"{"bogus":1}"#,
+    )
+    .await;
+    assert_eq!(strict.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn group_patch_guards_private_leader_like_delete() {
+    let cat = Catalog::new_in_memory(vec![]);
+    // Register the device on a throwaway router so we learn its zone id, then
+    // flag it private; the real app below shares the same catalog + manager.
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let zone_id = {
+        let app = build_router(AppState::new(
+            Arc::clone(&cat),
+            None,
+            Arc::clone(&mgr),
+            None,
+            String::new(),
+        ));
+        let (zone_id, dev, _token) = register_device(&app, "Private Dev", "priv_patch").await;
+        let set = send_loopback(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"private":true}"#,
+        )
+        .await;
+        assert_eq!(set.status(), StatusCode::OK);
+        zone_id
+    };
+
+    // Seed a persisted group led by the private zone (with a second, plain member
+    // so it is a valid two-zone group) without needing a live Songcast join. The
+    // pref must exist before AppState::new, which loads groups on construction.
+    let seeded = serde_json::json!([{
+        "id": "songcast:seeded",
+        "name": "Seeded",
+        "technology": "songcast",
+        "leaderZoneId": zone_id,
+        "members": [
+            { "zoneId": zone_id, "deviceIdentity": zone_id, "name": "Private Dev", "leader": true },
+            { "zoneId": "other", "deviceIdentity": "other", "name": "Other", "leader": false }
+        ]
+    }]);
+    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string()).unwrap();
+    let app = build_router(AppState::new(
+        Arc::clone(&cat),
+        None,
+        Arc::clone(&mgr),
+        None,
+        String::new(),
+    ));
+
+    // The group is listed (ids are enumerable), but a remote non-owner peer must
+    // not be able to edit it — the private leader blocks the whole group, exactly
+    // as delete_group does for its members.
+    let list = json_body(send(&app, Method::GET, "/api/v1/groups", "").await).await;
+    assert_eq!(list["groups"][0]["id"], "songcast:seeded");
+
+    for (label, body) in [
+        ("add", r#"{"addZoneIds":["peer-speaker"]}"#),
+        ("remove", r#"{"removeZoneIds":["other"]}"#),
+        ("rename", r#"{"name":"Hijacked"}"#),
+    ] {
+        let resp = send(&app, Method::PATCH, "/api/v1/groups/songcast:seeded", body).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label}");
+        assert_eq!(json_body(resp).await["error"]["code"], "ZONE_PRIVATE", "{label}");
+    }
+    // Nothing changed.
+    let after = json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
+    assert_eq!(after["group"]["name"], "Seeded");
+    assert_eq!(after["group"]["members"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn group_patch_rejects_removing_the_leader_before_any_side_effect() {
+    let cat = Catalog::new_in_memory(vec![]);
+    // Pref must exist before AppState::new, which loads groups on construction.
+    let seeded = serde_json::json!([{
+        "id": "songcast:seeded",
+        "name": "Seeded",
+        "technology": "songcast",
+        "leaderZoneId": "leader",
+        "members": [
+            { "zoneId": "leader", "deviceIdentity": "leader", "name": "Leader", "leader": true },
+            { "zoneId": "follower", "deviceIdentity": "follower", "name": "Follower", "leader": false }
+        ]
+    }]);
+    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string()).unwrap();
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(Arc::clone(&cat), None, mgr, None, String::new()));
+
+    // Asking to remove the leader is rejected up front (400) rather than after
+    // the additions in the same request have already been applied.
+    let resp = send_loopback(
+        &app,
+        Method::PATCH,
+        "/api/v1/groups/songcast:seeded",
+        r#"{"addZoneIds":["new-speaker"],"removeZoneIds":["leader"]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let after = json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
+    assert_eq!(after["group"]["members"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn group_create_rejects_hidden_member() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);

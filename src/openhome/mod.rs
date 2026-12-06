@@ -990,22 +990,22 @@ fn choose_display_name(
     friendly: &str,
     host: &str,
 ) -> String {
-    let room = room.map(str::trim).filter(|s| !s.is_empty());
     let prod = product_name.map(str::trim).filter(|s| !s.is_empty());
-    match (room, prod) {
-        (Some(r), Some(p)) if !r.eq_ignore_ascii_case(p) => format!("{r} ({p})"),
-        (Some(r), _) => r.to_string(),
-        (None, Some(p)) => p.to_string(),
-        (None, None) => {
-            let f = friendly.trim();
-            if !f.is_empty() {
-                f.to_string()
-            } else if !host.is_empty() {
-                format!("OpenHome ({host})")
-            } else {
-                "OpenHome Renderer".to_string()
-            }
-        }
+    let room = room.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(p) = prod {
+        return p.to_string();
+    }
+    let f = friendly.trim();
+    if !f.is_empty() {
+        return f.to_string();
+    }
+    if let Some(r) = room {
+        return r.to_string();
+    }
+    if !host.is_empty() {
+        format!("OpenHome ({host})")
+    } else {
+        "OpenHome Renderer".to_string()
     }
 }
 
@@ -1090,10 +1090,10 @@ mod tests {
     }
 
     #[test]
-    fn display_name_prefers_room_and_product() {
+    fn display_name_prefers_product_name() {
         assert_eq!(
             choose_display_name(Some("Living Room"), Some("Linn DSM"), "Fallback", "1.2.3.4"),
-            "Living Room (Linn DSM)"
+            "Linn DSM"
         );
         assert_eq!(
             choose_display_name(Some("Office"), Some("Office"), "Fallback", "1.2.3.4"),
@@ -1102,6 +1102,10 @@ mod tests {
         assert_eq!(
             choose_display_name(None, None, "Friendly", "1.2.3.4"),
             "Friendly"
+        );
+        assert_eq!(
+            choose_display_name(Some("Kitchen"), None, "", "1.2.3.4"),
+            "Kitchen"
         );
     }
 
@@ -1137,7 +1141,7 @@ mod tests {
         let info = renderer.info();
         assert_eq!(info.kind, "openhome");
         assert_eq!(info.id, "openhome:11111111-2222-3333-4444-555555555555");
-        assert_eq!(info.name, "Studio (TacetMock)");
+        assert_eq!(info.name, "TacetMock");
         assert!(info.supports_queue);
         assert!(info.has_volume);
         assert_eq!(renderer.qobuz_delivery(), "force");

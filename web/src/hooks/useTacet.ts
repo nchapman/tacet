@@ -403,6 +403,16 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     [runAction],
   );
 
+  /** Edit a group's membership in place (add/remove followers); the group keeps its id. */
+  const patchGroup = useCallback(
+    async (groupId: string, patch: { addZoneIds?: string[]; removeZoneIds?: string[]; name?: string }): Promise<Group | undefined> => {
+      const res = await runAction(() => tacetClient.patchGroup(groupId, patch));
+      if (res?.groups) setGroups(res.groups);
+      return res?.group;
+    },
+    [runAction],
+  );
+
   /** Re-point a group's followers at its leader (after a device reconnects). */
   const relinkGroup = useCallback(
     async (groupId: string): Promise<boolean> => {
@@ -559,6 +569,13 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     [runAction, upsertZone],
   );
 
+  /** Set mute on a specific zone (used for per-member mute inside a group). */
+  const setZoneMute = useCallback(
+    (zoneId: string, muted: boolean) =>
+      runAction(() => tacetClient.zone(zoneId).setMute(muted), upsertZone),
+    [runAction, upsertZone],
+  );
+
   const setShuffle = useCallback(
     (enabled: boolean) => {
       if (!activeZoneId) return Promise.resolve(undefined);
@@ -598,6 +615,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     createGroup,
     deleteGroup,
     relinkGroup,
+    patchGroup,
     setStreamMode,
     setQobuzMaxQuality,
     setLibraryAutoScan,
@@ -613,6 +631,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     setMute,
     setZoneQuality,
     setZoneVolume,
+    setZoneMute,
     setShuffle,
     setRepeat,
   };

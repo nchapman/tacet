@@ -65,6 +65,7 @@ import type {
   ZonesResponse,
   ZonesUpdatedEvent,
   CreateGroupRequest,
+  PatchGroupRequest,
   GroupsResponse,
   GroupResponse,
   GroupsUpdatedEvent,
@@ -476,6 +477,10 @@ export class TacetClient {
 
   deleteGroup(groupId: string, opts?: RequestOptions): Promise<GroupResponse> {
     return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }, undefined, opts);
+  }
+
+  patchGroup(groupId: string, body: PatchGroupRequest, opts?: RequestOptions): Promise<GroupResponse> {
+    return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(body) }, undefined, opts);
   }
 
   relinkGroup(groupId: string, opts?: RequestOptions): Promise<GroupsResponse> {

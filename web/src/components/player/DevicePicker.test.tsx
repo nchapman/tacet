@@ -118,6 +118,7 @@ function makeGroup(
 
 interface HarnessProps {
   zones: ZoneSnapshot[];
+  activeZoneId?: string;
   browserPlayer?: BrowserPlayerController;
   onDone?: () => void;
   onEditZone?: (zone: ZoneSnapshot, isLocal: boolean) => void;
@@ -129,6 +130,7 @@ interface HarnessProps {
 
 function harness({
   zones,
+  activeZoneId,
   browserPlayer: bp,
   onDone,
   onEditZone,
@@ -140,7 +142,7 @@ function harness({
   return (
     <DeviceList
       zones={zones}
-      activeZoneId=""
+      activeZoneId={activeZoneId ?? ""}
       discovering={false}
       browserPlayer={bp ?? browserPlayer()}
       onSelectZone={() => {}}
@@ -279,12 +281,13 @@ describe("DeviceList output selector", () => {
     expect(container.querySelector('[aria-label^="Group Hallway"]')).toBeNull();
   });
 
-  it("renders existing groups as output rows named after their members", async () => {
+  it("renders existing groups in the device list and hides grouped member rows", async () => {
     await render(
       harness({
         zones: [
           songcastZone("openhome:lead", "Kitchen", { sender: true }),
           songcastZone("openhome:follow", "Office", { receiver: true }),
+          zone("uuid:other", "Living Room"),
         ],
         groups: [
           makeGroup("songcast:1", "Kitchen + Office", "openhome:lead", [
@@ -295,8 +298,13 @@ describe("DeviceList output selector", () => {
       }),
     );
     await act(flush);
-    expect(container.textContent).toContain("Groups");
+    // Group appears as an output row in the remote list (no separate "Groups" heading above This device).
     expect(container.textContent).toContain("Kitchen + Office");
+    expect(container.textContent).toContain("Living Room");
+    // Individual grouped members do not appear as standalone rows.
+    expect(container.querySelector('[aria-label="Edit Kitchen"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Edit Office"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Edit Living Room"]')).toBeTruthy();
   });
 
   it("opens the grouping picker listing only ungrouped Songcast receivers", async () => {
@@ -305,11 +313,12 @@ describe("DeviceList output selector", () => {
         zones: [
           songcastZone("openhome:lead", "Kitchen", { sender: true, receiver: true }),
           songcastZone("openhome:follow", "Office", { receiver: true }),
+          songcastZone("openhome:other-lead", "Den", { sender: true, receiver: true }),
           songcastZone("openhome:grouped", "Bedroom", { receiver: true }),
         ],
         groups: [
-          makeGroup("songcast:1", "Kitchen + Bedroom", "openhome:lead", [
-            ["openhome:lead", "Kitchen", true],
+          makeGroup("songcast:1", "Den + Bedroom", "openhome:other-lead", [
+            ["openhome:other-lead", "Den", true],
             ["openhome:grouped", "Bedroom", false],
           ]),
         ],
@@ -368,5 +377,21 @@ describe("DeviceList output selector", () => {
     expect(created.length).toBe(1);
     expect(created[0][0]).toEqual(["openhome:lead", "openhome:follow"]);
     expect(created[0][1]).toEqual("openhome:lead");
+  });
+
+  it("pins the currently connected output to the top above This device", async () => {
+    await render(
+      harness({
+        zones: [
+          zone("uuid:wiim", "Living Room Wiim"),
+          zone("uuid:office", "Office Wiim"),
+        ],
+        activeZoneId: "uuid:wiim",
+      }),
+    );
+    await act(flush);
+    const text = container.textContent ?? "";
+    expect(text.indexOf("Living Room Wiim")).toBeLessThan(text.indexOf("This device"));
+    expect(text.indexOf("This device")).toBeLessThan(text.indexOf("Office Wiim"));
   });
 });

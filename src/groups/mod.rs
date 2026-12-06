@@ -292,6 +292,164 @@ impl GroupManager {
         Ok(group)
     }
 
+    /// Add followers to an existing group in place. The leader is never re-joined,
+    /// so playback on current members is uninterrupted. Every new follower must
+    /// join successfully, otherwise the additions are rolled back.
+    pub async fn add_members(&self, id: &str, zone_ids: Vec<String>) -> Result<Group> {
+        let _guard = self.mutation_lock.lock().await;
+        let mut group = self
+            .get(id)
+            .ok_or_else(|| GroupError::GroupNotFound(id.to_string()))?;
+
+        // De-duplicate, drop blanks and zones already in this group.
+        let mut fresh: Vec<String> = Vec::new();
+        for zid in zone_ids {
+            let zid = zid.trim().to_string();
+            if zid.is_empty() || group.members.iter().any(|m| m.zone_id == zid) || fresh.contains(&zid) {
+                continue;
+            }
+            fresh.push(zid);
+        }
+        if fresh.is_empty() {
+            return Ok(group);
+        }
+
+        let leader_uri = self
+            .manager
+            .songcast_presentation_url(&group.leader_zone_id)
+            .await
+            .map_err(|e| GroupError::Join {
+                zone: group.leader_zone_id.clone(),
+                error: e.to_string(),
+            })?
+            .ok_or(GroupError::NoSenderUri)?;
+
+        // Validate every candidate before any join so a bad request has no side effects.
+        let mut snaps: Vec<ZoneSnapshot> = Vec::with_capacity(fresh.len());
+        for zid in &fresh {
+            if self.manager.is_zone_hidden(zid) {
+                return Err(GroupError::Invalid(format!("zone {zid:?} is hidden")));
+            }
+            if let Some(other) = self.existing_group_of(zid) {
+                return Err(GroupError::Invalid(format!(
+                    "zone {zid:?} already belongs to group {other:?}"
+                )));
+            }
+            let snap = self
+                .manager
+                .zone_snapshot(zid)
+                .map_err(|_| GroupError::ZoneNotFound(zid.clone()))?;
+            if !snap.renderer.songcast_receiver {
+                return Err(GroupError::NotReceiver(snap.renderer.name.clone()));
+            }
+            snaps.push(snap);
+        }
+
+        // Join one at a time, rolling back the ones already attached on failure.
+        let mut joined: Vec<String> = Vec::new();
+        for s in &snaps {
+            match self.manager.songcast_join(&s.zone_id, &leader_uri).await {
+                Ok(()) => joined.push(s.zone_id.clone()),
+                Err(e) => {
+                    for jz in &joined {
+                        let _ = self.manager.songcast_leave(jz).await;
+                    }
+                    return Err(GroupError::Join {
+                        zone: s.zone_id.clone(),
+                        error: e.to_string(),
+                    });
+                }
+            }
+        }
+
+        for s in snaps {
+            group.members.push(GroupMember {
+                zone_id: s.zone_id.clone(),
+                device_identity: s.device_identity.clone(),
+                name: s.renderer.name.clone(),
+                leader: false,
+            });
+        }
+        self.replace_group(group.clone())?;
+        Ok(group)
+    }
+
+    /// Remove one follower from a group in place. Removing the last follower
+    /// dissolves the group (there is nothing left to follow).
+    pub async fn remove_member(&self, id: &str, zone_id: &str) -> Result<Group> {
+        let _guard = self.mutation_lock.lock().await;
+        let group = self
+            .get(id)
+            .ok_or_else(|| GroupError::GroupNotFound(id.to_string()))?;
+        if group.leader_zone_id == zone_id {
+            return Err(GroupError::Invalid(
+                "the leader cannot be removed from its own group".into(),
+            ));
+        }
+        if !group.members.iter().any(|m| m.zone_id == zone_id) {
+            return Err(GroupError::Invalid(format!(
+                "zone {zone_id:?} is not a member of group {id:?}"
+            )));
+        }
+
+        if let Err(e) = self.manager.songcast_leave(zone_id).await {
+            tracing::warn!(
+                zone = %zone_id,
+                error = %e,
+                "group remove_member: follower may still be attached to the leader"
+            );
+        }
+
+        let followers: Vec<&GroupMember> = group
+            .members
+            .iter()
+            .filter(|m| !m.leader && m.zone_id != zone_id)
+            .collect();
+        if followers.is_empty() {
+            let mut g = self.groups.write().unwrap_or_else(|e| e.into_inner());
+            g.remove(id);
+            drop(g);
+            self.persist();
+            self.emit_updated();
+            // Echo the group as it was *after* the removal: no followers remain.
+            let mut dissolved = group;
+            dissolved.members.retain(|m| m.leader);
+            return Ok(dissolved);
+        }
+
+        let mut updated = group.clone();
+        updated.members.retain(|m| m.zone_id != zone_id);
+        self.replace_group(updated.clone())?;
+        Ok(updated)
+    }
+
+    /// Update a group's display name in place.
+    pub fn rename(&self, id: &str, name: &str) {
+        let mut g = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        let Some(group) = g.get_mut(id) else {
+            return;
+        };
+        group.name = name.to_string();
+        drop(g);
+        self.persist();
+        self.emit_updated();
+    }
+
+    /// Persist a modified copy of an existing group under the same id and notify listeners.
+    fn replace_group(&self, group: Group) -> Result<()> {
+        let mut g = self.groups.write().unwrap_or_else(|e| e.into_inner());
+        if !g.contains_key(&group.id) {
+            // Removed concurrently while we held the mutation lock: impossible
+            // in practice, but treat it as not-found rather than resurrecting it.
+            return Err(GroupError::GroupNotFound(group.id));
+        }
+        g.insert(group.id.clone(), group);
+        drop(g);
+        self.persist();
+        self.emit_updated();
+        Ok(())
+    }
+
     /// Dissolve a group: every follower leaves (the leader stays standalone).
     pub async fn delete(&self, id: &str) -> Result<Group> {
         let _guard = self.mutation_lock.lock().await;
@@ -675,6 +833,123 @@ mod tests {
 
         gm.delete(&group.id).await.unwrap();
         assert_eq!(follower.leaves.load(Ordering::SeqCst), 1);
+        assert!(gm.get(&group.id).is_none());
+        assert!(gm.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_members_joins_in_place_and_keeps_group_id() {
+        let catalog = Arc::new(Catalog::new_in_memory(vec![]));
+        let leader = SongcastStub::new("leader", "Kitchen", true, true, Some("ohu://leader/sc"));
+        let first = SongcastStub::new("first", "Office", false, true, None);
+        let second = SongcastStub::new("second", "Den", false, true, None);
+        let manager = manager_with(
+            &catalog,
+            &[Arc::clone(&leader), Arc::clone(&first), Arc::clone(&second)],
+        );
+
+        let gm = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
+        let group = gm
+            .create(vec!["leader".into(), "first".into()], None, None)
+            .await
+            .unwrap();
+
+        let updated = gm.add_members(&group.id, vec!["second".into()]).await.unwrap();
+        // Same id, one more member, and only the new follower was told to join.
+        assert_eq!(updated.id, group.id);
+        assert_eq!(updated.members.len(), 3);
+        assert!(updated.members.iter().any(|m| m.zone_id == "second" && !m.leader));
+        assert_eq!(second.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(first.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(leader.joins.load(Ordering::SeqCst), 0);
+        assert_eq!(gm.list().len(), 1);
+
+        // Adding an existing member is a no-op, not an error.
+        let again = gm.add_members(&group.id, vec!["first".into()]).await.unwrap();
+        assert_eq!(again.members.len(), 3);
+        assert_eq!(first.joins.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn add_members_rejects_zone_in_another_group_without_side_effects() {
+        let catalog = Arc::new(Catalog::new_in_memory(vec![]));
+        let leader_a = SongcastStub::new("leader_a", "Kitchen", true, true, Some("ohu://a/sc"));
+        let leader_b = SongcastStub::new("leader_b", "Bedroom", true, true, Some("ohu://b/sc"));
+        let taken = SongcastStub::new("taken", "Office", false, true, None);
+        let filler = SongcastStub::new("filler", "Hall", false, true, None);
+        let manager = manager_with(
+            &catalog,
+            &[
+                Arc::clone(&leader_a),
+                Arc::clone(&leader_b),
+                Arc::clone(&taken),
+                Arc::clone(&filler),
+            ],
+        );
+
+        let gm = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
+        let ga = gm
+            .create(vec!["leader_a".into(), "taken".into()], None, None)
+            .await
+            .unwrap();
+        let gb = gm
+            .create(vec!["leader_b".into(), "filler".into()], None, None)
+            .await
+            .unwrap();
+
+        // "taken" already follows leader_a: adding it to group b is rejected
+        // before any join, leaving both groups untouched.
+        let err = gm.add_members(&gb.id, vec!["taken".into()]).await.unwrap_err();
+        assert!(matches!(err, GroupError::Invalid(_)), "got {err:?}");
+        assert_eq!(gm.get(&ga.id).unwrap().members.len(), 2);
+        assert_eq!(gm.get(&gb.id).unwrap().members.len(), 2);
+        assert_eq!(taken.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            taken.last_sender.lock().unwrap().as_deref(),
+            Some("ohu://a/sc")
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_member_leaves_in_place_and_dissolves_on_last_follower() {
+        let catalog = Arc::new(Catalog::new_in_memory(vec![]));
+        let leader = SongcastStub::new("leader", "Kitchen", true, true, Some("ohu://leader/sc"));
+        let first = SongcastStub::new("first", "Office", false, true, None);
+        let second = SongcastStub::new("second", "Den", false, true, None);
+        let manager = manager_with(
+            &catalog,
+            &[Arc::clone(&leader), Arc::clone(&first), Arc::clone(&second)],
+        );
+
+        let gm = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
+        let group = gm
+            .create(
+                vec!["leader".into(), "first".into(), "second".into()],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Remove one of two followers: group survives under the same id.
+        let updated = gm.remove_member(&group.id, "first").await.unwrap();
+        assert_eq!(updated.id, group.id);
+        assert_eq!(updated.members.len(), 2);
+        assert!(!updated.members.iter().any(|m| m.zone_id == "first"));
+        assert_eq!(first.leaves.load(Ordering::SeqCst), 1);
+        assert_eq!(second.leaves.load(Ordering::SeqCst), 0);
+        assert!(gm.get(&group.id).is_some());
+
+        // The leader cannot be removed.
+        let err = gm.remove_member(&group.id, "leader").await.unwrap_err();
+        assert!(matches!(err, GroupError::Invalid(_)));
+
+        // Removing the last follower dissolves the group; the echo reports only
+        // the leader so clients can tell the group is gone.
+        let dissolved = gm.remove_member(&group.id, "second").await.unwrap();
+        assert_eq!(second.leaves.load(Ordering::SeqCst), 1);
+        assert!(dissolved.members.iter().all(|m| m.leader));
+        assert_eq!(dissolved.members.len(), 1);
         assert!(gm.get(&group.id).is_none());
         assert!(gm.list().is_empty());
     }

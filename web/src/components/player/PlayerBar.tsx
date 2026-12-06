@@ -1,9 +1,10 @@
-import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker } from "lucide-react";
+import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker, Users } from "lucide-react";
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
 import type { Group, RadioSeedKind, RepeatMode, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
+import { computeRelativeGroupVolumes, groupAverageVolume, groupRowLabel } from "@/lib/grouping";
 import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
 import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
@@ -51,7 +52,12 @@ interface PlayerBarProps {
   onCreateGroup: (memberZoneIds: string[], leaderZoneId?: string, name?: string) => Promise<Group | undefined>;
   onDeleteGroup: (groupId: string) => Promise<boolean>;
   onRelinkGroup: (groupId: string) => Promise<boolean>;
+  onPatchGroup?: (
+    groupId: string,
+    patch: { addZoneIds?: string[]; removeZoneIds?: string[]; name?: string },
+  ) => Promise<Group | undefined>;
   onSetZoneVolume: (zoneId: string, vol: number) => Promise<unknown>;
+  onSetZoneMute?: (zoneId: string, muted: boolean) => Promise<unknown>;
 }
 
 export const PlayerBar = memo(function PlayerBar({
@@ -83,7 +89,9 @@ export const PlayerBar = memo(function PlayerBar({
   onCreateGroup,
   onDeleteGroup,
   onRelinkGroup,
+  onPatchGroup,
   onSetZoneVolume,
+  onSetZoneMute,
 }: PlayerBarProps) {
   const [scrubPos, setScrubPos] = useState<number | null>(null);
   const [volDraft, setVolDraft] = useState<number | null>(null);
@@ -128,7 +136,33 @@ export const PlayerBar = memo(function PlayerBar({
 
   const duration = Math.max(0, activeZone?.durationSec || track?.durationSec || 0);
   const shownPos = scrubPos ?? Math.min(positionSec, duration || positionSec);
-  const shownVol = volDraft ?? activeZone?.volume ?? 0;
+  const activeGroup = activeZone ? groups.find((g) => g.leaderZoneId === activeZone.zoneId) : undefined;
+  const baseVol = activeGroup ? groupAverageVolume(activeGroup, zones) : (activeZone?.volume ?? 0);
+  const shownVol = volDraft ?? baseVol;
+  const handleVolume = useCallback(
+    (vol: number) => {
+      if (activeGroup) {
+        const updates = computeRelativeGroupVolumes(activeGroup, zones, vol);
+        void Promise.all(updates.map(({ zoneId, volume }) => onSetZoneVolume(zoneId, volume)));
+        return;
+      }
+      onVolume(vol);
+    },
+    [activeGroup, zones, onSetZoneVolume, onVolume],
+  );
+  const handleMute = useCallback(
+    (muted: boolean) => {
+      if (activeGroup && onSetZoneMute) {
+        void Promise.all(activeGroup.members.map((m) => onSetZoneMute(m.zoneId, muted)));
+        return;
+      }
+      onMute(muted);
+    },
+    [activeGroup, onSetZoneMute, onMute],
+  );
+  const groupMuted = activeGroup
+    ? activeGroup.members.every((m) => zones.find((z) => z.zoneId === m.zoneId)?.muted)
+    : Boolean(activeZone?.muted);
   const isBrowserActive = Boolean(browserPlayer.enabled && activeZone?.zoneId === browserPlayer.zoneId);
   const canTransfer = Boolean(activeZone?.currentItemId);
   const localPending =
@@ -136,10 +170,12 @@ export const PlayerBar = memo(function PlayerBar({
     (browserPlayer.status === "connecting" ||
       browserPlayer.status === "reconnecting" ||
       Boolean(browserPlayer.zoneId && !zones.some((z) => z.zoneId === browserPlayer.zoneId)));
-  const activeDeviceName = activeZone
-    ? isBrowserActive
-      ? localPlayerLabel
-      : activeZone.renderer.name
+  const activeDeviceName = activeGroup
+    ? groupRowLabel(activeGroup, zones)
+    : activeZone
+      ? isBrowserActive
+        ? localPlayerLabel
+        : activeZone.renderer.name
     : localPending
       ? "Connecting…"
       : "No Device";
@@ -269,6 +305,8 @@ export const PlayerBar = memo(function PlayerBar({
                 >
                 {isBrowserActive ? (
                   <Laptop className={cn("h-3.5 w-3.5 shrink-0", playing ? "text-emerald-400" : "text-muted-foreground")} />
+                ) : activeGroup ? (
+                  <Users className={cn("h-3.5 w-3.5 shrink-0", playing ? "text-emerald-400" : "text-muted-foreground")} />
                 ) : (
                   <Speaker className={cn("h-3.5 w-3.5 shrink-0", playing ? "text-emerald-400" : "text-muted-foreground")} />
                 )}
@@ -293,7 +331,9 @@ export const PlayerBar = memo(function PlayerBar({
                 onCreateGroup={onCreateGroup}
                 onDeleteGroup={onDeleteGroup}
                 onRelinkGroup={onRelinkGroup}
+                onPatchGroup={onPatchGroup}
                 onSetZoneVolume={onSetZoneVolume}
+                onSetZoneMute={onSetZoneMute}
               />
             </PopoverContent>
           </Popover>
@@ -331,11 +371,11 @@ export const PlayerBar = memo(function PlayerBar({
           <div className="flex items-center gap-1.5 pl-1">
             <VolumeControl
               shownVol={shownVol}
-              muted={Boolean(activeZone?.muted)}
+              muted={groupMuted}
               hasZone={hasZone}
               onVolDraft={setVolDraft}
-              onVolume={onVolume}
-              onMute={onMute}
+              onVolume={handleVolume}
+              onMute={handleMute}
             />
           </div>
 
@@ -441,8 +481,8 @@ export const PlayerBar = memo(function PlayerBar({
         onScrub={setScrubPos}
         onSeek={onSeek}
         onVolDraft={setVolDraft}
-        onVolume={onVolume}
-        onMute={onMute}
+        onVolume={handleVolume}
+        onMute={handleMute}
         onTransport={onTransport}
         onShuffle={onShuffle}
         onRepeat={onRepeat}
@@ -458,7 +498,9 @@ export const PlayerBar = memo(function PlayerBar({
         onCreateGroup={onCreateGroup}
         onDeleteGroup={onDeleteGroup}
         onRelinkGroup={onRelinkGroup}
+        onPatchGroup={onPatchGroup}
         onSetZoneVolume={onSetZoneVolume}
+        onSetZoneMute={onSetZoneMute}
         onEditZone={(zone, isLocal) => {
           // Close the full-screen surface first, then open the dialog (same
           // close-then-act pattern as onOpenConnect).

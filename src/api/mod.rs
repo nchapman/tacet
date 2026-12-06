@@ -352,7 +352,9 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route(
             "/api/v1/groups/{id}",
-            get(handlers_groups::get_group).delete(handlers_groups::delete_group),
+            get(handlers_groups::get_group)
+                .patch(handlers_groups::patch_group)
+                .delete(handlers_groups::delete_group),
         )
         .route(
             "/api/v1/groups/{id}/relink",
