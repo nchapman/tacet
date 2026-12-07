@@ -843,3 +843,220 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Track;
+    use crate::qobuz::types::FORMAT_MP3_320;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_mock(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    fn client(base: &str) -> Arc<Client> {
+        Client::new(Config {
+            base_url: base.into(),
+            app_id: "100".into(),
+            app_secret: "sec".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn cache_key_sorts_params_excludes_app_id_and_lowercases_query() {
+        assert_eq!(
+            cache_key_for_req("/x", &[("z", "1"), ("a", "2")]),
+            "/x?a=2&z=1"
+        );
+        assert_eq!(cache_key_for_req("/x", &[("app_id", "9")]), "/x?");
+        assert_eq!(
+            cache_key_for_req("/s", &[("query", "  Jazz ")]),
+            "/s?query=jazz"
+        );
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_http_date_and_rejects_garbage() {
+        assert_eq!(parse_retry_after_secs("5"), Some(5));
+        assert_eq!(parse_retry_after_secs(" 7 "), Some(7));
+        assert_eq!(parse_retry_after_secs("0"), None);
+        assert_eq!(parse_retry_after_secs(""), None);
+        assert_eq!(parse_retry_after_secs("abc"), None);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc2822();
+        assert!(parse_retry_after_secs(&future).is_some());
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc2822();
+        assert_eq!(parse_retry_after_secs(&past), None);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_backoff_exponentially_grows_without_retry_after() {
+        let c = Client::new(Config::default());
+        assert!(!c.is_rate_limited());
+        assert_eq!(c.note_rate_limit(""), Duration::from_secs(2));
+        assert!(c.is_rate_limited());
+        assert_eq!(c.note_rate_limit(""), Duration::from_secs(4));
+        // An explicit retry-after header wins over the backoff schedule.
+        assert_eq!(c.note_rate_limit("9"), Duration::from_secs(9));
+    }
+
+    #[tokio::test]
+    async fn requests_fail_fast_while_cooldown_exceeds_threshold() {
+        use axum::{Router, routing::get};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/x",
+            get(move || async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        c.note_rate_limit("20");
+        let err = c
+            .get_json::<serde_json::Value>("/x", &[], false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, QobuzError::RateLimited));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn server_errors_are_retried_until_success() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/flaky",
+            get(move || async move {
+                let n = hits_c.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                } else {
+                    axum::Json(serde_json::json!({"ok": true})).into_response()
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let val: serde_json::Value = c.get_json("/flaky", &[], false).await.unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn switching_auth_token_bumps_generation_only_on_real_change() {
+        let c = Client::new(Config::default());
+        let gen0 = c.auth_gen();
+        c.set_credentials("100", "sec", "tokA");
+        assert_eq!(c.auth_gen(), gen0);
+        c.set_credentials("", "", "tokB");
+        assert_eq!(c.auth_gen(), gen0 + 1);
+        // Same token or empty token does not count as a switch.
+        c.set_credentials("", "", "tokB");
+        assert_eq!(c.auth_gen(), gen0 + 1);
+        c.set_credentials("", "", "  ");
+        assert_eq!(c.auth_gen(), gen0 + 1);
+        assert!(c.is_connected());
+    }
+
+    #[test]
+    fn logout_clears_auth_state_caches_and_bumps_generation() {
+        let c = Client::new(Config {
+            app_id: "100".into(),
+            app_secret: "sec".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        });
+        c.cache_track(Track {
+            qobuz_track_id: 42,
+            ..Default::default()
+        });
+        assert!(c.cached_track(42).is_some());
+        let gen0 = c.auth_gen();
+        let st = c.logout();
+        assert!(!st.authenticated);
+        // App credentials survive logout; only the session is cleared.
+        assert!(st.configured);
+        assert!(!c.is_connected());
+        assert_eq!(c.auth_gen(), gen0 + 1);
+        assert!(c.cached_track(42).is_none());
+    }
+
+    #[test]
+    fn quality_setting_rejects_unknown_labels_and_defaults_to_192k() {
+        let c = Client::new(Config::default());
+        assert_eq!(c.max_quality(), "flac_24_192");
+        assert!(matches!(
+            c.set_max_quality("vorbis"),
+            Err(QobuzError::InvalidQuality)
+        ));
+        c.set_max_quality("MP3_320").unwrap();
+        assert_eq!(c.max_quality(), "mp3_320");
+        assert_eq!(c.status().max_format_id, FORMAT_MP3_320);
+    }
+
+    #[test]
+    fn require_auth_needs_both_app_id_and_token() {
+        let no_token = Client::new(Config {
+            app_id: "100".into(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            no_token.require_auth(),
+            Err(QobuzError::Unauthenticated)
+        ));
+        let no_id = Client::new(Config {
+            auth_token: "tok".into(),
+            ..Default::default()
+        });
+        assert!(no_id.require_auth().is_err());
+        let ok = Client::new(Config {
+            app_id: "100".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        });
+        assert!(ok.require_auth().is_ok());
+    }
+
+    #[test]
+    fn track_cache_ignores_non_positive_ids_and_evicts_when_full() {
+        let c = Client::new(Config::default());
+        c.cache_track(Track {
+            qobuz_track_id: 0,
+            ..Default::default()
+        });
+        assert!(c.cached_track(0).is_none());
+        assert!(c.cached_track(-1).is_none());
+
+        let many: Vec<Track> = (1..=MAX_TRACK_CACHE_ENTRIES)
+            .map(|i| Track {
+                qobuz_track_id: i as i64,
+                ..Default::default()
+            })
+            .collect();
+        c.cache_tracks(&many);
+        assert!(c.cached_track(1).is_some());
+        c.cache_tracks(&[Track {
+            qobuz_track_id: MAX_TRACK_CACHE_ENTRIES as i64 + 1,
+            ..Default::default()
+        }]);
+        assert!(c.cached_track(1).is_none());
+        assert!(c.cached_track(MAX_TRACK_CACHE_ENTRIES as i64 + 1).is_some());
+    }
+}

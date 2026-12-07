@@ -615,3 +615,398 @@ fn refresh_album_aggregates_tx(tx: &Transaction<'_>, album_id: &str) -> Result<(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::types::TrackFilter;
+    use std::time::Duration;
+
+    fn mk_album(id: &str, title: &str, artist: &str) -> Album {
+        Album {
+            id: id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: "Jazz".into(),
+            year: 1959,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn mk_track(id: &str, album_id: &str, title: &str) -> Track {
+        Track {
+            id: id.into(),
+            album_id: album_id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: title.into(),
+            artist: "Miles Davis".into(),
+            album: "Kind of Blue".into(),
+            genre: "Jazz".into(),
+            duration_sec: 300,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upsert_is_idempotent_and_preserves_play_counts() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track("local:t1", "local:a1", "So What");
+
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+        store.record_play(&tr).unwrap();
+
+        // Re-ingest identical rows: no duplicates, play state untouched.
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+
+        let (tracks, total) = store.query_tracks(&TrackFilter::default()).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(tracks[0].id, "local:t1");
+        assert_eq!(tracks[0].play_count, 1);
+        assert!(tracks[0].last_played_at.is_some());
+
+        let album = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(album.tracks.len(), 1);
+    }
+
+    #[test]
+    fn reingest_preserves_enrichment_when_new_fields_are_blank() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        alb.upc = "886973355220".into();
+        alb.label = "Columbia".into();
+        let mut tr = mk_track("local:t1", "local:a1", "So What");
+        tr.isrc = "USBN15900001".into();
+        tr.mb_recording_id = "rec-1".into();
+        tr.artwork_url = "/media/art/0123456789abcdef".into();
+        tr.composer = "M. Davis".into();
+        tr.replaygain_gain = Some(-6.0);
+        tr.replaygain_peak = Some(0.95);
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+
+        // Second pass with the sparse enrichment fields cleared.
+        let mut tr2 = mk_track("local:t1", "local:a1", "So What");
+        tr2.replaygain_gain = None;
+        tr2.replaygain_peak = None;
+        let mut alb2 = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        alb2.genre = String::new();
+        store
+            .upsert_album_with_tracks(&alb2, std::slice::from_ref(&tr2))
+            .unwrap();
+
+        let got = store.get_track("local:t1").unwrap().unwrap();
+        assert_eq!(got.isrc, "USBN15900001");
+        assert_eq!(got.mb_recording_id, "rec-1");
+        assert_eq!(got.artwork_url, "/media/art/0123456789abcdef");
+        assert_eq!(got.composer, "M. Davis");
+        assert_eq!(got.replaygain_gain, Some(-6.0));
+        assert_eq!(got.replaygain_peak, Some(0.95));
+
+        let got_alb = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(got_alb.upc, "886973355220");
+        assert_eq!(got_alb.label, "Columbia");
+        assert_eq!(got_alb.genre, "Jazz");
+    }
+
+    #[test]
+    fn external_id_derives_from_prefixed_row_id() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        alb.source = crate::library::types::SOURCE_QOBUZ.into();
+        alb.source_type = crate::library::types::SOURCE_TYPE_REMOTE.into();
+        alb.provider = crate::library::types::SOURCE_QOBUZ.into();
+        alb.id = "qobuz:7000123".into();
+        let mut tr = mk_track("qobuz:5551234", "qobuz:7000123", "So What");
+        tr.source = crate::library::types::SOURCE_QOBUZ.into();
+        tr.source_type = crate::library::types::SOURCE_TYPE_REMOTE.into();
+        tr.provider = crate::library::types::SOURCE_QOBUZ.into();
+        tr.album_id = "qobuz:7000123".into();
+        store
+            .replace_provider(
+                crate::library::types::SOURCE_QOBUZ,
+                crate::library::types::SOURCE_TYPE_REMOTE,
+                &[alb],
+                &[tr],
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .get_album("qobuz:7000123")
+                .unwrap()
+                .unwrap()
+                .external_id,
+            "7000123"
+        );
+        assert_eq!(
+            store
+                .get_track("qobuz:5551234")
+                .unwrap()
+                .unwrap()
+                .external_id,
+            "5551234"
+        );
+    }
+
+    #[test]
+    fn replace_provider_hard_delete_removes_rows() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track("local:t1", "local:a1", "So What");
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[alb], &[tr], true)
+            .unwrap();
+
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[], &[], false)
+            .unwrap();
+
+        assert!(!store.has_album("local:a1"));
+        assert!(store.get_track("local:t1").unwrap().is_none());
+        let counts = store.counts_and_providers();
+        assert_eq!(counts.total_tracks, 0);
+        assert_eq!(counts.missing_tracks, 0);
+    }
+
+    #[test]
+    fn replace_provider_soft_delete_marks_missing_until_retention_purge() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track("local:t1", "local:a1", "So What");
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[alb], &[tr], true)
+            .unwrap();
+
+        // Soft delete: rows stay but become unavailable and flagged missing.
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[], &[], true)
+            .unwrap();
+        assert!(!store.has_album("local:a1"));
+        let counts = store.counts_and_providers();
+        assert_eq!(counts.missing_tracks, 1);
+        assert_eq!(counts.missing_albums, 1);
+        let (rows, total) = store
+            .query_tracks(&TrackFilter {
+                include_unavailable: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert!(!rows[0].available);
+
+        // Once retention elapses, the next sync purges the soft-deleted rows.
+        store.set_missing_retention(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(1100));
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[], &[], true)
+            .unwrap();
+        assert!(store.get_track("local:t1").unwrap().is_none());
+        let counts = store.counts_and_providers();
+        assert_eq!(counts.missing_tracks, 0);
+    }
+
+    #[test]
+    fn delete_track_refreshes_aggregates_then_removes_empty_album() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let t1 = mk_track("local:t1", "local:a1", "So What");
+        let mut t2 = mk_track("local:t2", "local:a1", "Blue in Green");
+        t2.duration_sec = 200;
+        store.upsert_album_with_tracks(&alb, &[t1, t2]).unwrap();
+
+        let album = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(album.track_count, 2);
+        assert_eq!(album.duration_sec, 500);
+
+        store.delete_track("local:t1").unwrap();
+        let album = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(album.track_count, 1);
+        assert_eq!(album.duration_sec, 200);
+
+        store.delete_track("local:t2").unwrap();
+        assert!(!store.has_album("local:a1"));
+        assert!(store.get_album("local:a1").unwrap().is_none());
+
+        assert!(matches!(
+            store.delete_track("local:missing"),
+            Err(LibraryError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn delete_album_removes_its_tracks_and_errors_when_unknown() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track("local:t1", "local:a1", "So What");
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+
+        store.delete_album("local:a1").unwrap();
+        assert!(!store.has_album("local:a1"));
+        let (_, total) = store.query_tracks(&TrackFilter::default()).unwrap();
+        assert_eq!(total, 0);
+
+        assert!(matches!(
+            store.delete_album("local:a1"),
+            Err(LibraryError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn set_provider_available_toggles_visibility() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track("local:t1", "local:a1", "So What");
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[alb], &[tr], true)
+            .unwrap();
+
+        store.set_provider_available(SOURCE_LOCAL, false).unwrap();
+        assert!(!store.has_album("local:a1"));
+        let counts = store.counts_and_providers();
+        assert_eq!(counts.local_tracks, 0);
+        let track = store.get_track("local:t1").unwrap().unwrap();
+        assert!(!track.available);
+
+        store.set_provider_available(SOURCE_LOCAL, true).unwrap();
+        assert!(store.has_album("local:a1"));
+        assert_eq!(store.counts_and_providers().local_tracks, 1);
+    }
+
+    #[test]
+    fn load_local_file_cache_keys_by_file_path_and_skips_remote() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let mut t1 = mk_track("local:t1", "local:a1", "So What");
+        t1.file_path = "/music/so-what.flac".into();
+        t1.size = 1234;
+        t1.file_mtime_ns = 99;
+        let mut t2 = mk_track("local:t2", "local:a1", "No Path");
+        t2.file_path = String::new();
+        store.upsert_album_with_tracks(&alb, &[t1, t2]).unwrap();
+
+        let remote_alb = Album {
+            id: "qobuz:a3".into(),
+            source: crate::library::types::SOURCE_QOBUZ.into(),
+            source_type: crate::library::types::SOURCE_TYPE_REMOTE.into(),
+            provider: crate::library::types::SOURCE_QOBUZ.into(),
+            title: "Remote".into(),
+            artist: "Remote Artist".into(),
+            available: true,
+            ..Default::default()
+        };
+        let remote_tr = Track {
+            id: "qobuz:t3".into(),
+            album_id: "qobuz:a3".into(),
+            source: crate::library::types::SOURCE_QOBUZ.into(),
+            source_type: crate::library::types::SOURCE_TYPE_REMOTE.into(),
+            provider: crate::library::types::SOURCE_QOBUZ.into(),
+            title: "Remote".into(),
+            available: true,
+            file_path: "/music/remote.flac".into(),
+            ..Default::default()
+        };
+        store
+            .replace_provider(
+                crate::library::types::SOURCE_QOBUZ,
+                crate::library::types::SOURCE_TYPE_REMOTE,
+                &[remote_alb],
+                &[remote_tr],
+                true,
+            )
+            .unwrap();
+
+        let cache = store.load_local_file_cache().unwrap();
+        assert_eq!(cache.len(), 1);
+        let entry = cache.get("/music/so-what.flac").unwrap();
+        assert_eq!(entry.size, 1234);
+        assert_eq!(entry.mtime_ns, 99);
+        assert_eq!(entry.track.id, "local:t1");
+    }
+
+    #[test]
+    fn touch_provider_sync_records_last_error() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        store
+            .touch_provider_sync("qobuz", "remote", "boom")
+            .unwrap();
+        let states = store.counts_and_providers().states;
+        assert_eq!(states.get("qobuz").unwrap().last_error, "boom");
+
+        store.touch_provider_sync("qobuz", "remote", "").unwrap();
+        let states = store.counts_and_providers().states;
+        assert_eq!(states.get("qobuz").unwrap().last_error, "");
+    }
+
+    #[test]
+    fn upsert_refreshes_album_aggregates_from_available_tracks() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let mut t1 = mk_track("local:t1", "local:a1", "So What");
+        t1.duration_sec = 545;
+        t1.sample_rate = 44_100;
+        t1.bit_depth = 16;
+        t1.mime = "audio/mpeg".into();
+        t1.ext = ".mp3".into();
+        let mut t2 = mk_track("local:t2", "local:a1", "Blue in Green");
+        t2.duration_sec = 337;
+        t2.sample_rate = 96_000;
+        t2.bit_depth = 24;
+        t2.mime = "audio/flac".into();
+        t2.ext = ".flac".into();
+        let mut t3 = mk_track("local:t3", "local:a1", "Flamenco Sketches");
+        t3.available = false;
+        t3.sample_rate = 192_000;
+        store.upsert_album_with_tracks(&alb, &[t1, t2, t3]).unwrap();
+
+        let album = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(album.track_count, 2, "unavailable tracks are excluded");
+        assert_eq!(album.duration_sec, 545 + 337);
+        assert_eq!(album.max_sample_rate, 96_000);
+        assert_eq!(album.max_bit_depth, 24);
+        assert_eq!(album.primary_format, "FLAC", "lossless format wins");
+    }
+
+    #[test]
+    fn unicode_metadata_round_trips_through_ingest_and_query() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Óblastados 🎵", "Björk");
+        let mut tr = mk_track("local:t1", "local:a1", "Óblastados");
+        tr.artist = "Björk".into();
+        tr.album = "Óblastados 🎵".into();
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+
+        let got = store.get_track("local:t1").unwrap().unwrap();
+        assert_eq!(got.title, "Óblastados");
+        assert_eq!(got.artist, "Björk");
+
+        let (rows, total) = store
+            .query_tracks(&TrackFilter {
+                artist: "björk".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].album, "Óblastados 🎵");
+    }
+}

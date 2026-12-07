@@ -266,3 +266,268 @@ fn replace_resolver_genres(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::types::{Album, Track};
+
+    fn mk_album(id: &str, available: bool) -> Album {
+        Album {
+            id: id.into(),
+            source: "local".into(),
+            source_type: "local".into(),
+            provider: "local".into(),
+            title: format!("Album {id}"),
+            artist: "Artist".into(),
+            available,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enrichment_queue_prioritizes_local_and_respects_limit() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let l1 = mk_album("local:l1", true);
+        let l2 = mk_album("local:l2", true);
+        store.upsert_album_with_tracks(&l1, &[]).unwrap();
+        store.upsert_album_with_tracks(&l2, &[]).unwrap();
+        let remote = Album {
+            id: "qobuz:r1".into(),
+            source: "qobuz".into(),
+            source_type: "remote".into(),
+            provider: "qobuz".into(),
+            title: "Remote".into(),
+            artist: "Artist".into(),
+            available: true,
+            ..Default::default()
+        };
+        store.upsert_album_with_tracks(&remote, &[]).unwrap();
+        // Unavailable albums are never queued.
+        store
+            .upsert_album_with_tracks(&mk_album("local:gone", false), &[])
+            .unwrap();
+
+        let queued = store.list_albums_needing_enrichment(0, 10).unwrap();
+        let ids: Vec<&str> = queued.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        let mut local_ids = [ids[0], ids[1]];
+        local_ids.sort();
+        assert_eq!(local_ids, ["local:l1", "local:l2"], "local first: {ids:?}");
+        assert_eq!(ids[2], "qobuz:r1");
+
+        let limited = store.list_albums_needing_enrichment(0, 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert!(limited[0].id.starts_with("local:"));
+    }
+
+    #[test]
+    fn enrichment_status_gates_the_queue() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", true);
+        store.upsert_album_with_tracks(&alb, &[]).unwrap();
+
+        let now = 1_000_000;
+        assert_eq!(
+            store.list_albums_needing_enrichment(now, 10).unwrap().len(),
+            1
+        );
+
+        // Matched albums leave the queue.
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "matched".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .list_albums_needing_enrichment(now, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Errors retry once retry_after arrives; unmatched with no retry never retry.
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "error".into(),
+                    retry_after: now + 3600,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .list_albums_needing_enrichment(now, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_albums_needing_enrichment(now + 3600, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "unmatched".into(),
+                    retry_after: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .list_albums_needing_enrichment(now + 999_999, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Reset flips error/unmatched rows back to pending so they re-enter the queue.
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "error".into(),
+                    retry_after: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.reset_enrichment_for_retry(false).unwrap(), 1);
+        assert_eq!(
+            store.list_albums_needing_enrichment(now, 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn enrichment_fills_empty_identifiers_without_overwriting() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut alb = mk_album("local:a1", true);
+        alb.upc = "KEEP".into();
+        let tr = Track {
+            id: "local:t1".into(),
+            album_id: "local:a1".into(),
+            title: "So What".into(),
+            isrc: "EXISTING".into(),
+            available: true,
+            ..Default::default()
+        };
+        store
+            .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
+            .unwrap();
+
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "matched".into(),
+                    upc: "OVERRIDE".into(),
+                    mb_release_id: "rel-1".into(),
+                    mb_release_group_id: "rg-1".into(),
+                    mb_artist_id: "art-1".into(),
+                    album_genres: vec!["Jazz".into(), "  ".into(), "Cool".into()],
+                    track_patches: vec![
+                        TrackEnrichmentPatch {
+                            track_id: "local:t1".into(),
+                            isrc: "us-bn1-59-00001".into(),
+                            ..Default::default()
+                        },
+                        TrackEnrichmentPatch {
+                            track_id: "local:t1".into(),
+                            isrc: "short".into(),
+                            mb_recording_id: "rec-9".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let got = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(
+            got.upc, "KEEP",
+            "existing identifiers are never overwritten"
+        );
+        assert_eq!(got.mb_release_id, "rel-1");
+        assert_eq!(got.mb_release_group_id, "rg-1");
+        assert_eq!(got.mb_artist_id, "art-1");
+
+        let t = store.get_track("local:t1").unwrap().unwrap();
+        assert_eq!(t.isrc, "EXISTING");
+        assert_eq!(t.mb_recording_id, "rec-9");
+
+        // Resolver genre tags are lowercased and replaced on re-apply.
+        let tags = store.list_entity_tags("album", "local:a1").unwrap();
+        let names: Vec<&str> = tags.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(names, ["cool", "jazz"]);
+
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "matched".into(),
+                    album_genres: vec!["Rock".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tags = store.list_entity_tags("album", "local:a1").unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].tag, "rock");
+    }
+
+    #[test]
+    fn enrichment_stats_count_available_albums_by_status() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        store
+            .upsert_album_with_tracks(&mk_album("local:a1", true), &[])
+            .unwrap();
+        store
+            .upsert_album_with_tracks(&mk_album("local:a2", true), &[])
+            .unwrap();
+        store
+            .upsert_album_with_tracks(&mk_album("local:gone", false), &[])
+            .unwrap();
+
+        let stats = store.get_enrichment_stats().unwrap();
+        assert_eq!(stats.total_albums, 2);
+        assert_eq!(stats.pending_albums, 2);
+
+        store
+            .apply_album_enrichment(
+                "local:a1",
+                &AlbumEnrichmentUpdate {
+                    status: "matched".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .apply_album_enrichment(
+                "local:a2",
+                &AlbumEnrichmentUpdate {
+                    status: "error".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let stats = store.get_enrichment_stats().unwrap();
+        assert_eq!(stats.total_albums, 2);
+        assert_eq!(stats.matched_albums, 1);
+        assert_eq!(stats.failed_albums, 1);
+        assert_eq!(stats.pending_albums, 0);
+    }
+}

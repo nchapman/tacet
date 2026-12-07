@@ -460,3 +460,307 @@ impl Client {
         Ok(best.map(|(_, id)| id))
     }
 }
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use crate::qobuz::client::{Client, Config};
+    use axum::Router;
+    use axum::extract::{Form, Query};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    async fn spawn_mock(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    fn client(base: &str) -> Arc<Client> {
+        Client::new(Config {
+            base_url: base.into(),
+            app_id: "100".into(),
+            app_secret: "sec".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn create_playlist_requires_auth_and_sends_expected_form_fields() {
+        let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let forms_c = Arc::clone(&forms);
+        let app = Router::new().route(
+            "/playlist/create",
+            post(move |Form(f): Form<HashMap<String, String>>| {
+                let forms_c = Arc::clone(&forms_c);
+                async move {
+                    forms_c.lock().unwrap().push(f);
+                    axum::Json(serde_json::json!({"id": 42}))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+
+        let anon = Client::new(Config::default());
+        assert!(matches!(
+            anon.create_qobuz_playlist("x", "").await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(forms.lock().unwrap().is_empty());
+
+        let c = client(&base);
+        assert_eq!(
+            c.create_qobuz_playlist(" Road Trip ", "").await.unwrap(),
+            42
+        );
+        let forms = forms.lock().unwrap();
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0]["name"], "Road Trip");
+        assert_eq!(forms[0]["is_public"], "false");
+        assert_eq!(forms[0]["is_collaborative"], "false");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn create_playlist_rejects_response_without_id() {
+        let app = Router::new().route(
+            "/playlist/create",
+            post(|| async { axum::Json(serde_json::json!({"id": 0})) }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let err = c.create_qobuz_playlist("x", "").await.unwrap_err();
+        match err {
+            QobuzError::Api { status, body } => {
+                assert_eq!(status, 502);
+                assert!(body.contains("missing playlist id"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn add_tracks_skips_empty_lists_and_chunks_by_100() {
+        let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let forms_c = Arc::clone(&forms);
+        let app = Router::new().route(
+            "/playlist/addTracks",
+            post(move |Form(f): Form<HashMap<String, String>>| {
+                let forms_c = Arc::clone(&forms_c);
+                async move {
+                    forms_c.lock().unwrap().push(f);
+                    axum::Json(serde_json::json!({}))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        c.add_qobuz_playlist_tracks(1, &[], false).await.unwrap();
+        assert!(forms.lock().unwrap().is_empty());
+
+        let ids: Vec<i64> = (1..=150).collect();
+        c.add_qobuz_playlist_tracks(7, &ids, true).await.unwrap();
+        let forms = forms.lock().unwrap();
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[0]["track_ids"].split(',').count(), 100);
+        assert_eq!(forms[1]["track_ids"].split(',').count(), 50);
+        assert_eq!(forms[0]["playlist_id"], "7");
+        assert_eq!(forms[1]["no_duplicate"], "true");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn update_and_delete_post_expected_fields() {
+        let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let forms_c = Arc::clone(&forms);
+        let app = Router::new()
+            .route(
+                "/playlist/update",
+                post({
+                    let forms_c = Arc::clone(&forms_c);
+                    move |Form(f): Form<HashMap<String, String>>| {
+                        let forms_c = Arc::clone(&forms_c);
+                        async move {
+                            forms_c.lock().unwrap().push(f);
+                            axum::Json(serde_json::json!({}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/playlist/delete",
+                post(move |Form(f): Form<HashMap<String, String>>| {
+                    let forms_c = Arc::clone(&forms_c);
+                    async move {
+                        forms_c.lock().unwrap().push(f);
+                        axum::Json(serde_json::json!({}))
+                    }
+                }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        c.update_qobuz_playlist(9, Some(" New Name "), None)
+            .await
+            .unwrap();
+        c.delete_qobuz_playlist(9).await.unwrap();
+        let forms = forms.lock().unwrap();
+        assert_eq!(forms[0]["playlist_id"], "9");
+        assert_eq!(forms[0]["name"], "New Name");
+        assert!(!forms[0].contains_key("description"));
+        assert_eq!(
+            forms[1],
+            HashMap::from([("playlist_id".to_string(), "9".to_string())])
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn playlist_tracks_dedup_and_zero_ids_are_skipped_and_cached() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/playlist/get",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let hits_c = Arc::clone(&hits_c);
+                async move {
+                    assert_eq!(q.get("playlist_id").map(String::as_str), Some("3"));
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "tracks": {"total": 3, "items": [
+                            {"playlist_track_id": 11, "id": 1, "title": "Song A", "duration": 200},
+                            {"playlist_track_id": 12, "id": 0, "title": "Ghost"},
+                            {"playlist_track_id": 11, "id": 1, "title": "Song A dup"}
+                        ]}
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let tracks = c.get_qobuz_playlist_tracks(3).await.unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].playlist_track_id, 11);
+        assert_eq!(tracks[0].track.id, "qobuz:1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(c.cached_track(1).is_some());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn playlist_detail_missing_tracks_field_errors_on_first_page() {
+        let app = Router::new().route(
+            "/playlist/get",
+            get(|| async { axum::Json(serde_json::json!({})) }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let err = c.get_qobuz_playlist_tracks(1).await.unwrap_err();
+        match err {
+            QobuzError::Api { status, body } => {
+                assert_eq!(status, 502);
+                assert!(body.contains("missing tracks field"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_merges_owned_and_subscribed_and_skips_inaccessible_playlists() {
+        let app = Router::new()
+            .route(
+                "/playlist/getUserPlaylists",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("filter").map(String::as_str) == Some("owner") {
+                        axum::Json(serde_json::json!({"playlists": {"total": 1, "items": [
+                            {"id": 1, "name": " Owned ", "description": " d ",
+                             "images300": ["https://img/300.jpg"], "images150": ["https://img/150.jpg"]}
+                        ]}}))
+                    } else {
+                        axum::Json(serde_json::json!({"playlists": {"total": 2, "items": [
+                            {"id": 1, "name": " Owned "},
+                            {"id": 2, "name": "Followed", "image_rectangle": ["https://img/rect.jpg"]}
+                        ]}}))
+                    }
+                }),
+            )
+            .route(
+                "/playlist/get",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    match q.get("playlist_id").map(String::as_str) {
+                        Some("1") => axum::Json(serde_json::json!({"tracks": {"total": 1, "items": [
+                            {"playlist_track_id": 11, "id": 5, "title": "Song", "duration": 100}
+                        ]}}))
+                        .into_response(),
+                        _ => (StatusCode::FORBIDDEN, "no access").into_response(),
+                    }
+                }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let synced = c.sync_user_playlists().await.unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].name, "Owned");
+        assert_eq!(synced[0].description, "d");
+        assert_eq!(synced[0].artwork_url, "https://img/300.jpg");
+        assert!(!synced[0].is_read_only);
+        assert_eq!(synced[0].tracks.len(), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_fails_when_first_playlist_page_lacks_playlists_field() {
+        let app = Router::new().route(
+            "/playlist/getUserPlaylists",
+            get(|| async { axum::Json(serde_json::json!({})) }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let err = c.sync_user_playlists().await.unwrap_err();
+        match err {
+            QobuzError::Api { status, body } => {
+                assert_eq!(status, 502);
+                assert!(body.contains("missing playlists field"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn match_track_id_short_circuits_on_isrc() {
+        let app = Router::new().route(
+            "/catalog/search",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "tracks": {"items": [
+                        {"id": 777, "title": "Take Five", "isrc": "us-at2-15-01950",
+                         "duration": 320, "performer": {"name": "Dave Brubeck"}}
+                    ]}
+                }))
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let id = c
+            .match_track_id("Dave Brubeck", "Take Five", "US-AT2-15-01950", "", 320)
+            .await
+            .unwrap();
+        assert_eq!(id, Some(777));
+        srv.abort();
+    }
+}

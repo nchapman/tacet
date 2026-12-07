@@ -256,3 +256,208 @@ fn extract_user_info(user: Option<LoginUser>) -> (String, String) {
     let sub = u.subscription.map(|s| s.offer).unwrap_or_default();
     (name, sub)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qobuz::client::{Client, Config};
+    use crate::qobuz::types::QobuzError;
+    use axum::Router;
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    async fn spawn_mock(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    fn client(base: &str) -> Arc<Client> {
+        Client::new(Config {
+            base_url: base.into(),
+            app_id: "100".into(),
+            app_secret: "sec".into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn extract_user_info_prefers_display_name_then_login() {
+        let user = LoginUser {
+            display_name: "Jane".into(),
+            login: "jane@example.com".into(),
+            subscription: Some(LoginUserSub {
+                offer: "artist".into(),
+            }),
+        };
+        assert_eq!(
+            extract_user_info(Some(user)),
+            ("Jane".into(), "artist".into())
+        );
+
+        let no_display = LoginUser {
+            display_name: String::new(),
+            login: "jdoe".into(),
+            subscription: None,
+        };
+        assert_eq!(
+            extract_user_info(Some(no_display)),
+            ("jdoe".into(), String::new())
+        );
+        assert_eq!(extract_user_info(None), (String::new(), String::new()));
+    }
+
+    #[tokio::test]
+    async fn ensure_app_credentials_requires_id_and_secret_together() {
+        let half = Client::new(Config {
+            app_id: "100".into(),
+            ..Default::default()
+        });
+        let err = half.ensure_app_credentials().await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("must be set together")));
+    }
+
+    #[tokio::test]
+    async fn oauth_url_encodes_app_id_and_redirect_without_network() {
+        let c = Client::new(Config {
+            app_id: "42".into(),
+            app_secret: "sec".into(),
+            ..Default::default()
+        });
+        let url = c.oauth_url("http://localhost/cb").await.unwrap();
+        assert!(url.starts_with("https://www.qobuz.com/signin/oauth?"));
+        assert!(url.contains("ext_app_id=42"));
+        assert!(url.contains("redirect_url="));
+    }
+
+    #[tokio::test]
+    async fn exchange_oauth_code_rejects_blank_code_before_any_http() {
+        let c = Client::new(Config::default());
+        let err = c.exchange_oauth_code("  ").await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("missing OAuth")));
+    }
+
+    #[tokio::test]
+    async fn login_rejects_blank_credentials_without_http() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/user/login",
+            get(move || async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({}))
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let err = c.login(" ", "pw").await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("required")));
+        assert!(c.login("a@b.c", "").await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn login_sends_md5_hashed_password_and_applies_session() {
+        let seen: Arc<Mutex<Option<HashMap<String, String>>>> = Arc::new(Mutex::new(None));
+        let seen_c = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/user/login",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let seen_c = Arc::clone(&seen_c);
+                async move {
+                    *seen_c.lock().unwrap() = Some(q);
+                    axum::Json(serde_json::json!({
+                        "user_auth_token": "tok_new",
+                        "user": {
+                            "display_name": "Test User",
+                            "subscription": {"offer": "artist"}
+                        }
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let st = c.login("  user@example.com ", "s3cret").await.unwrap();
+        assert!(st.authenticated);
+        assert_eq!(st.user_name, "Test User");
+        assert_eq!(st.subscription, "artist");
+
+        let q = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(q["email"], "user@example.com");
+        assert_eq!(q["password"], md5_hex("s3cret"));
+        assert_eq!(q["app_id"], "100");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn login_rejects_response_without_auth_token() {
+        let app = Router::new().route(
+            "/user/login",
+            get(|| async { axum::Json(serde_json::json!({"user": {"display_name": "x"}})) }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let err = c.login("a@b.c", "pw").await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("empty auth token")));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn login_with_token_validates_and_keeps_supplied_token_as_fallback() {
+        let token_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let token_c = Arc::clone(&token_seen);
+        let app = Router::new().route(
+            "/user/login",
+            post(move |headers: HeaderMap| {
+                let token_c = Arc::clone(&token_c);
+                async move {
+                    *token_c.lock().unwrap() = headers
+                        .get("x-user-auth-token")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    // Response omits user_auth_token; user has only a login name.
+                    axum::Json(serde_json::json!({
+                        "user": {"display_name": "", "login": "jdoe"}
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let st = c.login_with_token(" tok_x ").await.unwrap();
+        assert!(st.authenticated);
+        assert_eq!(st.user_name, "jdoe");
+        assert_eq!(st.subscription, "");
+        assert_eq!(token_seen.lock().unwrap().as_deref(), Some("tok_x"));
+        assert_eq!(c.export_credentials().auth_token, "tok_x");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn login_with_token_maps_rejected_token_to_validation_error() {
+        let app = Router::new().route(
+            "/user/login",
+            post(|| async { (axum::http::StatusCode::UNAUTHORIZED, "bad token") }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let err = c.login_with_token("").await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("required")));
+        let err = c.login_with_token("tok").await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg)
+            if msg.contains("token validation failed") && msg.contains("not authenticated")));
+        srv.abort();
+    }
+}

@@ -226,3 +226,182 @@ struct VersionAlbRow {
     override_primary: bool,
     available: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::types::{Album, SOURCE_LOCAL, SOURCE_TYPE_LOCAL};
+
+    fn seed_editions(store: &LibraryStore) {
+        let hi_res = Album {
+            id: "local:v1".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Kind of Blue".into(),
+            artist: "Miles Davis".into(),
+            primary_format: "FLAC".into(),
+            max_bit_depth: 24,
+            max_sample_rate: 96_000,
+            available: true,
+            ..Default::default()
+        };
+        let mp3 = Album {
+            id: "local:v2".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Kind of Blue (2011 Remaster)".into(),
+            artist: "Miles Davis".into(),
+            primary_format: "MP3".into(),
+            max_bit_depth: 16,
+            max_sample_rate: 44_100,
+            available: true,
+            ..Default::default()
+        };
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[hi_res, mp3], &[], true)
+            .unwrap();
+    }
+
+    #[test]
+    fn duplicate_editions_auto_group_and_highest_quality_is_primary() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        seed_editions(&store);
+
+        let v1 = store.get_album("local:v1").unwrap().unwrap();
+        assert!(!v1.version_group_id.is_empty());
+        assert!(v1.version_group_id.starts_with("auto:"));
+        assert_eq!(v1.version_count, 2);
+        assert_eq!(v1.versions.len(), 2);
+        // Primary edition is listed first and is the FLAC hi-res row.
+        assert_eq!(v1.versions[0].id, "local:v1");
+        assert!(v1.versions[0].is_primary);
+        assert!(v1.is_primary);
+
+        let v2 = store.get_album("local:v2").unwrap().unwrap();
+        assert_eq!(v2.version_group_id, v1.version_group_id);
+        assert!(!v2.is_primary);
+    }
+
+    #[test]
+    fn single_edition_is_not_grouped() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let solo = Album {
+            id: "local:s1".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Blue Train".into(),
+            artist: "John Coltrane".into(),
+            available: true,
+            ..Default::default()
+        };
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[solo], &[], true)
+            .unwrap();
+
+        let got = store.get_album("local:s1").unwrap().unwrap();
+        assert!(got.version_group_id.is_empty());
+        assert!(got.is_primary);
+        assert_eq!(got.version_count, 1);
+        assert!(got.versions.is_empty());
+    }
+
+    #[test]
+    fn group_versions_requires_two_distinct_ids() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        assert!(matches!(
+            store.group_versions(&[]),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.group_versions(&["local:a1".into()]),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+        // Duplicates (including whitespace variants) collapse to one distinct id.
+        assert!(matches!(
+            store.group_versions(&["local:a1".into(), " local:a1 ".into()]),
+            Err(LibraryError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn manual_group_is_order_stable_and_ungroup_clears_it() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let a1 = Album {
+            id: "local:g1".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Kind of Blue".into(),
+            artist: "Miles Davis".into(),
+            available: true,
+            ..Default::default()
+        };
+        let a2 = Album {
+            id: "local:g2".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Relaxing at the Club Seville".into(),
+            artist: "Miles Davis".into(),
+            available: true,
+            ..Default::default()
+        };
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, &[a1, a2], &[], true)
+            .unwrap();
+
+        let group_ab = store
+            .group_versions(&["local:g1".into(), "local:g2".into()])
+            .unwrap();
+        assert!(group_ab.starts_with("manual:"));
+        // Same set in reverse order yields the same group id.
+        let group_ba = store
+            .group_versions(&["local:g2".into(), "local:g1".into()])
+            .unwrap();
+        assert_eq!(group_ab, group_ba);
+
+        let g1 = store.get_album("local:g1").unwrap().unwrap();
+        assert_eq!(g1.version_group_id, group_ab);
+        assert_eq!(g1.version_count, 2);
+        assert_eq!(g1.versions.len(), 2);
+
+        // Unknown album id is rejected.
+        assert!(matches!(
+            store.group_versions(&["local:g1".into(), "local:missing".into()]),
+            Err(LibraryError::NotFound)
+        ));
+
+        store.ungroup_version("local:g1").unwrap();
+        let g1 = store.get_album("local:g1").unwrap().unwrap();
+        assert!(g1.version_group_id.is_empty());
+        assert_eq!(g1.version_count, 1);
+        assert!(g1.versions.is_empty());
+
+        assert!(matches!(
+            store.ungroup_version("local:missing"),
+            Err(LibraryError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn set_primary_version_overrides_quality_pick() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        seed_editions(&store);
+        assert!(store.get_album("local:v1").unwrap().unwrap().is_primary);
+
+        store.set_primary_version("local:v2").unwrap();
+        let v1 = store.get_album("local:v1").unwrap().unwrap();
+        assert!(!v1.is_primary);
+        assert_eq!(v1.versions[0].id, "local:v2");
+        assert!(v1.versions[0].is_primary);
+        assert!(store.get_album("local:v2").unwrap().unwrap().is_primary);
+
+        assert!(matches!(
+            store.set_primary_version("local:missing"),
+            Err(LibraryError::NotFound)
+        ));
+    }
+}

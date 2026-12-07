@@ -944,3 +944,285 @@ pub(crate) fn convert_discover_albums(items: &[QDiscoverAlbum]) -> Vec<Album> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_best_prefers_highest_resolution_then_falls_back_to_smallest() {
+        let full = QImage {
+            small: "s".into(),
+            thumbnail: "t".into(),
+            large: "l".into(),
+            extralarge: "x".into(),
+            mega: "m".into(),
+        };
+        assert_eq!(full.best(), "l");
+        let no_large = QImage {
+            extralarge: "x".into(),
+            small: "s".into(),
+            ..Default::default()
+        };
+        assert_eq!(no_large.best(), "x");
+        assert_eq!(QImage::default().best(), "");
+
+        let artist = QArtistImage {
+            small: "s".into(),
+            medium: "m".into(),
+            large: "l".into(),
+            extralarge: "x".into(),
+            mega: String::new(),
+        };
+        assert_eq!(artist.best(), "x");
+        let artist_no_x = QArtistImage {
+            large: "l".into(),
+            medium: "m".into(),
+            ..Default::default()
+        };
+        assert_eq!(artist_no_x.best(), "l");
+        assert_eq!(QArtistImage::default().best(), "");
+    }
+
+    #[test]
+    fn sample_rate_normalization_handles_kilohertz_and_non_positive() {
+        assert_eq!(normalize_sample_rate_hz(44.1), 44_100);
+        assert_eq!(normalize_sample_rate_hz(96.0), 96_000);
+        assert_eq!(normalize_sample_rate_hz(192.0), 192_000);
+        assert_eq!(normalize_sample_rate_hz(0.0), 0);
+        assert_eq!(normalize_sample_rate_hz(-44.1), 0);
+    }
+
+    #[test]
+    fn album_year_prefers_release_date_then_released_at_timestamp() {
+        let by_date: QAlbum =
+            decode_qobuz_json(br#"{"id":"a1","title":"T","release_date_original":"1957-09-15"}"#)
+                .unwrap();
+        assert_eq!(by_date.to_library_album(false).year, 1957);
+
+        // 1000000000 == 2001-09-09 UTC.
+        let by_ts: QAlbum =
+            decode_qobuz_json(br#"{"id":"a2","title":"T","released_at":1000000000}"#).unwrap();
+        assert_eq!(by_ts.to_library_album(false).year, 2001);
+
+        let none: QAlbum = decode_qobuz_json(br#"{"id":"a3","title":"T"}"#).unwrap();
+        assert_eq!(none.to_library_album(false).year, 0);
+    }
+
+    #[test]
+    fn track_inherits_parent_album_fields_and_appends_new_version() {
+        let alb = QAlbum {
+            id: "alb1".into(),
+            title: "Album".into(),
+            artist: QArtist {
+                id: 9,
+                name: "Artist".into(),
+                ..Default::default()
+            },
+            genre: QGenre {
+                id: 3,
+                name: "Jazz".into(),
+            },
+            label: QLabel {
+                id: 4,
+                name: "Label".into(),
+            },
+            image: QImage {
+                large: "https://img/cover.jpg".into(),
+                ..Default::default()
+            },
+            maximum_sampling_rate: 96.0,
+            maximum_bit_depth: 24,
+            release_date_original: "1999-01-01".into(),
+            ..Default::default()
+        };
+        let tr = QTrack {
+            id: 7,
+            title: "Song".into(),
+            version: "Deluxe".into(),
+            ..Default::default()
+        };
+        let t = tr.to_library_track(Some(&alb));
+        assert_eq!(t.title, "Song (Deluxe)");
+        assert_eq!(t.artist, "Artist");
+        assert_eq!(t.album, "Album");
+        assert_eq!(t.album_id, "qobuz:alb1");
+        assert_eq!(t.genre, "Jazz");
+        assert_eq!(t.year, 1999);
+        assert_eq!(t.artwork_url, "https://img/cover.jpg");
+        assert_eq!(t.sample_rate, 96_000);
+        assert_eq!(t.bit_depth, 24);
+        assert_eq!(t.qobuz_artist_id, 9);
+        assert_eq!(t.qobuz_genre_id, 3);
+        assert_eq!(t.qobuz_label_id, 4);
+        assert_eq!(t.id, "qobuz:7");
+        // streamable absent defaults to available.
+        assert!(t.available);
+    }
+
+    #[test]
+    fn track_version_not_duplicated_and_unstreamable_marks_unavailable() {
+        let tr = QTrack {
+            id: 8,
+            title: "Song (Live)".into(),
+            version: "live".into(),
+            streamable: Some(false),
+            ..Default::default()
+        };
+        let t = tr.to_library_track(None);
+        assert_eq!(t.title, "Song (Live)");
+        assert!(!t.available);
+    }
+
+    #[test]
+    fn replaygain_rejects_negative_peak_and_non_finite_values() {
+        let tr = QTrack {
+            id: 10,
+            audio_info: QAudioInfo {
+                replaygain_track_gain: Some(-4.5),
+                replaygain_track_peak: Some(-1.0),
+            },
+            ..Default::default()
+        };
+        let t = tr.to_library_track(None);
+        assert_eq!(t.replaygain_gain, Some(-4.5));
+        assert_eq!(t.replaygain_peak, None);
+
+        let tr_nan = QTrack {
+            id: 11,
+            audio_info: QAudioInfo {
+                replaygain_track_gain: Some(f64::NAN),
+                replaygain_track_peak: Some(f64::NAN),
+            },
+            ..Default::default()
+        };
+        let t = tr_nan.to_library_track(None);
+        assert_eq!(t.replaygain_gain, None);
+        assert_eq!(t.replaygain_peak, None);
+    }
+
+    #[test]
+    fn clean_qobuz_text_strips_tags_decodes_entities_and_collapses_breaks() {
+        assert_eq!(
+            clean_qobuz_text("<p>Hello &amp; goodbye</p><br><br><br>World &lt;3"),
+            "Hello & goodbye\n\nWorld <3"
+        );
+        assert_eq!(
+            clean_qobuz_text("  &quot;quoted&quot; &#39;quoted&#39;  "),
+            "\"quoted\" 'quoted'"
+        );
+        assert_eq!(clean_qobuz_text("   "), "");
+    }
+
+    #[test]
+    fn primary_artist_album_filter_excludes_singles_compilations_and_short_releases() {
+        let artist_key = norm_match_key("Miles Davis");
+        let base = || QAlbum {
+            artist: QArtist {
+                id: 10,
+                name: "Miles Davis".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut album = base();
+        album.release_type = "album".into();
+        assert!(is_primary_artist_album_or_ep(&album, 10, &artist_key));
+
+        let mut single = base();
+        single.release_type = "single".into();
+        assert!(!is_primary_artist_album_or_ep(&single, 10, &artist_key));
+
+        let mut comp = base();
+        comp.release_type = "COMPILATION".into();
+        assert!(!is_primary_artist_album_or_ep(&comp, 10, &artist_key));
+
+        let mut short = base();
+        short.tracks_count = 2;
+        assert!(!is_primary_artist_album_or_ep(&short, 10, &artist_key));
+
+        let mut other_artist = base();
+        other_artist.artist.id = 11;
+        assert!(!is_primary_artist_album_or_ep(
+            &other_artist,
+            10,
+            &artist_key
+        ));
+    }
+
+    #[test]
+    fn credit_roles_map_known_values_and_drop_noise() {
+        assert_eq!(format_credit_role("MainArtist"), "Main Artist");
+        assert_eq!(format_credit_role("main artist"), "Main Artist");
+        assert_eq!(
+            format_credit_role("ComposerLyricist"),
+            "Composer / Lyricist"
+        );
+        assert_eq!(format_credit_role("AssociatedPerformer"), "Performer");
+        assert_eq!(format_credit_role("StudioPersonnel"), "");
+        assert_eq!(format_credit_role("MusicPublisher"), "");
+        assert_eq!(format_credit_role("   "), "");
+        assert_eq!(format_credit_role("Orchestrator"), "Orchestrator");
+    }
+
+    #[test]
+    fn qartist_prefers_image_over_picture_and_falls_back_to_summary_bio() {
+        let art = QArtist {
+            id: 5,
+            name: "  Coltrane  ".into(),
+            picture: "https://pic".into(),
+            image: Some(QArtistImage {
+                extralarge: "https://xl".into(),
+                ..Default::default()
+            }),
+            biography: Some(QArtistBio {
+                summary: "<p>Summary &amp; more</p>".into(),
+                content: String::new(),
+            }),
+            ..Default::default()
+        };
+        let a = art.to_artist();
+        assert_eq!(a.id, 5);
+        assert_eq!(a.name, "Coltrane");
+        assert_eq!(a.artwork_url, "https://xl");
+        assert_eq!(a.biography, "Summary & more");
+
+        let picture_only = QArtist {
+            picture: "https://pic".into(),
+            ..Default::default()
+        };
+        assert_eq!(picture_only.to_artist().artwork_url, "https://pic");
+    }
+
+    #[test]
+    fn discover_album_picks_main_artist_and_filters_unplayable_duplicates() {
+        let raw = br#"[{"id":"d1","title":"A","artists":[{"name":"Second"},{"name":"Main","roles":["main-artist"]}],"dates":{"original":"2020-01-01"},"rights":{"streamable":true}},{"id":"d1","title":"A dup"},{"id":"d2","title":"AI","ai_generated":true},{"id":"d3","title":"Blocked","rights":{"streamable":false}}]"#;
+        let items: Vec<QDiscoverAlbum> = decode_qobuz_json(raw).unwrap();
+        assert_eq!(items[0].primary_artist(), "Main");
+        let albums = convert_discover_albums(&items);
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].id, "qobuz:d1");
+        assert_eq!(albums[0].artist, "Main");
+        assert_eq!(albums[0].year, 2020);
+    }
+
+    #[test]
+    fn status_and_credentials_survive_json_round_trip() {
+        let st = Status {
+            configured: true,
+            authenticated: true,
+            user_name: "u".into(),
+            subscription: String::new(),
+            max_format_id: FORMAT_MP3_320,
+            max_quality: "mp3_320".into(),
+        };
+        let json = serde_json::to_string(&st).unwrap();
+        let back: Status = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.user_name, "u");
+        assert_eq!(back.max_format_id, FORMAT_MP3_320);
+        assert!(!json.contains("subscription"));
+
+        let empty: PersistedCredentials = serde_json::from_str("{}").unwrap();
+        assert!(empty.app_id.is_empty() && empty.alt_secrets.is_empty());
+    }
+}

@@ -809,3 +809,787 @@ fn non_empty_or(primary: &str, fallback: &str) -> String {
         fallback.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::types::{SOURCE_LOCAL, SOURCE_TYPE_LOCAL};
+
+    fn mk_track(id: &str, album_id: &str, title: &str, artist: &str, album: &str) -> Track {
+        Track {
+            id: id.into(),
+            album_id: album_id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration_sec: 180,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn mk_album(id: &str, title: &str, artist: &str) -> Album {
+        Album {
+            id: id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: title.into(),
+            artist: artist.into(),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn seed(store: &LibraryStore, albums: &[Album], tracks: &[Track]) {
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, albums, tracks, true)
+            .unwrap();
+    }
+
+    fn event_at(
+        track: &Track,
+        outcome: PlayOutcome,
+        context: PlayContext,
+        played_at: DateTime<Utc>,
+    ) -> PlayEventRecord {
+        PlayEventRecord {
+            track: track.clone(),
+            zone_id: String::new(),
+            source_context: context,
+            started_at: played_at - chrono::Duration::seconds(180),
+            played_at,
+            listened_sec: 180,
+            duration_sec: 0,
+            outcome,
+        }
+    }
+
+    fn at_now_minus(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(Utc::now().timestamp() - secs, 0).unwrap()
+    }
+
+    #[test]
+    fn outcome_and_context_parse_round_trip() {
+        for outcome in [
+            PlayOutcome::Completed,
+            PlayOutcome::Skipped,
+            PlayOutcome::Partial,
+        ] {
+            assert_eq!(PlayOutcome::parse(outcome.as_str()), Some(outcome));
+        }
+        assert_eq!(
+            PlayOutcome::parse(" COMPLETED "),
+            Some(PlayOutcome::Completed)
+        );
+        assert_eq!(PlayOutcome::parse("nonsense"), None);
+
+        for ctx in [
+            PlayContext::Manual,
+            PlayContext::Album,
+            PlayContext::Playlist,
+            PlayContext::Radio,
+            PlayContext::Autoplay,
+            PlayContext::Shuffle,
+        ] {
+            assert_eq!(PlayContext::parse(ctx.as_str()), Some(ctx));
+        }
+        assert_eq!(PlayContext::parse(""), None);
+    }
+
+    #[test]
+    fn completed_play_increments_counters_skip_and_partial_do_not() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        let got = store.get_track("local:t1").unwrap().unwrap();
+        assert_eq!(got.play_count, 1);
+        assert!(got.last_played_at.is_some());
+
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Skipped,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Partial,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        let got = store.get_track("local:t1").unwrap().unwrap();
+        assert_eq!(got.play_count, 1, "only completed plays bump play_count");
+
+        let (items, total) = store.play_history(0, 0, None, None).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].outcome, PlayOutcome::Partial);
+        assert_eq!(items[1].outcome, PlayOutcome::Skipped);
+        assert_eq!(items[2].outcome, PlayOutcome::Completed);
+    }
+
+    #[test]
+    fn empty_track_id_is_ignored() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut tr = mk_track("", "local:a1", "So What", "Miles Davis", "Kind of Blue");
+        tr.id = "   ".into();
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        let (items, total) = store.play_history(10, 0, None, None).unwrap();
+        assert_eq!(total, 0);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn play_event_snapshots_metadata_from_library_rows() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        alb.artwork_url = "/media/art/0123456789abcdef".into();
+        let mut tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        tr.isrc = "USBN15900001".into();
+        tr.qobuz_track_id = 777;
+        tr.duration_sec = 545;
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        // Sparse event track: everything falls back to the library row.
+        let sparse = Track {
+            id: "local:t1".into(),
+            ..Default::default()
+        };
+        store
+            .record_play_event(&event_at(
+                &sparse,
+                PlayOutcome::Completed,
+                PlayContext::Album,
+                Utc::now(),
+            ))
+            .unwrap();
+
+        let (items, _) = store.play_history(10, 0, None, None).unwrap();
+        assert_eq!(items.len(), 1);
+        let e = &items[0];
+        assert_eq!(e.title, "So What");
+        assert_eq!(e.artist, "Miles Davis");
+        assert_eq!(e.album, "Kind of Blue");
+        assert_eq!(e.album_id, "local:a1");
+        assert_eq!(e.isrc, "USBN15900001");
+        assert_eq!(e.qobuz_track_id, Some(777));
+        assert_eq!(e.artwork_url, "/media/art/0123456789abcdef");
+        assert_eq!(e.duration_sec, 545);
+        assert_eq!(e.source_context, PlayContext::Album);
+    }
+
+    #[test]
+    fn play_event_clamps_negative_listened_and_backdated_played_at() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        let played = Utc::now();
+        let started = played - chrono::Duration::seconds(60);
+        store
+            .record_play_event(&PlayEventRecord {
+                track: tr.clone(),
+                zone_id: String::new(),
+                source_context: PlayContext::Manual,
+                started_at: started,
+                played_at: started - chrono::Duration::seconds(120),
+                listened_sec: -5,
+                duration_sec: 0,
+                outcome: PlayOutcome::Completed,
+            })
+            .unwrap();
+
+        let (items, _) = store.play_history(10, 0, None, None).unwrap();
+        assert_eq!(items[0].listened_sec, 0);
+        assert_eq!(items[0].played_at, items[0].started_at);
+    }
+
+    #[test]
+    fn record_play_helper_logs_completed_manual_play() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let mut tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        tr.duration_sec = 200;
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        store.record_play(&tr).unwrap();
+        assert_eq!(store.get_track("local:t1").unwrap().unwrap().play_count, 1);
+
+        let (items, _) = store.play_history(10, 0, None, None).unwrap();
+        assert_eq!(items[0].outcome, PlayOutcome::Completed);
+        assert_eq!(items[0].source_context, PlayContext::Manual);
+        assert_eq!(items[0].listened_sec, 200);
+    }
+
+    #[test]
+    fn play_history_orders_filters_and_pages() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        let mut ev_old = event_at(
+            &tr,
+            PlayOutcome::Completed,
+            PlayContext::Manual,
+            at_now_minus(300),
+        );
+        ev_old.zone_id = "kitchen".into();
+        let mut ev_mid = event_at(
+            &tr,
+            PlayOutcome::Skipped,
+            PlayContext::Manual,
+            at_now_minus(200),
+        );
+        ev_mid.zone_id = "bedroom".into();
+        let ev_new = event_at(
+            &tr,
+            PlayOutcome::Completed,
+            PlayContext::Manual,
+            at_now_minus(100),
+        );
+        for ev in [&ev_old, &ev_mid, &ev_new] {
+            store.record_play_event(ev).unwrap();
+        }
+
+        // Newest first, default limit.
+        let (items, total) = store.play_history(10, 0, None, None).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(items[0].outcome, PlayOutcome::Completed);
+        assert_eq!(items[0].zone_id, "");
+        assert_eq!(items[2].zone_id, "kitchen");
+
+        // Outcome and zone filters.
+        let (items, total) = store
+            .play_history(10, 0, Some(PlayOutcome::Skipped), None)
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0].zone_id, "bedroom");
+
+        let (items, total) = store.play_history(10, 0, None, Some("kitchen")).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(items[0].outcome, PlayOutcome::Completed);
+
+        // Blank zone filter is treated as "no filter".
+        let (_, total) = store.play_history(10, 0, None, Some("   ")).unwrap();
+        assert_eq!(total, 3);
+
+        // Paging.
+        let (items, total) = store.play_history(1, 1, None, None).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].zone_id, "bedroom");
+    }
+
+    #[test]
+    fn heavy_rotation_downweights_autoplay_and_excludes_skips() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb1 = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let alb2 = mk_album("local:a2", "Bitches Brew", "Miles Davis");
+        let t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        let t2 = mk_track(
+            "local:t2",
+            "local:a2",
+            "Phony Puppy",
+            "Miles Davis",
+            "Bitches Brew",
+        );
+        seed(&store, &[alb1, alb2], &[t1.clone(), t2.clone()]);
+
+        store
+            .record_play_event(&event_at(
+                &t1,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                at_now_minus(3600),
+            ))
+            .unwrap();
+        store
+            .record_play_event(&event_at(
+                &t1,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                at_now_minus(7200),
+            ))
+            .unwrap();
+        store
+            .record_play_event(&event_at(
+                &t2,
+                PlayOutcome::Completed,
+                PlayContext::Autoplay,
+                at_now_minus(3600),
+            ))
+            .unwrap();
+        store
+            .record_play_event(&event_at(
+                &t2,
+                PlayOutcome::Skipped,
+                PlayContext::Manual,
+                at_now_minus(1800),
+            ))
+            .unwrap();
+
+        let hr = store.heavy_rotation(30, 10).unwrap();
+        assert_eq!(hr.len(), 2);
+        assert_eq!(hr[0].album.id, "local:a1");
+        assert_eq!(hr[0].recent_plays, 2);
+        assert_eq!(hr[1].album.id, "local:a2");
+        assert_eq!(hr[1].recent_plays, 1);
+
+        // Limit is honored.
+        assert_eq!(store.heavy_rotation(30, 1).unwrap().len(), 1);
+
+        // Unavailable albums drop out.
+        store
+            .replace_provider(
+                SOURCE_LOCAL,
+                SOURCE_TYPE_LOCAL,
+                &[mk_album("local:a1", "Kind of Blue", "Miles Davis")],
+                &[t1],
+                true,
+            )
+            .unwrap();
+        let hr = store.heavy_rotation(30, 10).unwrap();
+        assert_eq!(hr.len(), 1);
+        assert_eq!(hr[0].album.id, "local:a1");
+    }
+
+    #[test]
+    fn heavy_rotation_respects_day_window() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        let old = at_now_minus(200 * 86_400);
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                old,
+            ))
+            .unwrap();
+
+        assert!(store.heavy_rotation(90, 10).unwrap().is_empty());
+        assert_eq!(store.heavy_rotation(300, 10).unwrap().len(), 1);
+        // days <= 0 falls back to the 90-day default.
+        assert!(store.heavy_rotation(0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn listening_stats_aggregate_and_window() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        let md = tr.clone();
+        for _ in 0..3 {
+            store
+                .record_play_event(&event_at(
+                    &md,
+                    PlayOutcome::Completed,
+                    PlayContext::Manual,
+                    Utc::now(),
+                ))
+                .unwrap();
+        }
+        store
+            .record_play_event(&event_at(
+                &md,
+                PlayOutcome::Skipped,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        let mut mingus = tr.clone();
+        mingus.artist = "Charles Mingus".into();
+        store
+            .record_play_event(&event_at(
+                &mingus,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        let mut old = tr.clone();
+        old.artist = "Old Artist".into();
+        store
+            .record_play_event(&event_at(
+                &old,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                at_now_minus(200 * 86_400),
+            ))
+            .unwrap();
+
+        let stats = store.listening_stats(90, 10).unwrap();
+        assert_eq!(stats.total_plays, 4);
+        assert_eq!(stats.total_skips, 1);
+        assert_eq!(stats.total_listened_sec, 4 * 180 + 180);
+        assert_eq!(stats.top_artists.len(), 2);
+        assert_eq!(stats.top_artists[0].artist, "Miles Davis");
+        assert_eq!(stats.top_artists[0].plays, 3);
+        assert_eq!(stats.top_artists[1].artist, "Charles Mingus");
+        assert!(!stats.top_artists.iter().any(|a| a.artist == "Old Artist"));
+
+        // days <= 0 falls back to 90.
+        assert_eq!(store.listening_stats(0, 0).unwrap().total_plays, 4);
+    }
+
+    #[test]
+    fn cooldowns_and_recency_window_by_since() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let mut tr = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        tr.isrc = "USBN15900001".into();
+        tr.mb_recording_id = "rec-1".into();
+        tr.qobuz_track_id = 777;
+        seed(&store, &[alb], std::slice::from_ref(&tr));
+
+        let now = Utc::now().timestamp();
+        let recent = at_now_minus(60);
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                recent,
+            ))
+            .unwrap();
+        let old = at_now_minus(2 * 86_400);
+        store
+            .record_play_event(&event_at(
+                &tr,
+                PlayOutcome::Skipped,
+                PlayContext::Manual,
+                old,
+            ))
+            .unwrap();
+
+        let since = now - 3600;
+        let cd = store.recent_cooldowns(since).unwrap();
+        assert!(cd.track_ids.contains("local:t1"));
+        assert!(cd.isrcs.contains("USBN15900001"));
+        assert!(cd.mb_recording_ids.contains("rec-1"));
+        assert!(cd.qobuz_track_ids.contains(&777));
+        assert_eq!(cd.artists.get("miles davis"), Some(&recent.timestamp()));
+
+        assert!(
+            store
+                .recent_played_track_ids(since)
+                .unwrap()
+                .contains("local:t1")
+        );
+        assert!(
+            !store
+                .recent_played_track_ids(now + 60)
+                .unwrap()
+                .contains("local:t1")
+        );
+
+        let artists = store.recent_played_artists(since).unwrap();
+        assert_eq!(artists.get("miles davis"), Some(&recent.timestamp()));
+
+        let recency = store.recent_play_recency(since).unwrap();
+        assert_eq!(
+            recency.track_last_played.get("local:t1"),
+            Some(&recent.timestamp())
+        );
+        assert_eq!(
+            recency.isrc_last_played.get("USBN15900001"),
+            Some(&recent.timestamp())
+        );
+        assert_eq!(
+            recency.qobuz_last_played.get(&777),
+            Some(&recent.timestamp())
+        );
+    }
+
+    #[test]
+    fn track_feedback_counts_outcomes_within_window() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        let t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        let t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "Blue in Green",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        seed(&store, &[alb], &[t1.clone(), t2.clone()]);
+
+        for _ in 0..2 {
+            store
+                .record_play_event(&event_at(
+                    &t1,
+                    PlayOutcome::Completed,
+                    PlayContext::Manual,
+                    Utc::now(),
+                ))
+                .unwrap();
+        }
+        store
+            .record_play_event(&event_at(
+                &t1,
+                PlayOutcome::Skipped,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+        store
+            .record_play_event(&event_at(
+                &t2,
+                PlayOutcome::Partial,
+                PlayContext::Manual,
+                Utc::now(),
+            ))
+            .unwrap();
+
+        let fb = store
+            .track_feedback_since(Utc::now().timestamp() - 3600)
+            .unwrap();
+        let f1 = fb.get("local:t1").unwrap();
+        assert_eq!((f1.completions, f1.skips), (2, 1));
+        assert!(f1.last_played_at > 0 && f1.last_skipped_at > 0);
+        let f2 = fb.get("local:t2").unwrap();
+        assert_eq!(
+            (f2.completions, f2.skips),
+            (0, 0),
+            "partial plays count as neither"
+        );
+        assert_eq!(f2.last_played_at, 0);
+    }
+
+    #[test]
+    fn recency_lookup_takes_max_across_ids_and_normalizes_isrc() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis");
+        // Same recording under two provider rows sharing a normalized ISRC.
+        let mut local = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        local.isrc = "us-bn1-59-00001".into();
+        let mut remote = mk_track(
+            "qobuz:t2",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        remote.isrc = "USBN15900001".into();
+        remote.qobuz_track_id = 777;
+        remote.source = crate::library::types::SOURCE_QOBUZ.into();
+        remote.provider = crate::library::types::SOURCE_QOBUZ.into();
+        remote.source_type = crate::library::types::SOURCE_TYPE_REMOTE.into();
+        seed(&store, &[alb], &[local.clone()]);
+
+        let old_play = at_now_minus(7200);
+        let new_play = at_now_minus(60);
+        store
+            .record_play_event(&event_at(
+                &local,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                old_play,
+            ))
+            .unwrap();
+        store
+            .record_play_event(&event_at(
+                &remote,
+                PlayOutcome::Completed,
+                PlayContext::Manual,
+                new_play,
+            ))
+            .unwrap();
+
+        let recency = store
+            .recent_play_recency(Utc::now().timestamp() - 3600)
+            .unwrap();
+        let probe = Track {
+            id: "unknown:id".into(),
+            isrc: "us-bn1-59-00001".into(),
+            ..Default::default()
+        };
+        // ISRC links the two provider rows; the newer play wins.
+        assert_eq!(recency.last_played_at(&probe), Some(new_play.timestamp()));
+        assert_eq!(
+            recency.isrc_last_played.get("USBN15900001"),
+            Some(&new_play.timestamp())
+        );
+
+        // Unknown track with no identifiers has no recency.
+        let none = Track {
+            id: "unknown:id".into(),
+            isrc: "short".into(),
+            ..Default::default()
+        };
+        assert_eq!(recency.last_played_at(&none), None);
+    }
+
+    #[test]
+    fn recency_and_cooldown_struct_lookups() {
+        let recency = RecentPlayRecency {
+            track_last_played: [("t1".to_string(), 5i64)].into(),
+            isrc_last_played: [("USBN15900001".to_string(), 9i64)].into(),
+            qobuz_last_played: [(777i64, 3i64)].into(),
+        };
+        // Max across track id and ISRC.
+        let t = Track {
+            id: "t1".into(),
+            isrc: "us-bn1-59-00001".into(),
+            ..Default::default()
+        };
+        assert_eq!(recency.last_played_at(&t), Some(9));
+        // Invalid ISRCs are ignored, so only the track id matches.
+        let t_bad_isrc = Track {
+            id: "t1".into(),
+            isrc: "nope".into(),
+            ..Default::default()
+        };
+        assert_eq!(recency.last_played_at(&t_bad_isrc), Some(5));
+        // Qobuz id match and zero-id guard.
+        let t_q = Track {
+            id: "other".into(),
+            qobuz_track_id: 777,
+            ..Default::default()
+        };
+        assert_eq!(recency.last_played_at(&t_q), Some(3));
+        let t_zero = Track {
+            id: "other".into(),
+            qobuz_track_id: 0,
+            ..Default::default()
+        };
+        assert_eq!(recency.last_played_at(&t_zero), None);
+        assert_eq!(
+            RecentPlayRecency::default().last_played_at(&Track::default()),
+            None
+        );
+
+        let cd = RecentCooldowns {
+            track_ids: ["t1".into()].into(),
+            isrcs: ["USBN15900001".into()].into(),
+            mb_recording_ids: ["rec-1".into()].into(),
+            qobuz_track_ids: [777].into(),
+            artists: [("miles davis".to_string(), 5i64)].into(),
+        };
+        assert!(cd.contains_track(&Track {
+            id: "t1".into(),
+            ..Default::default()
+        }));
+        assert!(cd.contains_track(&Track {
+            id: "x".into(),
+            isrc: "USBN15900001".into(),
+            ..Default::default()
+        }));
+        assert!(cd.contains_track(&Track {
+            id: "x".into(),
+            mb_recording_id: "rec-1".into(),
+            ..Default::default()
+        }));
+        assert!(cd.contains_track(&Track {
+            id: "x".into(),
+            qobuz_track_id: 777,
+            ..Default::default()
+        }));
+        assert!(!cd.contains_track(&Track {
+            id: "x".into(),
+            qobuz_track_id: 0,
+            ..Default::default()
+        }));
+        assert!(!cd.contains_track(&Track::default()));
+        assert_eq!(cd.artists.get("miles davis"), Some(&5));
+    }
+}

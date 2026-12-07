@@ -921,3 +921,801 @@ fn score_search_text(candidate: &str, norm_q: &str, q_tokens: &[&str]) -> i32 {
     }
     0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::types::{SOURCE_QOBUZ, SOURCE_TYPE_LOCAL, SOURCE_TYPE_REMOTE};
+
+    fn mk_album(id: &str, title: &str, artist: &str, genre: &str, year: i32) -> Album {
+        Album {
+            id: id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            year,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn mk_track(id: &str, album_id: &str, title: &str, artist: &str, album: &str) -> Track {
+        Track {
+            id: id.into(),
+            album_id: album_id.into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    fn seed_local(store: &LibraryStore, albums: &[Album], tracks: &[Track]) {
+        store
+            .replace_provider(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, albums, tracks, true)
+            .unwrap();
+    }
+
+    #[test]
+    fn build_fts_query_tokenizes_punctuation_and_caps_tokens() {
+        assert_eq!(build_fts_query(""), "");
+        assert_eq!(build_fts_query("   "), "");
+        assert_eq!(build_fts_query("!!! ???"), "");
+        assert_eq!(build_fts_query("So What!"), "\"so\"* \"what\"*");
+        assert_eq!(build_fts_query("AC/DC"), "\"ac\"* \"dc\"*");
+
+        let many: Vec<String> = (0..40).map(|i| format!("tok{i}")).collect();
+        let tokens = build_fts_query(&many.join(" "));
+        assert_eq!(tokens.split(' ').count(), 32);
+        assert!(tokens.starts_with("\"tok0\"*"));
+    }
+
+    #[test]
+    fn query_albums_filters_by_artist_genre_and_sorts() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb1 = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let alb2 = mk_album("local:a2", "Bitches Brew", "Miles Davis", "Jazz", 1970);
+        let alb3 = mk_album("local:a3", "Blues Suite", "Charles Mingus", "Blues", 1960);
+        seed_local(&store, &[alb1, alb2, alb3], &[]);
+
+        let (rows, total) = store.query_albums(&AlbumFilter::default()).unwrap();
+        assert_eq!(total, 3);
+        // Default sort is by artist.
+        assert_eq!(rows[0].artist, "Charles Mingus");
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                artist: "MILES DAVIS".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(rows.iter().all(|a| a.artist == "Miles Davis"));
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                genre: "blues".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, "local:a3");
+
+        let (_, total) = store
+            .query_albums(&AlbumFilter {
+                artist: "Miles Davis".into(),
+                genre: "Blues".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 0);
+
+        // Year sort is descending.
+        let (rows, _) = store
+            .query_albums(&AlbumFilter {
+                sort: "year".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].year, 1970);
+        assert_eq!(rows[2].year, 1959);
+
+        // Title sort strips leading articles.
+        let (rows, _) = store
+            .query_albums(&AlbumFilter {
+                sort: "title".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].title, "Bitches Brew");
+        assert_eq!(rows[1].title, "Blues Suite");
+        assert_eq!(rows[2].title, "Kind of Blue");
+    }
+
+    #[test]
+    fn query_albums_respects_availability_limit_and_offset() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb1 = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let alb2 = mk_album("local:a2", "Bitches Brew", "Miles Davis", "Jazz", 1970);
+        let alb3 = mk_album("local:a3", "Blues Suite", "Charles Mingus", "Blues", 1960);
+        seed_local(&store, &[alb1.clone(), alb2.clone(), alb3.clone()], &[]);
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(rows.len(), 2);
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                limit: 2,
+                offset: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(rows.len(), 1);
+
+        // Soft-delete a3, then availability toggles the default result set.
+        seed_local(&store, &[alb1, alb2], &[]);
+        let (_, total) = store.query_albums(&AlbumFilter::default()).unwrap();
+        assert_eq!(total, 2);
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                include_unavailable: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 3);
+        assert!(rows.iter().any(|a| a.id == "local:a3" && !a.available));
+    }
+
+    #[test]
+    fn query_albums_provider_filter_is_case_insensitive() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let local = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        seed_local(&store, &[local], &[]);
+        let remote = Album {
+            id: "qobuz:b1".into(),
+            source: SOURCE_QOBUZ.into(),
+            source_type: SOURCE_TYPE_REMOTE.into(),
+            provider: SOURCE_QOBUZ.into(),
+            title: "Ascenseur Pour l'Echafaud".into(),
+            artist: "Miles Davis".into(),
+            available: true,
+            ..Default::default()
+        };
+        store
+            .replace_provider(SOURCE_QOBUZ, SOURCE_TYPE_REMOTE, &[remote], &[], true)
+            .unwrap();
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                provider: "QOBUZ".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, "qobuz:b1");
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                source_type: "local".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, "local:a1");
+    }
+
+    #[test]
+    fn query_albums_group_versions_returns_only_primary_edition() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let hires = Album {
+            id: "local:v1".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Kind of Blue".into(),
+            artist: "Miles Davis".into(),
+            primary_format: "FLAC".into(),
+            max_bit_depth: 24,
+            max_sample_rate: 96_000,
+            available: true,
+            ..Default::default()
+        };
+        let mp3 = Album {
+            id: "local:v2".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            title: "Kind of Blue (2011 Remaster)".into(),
+            artist: "Miles Davis".into(),
+            primary_format: "MP3".into(),
+            max_bit_depth: 16,
+            max_sample_rate: 44_100,
+            available: true,
+            ..Default::default()
+        };
+        seed_local(&store, &[hires, mp3], &[]);
+
+        let (_, total) = store.query_albums(&AlbumFilter::default()).unwrap();
+        assert_eq!(total, 2);
+
+        let (rows, total) = store
+            .query_albums(&AlbumFilter {
+                group_versions: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, "local:v1");
+        assert!(rows[0].is_primary);
+        assert!(!rows[0].version_group_id.is_empty());
+    }
+
+    #[test]
+    fn query_tracks_sorts_filters_and_pages() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.disc_number = 1;
+        t1.track_number = 1;
+        t1.duration_sec = 545;
+        let mut t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "Blue in Green",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t2.disc_number = 1;
+        t2.track_number = 2;
+        t2.duration_sec = 337;
+        let mut t3 = mk_track(
+            "local:t3",
+            "local:a1",
+            "Flamenco Sketches",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t3.disc_number = 1;
+        t3.track_number = 3;
+        t3.duration_sec = 552;
+        seed_local(&store, &[alb], &[t1, t2, t3]);
+
+        // Default ordering follows disc/track within artist/album.
+        let (rows, total) = store.query_tracks(&TrackFilter::default()).unwrap();
+        assert_eq!(total, 3);
+        let ids: Vec<&str> = rows.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["local:t1", "local:t2", "local:t3"]);
+
+        // Title sort + desc direction.
+        let (rows, _) = store
+            .query_tracks(&TrackFilter {
+                sort: "title".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].title, "Blue in Green");
+        let (rows, _) = store
+            .query_tracks(&TrackFilter {
+                sort: "title".into(),
+                sort_dir: "DESC".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].title, "So What");
+
+        // Duration sort ascending.
+        let (rows, _) = store
+            .query_tracks(&TrackFilter {
+                sort: "duration".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows[0].duration_sec, 337);
+
+        // Pagination keeps the total stable.
+        let (rows, total) = store
+            .query_tracks(&TrackFilter {
+                limit: 2,
+                offset: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(rows[0].id, "local:t2");
+    }
+
+    #[test]
+    fn query_tracks_matches_artist_via_album_artist_and_case_insensitive_fields() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Compilation", "Various", "Jazz", 2000);
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.genre = "Jazz".into();
+        let mut t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "Take Five",
+            "Dave Brubeck",
+            "Compilation",
+        );
+        t2.album_artist = "Miles Davis".into();
+        t2.genre = "Jazz".into();
+        seed_local(&store, &[alb], &[t1, t2]);
+
+        let (rows, total) = store
+            .query_tracks(&TrackFilter {
+                artist: "MILES DAVIS".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(rows.iter().any(|t| t.id == "local:t1"));
+        assert!(rows.iter().any(|t| t.id == "local:t2"));
+
+        let (_, total) = store
+            .query_tracks(&TrackFilter {
+                album: "kind of blue".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+
+        let (_, total) = store
+            .query_tracks(&TrackFilter {
+                album_id: "local:a1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+
+        let (_, total) = store
+            .query_tracks(&TrackFilter {
+                genre: "jazz".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn query_tracks_fts_prefix_and_availability() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "Flamenco Sketches",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        let mut t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t2.available = false;
+        seed_local(&store, &[alb], &[t1, t2]);
+
+        // FTS matches on token prefixes.
+        let (rows, total) = store
+            .query_tracks(&TrackFilter {
+                query: "flam".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].id, "local:t1");
+
+        // Unavailable tracks are hidden by default but included on request.
+        let (_, total) = store.query_tracks(&TrackFilter::default()).unwrap();
+        assert_eq!(total, 1);
+        let (rows, total) = store
+            .query_tracks(&TrackFilter {
+                include_unavailable: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(rows.iter().any(|t| t.id == "local:t2" && !t.available));
+    }
+
+    #[test]
+    fn get_track_and_get_album_shape_results() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.disc_number = 1;
+        t1.track_number = 1;
+        let mut t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "Blue in Green",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t2.disc_number = 1;
+        t2.track_number = 2;
+        seed_local(&store, &[alb], &[t1, t2]);
+
+        assert!(store.get_track("local:missing").unwrap().is_none());
+        let t = store.get_track("local:t1").unwrap().unwrap();
+        assert_eq!(t.title, "So What");
+        assert!(t.in_library && t.available);
+
+        let album = store.get_album("local:a1").unwrap().unwrap();
+        assert_eq!(album.tracks.len(), 2);
+        assert_eq!(album.tracks[0].id, "local:t1");
+        assert_eq!(album.tracks[1].id, "local:t2");
+        assert_eq!(album.version_count, 1);
+        assert!(album.versions.is_empty());
+        assert!(store.get_album("local:missing").unwrap().is_none());
+        assert!(store.has_album("local:a1"));
+        assert!(!store.has_album("local:missing"));
+    }
+
+    #[test]
+    fn get_track_by_artwork_url_only_matches_available_rows() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.artwork_url = "/media/art/0123456789abcdef".into();
+        let mut t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "Blue in Green",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t2.artwork_url = "/media/art/fedcba9876543210".into();
+        t2.available = false;
+        seed_local(&store, &[alb], &[t1, t2]);
+
+        let hit = store
+            .get_track_by_artwork_url("/media/art/0123456789abcdef")
+            .unwrap();
+        assert_eq!(hit.unwrap().id, "local:t1");
+        assert!(
+            store
+                .get_track_by_artwork_url("/media/art/fedcba9876543210")
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_track_by_artwork_url("/nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_local_art_hashes_filters_by_provider_and_hex_shape() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.artwork_url = "/media/art/0123456789abcdef".into();
+        let mut t2 = mk_track(
+            "local:t2",
+            "local:a1",
+            "Blue in Green",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t2.artwork_url = "/media/art/NOTHEX00000000".into();
+        let mut t3 = mk_track(
+            "local:t3",
+            "local:a1",
+            "Flamenco Sketches",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t3.artwork_url = "/media/art/short".into();
+        let mut t4 = mk_track(
+            "local:t4",
+            "local:a1",
+            "All Blues",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t4.artwork_url = "https://example.com/cover.jpg".into();
+        seed_local(&store, &[alb], &[t1, t2, t3, t4]);
+
+        let remote_alb = Album {
+            id: "qobuz:b1".into(),
+            source: SOURCE_QOBUZ.into(),
+            source_type: SOURCE_TYPE_REMOTE.into(),
+            provider: SOURCE_QOBUZ.into(),
+            title: "Remote Album".into(),
+            artist: "X".into(),
+            available: true,
+            ..Default::default()
+        };
+        let mut t5 = mk_track("qobuz:t5", "qobuz:b1", "Remote", "X", "B");
+        t5.source = SOURCE_QOBUZ.into();
+        t5.source_type = SOURCE_TYPE_REMOTE.into();
+        t5.provider = SOURCE_QOBUZ.into();
+        t5.artwork_url = "/media/art/aaaaaaaabbbbbbbb".into();
+        store
+            .replace_provider(SOURCE_QOBUZ, SOURCE_TYPE_REMOTE, &[remote_alb], &[t5], true)
+            .unwrap();
+
+        assert_eq!(store.list_local_art_hashes().unwrap(), ["0123456789abcdef"]);
+    }
+
+    #[test]
+    fn list_local_rec_index_rows_limits_to_available_local_tracks() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.isrc = "USBN15900001".into();
+        t1.available = false;
+        seed_local(&store, &[alb], std::slice::from_ref(&t1));
+        let remote_alb = Album {
+            id: "qobuz:b1".into(),
+            source: SOURCE_QOBUZ.into(),
+            source_type: SOURCE_TYPE_REMOTE.into(),
+            provider: SOURCE_QOBUZ.into(),
+            title: "Remote".into(),
+            artist: "X".into(),
+            available: true,
+            ..Default::default()
+        };
+        let mut t2 = mk_track("qobuz:t2", "qobuz:b1", "Remote", "X", "Remote");
+        t2.source = SOURCE_QOBUZ.into();
+        t2.source_type = SOURCE_TYPE_REMOTE.into();
+        t2.provider = SOURCE_QOBUZ.into();
+        store
+            .replace_provider(SOURCE_QOBUZ, SOURCE_TYPE_REMOTE, &[remote_alb], &[t2], true)
+            .unwrap();
+
+        assert!(store.list_local_rec_index_rows(10).unwrap().is_empty());
+
+        // Make the local track available and confirm the projection shape.
+        let mut t1_ok = t1;
+        t1_ok.available = true;
+        let alb_again = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        seed_local(&store, &[alb_again], &[t1_ok]);
+        let rows = store.list_local_rec_index_rows(1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "local:t1");
+        assert_eq!(rows[0].isrc, "USBN15900001");
+    }
+
+    #[test]
+    fn artist_name_by_qobuz_id_prefers_tracks_then_albums() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        alb.qobuz_artist_id = 200;
+        let mut t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        t1.qobuz_artist_id = 100;
+        seed_local(&store, &[alb], &[t1]);
+
+        assert_eq!(
+            store.artist_name_by_qobuz_id(100).as_deref(),
+            Some("Miles Davis")
+        );
+        assert_eq!(store.artist_name_by_qobuz_id(0), None);
+        assert_eq!(store.artist_name_by_qobuz_id(-1), None);
+        assert_eq!(store.artist_name_by_qobuz_id(999), None);
+
+        // Album-only artist falls back to the albums table.
+        let mut alb2 = mk_album(
+            "local:a2",
+            "Mingus Big Band Town",
+            "Charles Mingus",
+            "Jazz",
+            1998,
+        );
+        alb2.qobuz_artist_id = 300;
+        seed_local(&store, &[alb2], &[]);
+        assert_eq!(
+            store.artist_name_by_qobuz_id(300).as_deref(),
+            Some("Charles Mingus")
+        );
+    }
+
+    #[test]
+    fn list_artists_groups_case_insensitively_and_skips_empty() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut a1 = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        a1.track_count = 9;
+        let mut a2 = mk_album("local:a2", "Bitches Brew", "Miles Davis", "Jazz", 1970);
+        a2.track_count = 8;
+        let mut a3 = mk_album("local:a3", "Dummy Album", "miles davis", "Jazz", 2001);
+        a3.track_count = 4;
+        let a4 = mk_album("local:a4", "No Artist", "", "Jazz", 2002);
+        seed_local(&store, &[a1, a2, a3, a4], &[]);
+
+        let (rows, total) = store.list_artists(&FacetFilter::default()).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+        // Case-insensitive grouping merges "miles davis" into "Miles Davis";
+        // track_count only counts primary editions.
+        assert_eq!(rows[0].name, "Miles Davis");
+        assert_eq!(rows[0].album_count, 3);
+        assert_eq!(rows[0].track_count, 9 + 8 + 4);
+
+        let (rows, total) = store
+            .list_artists(&FacetFilter {
+                query: "miles".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+
+        let (_, total) = store
+            .list_artists(&FacetFilter {
+                query: "nobody".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn list_genres_orders_by_album_count_and_skips_empty() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut a1 = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        a1.track_count = 9;
+        let mut a2 = mk_album("local:a2", "Bitches Brew", "Miles Davis", "Jazz", 1970);
+        a2.track_count = 8;
+        let a3 = mk_album("local:a3", "Blues Suite", "Charles Mingus", "Blues", 1960);
+        let a4 = mk_album("local:a4", "No Genre", "Charles Mingus", "", 2002);
+        seed_local(&store, &[a1, a2, a3, a4], &[]);
+
+        let (rows, total) = store.list_genres(&FacetFilter::default()).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(rows[0].name, "Jazz");
+        assert_eq!(rows[0].album_count, 2);
+        assert_eq!(rows[0].track_count, 17);
+        assert_eq!(rows[1].name, "Blues");
+
+        let (rows, total) = store
+            .list_genres(&FacetFilter {
+                query: "lue".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].name, "Blues");
+    }
+
+    #[test]
+    fn unified_search_ranks_exact_artist_and_track_hits() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        let beatles = mk_album("local:a2", "Abbey Road", "The Beatles", "Rock", 1969);
+        let t2 = mk_track(
+            "local:t2",
+            "local:a2",
+            "Come Together",
+            "The Beatles",
+            "Abbey Road",
+        );
+        seed_local(&store, &[alb, beatles], &[t1, t2]);
+
+        let empty = store.unified_search("   ", 10).unwrap();
+        assert!(empty.top_result.is_none());
+        assert!(empty.artists.is_empty() && empty.albums.is_empty() && empty.tracks.is_empty());
+
+        let res = store.unified_search("miles davis", 10).unwrap();
+        let top = res.top_result.unwrap();
+        assert_eq!(top.kind, "artist");
+        assert_eq!(top.artist.unwrap().name, "Miles Davis");
+
+        // "The Beatles" matches an exact query of "beatles" via the leading-article rule.
+        let res = store.unified_search("beatles", 10).unwrap();
+        let top = res.top_result.unwrap();
+        assert_eq!(top.kind, "artist");
+        assert_eq!(top.artist.unwrap().name, "The Beatles");
+
+        // A track title hit wins the top slot for its exact query.
+        let res = store.unified_search("so what", 10).unwrap();
+        let top = res.top_result.unwrap();
+        assert_eq!(top.kind, "track");
+        assert_eq!(top.track.unwrap().id, "local:t1");
+    }
+
+    #[test]
+    fn unified_search_applies_limit_to_each_section() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let alb = mk_album("local:a1", "Kind of Blue", "Miles Davis", "Jazz", 1959);
+        let t1 = mk_track(
+            "local:t1",
+            "local:a1",
+            "So What",
+            "Miles Davis",
+            "Kind of Blue",
+        );
+        let alb2 = mk_album("local:a2", "Miles Ahead", "Miles Davis", "Jazz", 1957);
+        let t2 = mk_track(
+            "local:t2",
+            "local:a2",
+            "Miles Ahead",
+            "Miles Davis",
+            "Miles Ahead",
+        );
+        seed_local(&store, &[alb, alb2], &[t1, t2]);
+
+        let res = store.unified_search("miles", 1).unwrap();
+        assert!(res.artists.len() <= 1);
+        assert!(res.albums.len() <= 1);
+        assert!(res.tracks.len() <= 1);
+        assert!(res.top_result.is_some());
+    }
+
+    #[test]
+    fn queries_after_close_report_not_found() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        store.close();
+        assert!(matches!(
+            store.query_tracks(&TrackFilter::default()),
+            Err(LibraryError::NotFound)
+        ));
+        assert!(matches!(
+            store.query_albums(&AlbumFilter::default()),
+            Err(LibraryError::NotFound)
+        ));
+        assert!(!store.has_album("local:a1"));
+    }
+}

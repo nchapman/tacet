@@ -447,12 +447,15 @@ impl Client {
                     return Ok(info);
                 }
                 Err(e) => {
+                    // HTTP 401 is normalized to Unauthenticated by get_raw_json, so it
+                    // must be counted as a signature failure too or the backup-secret
+                    // fallback would never trigger.
                     let is_sig = matches!(
                         e,
                         QobuzError::Api {
                             status: 400 | 401 | 403,
                             ..
-                        }
+                        } | QobuzError::Unauthenticated
                     );
                     last_err = e;
                     if !is_sig {
@@ -888,5 +891,329 @@ mod match_tests {
             strip_bracketed_suffix("(What's the Story) Morning Glory?"),
             "(What's the Story) Morning Glory?"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use crate::qobuz::client::{Client, Config};
+    use axum::Router;
+    use axum::extract::Query;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_mock(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    fn client(base: &str) -> Arc<Client> {
+        Client::new(Config {
+            base_url: base.into(),
+            app_id: "100".into(),
+            app_secret: "sec".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn search_requires_auth_but_skips_blank_query_without_http() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/catalog/search",
+            get(move || async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({}))
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+
+        let anon = Client::new(Config::default());
+        assert!(matches!(
+            anon.search("jazz", 25, 0).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        let blank = anon.search("   ", 25, 0).await.unwrap();
+        assert!(blank.artists.is_empty() && blank.tracks.is_empty() && blank.albums.is_empty());
+
+        let c = client(&base);
+        assert!(c.search("", 25, 0).await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn search_clamps_limit_filters_bad_rows_and_caches_by_normalized_query() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/catalog/search",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let hits_c = Arc::clone(&hits_c);
+                async move {
+                    assert_eq!(q.get("limit").map(String::as_str), Some("25"));
+                    assert_eq!(q.get("offset").map(String::as_str), Some("0"));
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "artists": {"items": [
+                            {"id": 5, "name": "John Coltrane"},
+                            {"id": 0, "name": "Bad"},
+                            {"id": 6, "name": "  "}
+                        ]},
+                        "tracks": {"items": [
+                            {"id": 900, "title": "Blue Train", "duration": 643,
+                             "performer": {"id": 5, "name": "John Coltrane"}}
+                        ]},
+                        "albums": {"items": [
+                            {"id": "a1", "title": "Blue Train",
+                             "artist": {"id": 5, "name": "John Coltrane"}, "streamable": true},
+                            {"id": "a2", "title": "Blocked", "streamable": false}
+                        ]}
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        let res = c.search("JAZZ", 0, -5).await.unwrap();
+        assert_eq!(res.artists.len(), 1);
+        assert_eq!(res.artists[0].name, "John Coltrane");
+        assert_eq!(res.tracks.len(), 1);
+        assert_eq!(res.tracks[0].qobuz_track_id, 900);
+        assert_eq!(res.albums.len(), 1);
+        assert_eq!(res.albums[0].id, "qobuz:a1");
+
+        // Cache key normalizes query case, so "jazz" is served without HTTP.
+        let _ = c.search("jazz", 25, 0).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn get_album_strips_qobuz_prefix_and_rejects_empty_ids_without_http() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/album/get",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let hits_c = Arc::clone(&hits_c);
+                async move {
+                    assert_eq!(q.get("album_id").map(String::as_str), Some("alb123"));
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "id": "alb123", "title": "Kind of Blue",
+                        "artist": {"id": 10, "name": "Miles Davis"},
+                        "tracks": {"items": [{"id": 1, "title": "So What"}]}
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        assert!(matches!(
+            c.get_album("qobuz:").await,
+            Err(QobuzError::NotFound)
+        ));
+        assert!(matches!(c.get_album("  ").await, Err(QobuzError::NotFound)));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let alb = c.get_album("qobuz:alb123").await.unwrap();
+        assert_eq!(alb.id, "qobuz:alb123");
+        assert_eq!(alb.tracks.len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn get_track_rejects_bad_ids_and_caches_valid_lookup() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/track/get",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let hits_c = Arc::clone(&hits_c);
+                async move {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let id: i64 = q.get("track_id").unwrap().parse().unwrap();
+                    if id == 2 {
+                        axum::Json(serde_json::json!({"id": 0, "title": "Ghost"})).into_response()
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "id": id, "title": "My Funny Valentine", "duration": 300,
+                            "performer": {"id": 5, "name": "Chet Baker"}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        assert!(matches!(c.get_track(0).await, Err(QobuzError::NotFound)));
+        assert!(matches!(c.get_track(-7).await, Err(QobuzError::NotFound)));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        assert!(matches!(c.get_track(2).await, Err(QobuzError::NotFound)));
+        let tr = c.get_track(1).await.unwrap();
+        assert_eq!(tr.title, "My Funny Valentine");
+        assert!(c.cached_track(1).is_some());
+
+        // resolve_track serves from the in-memory track cache (no extra HTTP).
+        let again = c.resolve_track(1).await.unwrap();
+        assert_eq!(again.id, "qobuz:1");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_url_requires_app_secret() {
+        let c = Client::new(Config {
+            base_url: "http://127.0.0.1:1".into(),
+            app_id: "100".into(),
+            auth_token: "tok".into(),
+            ..Default::default()
+        });
+        let err = c.stream_url(1).await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("app_secret")));
+    }
+
+    #[tokio::test]
+    async fn stream_url_falls_back_to_backup_secret_and_caches_result() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/track/getFileUrl",
+            get(move || async move {
+                let n = hits_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (StatusCode::UNAUTHORIZED, "bad sig").into_response()
+                } else {
+                    axum::Json(serde_json::json!({
+                        "url": "https://stream.example/x.flac",
+                        "mime_type": "audio/x-flac",
+                        "bit_depth": 24,
+                        "sampling_rate": 96.0,
+                        "duration": 600,
+                        "format_id": 27
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        // First secret (app_secret) is rejected with 401; backup "alt" must succeed.
+        c.set_discovered_app_credentials(
+            "100".into(),
+            vec!["bad".into(), "alt".into()],
+            String::new(),
+        );
+
+        let info = c.stream_url(55).await.unwrap();
+        assert_eq!(info.url, "https://stream.example/x.flac");
+        assert_eq!(info.mime, "audio/flac");
+        assert_eq!(info.sample_rate, 96_000);
+        assert_eq!(info.bit_depth, 24);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Cached for 5 minutes: no further HTTP.
+        let again = c.stream_url(55).await.unwrap();
+        assert_eq!(again.url, info.url);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_url_stops_on_non_signature_errors_and_empty_urls() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_c = Arc::clone(&mode);
+        let app = Router::new().route(
+            "/track/getFileUrl",
+            get(move || async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                match mode_c.load(Ordering::SeqCst) {
+                    0 => (axum::http::StatusCode::NOT_FOUND, "nope").into_response(),
+                    _ => axum::Json(serde_json::json!({"url": ""})).into_response(),
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+
+        let c = client(&base);
+        mode.store(0, Ordering::SeqCst);
+        assert!(matches!(c.stream_url(1).await, Err(QobuzError::NotFound)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let c2 = client(&base);
+        mode.store(1, Ordering::SeqCst);
+        let err = c2.stream_url(2).await.unwrap_err();
+        assert!(matches!(err, QobuzError::Other(msg) if msg.contains("empty stream URL")));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn album_match_cache_honours_positive_and_negative_entries_without_http() {
+        let app = Router::new().route(
+            "/artist/search",
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "unexpected http call") }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        c.put_cached_album_match("Coltrane", "Blue Train", "alb9");
+        assert_eq!(
+            c.match_album_id("Coltrane", "Blue Train").await.unwrap(),
+            "alb9"
+        );
+
+        c.put_cached_album_match("Ghost", "Unknown", "");
+        assert!(matches!(
+            c.match_album_id("Ghost", "Unknown").await,
+            Err(QobuzError::NotFound)
+        ));
+
+        assert!(matches!(
+            c.match_album_id("", "Blue Train").await,
+            Err(QobuzError::NotFound)
+        ));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn artist_name_cache_miss_short_circuits_without_http() {
+        let app = Router::new().route(
+            "/artist/search",
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "unexpected http call") }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        c.cache_artist_name("Ghost Band", 0, true);
+        assert_eq!(c.cached_artist_id("Ghost Band"), None);
+        assert!(matches!(
+            c.get_artist_by_name("Ghost Band", 50).await,
+            Err(QobuzError::NotFound)
+        ));
+        assert!(matches!(
+            c.get_artist_by_name("  ", 50).await,
+            Err(QobuzError::NotFound)
+        ));
+        srv.abort();
     }
 }
