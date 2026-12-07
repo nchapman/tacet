@@ -10,7 +10,7 @@ A headless, self-hosted music server and control point for lossless hi-res playb
 ## Features
 
 - **Multi-zone playback** — discovers and controls UPnP/DLNA renderers (SSDP discovery, GENA events, gapless `SetNextAVTransportURI`), native Linkplay device queues (WiiM, Audio Pro, Arylic), Google Cast devices and speaker groups (mDNS), and browser or custom HTTP/SSE players.
-- **Bit-perfect by default, transcode when needed** — serves original `.flac`, `.wav`, `.aiff`, `.m4a`/ALAC, `.dsf`, `.mp3`, `.ogg`, and `.opus` files over HTTP with `Range` support, plus optional per-zone `ffmpeg` transcoding to WAV or Opus (96–256 kbps).
+- **Bit-perfect by default, transcode when needed** — serves original `.flac`, `.wav`, `.aiff`, `.m4a`/ALAC, `.dsf`, `.mp3`, `.ogg`, and `.opus` files over HTTP with `Range` support, plus optional per-zone `ffmpeg` transcoding to WAV, Opus (96–256 kbps), or AAC-LC.
 - **Unified local + Qobuz library** — indexes local folders into SQLite (`library.db`) with live filesystem watching and scheduled incremental rescans, merged alongside synced Qobuz favorites, search, and artist discographies.
 - **Two Qobuz delivery modes** — `direct` hands signed HTTPS CDN URLs straight to your renderer (zero audio traffic through the server), or `relay` terminates TLS on the server and forwards untouched FLAC over plain LAN HTTP.
 - **Embedded web UI & REST/SSE API** — responsive React web remote served at `/`, backed by a versioned `/api/v1` API, live Server-Sent Events (`/api/v1/events`), and an OpenAPI 3.1 spec (`/api/v1/openapi.yaml`).
@@ -19,7 +19,7 @@ A headless, self-hosted music server and control point for lossless hi-res playb
 
 Multi-architecture images (`linux/amd64`, `linux/arm64`) with a statically built FFmpeg 9.1 preinstalled are published to GitHub Container Registry:
 
-- `ghcr.io/nchapman/tacet:latest` (and semver tags such as `:0.16.0`, `:0.16`) — latest Git release
+- `ghcr.io/nchapman/tacet:latest` (and semver tags such as `:0.16.1`, `:0.16`) — latest Git release
 - `ghcr.io/nchapman/tacet:dev` — latest commit on `main`
 
 ### Docker Compose
@@ -131,6 +131,7 @@ Environment-only variables (no CLI flag):
 
 | Variable | Default | Description |
 |---|---|---|
+| `TACET_TAILSCALE_URL` | *(auto-detected)* | Explicit Tailscale URL advertised to renderers, overriding auto-detection (for bridge-mode Docker or `tailscale serve` HTTPS) |
 | `RUST_LOG` | `info,ort=warn` | `tracing` EnvFilter for log level control |
 | `TACET_REC_MODELS_DIR` | `<data-dir>/models/recommender` | Directory for downloaded recommendation model bundles |
 | `TACET_REC_BAKED_DIR` | *(empty)* | Pre-baked model bundle directory (set in the Docker image; skips runtime downloads) |
