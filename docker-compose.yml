@@ -17,7 +17,7 @@ services:
       # Set MUSIC_DIR in your shell or .env (e.g. MUSIC_DIR=/volume1/music)
       - ${MUSIC_DIR:-./music}:/music:ro
       - ${DATA_DIR:-tacet-data}:/data
-    # All defaults are baked into the image (/music, /data, port 4320, direct mode).
+    # All defaults are baked into the image (/music, /data, port 4320, relay stream mode).
     # Uncomment any overrides you need:
     # environment:
     #   PUID: "1000"

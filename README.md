@@ -19,7 +19,7 @@ A headless, self-hosted music server and control point for lossless hi-res playb
 
 Multi-architecture images (`linux/amd64`, `linux/arm64`) with `ffmpeg` preinstalled are published to GitHub Container Registry:
 
-- `ghcr.io/nchapman/tacet:latest` (and semver tags such as `:0.1.3`, `:0.1`) — latest Git release
+- `ghcr.io/nchapman/tacet:latest` (and semver tags such as `:0.16.0`, `:0.16`) — latest Git release
 - `ghcr.io/nchapman/tacet:dev` — latest commit on `main`
 
 ### Docker Compose
@@ -127,6 +127,19 @@ Every CLI flag can also be set via an environment variable. Explicit CLI flags a
 | `--event-log` | `TACET_EVENT_LOG` | *(empty)* | Path (or `-` for stderr) to write raw JSONL playback/GENA/poll/SSE events |
 | *(Docker only)* | `PUID` / `PGID` | `1000` | UID/GID used by the container entrypoint when dropping root privileges |
 
+Environment-only variables (no CLI flag):
+
+| Variable | Default | Description |
+|---|---|---|
+| `RUST_LOG` | `info,ort=warn` | `tracing` EnvFilter for log level control |
+| `TACET_REC_MODELS_DIR` | `<data-dir>/models/recommender` | Directory for downloaded recommendation model bundles |
+| `TACET_REC_BAKED_DIR` | *(empty)* | Pre-baked model bundle directory (set in the Docker image; skips runtime downloads) |
+| `TACET_RESOLVER_URL` | hosted `tacet-resolver` service | Base URL of the metadata enrichment resolver; set to empty to disable |
+| `TACET_RESOLVER_API_KEY` | *(bundled default)* | API key for the resolver service |
+| `TACET_RESOLVER_DISABLED` | *(enabled)* | `1`/`true` disables background metadata enrichment entirely |
+
+> **Note:** background metadata enrichment is on by default and sends track/album identifiers to the hosted resolver service (`tacet-resolver.68a117ca.tryvamos.dev`) to improve recommendation matching. Set `TACET_RESOLVER_DISABLED=1` to keep identification strictly local, or `TACET_RESOLVER_URL` to point at your own instance.
+
 ## Building from Source & Development
 
 ### Prerequisites
@@ -145,6 +158,17 @@ make build
 
 Open `http://localhost:4320` (or `http://<your-lan-ip>:4320` from another device on your network).
 
+### Desktop App
+
+A Tauri-based desktop app wraps the same web remote with native window chrome, mDNS server discovery, and OS media-key integration (Windows):
+
+```bash
+make desktop-build    # produces the signed updater-ready bundle under desktop/
+make desktop-check    # fmt + clippy + tests for the desktop crate
+```
+
+Tagged releases (`v*`) automatically publish installers to GitHub Releases with auto-update support.
+
 ### Development & Testing
 
 ```bash
@@ -158,6 +182,8 @@ cd web && npm run dev
 ```
 
 The OpenAPI 3.1 specification is stored at [`src/api/openapi.yaml`](src/api/openapi.yaml) and served at `GET /api/v1/openapi.yaml`.
+
+Architecture and design notes live in [`docs/`](docs/README.md): unified recommendations, device management, and multi-room (Songcast/Cast/Linkplay grouping) research.
 
 ## Scope & Limitations
 

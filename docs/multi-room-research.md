@@ -1,7 +1,7 @@
 # Multi-room speaker support — research
 
-Status: research / decision input. **Songcast grouping implementation in progress (2026-12-06).**
-Date: 2026-12-05 (updated 2026-12-06).
+Status: shipped — Songcast and Linkplay multiroom grouping are implemented (see `src/groups/`, `src/api/handlers_groups.rs`). Kept as the decision record for per-protocol grouping.
+Date: 2026-12-05 (updated 2026-12-06; status updated after implementation).
 
 **Product decision (2026-12-05):** grouping works **only per protocol** — a
 group exists only where a native sync protocol provides it (Linkplay

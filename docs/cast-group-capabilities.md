@@ -1,6 +1,6 @@
 # Google Cast group support — capabilities & network survey
 
-Status: research complete, implementation pending. First multi-room target.
+Status: shipped — Cast groups are consumed as discovered outputs (see `src/cast/`, `src/groups/`). Historical research record.
 Date: 2026-12-05. Companion to `multi-room-research.md`.
 
 Scope: what Cast groups can and cannot do, what our network actually contains,
