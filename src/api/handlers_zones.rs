@@ -89,8 +89,8 @@ pub async fn connect_zone(
     }
     let ctrl: Arc<dyn upnp::Controller> =
         match crate::openhome::try_connect_by_url(&req.url).await? {
-        Some(oh) => oh,
-        None => linkplay::wrap(upnp::connect_by_url(&req.url).await?),
+            Some(oh) => oh,
+            None => linkplay::wrap(upnp::connect_by_url(&req.url).await?),
         };
     let info = ctrl.info();
     let loc = if info.location.is_empty() {
@@ -173,7 +173,9 @@ pub async fn list_saved_renderers(
             false,
         ));
     }
-    Ok(Json(serde_json::json!({ "savedRenderers": saved_renderers(&st) })))
+    Ok(Json(
+        serde_json::json!({ "savedRenderers": saved_renderers(&st) }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -458,11 +460,17 @@ pub async fn list_hidden_devices(
 }
 
 fn save_manual_urls(st: &AppState, urls: Vec<String>) -> ApiResult<()> {
-    let enc = serde_json::to_string(&urls)
-        .map_err(|e| ApiError::internal("SERIALIZE_FAILED", format!("serialize saved renderers: {e}")))?;
+    let enc = serde_json::to_string(&urls).map_err(|e| {
+        ApiError::internal(
+            "SERIALIZE_FAILED",
+            format!("serialize saved renderers: {e}"),
+        )
+    })?;
     st.catalog
         .set_pref(PREF_MANUAL_RENDERERS, &enc)
-        .map_err(|e| ApiError::internal("PREF_WRITE_FAILED", format!("persist saved renderers: {e}")))
+        .map_err(|e| {
+            ApiError::internal("PREF_WRITE_FAILED", format!("persist saved renderers: {e}"))
+        })
 }
 
 fn remember_manual_renderer(st: &AppState, raw_url: &str) -> ApiResult<()> {

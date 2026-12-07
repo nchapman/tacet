@@ -472,9 +472,18 @@ async fn icon_default_and_override() {
         json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
     assert_eq!(snap["icon"].as_str().unwrap(), "phone");
     assert_eq!(snap["renderer"]["name"].as_str().unwrap(), "Renamed");
+}
 
-    // Quality override: set, clear with null, and confirm omitted leaves it.
-    // (PATCH responses carry the full DeviceSettings, so no GET is needed.)
+/// Quality override: set, clear with null, and confirm omitted leaves it.
+/// (PATCH responses carry the full DeviceSettings, so no GET is needed.)
+#[tokio::test]
+async fn audio_quality_override_clears_via_null() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (_zone_id, dev, _token) = register_device(&app, "Quality Dev", "quality_1").await;
+
     let set = json_body(
         send(
             &app,
@@ -2880,10 +2889,7 @@ async fn groups_routes_wire_and_validate() {
     // Unknown group lookups and deletes are 404 GROUP_NOT_FOUND.
     let get404 = send(&app, Method::GET, "/api/v1/groups/nope", "").await;
     assert_eq!(get404.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        json_body(get404).await["error"]["code"],
-        "GROUP_NOT_FOUND"
-    );
+    assert_eq!(json_body(get404).await["error"]["code"], "GROUP_NOT_FOUND");
     let del404 = send(&app, Method::DELETE, "/api/v1/groups/nope", "").await;
     assert_eq!(del404.status(), StatusCode::NOT_FOUND);
 
@@ -2943,7 +2949,13 @@ async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
     )
     .unwrap();
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
-    let app = build_router(AppState::new(Arc::clone(&cat), None, mgr, None, String::new()));
+    let app = build_router(AppState::new(
+        Arc::clone(&cat),
+        None,
+        mgr,
+        None,
+        String::new(),
+    ));
 
     let list = json_body(send_loopback(&app, Method::GET, "/api/v1/zones/connect", "").await).await;
     let saved = list["savedRenderers"].as_array().unwrap();
@@ -2967,7 +2979,9 @@ async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
     assert_eq!(saved[0]["url"], urls[1]);
     // Persisted, not just in-memory.
     let stored: Vec<String> = serde_json::from_str(
-        &cat.get_pref(crate::library::PREF_MANUAL_RENDERERS).unwrap().unwrap(),
+        &cat.get_pref(crate::library::PREF_MANUAL_RENDERERS)
+            .unwrap()
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(stored, vec![urls[1].clone()]);
@@ -2981,7 +2995,10 @@ async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
     )
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-    assert_eq!(json_body(missing).await["error"]["code"], "RENDERER_NOT_FOUND");
+    assert_eq!(
+        json_body(missing).await["error"]["code"],
+        "RENDERER_NOT_FOUND"
+    );
 }
 
 #[tokio::test]
@@ -2993,12 +3010,21 @@ async fn saved_renderers_are_host_only() {
     )
     .unwrap();
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
-    let app = build_router(AppState::new(Arc::clone(&cat), None, mgr, None, String::new()));
+    let app = build_router(AppState::new(
+        Arc::clone(&cat),
+        None,
+        mgr,
+        None,
+        String::new(),
+    ));
 
     // Like hidden devices, saved connections are the host's business only.
     let list = send(&app, Method::GET, "/api/v1/zones/connect", "").await;
     assert_eq!(list.status(), StatusCode::FORBIDDEN);
-    assert_eq!(json_body(list).await["error"]["code"], "DEVICE_FLAGS_LOCAL_ONLY");
+    assert_eq!(
+        json_body(list).await["error"]["code"],
+        "DEVICE_FLAGS_LOCAL_ONLY"
+    );
     let del = send(
         &app,
         Method::DELETE,
@@ -3028,13 +3054,7 @@ async fn group_patch_unknown_group_is_404() {
     assert_eq!(json_body(resp).await["error"]["code"], "GROUP_NOT_FOUND");
 
     // Unknown fields are rejected like the other group routes.
-    let strict = send(
-        &app,
-        Method::PATCH,
-        "/api/v1/groups/nope",
-        r#"{"bogus":1}"#,
-    )
-    .await;
+    let strict = send(&app, Method::PATCH, "/api/v1/groups/nope", r#"{"bogus":1}"#).await;
     assert_eq!(strict.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -3077,7 +3097,8 @@ async fn group_patch_guards_private_leader_like_delete() {
             { "zoneId": "other", "deviceIdentity": "other", "name": "Other", "leader": false }
         ]
     }]);
-    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string()).unwrap();
+    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string())
+        .unwrap();
     let app = build_router(AppState::new(
         Arc::clone(&cat),
         None,
@@ -3099,10 +3120,15 @@ async fn group_patch_guards_private_leader_like_delete() {
     ] {
         let resp = send(&app, Method::PATCH, "/api/v1/groups/songcast:seeded", body).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label}");
-        assert_eq!(json_body(resp).await["error"]["code"], "ZONE_PRIVATE", "{label}");
+        assert_eq!(
+            json_body(resp).await["error"]["code"],
+            "ZONE_PRIVATE",
+            "{label}"
+        );
     }
     // Nothing changed.
-    let after = json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
+    let after =
+        json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
     assert_eq!(after["group"]["name"], "Seeded");
     assert_eq!(after["group"]["members"].as_array().unwrap().len(), 2);
 }
@@ -3121,9 +3147,16 @@ async fn group_patch_rejects_removing_the_leader_before_any_side_effect() {
             { "zoneId": "follower", "deviceIdentity": "follower", "name": "Follower", "leader": false }
         ]
     }]);
-    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string()).unwrap();
+    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string())
+        .unwrap();
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
-    let app = build_router(AppState::new(Arc::clone(&cat), None, mgr, None, String::new()));
+    let app = build_router(AppState::new(
+        Arc::clone(&cat),
+        None,
+        mgr,
+        None,
+        String::new(),
+    ));
 
     // Asking to remove the leader is rejected up front (400) rather than after
     // the additions in the same request have already been applied.
@@ -3135,7 +3168,8 @@ async fn group_patch_rejects_removing_the_leader_before_any_side_effect() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let after = json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
+    let after =
+        json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
     assert_eq!(after["group"]["members"].as_array().unwrap().len(), 2);
 }
 

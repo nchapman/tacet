@@ -674,7 +674,10 @@ impl Manager {
     /// renderer). Pairs referencing a vanished zone are forgotten.
     pub(super) fn retry_deferred_evictions(&self) {
         let pending: Vec<(String, String)> = {
-            let mut d = self.deferred_twin_evictions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut d = self
+                .deferred_twin_evictions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *d)
         };
         if pending.is_empty() {
@@ -1265,9 +1268,15 @@ mod tests {
 
     #[test]
     fn cast_groups_get_the_group_icon() {
-        assert_eq!(default_icon(&renderer("cast", "Google Cast Group")), "group");
+        assert_eq!(
+            default_icon(&renderer("cast", "Google Cast Group")),
+            "group"
+        );
         // Case-insensitive: the mDNS `md` value is firmware-defined.
-        assert_eq!(default_icon(&renderer("cast", "google cast group")), "group");
+        assert_eq!(
+            default_icon(&renderer("cast", "google cast group")),
+            "group"
+        );
     }
 
     #[test]
@@ -1278,8 +1287,14 @@ mod tests {
 
     #[test]
     fn other_kinds_are_unaffected() {
-        assert_eq!(default_icon(&renderer("openhome", "Google Cast Group")), "home");
-        assert_eq!(default_icon(&renderer("upnp", "WiiM Ultra Receiver")), "speaker");
+        assert_eq!(
+            default_icon(&renderer("openhome", "Google Cast Group")),
+            "home"
+        );
+        assert_eq!(
+            default_icon(&renderer("upnp", "WiiM Ultra Receiver")),
+            "speaker"
+        );
     }
 
     /// A dual-protocol device registered while its UPnP twin is playing must not

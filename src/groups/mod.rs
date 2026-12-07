@@ -130,7 +130,7 @@ impl GroupManager {
             .values()
             .filter_map(|grp| self.visible_view(grp))
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|g| g.name.to_lowercase());
         out
     }
 
@@ -305,7 +305,10 @@ impl GroupManager {
         let mut fresh: Vec<String> = Vec::new();
         for zid in zone_ids {
             let zid = zid.trim().to_string();
-            if zid.is_empty() || group.members.iter().any(|m| m.zone_id == zid) || fresh.contains(&zid) {
+            if zid.is_empty()
+                || group.members.iter().any(|m| m.zone_id == zid)
+                || fresh.contains(&zid)
+            {
                 continue;
             }
             fresh.push(zid);
@@ -573,11 +576,7 @@ impl GroupManager {
     /// Pick the group leader: an explicit request if it is a sender-capable member,
     /// otherwise a member that is already playing and can send, otherwise the first
     /// sender-capable member.
-    fn resolve_leader(
-        &self,
-        snaps: &[ZoneSnapshot],
-        requested: Option<&str>,
-    ) -> Result<String> {
+    fn resolve_leader(&self, snaps: &[ZoneSnapshot], requested: Option<&str>) -> Result<String> {
         if let Some(rid) = requested {
             let snap = snaps
                 .iter()
@@ -876,18 +875,29 @@ mod tests {
             .await
             .unwrap();
 
-        let updated = gm.add_members(&group.id, vec!["second".into()]).await.unwrap();
+        let updated = gm
+            .add_members(&group.id, vec!["second".into()])
+            .await
+            .unwrap();
         // Same id, one more member, and only the new follower was told to join.
         assert_eq!(updated.id, group.id);
         assert_eq!(updated.members.len(), 3);
-        assert!(updated.members.iter().any(|m| m.zone_id == "second" && !m.leader));
+        assert!(
+            updated
+                .members
+                .iter()
+                .any(|m| m.zone_id == "second" && !m.leader)
+        );
         assert_eq!(second.joins.load(Ordering::SeqCst), 1);
         assert_eq!(first.joins.load(Ordering::SeqCst), 1);
         assert_eq!(leader.joins.load(Ordering::SeqCst), 0);
         assert_eq!(gm.list().len(), 1);
 
         // Adding an existing member is a no-op, not an error.
-        let again = gm.add_members(&group.id, vec!["first".into()]).await.unwrap();
+        let again = gm
+            .add_members(&group.id, vec!["first".into()])
+            .await
+            .unwrap();
         assert_eq!(again.members.len(), 3);
         assert_eq!(first.joins.load(Ordering::SeqCst), 1);
     }
@@ -921,7 +931,10 @@ mod tests {
 
         // "taken" already follows leader_a: adding it to group b is rejected
         // before any join, leaving both groups untouched.
-        let err = gm.add_members(&gb.id, vec!["taken".into()]).await.unwrap_err();
+        let err = gm
+            .add_members(&gb.id, vec!["taken".into()])
+            .await
+            .unwrap_err();
         assert!(matches!(err, GroupError::Invalid(_)), "got {err:?}");
         assert_eq!(gm.get(&ga.id).unwrap().members.len(), 2);
         assert_eq!(gm.get(&gb.id).unwrap().members.len(), 2);
@@ -993,7 +1006,11 @@ mod tests {
         // Groups cannot be *created* with hidden members; the rule under test is
         // that a member hidden after joining must not be commanded either.
         let group = gm
-            .create(vec!["leader".into(), "first".into(), "second".into()], None, None)
+            .create(
+                vec!["leader".into(), "first".into(), "second".into()],
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(first.joins.load(Ordering::SeqCst), 1);
@@ -1038,7 +1055,11 @@ mod tests {
             SongcastStub::new("leader_b", "Bedroom", true, true, Some("ohu://leader_b/sc"));
         let manager = manager_with(
             &catalog,
-            &[Arc::clone(&leader_a), Arc::clone(&shared), Arc::clone(&leader_b)],
+            &[
+                Arc::clone(&leader_a),
+                Arc::clone(&shared),
+                Arc::clone(&leader_b),
+            ],
         );
 
         let gm = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
@@ -1146,7 +1167,11 @@ mod tests {
         let online = SongcastStub::new("online", "Bedroom", false, true, None);
         let manager = manager_with(
             &catalog,
-            &[Arc::clone(&leader), Arc::clone(&offline), Arc::clone(&online)],
+            &[
+                Arc::clone(&leader),
+                Arc::clone(&offline),
+                Arc::clone(&online),
+            ],
         );
 
         let gm = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));

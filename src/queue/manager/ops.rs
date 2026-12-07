@@ -757,11 +757,9 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let ctrl = Arc::clone(&z.inner.lock().unwrap_or_else(|e| e.into_inner()).ctrl);
-        let sc = ctrl
-            .as_songcast_controller()
-            .ok_or_else(|| {
-                QueueError::CapabilityUnsupported(format!("zone {zone_id:?} has no Songcast"))
-            })?;
+        let sc = ctrl.as_songcast_controller().ok_or_else(|| {
+            QueueError::CapabilityUnsupported(format!("zone {zone_id:?} has no Songcast"))
+        })?;
         sc.presentation_url()
             .await
             .map_err(|e| QueueError::Renderer(e.to_string()))
@@ -774,11 +772,9 @@ impl Manager {
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
         let ctrl = Arc::clone(&z.inner.lock().unwrap_or_else(|e| e.into_inner()).ctrl);
-        let sc = ctrl
-            .as_songcast_controller()
-            .ok_or_else(|| {
-                QueueError::CapabilityUnsupported(format!("zone {zone_id:?} has no Songcast"))
-            })?;
+        let sc = ctrl.as_songcast_controller().ok_or_else(|| {
+            QueueError::CapabilityUnsupported(format!("zone {zone_id:?} has no Songcast"))
+        })?;
         sc.join(sender_uri)
             .await
             .map_err(|e| QueueError::Renderer(e.to_string()))

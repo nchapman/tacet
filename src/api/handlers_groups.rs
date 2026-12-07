@@ -41,9 +41,7 @@ pub async fn get_group(
         .groups
         .get(&id)
         .and_then(|g| st.groups.visible_view(&g))
-        .ok_or_else(|| {
-            ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found"))
-        })?;
+        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?;
     Ok(Json(serde_json::json!({ "group": group })))
 }
 
@@ -133,9 +131,7 @@ pub async fn delete_group(
     let members: Vec<String> = st
         .groups
         .get(&id)
-        .ok_or_else(|| {
-            ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found"))
-        })?
+        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?
         .members
         .into_iter()
         .map(|m| m.zone_id)
@@ -189,9 +185,7 @@ pub async fn patch_group(
     let existing = st
         .groups
         .get(&id)
-        .ok_or_else(|| {
-            ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found"))
-        })?;
+        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?;
     let local = peer_is_local(connect.0.ip(), &headers);
     // Mirror create/delete: every member is guarded, including the leader, so a
     // hidden or private leader blocks edits from non-owner peers (otherwise a
@@ -268,9 +262,7 @@ pub async fn relink_group(
     let members: Vec<String> = st
         .groups
         .get(&id)
-        .ok_or_else(|| {
-            ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found"))
-        })?
+        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?
         .members
         .into_iter()
         .map(|m| m.zone_id)

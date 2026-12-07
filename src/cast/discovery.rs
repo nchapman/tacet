@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
 
 const CAST_SERVICE_TYPE: &str = "_googlecast._tcp.local.";
 
@@ -38,21 +38,54 @@ pub async fn discover_services(timeout: Duration) -> Vec<CastServiceInfo> {
         .unwrap_or_default()
 }
 
-fn discover_blocking(timeout: Duration) -> Vec<CastServiceInfo> {
+/// Turn a resolved mDNS service into a [`CastServiceInfo`], or None when it
+/// has no IPv4 address or was already seen. Deduplicates via `seen`.
+fn resolve_cast_service(
+    info: &ResolvedService,
+    seen: &mut HashSet<String>,
+) -> Option<CastServiceInfo> {
+    let addr = *info.get_addresses_v4().iter().next()?;
+    let ip = IpAddr::V4(addr);
+    if !seen.insert(info.get_fullname().to_string()) {
+        return None;
+    }
+    let name = info
+        .get_property_val_str("fn")
+        .unwrap_or(info.get_fullname())
+        .to_string();
+    tracing::debug!(name, %ip, port = info.get_port(), "cast device discovered");
+    Some(CastServiceInfo {
+        name,
+        ip,
+        port: info.get_port(),
+        model: info.get_property_val_str("md").map(String::from),
+        uuid: info.get_property_val_str("id").map(String::from),
+    })
+}
+
+/// Start the mDNS daemon and begin browsing for Cast services.
+/// Returns None (and shuts the daemon down) when either step fails.
+fn start_cast_browse() -> Option<(ServiceDaemon, mdns_sd::Receiver<ServiceEvent>)> {
     let mdns = match ServiceDaemon::new() {
         Ok(d) => d,
         Err(e) => {
             tracing::debug!(error = %e, "cast mDNS daemon failed");
-            return Vec::new();
+            return None;
         }
     };
-    let receiver = match mdns.browse(CAST_SERVICE_TYPE) {
-        Ok(r) => r,
+    match mdns.browse(CAST_SERVICE_TYPE) {
+        Ok(receiver) => Some((mdns, receiver)),
         Err(e) => {
             tracing::debug!(error = %e, "cast mDNS browse failed");
             let _ = mdns.shutdown();
-            return Vec::new();
+            None
         }
+    }
+}
+
+fn discover_blocking(timeout: Duration) -> Vec<CastServiceInfo> {
+    let Some((mdns, receiver)) = start_cast_browse() else {
+        return Vec::new();
     };
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -62,23 +95,9 @@ fn discover_blocking(timeout: Duration) -> Vec<CastServiceInfo> {
     while Instant::now() < deadline {
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(ServiceEvent::ServiceResolved(info)) => {
-                let ip = match info.get_addresses_v4().iter().next() {
-                    Some(addr) => IpAddr::V4(*addr),
-                    None => continue,
-                };
-                if !seen.insert(info.get_fullname().to_string()) {
-                    continue;
+                if let Some(device) = resolve_cast_service(&info, &mut seen) {
+                    devices.push(device);
                 }
-                let name =
-                    info.get_property_val_str("fn").unwrap_or(info.get_fullname()).to_string();
-                tracing::debug!(name, %ip, port = info.get_port(), "cast device discovered");
-                devices.push(CastServiceInfo {
-                    name,
-                    ip,
-                    port: info.get_port(),
-                    model: info.get_property_val_str("md").map(String::from),
-                    uuid: info.get_property_val_str("id").map(String::from),
-                });
             }
             Ok(_) => {}
             Err(e) => {

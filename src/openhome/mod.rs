@@ -557,13 +557,12 @@ impl SongcastController for OpenHomeRenderer {
     }
 
     async fn join(&self, sender_uri: &str) -> Result<()> {
-        let rx = self
-            .receiver
-            .as_ref()
-            .ok_or(UpnpError::ActionUnsupported)?;
+        let rx = self.receiver.as_ref().ok_or(UpnpError::ActionUnsupported)?;
         // Point the receiver at the leader, then switch the device to its Receiver
         // source so it starts following the stream (SetSender alone only stores the URI).
-        rx.set_sender(sender_uri, "").await.map_err(map_client_err)?;
+        rx.set_sender(sender_uri, "")
+            .await
+            .map_err(map_client_err)?;
         rx.play().await.map_err(map_client_err)?;
         Ok(())
     }

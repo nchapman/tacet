@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +71,53 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("./data")
 }
 
+/// Library artifacts opened under `data_dir` by [`open_library_and_cache`].
+struct LibraryStore {
+    catalog: Arc<Catalog>,
+    cache: Arc<Cache>,
+    cache_dir: PathBuf,
+}
+
+/// Open the unified SQLite catalog and shared KV cache under `data_dir`.
+/// The cache falls back to in-memory when its file cannot be opened.
+fn open_library_and_cache(
+    cli: &Cli,
+    data_dir: &Path,
+) -> Result<LibraryStore, Box<dyn std::error::Error>> {
+    let roots: Vec<PathBuf> = cli
+        .music_dir
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    std::fs::create_dir_all(data_dir)?;
+
+    let db_path = data_dir.join("library.db");
+    let catalog = Catalog::open(&db_path.to_string_lossy(), roots)?;
+    catalog.set_missing_retention(Duration::from_secs(
+        cli.missing_retention_days.saturating_mul(86_400),
+    ));
+    let init_status = catalog.status();
+    tracing::info!(
+        db = %db_path.display(),
+        tracks = init_status.tracks,
+        albums = init_status.albums,
+        "unified library database ready"
+    );
+
+    let cache_dir = data_dir.join("cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_db = cache_dir.join("cache.db");
+    let app_cache = Cache::open(&cache_db.to_string_lossy(), CacheOptions::default())
+        .or_else(|_| Cache::open(":memory:", CacheOptions::default()))?;
+    Ok(LibraryStore {
+        catalog,
+        cache: app_cache,
+        cache_dir,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -91,35 +138,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir)?;
 
-    let roots: Vec<PathBuf> = cli
-        .music_dir
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
-
-    // 1. Unified SQLite library catalog
-    let db_path = data_dir.join("library.db");
-    let catalog = Catalog::open(&db_path.to_string_lossy(), roots)?;
-    catalog.set_missing_retention(Duration::from_secs(
-        cli.missing_retention_days.saturating_mul(86_400),
-    ));
-    let init_status = catalog.status();
-    tracing::info!(
-        db = %db_path.display(),
-        tracks = init_status.tracks,
-        albums = init_status.albums,
-        "unified library database ready"
-    );
-
-    // 2. Shared SQLite KV cache & Qobuz client
-    let cache_dir = data_dir.join("cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let cache_db = cache_dir.join("cache.db");
-    let app_cache = Cache::open(&cache_db.to_string_lossy(), CacheOptions::default())
-        .or_else(|_| Cache::open(":memory:", CacheOptions::default()))?;
-    let qobuz = init_qobuz(&catalog, Arc::clone(&app_cache)).await;
+    // 1-2. Unified SQLite library catalog + shared KV cache under data_dir.
+    let store = open_library_and_cache(&cli, &data_dir)?;
+    let catalog = store.catalog;
+    let cache_dir = store.cache_dir;
+    // Qobuz client from persisted credentials (None when not linked).
+    let qobuz = init_qobuz(&catalog, Arc::clone(&store.cache)).await;
 
     // 3. Queue / playback manager + GENA client
     let stream_mode = resolve_stream_mode(&cli, &catalog);
@@ -159,7 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::clone(&gena)),
         cli.cors_origin,
     );
-    state.set_cache(Arc::clone(&app_cache));
+    state.set_cache(Arc::clone(&store.cache));
     if !cli.public_url.trim().is_empty() {
         state.set_public_url(cli.public_url.trim());
     }

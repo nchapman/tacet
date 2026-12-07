@@ -343,15 +343,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Zone listing, grouping, and per-zone queue/transport/device routes.
 fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/v1/zones", get(handlers_zones::list_zones))
-        .route(
-            "/api/v1/zones/connect",
-            get(handlers_zones::list_saved_renderers)
-                .post(handlers_zones::connect_zone)
-                .delete(handlers_zones::forget_saved_renderer),
-        )
+        .merge(group_routes())
+        .merge(zone_routes())
+        .merge(player_routes())
+        // Security chokepoint for device-scoped zone routes: hidden devices are
+        // unreachable (404); private devices reject control (non-GET) from remote
+        // peers (403) while staying visible/readable. ConnectInfo is provided by
+        // into_make_service_with_connect_info on the server (and test extensions).
+        .layer(middleware::from_fn_with_state(st, zone_visibility_guard))
+}
+
+/// Songcast group routes: list/create and per-group get/patch/delete/relink.
+fn group_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/api/v1/groups",
             get(handlers_groups::list_groups).post(handlers_groups::create_group),
@@ -365,6 +372,18 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/groups/{id}/relink",
             post(handlers_groups::relink_group),
+        )
+}
+
+/// Zone discovery, queue editing, transport, and per-device settings routes.
+fn zone_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/zones", get(handlers_zones::list_zones))
+        .route(
+            "/api/v1/zones/connect",
+            get(handlers_zones::list_saved_renderers)
+                .post(handlers_zones::connect_zone)
+                .delete(handlers_zones::forget_saved_renderer),
         )
         .route(
             "/api/v1/zones/discover",
@@ -448,6 +467,11 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/zones/{zoneId}/repeat",
             put(handlers_zones::set_zone_repeat),
         )
+}
+
+/// Browser-player registration and state/command routes.
+fn player_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/api/v1/players", post(handlers_zones::register_player))
         .route(
             "/api/v1/players/{zoneId}",
@@ -461,11 +485,6 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/players/{zoneId}/state",
             post(handlers_zones::player_state),
         )
-        // Security chokepoint for device-scoped zone routes: hidden devices are
-        // unreachable (404); private devices reject control (non-GET) from remote
-        // peers (403) while staying visible/readable. ConnectInfo is provided by
-        // into_make_service_with_connect_info on the server (and test extensions).
-        .layer(middleware::from_fn_with_state(st, zone_visibility_guard))
 }
 
 fn library_routes() -> Router<Arc<AppState>> {
