@@ -150,9 +150,11 @@ Environment-only variables (no CLI flag):
 
 ### Build & Run
 
+Toolchain versions (Rust, Node) are pinned in [`mise.toml`](mise.toml) and provisioned automatically by [mise](https://mise.jdx.dev); run tasks with `mise run <task>`.
+
 ```bash
-make web-install
-make build
+mise run web-install
+mise run build
 ./tacet --music-dir /path/to/music
 ```
 
@@ -163,8 +165,8 @@ Open `http://localhost:4320` (or `http://<your-lan-ip>:4320` from another device
 A Tauri-based desktop app wraps the same web remote with native window chrome, mDNS server discovery, and OS media-key integration (Windows):
 
 ```bash
-make desktop-build    # produces the signed updater-ready bundle under desktop/
-make desktop-check    # fmt + clippy + tests for the desktop crate
+mise run desktop-build    # produces the signed updater-ready bundle under desktop/
+mise run desktop-check    # fmt + clippy + tests for the desktop crate
 ```
 
 Tagged releases (`v*`) automatically publish installers to GitHub Releases with auto-update support.
@@ -172,7 +174,7 @@ Tagged releases (`v*`) automatically publish installers to GitHub Releases with 
 ### Development & Testing
 
 ```bash
-make check        # web typecheck + vitest + vite build, cargo fmt check, clippy, cargo test
+mise run check        # web typecheck + vitest + vite build, cargo fmt check, clippy, cargo test
 ```
 
 To run the Vite dev server with hot reload against a running Rust server on `:4320`:

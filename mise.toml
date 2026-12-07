@@ -1,0 +1,107 @@
+# Tacet toolchain + task runner (replaces the former Makefile).
+# Pins give reproducible local builds (CI floats on Rust `stable` / Node 24);
+# run `mise install` once to provision them.
+
+[tools]
+rust = "1.99.0"
+node = "24.21.0"
+
+# --- Web frontend (web/) ---
+
+[tasks.web-install]
+description = "Install locked web frontend dependencies"
+dir = "web"
+run = "npm ci"
+
+[tasks.web-build]
+description = "Type-check and build the web frontend (embedded into the binary via rust-embed)"
+dir = "web"
+run = "npm run build"
+
+[tasks.web-test]
+description = "Run the web unit tests (vitest)"
+dir = "web"
+run = "npm test"
+
+[tasks.web-check]
+description = "Web typecheck, tests, and production build"
+dir = "web"
+run = "npm run check"
+
+# --- Rust backend ---
+
+[tasks.fmt]
+description = "Format all Rust code"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Verify Rust formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Build the web frontend, then run clippy with warnings denied"
+depends = ["web-build"]
+run = "cargo clippy --all-targets --locked -- -D warnings"
+
+[tasks.test]
+description = "Build the web frontend, then run the Rust test suite"
+depends = ["web-build"]
+run = "cargo test --locked"
+
+[tasks.build]
+description = "Build the web frontend and the release binary (./tacet)"
+depends = ["web-build"]
+run = "cargo build --release && cp target/release/tacet tacet"
+
+# Runs sequentially on purpose: mise executes `depends` in parallel, and concurrent
+# `vite build`s would race on web/dist (the rust-embed source). One web build feeds
+# fmt/clippy/test, matching `make check` without the redundant rebuilds.
+[tasks.check]
+description = "Full verification gate: web check, Rust fmt, clippy, and tests"
+run = '''
+set -e
+npm --prefix web run check
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+'''
+
+# --- Desktop (Tauri) ---
+
+[tasks.desktop-dev]
+description = "Run the Tauri desktop app in dev mode"
+dir = "desktop"
+run = "../web/node_modules/.bin/tauri dev"
+
+[tasks.desktop-build]
+description = "Build the desktop bundle (signed updater artifacts when TAURI_SIGNING_PRIVATE_KEY is set)"
+dir = "desktop"
+run = '''
+set -e
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+  ../web/node_modules/.bin/tauri build
+else
+  ../web/node_modules/.bin/tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+fi
+'''
+
+[tasks.desktop-check]
+description = "fmt, clippy, and tests for the desktop crate, plus the desktop web build"
+run = '''
+set -e
+cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
+cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked
+npm --prefix web run build:desktop
+'''
+
+# --- Maintenance ---
+
+[tasks.clean]
+description = "Remove build artifacts (keeps web/dist/.gitkeep so rust-embed still compiles)"
+run = '''
+cargo clean
+cargo clean --manifest-path desktop/src-tauri/Cargo.toml
+rm -rf tacet dist/ desktop/dist/ web/dist/*
+mkdir -p web/dist && touch web/dist/.gitkeep
+'''
