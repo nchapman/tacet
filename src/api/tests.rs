@@ -1627,6 +1627,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     let pos = j["zone"]["positionSec"].as_i64().unwrap();
     assert!((25..27).contains(&pos), "position carried over: {pos}");
     assert_eq!(j["sourceStopped"], true);
+    assert_eq!(j["sourceMovedOn"], false);
 
     // Source is stopped with its queue intact.
     let src =

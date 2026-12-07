@@ -547,8 +547,15 @@ paths:
                   sourceStopped:
                     type: boolean
                     description: >
-                      False when playback moved but the previous device could not be
-                      stopped (it is still playing the transferred track).
+                      Whether the previous device was stopped after playback started on the
+                      target.
+                  sourceMovedOn:
+                    type: boolean
+                    description: >
+                      True when the source was deliberately left untouched because it changed
+                      during the transfer (advanced to a newer track, had its queue edited, or
+                      started playback on the device itself). sourceStopped is then false, but
+                      this is not an error.
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }

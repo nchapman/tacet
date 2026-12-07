@@ -1060,11 +1060,17 @@ impl Manager {
     /// the target keeps the volume already configured for it. The source is stopped only
     /// after the target successfully starts, so a failed transfer never silences the
     /// currently playing device.
+    ///
+    /// Returns `(target snapshot, source_stopped, source_moved_on)`. `source_moved_on` is
+    /// true when the source changed during the transfer (advanced to a newer track,
+    /// had its queue edited, or started playback on the device itself) and was
+    /// therefore deliberately left untouched; `source_stopped` is false in that case
+    /// but it is not an error.
     pub async fn transfer(
         &self,
         from_zone_id: &str,
         to_zone_id: &str,
-    ) -> Result<(ZoneSnapshot, bool)> {
+    ) -> Result<(ZoneSnapshot, bool, bool)> {
         if from_zone_id == to_zone_id {
             return Err(QueueError::InvalidArgument(
                 "cannot transfer a zone to itself".into(),
@@ -1127,7 +1133,7 @@ impl Manager {
         // Target is live: stop the source, but only while it still plays exactly what was
         // captured — if it advanced, was re-queued, or went external during the (multi-RPC)
         // start, the user's newer source playback must not be killed.
-        let source_stopped = {
+        let (source_stopped, source_moved_on) = {
             let _op = from.op_mu.lock().await;
             let still_matches = {
                 let zi = from.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1145,12 +1151,13 @@ impl Manager {
                 );
                 // The source moved on to something newer (skipped, re-queued), so it
                 // was deliberately not stopped — it is very likely still playing its
-                // own track. Report that honestly: `false` means the previous device
-                // did not go silent, which is exactly what happened here.
-                false
+                // own track. Report both facts: the previous device did not go
+                // silent, and that is a deliberate keep-playing outcome, not a
+                // stop failure.
+                (false, true)
             } else {
                 match self.stop_locked(from_zone_id, &from).await {
-                    Ok(_) => true,
+                    Ok(_) => (true, false),
                     Err(e) => {
                         tracing::warn!("transfer: failed to stop source zone {from_zone_id}: {e}");
                         self.emit_zone_error(
@@ -1161,14 +1168,18 @@ impl Manager {
                             ),
                             true,
                         );
-                        false
+                        (false, false)
                     }
                 }
             }
         };
         self.persist_zone_queues();
 
-        Ok((self.snapshot_zone(to_zone_id, &to), source_stopped))
+        Ok((
+            self.snapshot_zone(to_zone_id, &to),
+            source_stopped,
+            source_moved_on,
+        ))
     }
 
     /// Validate + snapshot the source zone's playable context. Must be called with the

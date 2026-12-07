@@ -1599,11 +1599,18 @@ struct ProbeCtrl {
     native: bool,
     fails_load: std::sync::atomic::AtomicBool,
     fails_pause: std::sync::atomic::AtomicBool,
+    fails_stop: std::sync::atomic::AtomicBool,
     seeks: std::sync::Mutex<Vec<std::time::Duration>>,
     stops: std::sync::atomic::AtomicUsize,
     pauses: std::sync::atomic::AtomicUsize,
     replaced: std::sync::Mutex<Vec<(usize, usize)>>,
+    /// Optional hook awaited when the device queue is replaced — lets a test
+    /// interleave source-zone mutations into the middle of a transfer.
+    on_replace_queue: std::sync::Mutex<Option<ReplaceQueueHook>>,
 }
+
+type ReplaceQueueHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 impl ProbeCtrl {
     fn probe(id: &str, native: bool) -> Arc<Self> {
@@ -1618,10 +1625,12 @@ impl ProbeCtrl {
             native,
             fails_load: std::sync::atomic::AtomicBool::new(false),
             fails_pause: std::sync::atomic::AtomicBool::new(false),
+            fails_stop: std::sync::atomic::AtomicBool::new(false),
             seeks: std::sync::Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
             pauses: std::sync::atomic::AtomicUsize::new(0),
             replaced: std::sync::Mutex::new(Vec::new()),
+            on_replace_queue: std::sync::Mutex::new(None),
         })
     }
 
@@ -1633,10 +1642,12 @@ impl ProbeCtrl {
             native: false,
             fails_load: std::sync::atomic::AtomicBool::new(false),
             fails_pause: std::sync::atomic::AtomicBool::new(false),
+            fails_stop: std::sync::atomic::AtomicBool::new(false),
             seeks: std::sync::Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
             pauses: std::sync::atomic::AtomicUsize::new(0),
             replaced: std::sync::Mutex::new(Vec::new()),
+            on_replace_queue: std::sync::Mutex::new(None),
         })
     }
 }
@@ -1671,6 +1682,9 @@ impl crate::upnp::Controller for ProbeCtrl {
     }
     async fn stop(&self) -> crate::upnp::Result<()> {
         self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fails_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::upnp::UpnpError::Other("stop rejected".into()));
+        }
         Ok(())
     }
     async fn seek(&self, pos: std::time::Duration) -> crate::upnp::Result<()> {
@@ -1701,6 +1715,11 @@ impl crate::upnp::QueueController for ProbeCtrl {
     ) -> crate::upnp::Result<()> {
         if self.fails_load.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(crate::upnp::UpnpError::Other("device unreachable".into()));
+        }
+        // Clone the hook so the mutex guard is not held across the await.
+        let hook = self.on_replace_queue.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook().await;
         }
         self.replaced
             .lock()
@@ -1750,8 +1769,10 @@ async fn transfer_moving_playback_copies_queue_and_position_then_stops_source() 
     .unwrap();
     mgr.seek("upnp:phone", 40).await.unwrap();
 
-    let (snap, source_stopped) = mgr.transfer("upnp:phone", "upnp:kitchen").await.unwrap();
+    let (snap, source_stopped, source_moved_on) =
+        mgr.transfer("upnp:phone", "upnp:kitchen").await.unwrap();
     assert!(source_stopped);
+    assert!(!source_moved_on);
     assert_eq!(snap.zone_id, "upnp:kitchen");
     assert_eq!(snap.queue.len(), 3);
     assert_eq!(snap.current_index, 1);
@@ -1825,6 +1846,81 @@ async fn transfer_paused_source_lands_paused_at_position_on_target() {
 }
 
 #[tokio::test]
+async fn transfer_stop_failure_reports_plain_failure_without_moved_on() {
+    // A source that refused the stop command is a genuine failure: neither
+    // stopped nor moved-on, so clients can surface it as an error.
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+    let src = ProbeCtrl::probe("upnp:a", true);
+    let dst = ProbeCtrl::probe("upnp:b", true);
+    src.fails_stop
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    mgr.register_renderer(src.clone());
+    mgr.register_renderer(dst.clone());
+
+    mgr.set_queue("upnp:a", vec![test_track(1)], 0, true)
+        .await
+        .unwrap();
+
+    let (_snap, source_stopped, source_moved_on) = mgr.transfer("upnp:a", "upnp:b").await.unwrap();
+    assert!(!source_stopped);
+    assert!(!source_moved_on);
+    // The stop was attempted; the failure is reported, not swallowed.
+    assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    mgr.close();
+}
+
+#[tokio::test]
+async fn transfer_source_moved_on_keeps_source_playing_without_stop_failure() {
+    // If the user skips on the source device while the target queue is being
+    // installed, the source has advanced to its own newer track and must NOT be
+    // stopped. The transfer reports that deliberate keep-playing outcome
+    // (`source_moved_on`) instead of leaving callers to mistake it for a stop
+    // failure.
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+    let src = ProbeCtrl::probe("upnp:phone", true);
+    let dst = ProbeCtrl::probe("upnp:kitchen", true);
+    mgr.register_renderer(src.clone());
+    mgr.register_renderer(dst.clone());
+
+    mgr.set_queue(
+        "upnp:phone",
+        vec![test_track(1), test_track(2), test_track(3)],
+        0,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Skip on the source mid-transfer: the hook fires while the target's queue
+    // install runs, i.e. after the source capture and before the stop decision.
+    let m = Arc::clone(&mgr);
+    *dst.on_replace_queue.lock().unwrap() = Some(Arc::new(move || {
+        let m = Arc::clone(&m);
+        Box::pin(async move {
+            m.next("upnp:phone").await.ok();
+        })
+    }));
+
+    let (snap, source_stopped, source_moved_on) =
+        mgr.transfer("upnp:phone", "upnp:kitchen").await.unwrap();
+    assert!(!source_stopped, "source must not be reported as stopped");
+    assert!(source_moved_on, "moved-on outcome must be distinguished");
+    // The target plays what was captured before the skip, not the source's new track.
+    assert_eq!(snap.zone_id, "upnp:kitchen");
+    assert_eq!(snap.current_track.unwrap().id, "local:1");
+
+    // The source never received a stop and still plays its own newer track.
+    assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let src_snap = mgr.zone_snapshot("upnp:phone").unwrap();
+    assert_eq!(src_snap.state, PlaybackState::Playing);
+    assert_eq!(src_snap.current_index, 1);
+    assert_eq!(src_snap.current_track.unwrap().id, "local:2");
+    mgr.close();
+}
+
+#[tokio::test]
 async fn transfer_pause_failure_keeps_moved_playback_alive() {
     // A paused source whose target rejects the follow-up pause must NOT have its
     // already-moved playback torn down: the transfer succeeds and the target
@@ -1843,7 +1939,7 @@ async fn transfer_pause_failure_keeps_moved_playback_alive() {
         .unwrap();
     mgr.pause("upnp:a").await.unwrap();
 
-    let (snap, source_stopped) = mgr.transfer("upnp:a", "upnp:b").await.unwrap();
+    let (snap, source_stopped, _source_moved_on) = mgr.transfer("upnp:a", "upnp:b").await.unwrap();
     assert!(source_stopped);
     assert_eq!(snap.state, PlaybackState::Playing);
     assert_eq!(src.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2181,10 +2277,12 @@ async fn transfer_validation_rejects_self_missing_and_external_source() {
             native: false,
             fails_load: std::sync::atomic::AtomicBool::new(false),
             fails_pause: std::sync::atomic::AtomicBool::new(false),
+            fails_stop: std::sync::atomic::AtomicBool::new(false),
             seeks: std::sync::Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
             pauses: std::sync::atomic::AtomicUsize::new(0),
             replaced: std::sync::Mutex::new(Vec::new()),
+            on_replace_queue: std::sync::Mutex::new(None),
         })
     };
     mgr.register_renderer(mk_dup("uuid:dup1"));

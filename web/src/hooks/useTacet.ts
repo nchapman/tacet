@@ -354,7 +354,10 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         (data) => {
           if (data.zone) upsertZone(data.zone);
           selectZone(toZoneId);
-          if (data.sourceStopped === false) {
+          // A source that changed during the transfer (moved on, edited, or took
+          // over locally) is deliberately left untouched — only a genuine stop
+          // failure is an error.
+          if (data.sourceStopped === false && data.sourceMovedOn !== true) {
             setError("Playback moved, but the previous device could not be stopped.");
           }
           // The source zone's stop arrives via SSE; refetch once as a safety net

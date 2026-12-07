@@ -922,12 +922,14 @@ pub async fn transfer_zone(
             ));
         }
     }
-    let (zone, source_stopped) = st.manager.transfer(&from_zone_id, &to_zone_id).await?;
+    let (zone, source_stopped, source_moved_on) =
+        st.manager.transfer(&from_zone_id, &to_zone_id).await?;
     Ok(Json(serde_json::json!({
         "zone": serde_json::to_value(&zone).unwrap_or_default(),
         "fromZoneId": from_zone_id,
         "toZoneId": to_zone_id,
         "sourceStopped": source_stopped,
+        "sourceMovedOn": source_moved_on,
     })))
 }
 

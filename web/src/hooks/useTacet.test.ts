@@ -377,6 +377,7 @@ describe("useTacet (hook)", () => {
       "removeItem",
       "clearQueue",
       "transport",
+      "transfer",
       "seek",
       "setVolume",
       "setMute",
@@ -705,6 +706,39 @@ describe("useTacet (hook)", () => {
     expect(zoneApi.setMute).toHaveBeenCalledWith(true);
     expect(zoneApi.setShuffle).toHaveBeenCalledWith(true);
     expect(zoneApi.setRepeat).toHaveBeenCalledWith("one");
+  });
+
+  it("shows no error when a transfer leaves the source playing its own newer track", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    // The transfer success path refetches zones as a safety net; return real zones.
+    vi.spyOn(tacetClient, "listZones").mockResolvedValue({ zones: [wiim, local] });
+    zoneApi.transfer.mockResolvedValue({
+      zone: wiim,
+      fromZoneId: LOCAL_ID,
+      toZoneId: WIIM_ID,
+      sourceStopped: false,
+      sourceMovedOn: true,
+    });
+    await act(async () => {
+      expect(await state!.transferTo(WIIM_ID)).toBe(true);
+    });
+    expect(zoneApi.transfer).toHaveBeenCalledWith(WIIM_ID);
+    expect(state!.error).toBe("");
+    expect(state!.activeZone?.zoneId).toBe(WIIM_ID);
+  });
+
+  it("raises an error when a transfer genuinely fails to stop the previous device", async () => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    zoneApi.transfer.mockResolvedValue({
+      zone: wiim,
+      fromZoneId: LOCAL_ID,
+      toZoneId: WIIM_ID,
+      sourceStopped: false,
+    });
+    await act(async () => {
+      await state!.transferTo(WIIM_ID);
+    });
+    expect(state!.error).toBe("Playback moved, but the previous device could not be stopped.");
   });
 
   it("clamps and rounds seek and volume targets", async () => {

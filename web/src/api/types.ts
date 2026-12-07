@@ -467,8 +467,14 @@ export interface TransferResult {
   zone: ZoneSnapshot;
   fromZoneId: string;
   toZoneId: string;
-  /** False when playback moved but the previous device could not be stopped. */
+  /** False when the previous device did not go silent after the transfer. */
   sourceStopped?: boolean;
+  /**
+   * True when the source was deliberately left untouched because it changed during
+   * the transfer (advanced to a newer track, queue edited, or playback started on the
+   * device itself). Not an error; `sourceStopped` is false.
+   */
+  sourceMovedOn?: boolean;
 }
 
 export interface PagedResponse<T> {
