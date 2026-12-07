@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode};
 use quick_xml::events::Event;
-use rand::RngCore;
+use rand::Rng;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -13,7 +13,10 @@ use url::Url;
 use super::didl::parse_upnp_duration;
 use super::http::{format_host_header, send_raw_http_bytes, url_path_and_query};
 use super::renderer::{TransportTrackMeta, parse_didl_track_meta};
-use super::xml::{decode_xml_bytes, lenient_reader, local_name, sanitize_xml, unescape_lenient};
+use super::xml::{
+    decode_general_ref, decode_xml_bytes, lenient_reader, local_name, sanitize_xml,
+    unescape_lenient,
+};
 
 pub const SERVICE_AV_TRANSPORT: &str = "AVTransport";
 pub const SERVICE_RENDERING_CONTROL: &str = "RenderingControl";
@@ -84,14 +87,13 @@ pub fn parse_notify_body(service: &str, body: &[u8]) -> DeviceEvent {
                 }
             }
             Ok(Event::Text(t)) if cur_tag.is_some() => {
-                if let Ok(raw) = std::str::from_utf8(t.as_ref()) {
-                    cur_text.push_str(&unescape_lenient(raw));
-                }
+                cur_text.push_str(&unescape_lenient(t.as_ref()));
+            }
+            Ok(Event::GeneralRef(r)) if cur_tag.is_some() => {
+                cur_text.push_str(&decode_general_ref(r.as_ref()));
             }
             Ok(Event::CData(c)) if cur_tag.is_some() => {
-                if let Ok(raw) = std::str::from_utf8(c.as_ref()) {
-                    cur_text.push_str(raw);
-                }
+                cur_text.push_str(c.as_ref());
             }
             Ok(Event::End(e)) => {
                 let end_tag = local_name(e.name().as_ref());
@@ -157,13 +159,11 @@ fn parse_last_change_xml(raw: &str, ev: &mut DeviceEvent) {
         let mut channel_attr: Option<String> = None;
         for attr in ev_tag.attributes().flatten() {
             let key = local_name(attr.key.as_ref());
-            if let Ok(raw_v) = std::str::from_utf8(attr.value.as_ref()) {
-                let decoded = unescape_lenient(raw_v).trim().to_string();
-                if key.eq_ignore_ascii_case("val") {
-                    val_attr = Some(decoded);
-                } else if key.eq_ignore_ascii_case("channel") {
-                    channel_attr = Some(decoded);
-                }
+            let decoded = unescape_lenient(attr.value.as_ref()).trim().to_string();
+            if key.eq_ignore_ascii_case("val") {
+                val_attr = Some(decoded);
+            } else if key.eq_ignore_ascii_case("channel") {
+                channel_attr = Some(decoded);
             }
         }
 

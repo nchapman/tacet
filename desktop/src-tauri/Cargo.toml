@@ -9,9 +9,8 @@ description = "Desktop remote and player for Tacet music servers"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-mdns-sd = "0.20"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+mdns-sd = "0.22"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 souvlaki = "0.9"

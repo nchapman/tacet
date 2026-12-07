@@ -261,6 +261,7 @@ async fn scan_local_dsf_reads_id3v2_tags_and_embedded_art() {
     use lofty::id3::v2::Id3v2Tag;
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::prelude::{Accessor, TagExt};
+    use lofty::tag::items::Timestamp;
     use lofty::tag::{ItemKey, Tag};
 
     let dir = tempfile::tempdir().unwrap();
@@ -276,15 +277,18 @@ async fn scan_local_dsf_reads_id3v2_tags_and_embedded_art() {
     tag.set_album("Standards (Vol. 1)".into());
     tag.set_genre("Jazz".into());
     tag.set_track(1);
-    tag.set_year(1983);
+    tag.set_date(Timestamp {
+        year: 1983,
+        ..Default::default()
+    });
     tag.insert_text(ItemKey::Isrc, "DEB338325501".into());
     let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
-    tag.push_picture(Picture::new_unchecked(
-        PictureType::CoverFront,
-        Some(MimeType::Jpeg),
-        None,
-        fake_jpeg.clone(),
-    ));
+    tag.push_picture(
+        Picture::unchecked(fake_jpeg.clone())
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Jpeg)
+            .build(),
+    );
     let id3: Id3v2Tag = tag.into();
     let mut id3_bytes = Vec::new();
     id3.dump_to(&mut id3_bytes, WriteOptions::default())

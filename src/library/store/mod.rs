@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{Connection, params};
 
 use super::migrations::run_migrations;

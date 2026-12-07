@@ -111,9 +111,8 @@ pub struct DiscoveryManager {
 }
 
 fn build_http_client() -> Result<reqwest::Client, String> {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+    // reqwest's `rustls` feature installs an aws-lc-rs (post-quantum) provider
+    // automatically, so no manual crypto provider setup is needed here.
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HTTP_PROBE_TIMEOUT)

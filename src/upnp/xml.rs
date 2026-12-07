@@ -34,9 +34,8 @@ pub fn sanitize_xml(raw: &str) -> String {
 }
 
 /// Returns the local name of an XML tag (stripping any `prefix:` namespace).
-pub fn local_name(raw: &[u8]) -> String {
-    let s = std::str::from_utf8(raw).unwrap_or("");
-    s.rsplit(':').next().unwrap_or(s).to_string()
+pub fn local_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or(raw).to_string()
 }
 
 /// Leniently decodes XML named and numeric entities, leaving bare unescaped
@@ -64,6 +63,13 @@ pub fn unescape_lenient(s: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Decodes a general entity reference name (the part between `&` and `;`, as
+/// emitted by quick-xml's `Event::GeneralRef`) back to its character. Unknown
+/// entities are left intact, matching [`unescape_lenient`].
+pub fn decode_general_ref(name: &str) -> String {
+    unescape_lenient(&format!("&{name};"))
 }
 
 fn decode_entity(entity: &str) -> Option<char> {
@@ -94,6 +100,9 @@ pub fn lenient_reader(xml: &str) -> Reader<&[u8]> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().check_end_names = false;
     reader.config_mut().trim_text(false);
+    // quick-xml >= 0.38 rejects a bare `&` by default; real-world GENA/SOAP
+    // payloads carry unescaped ampersands in signed URLs, so stay lenient.
+    reader.config_mut().allow_dangling_amp = true;
     reader
 }
 
@@ -122,14 +131,13 @@ pub fn extract_element_text(xml: &str, target: &str) -> Option<String> {
                 }
             }
             Ok(Event::Text(t)) if depth_in_target > 0 => {
-                if let Ok(raw) = std::str::from_utf8(t.as_ref()) {
-                    buf.push_str(&unescape_lenient(raw));
-                }
+                buf.push_str(&unescape_lenient(t.as_ref()));
+            }
+            Ok(Event::GeneralRef(r)) if depth_in_target > 0 => {
+                buf.push_str(&decode_general_ref(r.as_ref()));
             }
             Ok(Event::CData(c)) if depth_in_target > 0 => {
-                if let Ok(raw) = std::str::from_utf8(c.as_ref()) {
-                    buf.push_str(raw);
-                }
+                buf.push_str(c.as_ref());
             }
             Ok(Event::End(_)) if depth_in_target > 0 => {
                 depth_in_target -= 1;

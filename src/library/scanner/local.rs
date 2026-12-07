@@ -394,7 +394,7 @@ fn apply_lofty_tags(path: &Path, t: &mut Track) -> String {
         t.artist = s;
     }
     if let Some(s) = tag
-        .get_string(&lofty::tag::ItemKey::AlbumArtist)
+        .get_string(lofty::tag::ItemKey::AlbumArtist)
         .map(|v| v.trim().to_string())
         .filter(|s| !s.is_empty())
     {
@@ -420,8 +420,8 @@ fn apply_lofty_tags(path: &Path, t: &mut Track) -> String {
     if let Some(n) = tag.disk() {
         t.disc_number = n as i32;
     }
-    if let Some(y) = tag.year() {
-        t.year = y as i32;
+    if let Some(d) = tag.date() {
+        t.year = d.year as i32;
     }
     apply_extended_tags(tag, t);
     if let Some(pic) = tag.pictures().first()
@@ -435,7 +435,7 @@ fn apply_lofty_tags(path: &Path, t: &mut Track) -> String {
 }
 
 fn tag_str(tag: &lofty::tag::Tag, key: &lofty::tag::ItemKey) -> Option<String> {
-    tag.get_string(key)
+    tag.get_string(*key)
         .map(|v| v.trim().to_string())
         .filter(|s| !s.is_empty())
 }

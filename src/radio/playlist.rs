@@ -874,7 +874,7 @@ pub async fn suggest_for_playlist(
             now_unix: now,
             jitter: 0.03,
         };
-        let mut rng = rand::rngs::StdRng::from_os_rng();
+        let mut rng = rand::rngs::StdRng::from_rng(&mut rand::rng());
         // Pass `None` for rec_engine so playlist suggestions don't apply Radio's
         // track-to-track transition chaining (which locks onto a single sub-vibe cluster).
         let ranked = rank_candidates_with_signals(candidates, &ctx, None, &mut rng);

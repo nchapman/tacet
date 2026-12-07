@@ -14,7 +14,7 @@ RUN npm run build
 FROM lukemathwalker/cargo-chef:latest-rust-slim-trixie AS chef
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates pkg-config \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates pkg-config cmake \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 

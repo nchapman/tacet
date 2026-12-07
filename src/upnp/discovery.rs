@@ -12,7 +12,10 @@ use super::renderer::{
     Controller, Renderer, RendererEndpoints, RendererInfo, Result, URN_AV_TRANSPORT_1,
     URN_LINKPLAY_PLAYQUEUE_1, UpnpError, new_upnp_get_client,
 };
-use super::xml::{decode_xml_bytes, lenient_reader, local_name, sanitize_xml, unescape_lenient};
+use super::xml::{
+    decode_general_ref, decode_xml_bytes, lenient_reader, local_name, sanitize_xml,
+    unescape_lenient,
+};
 
 const MAX_UPNP_XML_BYTES: usize = 2 << 20;
 const SSDP_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
@@ -483,14 +486,13 @@ pub(crate) fn parse_description_xml(xml: &str, loc: &Url) -> Result<ParsedDescri
                 }
             }
             Ok(Event::Text(t)) if cur_field.is_some() => {
-                if let Ok(raw) = std::str::from_utf8(t.as_ref()) {
-                    cur_text.push_str(&unescape_lenient(raw));
-                }
+                cur_text.push_str(&unescape_lenient(t.as_ref()));
+            }
+            Ok(Event::GeneralRef(r)) if cur_field.is_some() => {
+                cur_text.push_str(&decode_general_ref(r.as_ref()));
             }
             Ok(Event::CData(c)) if cur_field.is_some() => {
-                if let Ok(raw) = std::str::from_utf8(c.as_ref()) {
-                    cur_text.push_str(raw);
-                }
+                cur_text.push_str(c.as_ref());
             }
             Ok(Event::End(e)) => {
                 let tag = local_name(e.name().as_ref());
@@ -684,9 +686,10 @@ async fn probe_scpd_capabilities(scpd_url: &str) -> (bool, bool, bool) {
                 }
             }
             Ok(Event::Text(t)) if in_name => {
-                if let Ok(raw) = std::str::from_utf8(t.as_ref()) {
-                    name_buf.push_str(raw);
-                }
+                name_buf.push_str(t.as_ref());
+            }
+            Ok(Event::GeneralRef(r)) if in_name => {
+                name_buf.push_str(&decode_general_ref(r.as_ref()));
             }
             Ok(Event::End(e)) => {
                 let tag = local_name(e.name().as_ref());

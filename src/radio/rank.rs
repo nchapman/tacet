@@ -1,3 +1,4 @@
+use rand::RngExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tacet_rec::RecommenderEngine;
