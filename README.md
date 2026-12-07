@@ -17,7 +17,7 @@ A headless, self-hosted music server and control point for lossless hi-res playb
 
 ## Quick Start (Docker)
 
-Multi-architecture images (`linux/amd64`, `linux/arm64`) with `ffmpeg` preinstalled are published to GitHub Container Registry:
+Multi-architecture images (`linux/amd64`, `linux/arm64`) with a statically built FFmpeg 9.1 preinstalled are published to GitHub Container Registry:
 
 - `ghcr.io/nchapman/tacet:latest` (and semver tags such as `:0.16.0`, `:0.16`) — latest Git release
 - `ghcr.io/nchapman/tacet:dev` — latest commit on `main`
@@ -146,7 +146,7 @@ Environment-only variables (no CLI flag):
 
 - **Rust 1.85+ (2024 edition)** (see [`Cargo.toml`](Cargo.toml))
 - **Node.js 24+** (for building the embedded React/Vite frontend)
-- **ffmpeg** *(optional)* — required only for per-zone Opus/WAV transcoding (included automatically in the Docker image)
+- **ffmpeg** *(optional)* — required only for per-zone Opus/WAV/AAC transcoding. FFmpeg 9.1+ is recommended: its rewritten native AAC encoder (NMR coder) is the highest-quality AAC-LC option. The Docker image bundles a statically built FFmpeg 9.1.
 
 ### Build & Run
 

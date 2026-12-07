@@ -47,7 +47,32 @@ FROM --platform=$BUILDPLATFORM python:3.13-slim-trixie AS model-baker
 COPY docker/model-manifest.json docker/model-bake.py /tmp/
 RUN python3 /tmp/model-bake.py /tmp/model-manifest.json /baked
 
-# Stage 5: Minimal Debian Trixie runtime image with CA certs, timezone data, ffmpeg, and non-root user.
+# Stage 4c: Build FFmpeg 9.1 statically from source. Debian Trixie's apt ffmpeg is
+# frozen at 7.1.x for the release's lifetime, but FFmpeg 9.1 rewrote the native AAC
+# encoder around Apple's NMR coder — now the highest-quality AAC-LC option, ahead of
+# libfdk_aac (which is non-free and can't ship in a redistributable image anyway).
+# FFmpeg's own libraries are linked statically; the codec libraries (opus, soxr, lame)
+# resolve against Trixie's runtime packages installed in the final stage below.
+FROM debian:trixie-slim AS ffmpeg-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl nasm pkg-config xz-utils \
+        libopus-dev libsoxr-dev libmp3lame-dev \
+    && rm -rf /var/lib/apt/lists/*
+ARG FFMPEG_VERSION=9.1
+ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o /tmp/ff.tar.xz \
+    && echo "${FFMPEG_SHA256}  /tmp/ff.tar.xz" | sha256sum -c - \
+    && tar xJf /tmp/ff.tar.xz -C /usr/src \
+    && cd "/usr/src/ffmpeg-${FFMPEG_VERSION}" \
+    && ./configure \
+        --disable-shared --enable-static \
+        --disable-doc --disable-debug \
+        --enable-libopus --enable-libsoxr --enable-libmp3lame \
+    && make -j"$(nproc)" \
+    && cp ./ffmpeg /usr/local/bin/ffmpeg
+
+# Stage 5: Minimal Debian Trixie runtime image with CA certs, timezone data, FFmpeg, and non-root user.
 FROM debian:trixie-slim
 
 ARG OCI_SOURCE="https://github.com/nchapman/tacet"
@@ -56,7 +81,9 @@ LABEL org.opencontainers.image.title="tacet" \
       org.opencontainers.image.source="${OCI_SOURCE}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg gosu tzdata \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl gosu tzdata \
+        libopus0 libsoxr0 libmp3lame0 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 tacet \
     && useradd -u 1000 -g tacet -d /data -s /usr/sbin/nologin tacet \
@@ -65,6 +92,7 @@ RUN apt-get update \
 
 COPY --from=rust-builder /out-tacet /usr/local/bin/tacet
 COPY --from=model-baker /baked /opt/tacet/bundles
+COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
