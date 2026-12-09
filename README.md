@@ -125,7 +125,7 @@ Every CLI flag can also be set via an environment variable. Explicit CLI flags a
 | `--stream-mode` | `TACET_STREAM_MODE` | `relay` | Default Qobuz delivery mode: `relay` or `direct` |
 | `--cors-origin` | `TACET_CORS_ORIGIN` | *(desktop origins)* | Override the default packaged desktop origins (`tauri://localhost` and `http://tauri.localhost`) with one external client origin |
 | `--event-log` | `TACET_EVENT_LOG` | *(empty)* | Path (or `-` for stderr) to write raw JSONL playback/GENA/poll/SSE events |
-| `--transcode-cache-mb` | `TACET_TRANSCODE_CACHE_MB` | `2048` | Max megabytes of the LRU transcode output cache under `<data-dir>/cache/transcode`; completed lossy transcodes are reused on replay and served with seek/Range support (`0` disables) |
+| `--transcode-cache-mb` | `TACET_TRANSCODE_CACHE_MB` | `512` | Max megabytes of the LRU transcode output cache under `<data-dir>/cache/transcode`; completed lossy transcodes are reused on replay and served with seek/Range support (`0` disables) |
 | *(Docker only)* | `PUID` / `PGID` | `1000` | UID/GID used by the container entrypoint when dropping root privileges |
 
 Environment-only variables (no CLI flag):

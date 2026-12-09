@@ -64,7 +64,7 @@ struct Cli {
     event_log: String,
 
     /// Max megabytes for the LRU transcode output cache (0 disables it)
-    #[arg(long, env = "TACET_TRANSCODE_CACHE_MB", default_value_t = 2048)]
+    #[arg(long, env = "TACET_TRANSCODE_CACHE_MB", default_value_t = 512)]
     transcode_cache_mb: u64,
 }
 
