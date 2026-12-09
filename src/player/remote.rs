@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
@@ -51,6 +51,9 @@ pub(super) struct RemotePlayerState {
     pub(super) replaced_tx: Option<oneshot::Sender<()>>,
     pub(super) pending: HashMap<String, oneshot::Sender<CmdResult>>,
     pub(super) grace_task: Option<JoinHandle<()>>,
+    /// Last time the engine proved liveness (stream attach or state report),
+    /// used to spot owner streams whose client connection died silently.
+    pub(super) last_alive_at: Instant,
 }
 
 /// Server interface used to build absolute media URLs for a player at `host`.
@@ -119,6 +122,7 @@ impl RemotePlayer {
                     ..Default::default()
                 },
                 stream_id: 0,
+                last_alive_at: Instant::now(),
                 cmd_tx: None,
                 replaced_tx: None,
                 pending: HashMap::new(),
@@ -205,6 +209,7 @@ impl RemotePlayer {
                 t.abort();
             }
             st.stream_id += 1;
+            st.last_alive_at = Instant::now();
             let id = st.stream_id;
             let prev = st.replaced_tx.replace(rep_tx);
             let old_tx = st.cmd_tx.replace(cmd_tx);
@@ -231,6 +236,15 @@ impl RemotePlayer {
             commands: cmd_rx,
             replaced: rep_rx,
         }
+    }
+
+    /// Whether a command stream is attached AND its engine reported liveness
+    /// recently. A client connection can die without the server noticing
+    /// (e.g. a reverse proxy holding the upstream open); the periodic state
+    /// reports an actively playing engine sends are what prove it is alive.
+    pub fn has_live_stream(&self, max_age: Duration) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cmd_tx.is_some() && st.last_alive_at.elapsed() <= max_age
     }
 
     pub(super) fn detach_stream(&self, stream_id: u64) -> (bool, Duration) {
@@ -271,6 +285,7 @@ impl RemotePlayer {
     pub fn report_state(&self, rep: StateReport) {
         let (ev, ack_tx) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_alive_at = Instant::now();
             let mut ev = DeviceEvent {
                 renderer_id: st.info.id.clone(),
                 service: SERVICE_AV_TRANSPORT.into(),

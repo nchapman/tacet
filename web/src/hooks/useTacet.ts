@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { tacetClient } from "../api/client";
+import { TacetAPIError, tacetClient } from "../api/client";
 import { radioSeedKey } from "../components/RadioButton";
 import type {
   AudioQuality,
@@ -82,6 +82,10 @@ export interface UseTacetOptions {
   defaultZoneId?: string | null;
   ignoredZoneIds?: readonly string[];
   onSnapshotZones?: (zones: ZoneSnapshot[]) => void;
+  /** Invoked when an action fails because the target renderer's connection is
+   *  gone (e.g. the browser player's owning tab closed). Return true after
+   *  recovering (promoting this tab to engine owner) to retry the action once. */
+  onRendererUnreachable?: (err: unknown) => Promise<boolean>;
 }
 
 export function useTacet(options?: UseTacetOptions | string | null) {
@@ -91,6 +95,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   const { defaultZoneId, ignoredZoneIds, onSnapshotZones } = opts;
   const onSnapshotZonesRef = useRef(onSnapshotZones);
   onSnapshotZonesRef.current = onSnapshotZones;
+  const onRendererUnreachableRef = useRef(opts.onRendererUnreachable);
+  onRendererUnreachableRef.current = opts.onRendererUnreachable;
   const [zones, setZones] = useState<ZoneSnapshot[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   // Manually added renderers (host-only). Unlike zones this includes entries whose
@@ -164,6 +170,26 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         onSuccess?.(result);
         return result;
       } catch (err) {
+        // A dead renderer connection can mean the local engine tab went away;
+        // let the caller recover (promote this tab) and retry the action once.
+        const recover = onRendererUnreachableRef.current;
+        if (
+          recover &&
+          err instanceof TacetAPIError &&
+          err.code === "RENDERER_ERROR" &&
+          err.message.includes("not connected")
+        ) {
+          try {
+            if (await recover(err)) {
+              const result = await fn();
+              onSuccess?.(result);
+              return result;
+            }
+          } catch (retryErr) {
+            setError(retryErr instanceof Error ? retryErr.message : String(retryErr));
+            return undefined;
+          }
+        }
         setError(err instanceof Error ? err.message : String(err));
         return undefined;
       }

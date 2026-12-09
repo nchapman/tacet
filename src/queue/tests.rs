@@ -2296,3 +2296,227 @@ async fn transfer_validation_rejects_self_missing_and_external_source() {
     ));
     mgr.close();
 }
+
+/// Mini harness for browser-player lifecycle tests: a real Registry +
+/// RemotePlayer whose command stream auto-acks like the web engine does.
+struct RefreshHarness {
+    mgr: Arc<Manager>,
+    reg: Arc<Registry>,
+    zone_id: String,
+    rp: Arc<crate::player::RemotePlayer>,
+    /// URLs delivered via set_uri commands, in order.
+    loads: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn setup_refresh_harness(player_id: &str) -> (RefreshHarness, tokio::task::JoinHandle<()>) {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Direct);
+    let mgr_reg = Arc::clone(&mgr);
+    let reg = Registry::new(
+        Some(Arc::new(move |c| mgr_reg.register_renderer(c))),
+        None,
+        None,
+    );
+    let r = reg
+        .register(
+            RegisterRequest {
+                player_id: player_id.into(),
+                name: "Browser".into(),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    let rp = reg.get(&r.zone_id, &r.token).unwrap();
+    let stream = rp.attach_stream();
+    let loads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ack_loop = spawn_engine_ack_loop(Arc::clone(&rp), stream.commands, Arc::clone(&loads));
+    (
+        RefreshHarness {
+            mgr,
+            reg,
+            zone_id: r.zone_id,
+            rp,
+            loads,
+        },
+        ack_loop,
+    )
+}
+
+fn spawn_engine_ack_loop(
+    rp: Arc<crate::player::RemotePlayer>,
+    mut commands: tokio::sync::mpsc::Receiver<crate::player::Command>,
+    loads: Arc<std::sync::Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(cmd) = commands.recv().await {
+            let url = cmd
+                .media
+                .as_ref()
+                .map(|m| m.url.clone())
+                .unwrap_or_default();
+            if cmd.cmd_type == "set_uri" && !url.is_empty() {
+                loads.lock().unwrap().push(url.clone());
+            }
+            let state = match cmd.cmd_type.as_str() {
+                "pause" => "PAUSED_PLAYBACK",
+                "stop" => "STOPPED",
+                _ => "PLAYING",
+            };
+            rp.report_state(StateReport {
+                cmd_id: cmd.id,
+                ok: Some(true),
+                state: state.into(),
+                track_uri: url.clone(),
+                ..Default::default()
+            });
+        }
+    })
+}
+
+/// A refreshed tab means: old stream detaches (music pauses everywhere), a new
+/// empty engine reattaches, and the next play must reload the current track
+/// instead of sending a bare play the empty engine rejects with "no track loaded".
+#[tokio::test]
+async fn detached_stream_pauses_active_zone_and_next_play_reloads_track() {
+    let (h, ack) = setup_refresh_harness("refresh1");
+    h.mgr
+        .set_queue(&h.zone_id, vec![test_track(1), test_track(2)], 0, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.mgr.zone_snapshot(&h.zone_id).unwrap().state,
+        PlaybackState::Playing
+    );
+    let loads_after_start = h.loads.lock().unwrap().len();
+    assert_eq!(loads_after_start, 1);
+
+    // Tab goes away: detach (like the SSE handler) and pause the zone.
+    assert!(
+        h.reg.detach_stream(&h.rp, 1),
+        "fresh stream id should detach"
+    );
+    h.mgr.player_stream_detached(&h.zone_id).await;
+    assert_eq!(
+        h.mgr.zone_snapshot(&h.zone_id).unwrap().state,
+        PlaybackState::Paused
+    );
+
+    // Refreshed tab reattaches with an empty engine.
+    let stream = h.rp.attach_stream();
+    drop(spawn_engine_ack_loop(
+        Arc::clone(&h.rp),
+        stream.commands,
+        Arc::clone(&h.loads),
+    ));
+
+    // Play must reload the track into the fresh engine, not just command it.
+    h.mgr.play(&h.zone_id).await.unwrap();
+    assert_eq!(
+        h.mgr.zone_snapshot(&h.zone_id).unwrap().state,
+        PlaybackState::Playing
+    );
+    assert_eq!(h.loads.lock().unwrap().len(), loads_after_start + 1);
+    h.mgr.close();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(10), ack).await;
+}
+
+/// Attaching a fresh engine to a paused zone reloads its current track parked
+/// paused (so seeks work), while an actively playing zone is left untouched.
+#[tokio::test]
+async fn resync_reloads_paused_zone_and_skips_playing_one() {
+    let (h, _ack) = setup_refresh_harness("resync1");
+    h.mgr
+        .set_queue(&h.zone_id, vec![test_track(1), test_track(2)], 0, true)
+        .await
+        .unwrap();
+    h.mgr.pause(&h.zone_id).await.unwrap();
+    assert_eq!(
+        h.mgr.zone_snapshot(&h.zone_id).unwrap().state,
+        PlaybackState::Paused
+    );
+
+    h.mgr.resync_player_controller(&h.zone_id).await;
+    // One extra set_uri, no play: the track is parked paused.
+    assert_eq!(h.loads.lock().unwrap().len(), 2);
+    assert_eq!(
+        h.mgr.zone_snapshot(&h.zone_id).unwrap().state,
+        PlaybackState::Paused
+    );
+
+    // Resume, then verify resync skips an actively playing zone.
+    h.mgr.play(&h.zone_id).await.unwrap();
+    let n = h.loads.lock().unwrap().len();
+    h.mgr.resync_player_controller(&h.zone_id).await;
+    assert_eq!(h.loads.lock().unwrap().len(), n);
+    h.mgr.close();
+}
+
+/// Browser player zones persist their queue like every other renderer kind,
+/// so a reaped zone restores its queue when the tab comes back.
+#[tokio::test]
+async fn player_zone_queue_survives_restart() {
+    use crate::upnp::{Controller, RendererInfo};
+    let cat = Catalog::new_in_memory(vec![]);
+    let mk = || RendererInfo {
+        id: "player:persist1".into(),
+        kind: "player".into(),
+        name: "Browser".into(),
+        ..Default::default()
+    };
+    struct StubPlayer(RendererInfo);
+    #[async_trait::async_trait]
+    impl Controller for StubPlayer {
+        fn info(&self) -> RendererInfo {
+            self.0.clone()
+        }
+        fn local_ip(&self) -> String {
+            "127.0.0.1".into()
+        }
+        async fn set_uri(&self, _: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_next_uri(&self, _: &crate::upnp::MediaItem) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn play(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn pause(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn seek(&self, _: std::time::Duration) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn status(&self) -> crate::upnp::Result<crate::upnp::TransportStatus> {
+            Ok(crate::upnp::TransportStatus::default())
+        }
+        async fn set_volume(&self, _: i32) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+        async fn set_mute(&self, _: bool) -> crate::upnp::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mgr1 = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    mgr1.register_renderer(Arc::new(StubPlayer(mk())));
+    let t1 = test_track(1);
+    let t2 = test_track(2);
+    mgr1.set_queue("player:persist1", vec![t1.clone(), t2], 0, false)
+        .await
+        .unwrap();
+    mgr1.close();
+
+    let mgr2 = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    mgr2.load_persisted_zones();
+    mgr2.register_renderer(Arc::new(StubPlayer(mk())));
+    let snap = mgr2.zone_snapshot("player:persist1").unwrap();
+    assert_eq!(snap.queue.len(), 2);
+    assert_eq!(snap.queue[0].track.id, t1.id);
+    assert_eq!(snap.current_index, 0);
+    mgr2.close();
+}

@@ -617,6 +617,9 @@ export class TacetClient {
       onConnected?: (info: { zoneId: string; streamId: number }) => void;
       onCommand?: (cmd: PlayerCommand) => void;
       onReplaced?: (reason: string) => void;
+      /** Another tab already owns the engine and is actively playing; this tab
+       *  should stay a pure controller instead of stealing the stream. */
+      onViewer?: (info: { zoneId: string }) => void;
       onError?: () => void;
     },
     token?: string,
@@ -651,6 +654,11 @@ export class TacetClient {
       const data = parse<{ reason?: string }>(ev);
       handlers.onReplaced?.(data?.reason ?? "replaced");
       es.close();
+    });
+    es.addEventListener("viewer", (ev: Event) => {
+      es.close();
+      const data = parse<{ zoneId: string }>(ev);
+      handlers.onViewer?.(data ?? { zoneId });
     });
     es.onerror = () => handlers.onError?.();
     return () => es.close();

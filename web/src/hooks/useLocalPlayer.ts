@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { ZoneSnapshot } from "@/api/types";
 import { type BrowserPlayerController, useBrowserPlayer } from "@/hooks/useBrowserPlayer";
 import { useNativePlayer } from "@/hooks/useNativePlayer";
@@ -52,6 +52,7 @@ export function useLocalPlayer() {
         rename: async () => {},
         unlockAudio: async () => {},
         reconnectNow: nativePlayer.reconnectNow,
+        promote: async () => null,
       };
     }
     if (nativePlayer.supported && nativePlayer.status === "fallback") {
@@ -93,8 +94,13 @@ export function useLocalPlayer() {
   // before POST /api/v1/players completes) must be ignored during active-zone
   // resolution so we never select a dead/unattached local endpoint.
   const staleLocalZoneIds = useMemo(() => {
+    // A viewer tab mirrors an actively playing owner, so its zone is live too;
+    // only "off"/failed sessions leave their zone to be treated as stale.
     const liveLocalId =
-      browserPlayer.enabled && browserPlayer.status === "connected" ? browserPlayer.zoneId : null;
+      browserPlayer.enabled &&
+      (browserPlayer.status === "connected" || browserPlayer.status === "viewer")
+        ? browserPlayer.zoneId
+        : null;
     return ownLocalZoneIds.filter((id) => id !== liveLocalId);
   }, [ownLocalZoneIds, browserPlayer.enabled, browserPlayer.status, browserPlayer.zoneId]);
 
@@ -107,9 +113,26 @@ export function useLocalPlayer() {
   const browserSyncRef = useRef(rawBrowserPlayer.syncWithServerZones);
   browserSyncRef.current = rawBrowserPlayer.syncWithServerZones;
 
+  // When a control action fails because the local engine is gone (owning tab
+  // closed), promote this viewer tab to engine owner so the retried action
+  // has somewhere to play. Never promotes when the browser player is off or
+  // suppressed by native desktop audio.
+  const handleRendererUnreachable = useCallback(async (_err: unknown): Promise<boolean> => {
+    if (nativePlayer.suppressBrowser) return false;
+    if (rawBrowserPlayer.status !== "viewer") return false;
+    const zoneId = await rawBrowserPlayer.promote();
+    return Boolean(zoneId);
+  }, [nativePlayer.suppressBrowser, rawBrowserPlayer]);
+  const handleRendererUnreachableRef = useRef(handleRendererUnreachable);
+  handleRendererUnreachableRef.current = handleRendererUnreachable;
+
   const tacet = useTacet({
     defaultZoneId: browserPlayer.zoneId,
     ignoredZoneIds: staleLocalZoneIds,
+    onRendererUnreachable: useCallback(
+      (err: unknown) => handleRendererUnreachableRef.current(err),
+      [],
+    ),
     onSnapshotZones: (snapZones) => {
       const zoneIds = new Set(snapZones.map((z) => z.zoneId));
       if (nativeSuppressRef.current) {

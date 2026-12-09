@@ -75,6 +75,7 @@ function browserPlayer(over: Partial<BrowserPlayerController> = {}): BrowserPlay
     rename: async () => {},
     unlockAudio: async () => {},
     reconnectNow: () => {},
+    promote: async () => null,
     ...over,
   };
 }

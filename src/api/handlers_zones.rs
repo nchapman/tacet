@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, Track};
 use crate::linkplay;
 use crate::player::{RegisterRequest, StateReport, UpdateRequest};
-use crate::queue::{AudioQuality, RepeatMode};
+use crate::queue::{AudioQuality, PlaybackState, RepeatMode};
 use crate::upnp::{self, Controller};
 
 use super::AppState;
@@ -1269,70 +1269,41 @@ pub async fn update_player(
     })))
 }
 
-pub async fn player_commands_sse(
-    State(st): State<Arc<AppState>>,
-    Path(zone_id): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> ApiResult<Response> {
-    if headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "CSRF_REJECTED",
-            "cross-site player command stream blocked",
-            false,
-        ));
-    }
-    let tok = extract_player_token(&headers, &q);
-    let rp = st.players.get(&zone_id, &tok)?;
-    let stream_handle = rp.attach_stream();
-    let stream_id = stream_handle.id;
-    let reg = Arc::clone(&st.players);
-    let rp_drop = Arc::clone(&rp);
+/// Detaches the player command stream when its SSE response ends, and pauses
+/// the zone if that stream was the live owner (tab closed or refreshed).
+struct PlayerDetachGuard {
+    reg: Arc<crate::player::Registry>,
+    rp: Arc<crate::player::RemotePlayer>,
+    stream_id: u64,
+    manager: Arc<crate::queue::Manager>,
+    zone_id: String,
+}
 
-    struct DetachGuard {
-        reg: Arc<crate::player::Registry>,
-        rp: Arc<crate::player::RemotePlayer>,
-        stream_id: u64,
-    }
-    impl Drop for DetachGuard {
-        fn drop(&mut self) {
-            self.reg.detach_stream(&self.rp, self.stream_id);
+impl Drop for PlayerDetachGuard {
+    fn drop(&mut self) {
+        // Only the current stream's detach pauses the zone: a replaced
+        // stream returns false and a fresh owner may already be attached.
+        if self.reg.detach_stream(&self.rp, self.stream_id) {
+            let mgr = Arc::clone(&self.manager);
+            let zid = self.zone_id.clone();
+            tokio::spawn(async move {
+                mgr.player_stream_detached(&zid).await;
+            });
         }
     }
-    let guard = DetachGuard {
-        reg,
-        rp: rp_drop,
-        stream_id,
-    };
+}
 
-    let zone_snap = st.manager.zone_snapshot(&zone_id).ok();
-    let mut connected_payload = serde_json::json!({
-        "zoneId": zone_id,
-        "streamId": stream_id,
-        "serverTime": chrono::Utc::now(),
-    });
-    if let Some(z) = zone_snap {
-        connected_payload["zone"] = serde_json::to_value(z).unwrap_or_default();
-    }
-    let connected = SseEvent::default()
-        .retry(Duration::from_secs(3))
-        .event("connected")
-        .data(connected_payload.to_string());
-
-    let shutdown = st.shutdown.clone();
-    let cmd_stream = futures_util::stream::unfold(
-        (
-            stream_handle.commands,
-            stream_handle.replaced,
-            guard,
-            shutdown,
-            false,
-        ),
+/// SSE event stream for an attached command stream: emits one `replaced`
+/// event when another tab takes over, otherwise relays commands until the
+/// server shuts down. The guard is consumed by the stream and dropped on
+/// completion, which detaches the stream.
+fn player_command_events(
+    handle: crate::player::CommandStream,
+    guard: PlayerDetachGuard,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> impl futures_util::Stream<Item = Result<axum::response::sse::Event, Infallible>> {
+    futures_util::stream::unfold(
+        (handle.commands, handle.replaced, guard, shutdown, false),
         |(mut cmds, mut replaced, guard, shutdown, done)| async move {
             if done {
                 return None;
@@ -1354,7 +1325,99 @@ pub async fn player_commands_sse(
                 }
             }
         },
+    )
+}
+
+/// One-line SSE response telling a newly attaching tab that another tab
+/// already owns an actively playing engine, so this tab should stay a pure
+/// controller instead of stealing the command stream and silencing the music.
+fn viewer_stream_response(zone_id: &str) -> Response {
+    let viewer = SseEvent::default()
+        .event("viewer")
+        .data(serde_json::json!({ "zoneId": zone_id }).to_string());
+    let body = futures_util::stream::once(async move { Ok::<_, Infallible>(viewer) });
+    let mut resp = Sse::new(body).into_response();
+    resp.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-accel-buffering"),
+        axum::http::HeaderValue::from_static("no"),
     );
+    resp
+}
+
+/// An actively playing engine POSTs its state every few seconds; a stream that
+/// stops proving liveness for this long is treated as dead (e.g. the client
+/// connection dropped without the server noticing).
+const OWNER_LIVENESS_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// True when a live engine stream is attached and its zone is actively
+/// playing — i.e. an engine tab whose music must not be interrupted by a
+/// newcomer.
+fn has_playing_owner(st: &AppState, rp: &crate::player::RemotePlayer, zone_id: &str) -> bool {
+    rp.has_live_stream(OWNER_LIVENESS_MAX_AGE)
+        && st
+            .manager
+            .zone_snapshot(zone_id)
+            .is_ok_and(|s| matches!(s.state, PlaybackState::Playing | PlaybackState::Buffering))
+}
+
+pub async fn player_commands_sse(
+    State(st): State<Arc<AppState>>,
+    Path(zone_id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "CSRF_REJECTED",
+            "cross-site player command stream blocked",
+            false,
+        ));
+    }
+    let tok = extract_player_token(&headers, &q);
+    let rp = st.players.get(&zone_id, &tok)?;
+    if has_playing_owner(&st, &rp, &zone_id) {
+        return Ok(viewer_stream_response(&zone_id));
+    }
+    let stream_handle = rp.attach_stream();
+    let stream_id = stream_handle.id;
+    // A refreshed tab re-registers and attaches a fresh, empty engine while the
+    // zone keeps its queue. Re-push the current track (paused) so transport
+    // commands work; no-op for idle zones and zones without a current track.
+    {
+        let mgr = Arc::clone(&st.manager);
+        let zid = zone_id.clone();
+        tokio::spawn(async move {
+            mgr.resync_player_controller(&zid).await;
+        });
+    }
+    let guard = PlayerDetachGuard {
+        reg: Arc::clone(&st.players),
+        rp: Arc::clone(&rp),
+        stream_id,
+        manager: Arc::clone(&st.manager),
+        zone_id: zone_id.clone(),
+    };
+
+    let zone_snap = st.manager.zone_snapshot(&zone_id).ok();
+    let mut connected_payload = serde_json::json!({
+        "zoneId": zone_id,
+        "streamId": stream_id,
+        "serverTime": chrono::Utc::now(),
+    });
+    if let Some(z) = zone_snap {
+        connected_payload["zone"] = serde_json::to_value(z).unwrap_or_default();
+    }
+    let connected = SseEvent::default()
+        .retry(Duration::from_secs(3))
+        .event("connected")
+        .data(connected_payload.to_string());
+
+    let cmd_stream = player_command_events(stream_handle, guard, st.shutdown.clone());
 
     let full =
         futures_util::stream::once(async move { Ok::<_, Infallible>(connected) }).chain(cmd_stream);

@@ -539,4 +539,37 @@ mod tests {
         };
         assert!(got_replaced, "replaced signal must win over command EOF");
     }
+
+    #[tokio::test]
+    async fn stream_liveness_requires_recent_engine_activity() {
+        let reg = Registry::new(None, None, None);
+        let r = reg
+            .register(
+                RegisterRequest {
+                    player_id: "liveness_test".into(),
+                    name: "Tab".into(),
+                    ..Default::default()
+                },
+                "",
+            )
+            .unwrap();
+        let rp = reg.get(&r.zone_id, &r.token).unwrap();
+        // No stream attached: nothing to defer to.
+        assert!(!rp.has_live_stream(Duration::from_secs(15)));
+
+        let _stream = rp.attach_stream();
+        // Attaching counts as a liveness proof.
+        assert!(rp.has_live_stream(Duration::from_secs(15)));
+        // A zero tolerance window treats even a just-attached stream as stale.
+        assert!(!rp.has_live_stream(Duration::ZERO));
+
+        // State reports keep the stream considered live.
+        rp.report_state(crate::player::StateReport {
+            cmd_id: String::new(),
+            ok: Some(true),
+            state: "PLAYING".into(),
+            ..Default::default()
+        });
+        assert!(rp.has_live_stream(Duration::from_secs(15)));
+    }
 }

@@ -811,6 +811,7 @@ impl Manager {
             let need_load = !resuming_external
                 && (st == PlaybackState::Idle
                     || st == PlaybackState::Stopped
+                    || zi.engine_dirty
                     || (st != PlaybackState::Paused && zi.current_uri.is_empty()));
             (Arc::clone(&zi.ctrl), need_load)
         };
@@ -843,6 +844,104 @@ impl Manager {
             self.emit("zone.playback", zone_id, &pb);
         }
         Ok(self.snapshot_zone(zone_id, &z))
+    }
+
+    /// Re-syncs a freshly attached remote (browser/desktop) player engine when
+    /// the zone sits paused with a queued track. After a tab refresh the engine
+    /// is empty while the zone still holds the queue, so seeks would hit a dead
+    /// element; reload the current track into the engine and park it paused —
+    /// playback resumes on the next explicit play, same as after the owning tab
+    /// was closed. Skips playing zones: an attach during active playback never
+    /// reaches here (the handler defers to the live owner), and if a play just
+    /// beat us here the engine already has media.
+    pub async fn resync_player_controller(&self, zone_id: &str) {
+        let Some(z) = self.get_zone(zone_id) else {
+            return;
+        };
+        let _op = z.op_mu.lock().await;
+        let Some((ctrl, item, quality)) = Self::paused_current_for_resync(&z) else {
+            return;
+        };
+        let Ok((media, eff_q)) = self.build_media_item(&item.track, &ctrl, quality).await else {
+            tracing::debug!(zone_id, "player resync: media build failed");
+            return;
+        };
+        // set_uri loads the element without autoplaying; the track stays paused
+        // until an explicit play command arrives.
+        if ctrl.set_uri(&media).await.is_err() {
+            tracing::debug!(zone_id, "player resync: set_uri failed");
+            return;
+        }
+        let pb = {
+            let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+            zi.current_uri = media.url.clone();
+            zi.active_quality = Some(eff_q);
+            zi.user_stopped = false;
+            zi.engine_dirty = false;
+            zi.loaded_at = Instant::now();
+            zi.status.state = "PAUSED_PLAYBACK".into();
+            zi.status.position = Duration::ZERO;
+            zi.status.duration = media.duration;
+            zi.position_updated_at = Utc::now();
+            zi.last_command_at = Instant::now();
+            zi.next_preloaded = false;
+            zi.next_uri.clear();
+            zi.next_index = -1;
+            zi.revision += 1;
+            self.make_playback_event(zone_id, &zi)
+        };
+        self.emit("zone.playback", zone_id, &pb);
+        tracing::info!(zone_id, "player reattached: reloaded current track paused");
+    }
+
+    /// Snapshot for [`Self::resync_player_controller`]: the current track of a
+    /// paused zone that has one loaded, else None.
+    fn paused_current_for_resync(z: &Zone) -> Option<(Arc<dyn Controller>, Item, AudioQuality)> {
+        let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(
+            PlaybackState::normalize(&zi.status.state),
+            PlaybackState::Paused
+        ) || zi.external_track.is_some()
+            || zi.current_index < 0
+            || zi.current_index as usize >= zi.queue.len()
+        {
+            return None;
+        }
+        Some((
+            Arc::clone(&zi.ctrl),
+            zi.queue[zi.current_index as usize].clone(),
+            zi.audio_quality,
+        ))
+    }
+
+    /// Stops playback bookkeeping when a player's command stream dies (tab
+    /// closed or refreshed). The owning engine is gone, so a zone that still
+    /// reads as playing flips to paused and every controller tab sees the
+    /// truth; the engine must reload media before the next play. No-op when
+    /// another stream has already taken over (replaced stream).
+    pub async fn player_stream_detached(&self, zone_id: &str) {
+        let Some(z) = self.get_zone(zone_id) else {
+            return;
+        };
+        let _op = z.op_mu.lock().await;
+        let pb = {
+            let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+            zi.engine_dirty = true;
+            let was_active = matches!(
+                PlaybackState::normalize(&zi.status.state),
+                PlaybackState::Playing | PlaybackState::Buffering
+            );
+            if !was_active {
+                return;
+            }
+            zi.status.state = "PAUSED_PLAYBACK".into();
+            zi.position_updated_at = Utc::now();
+            zi.last_command_at = Instant::now();
+            zi.revision += 1;
+            self.make_playback_event(zone_id, &zi)
+        };
+        self.emit("zone.playback", zone_id, &pb);
+        tracing::info!(zone_id, "player stream detached: playback paused");
     }
 
     pub async fn pause(&self, zone_id: &str) -> Result<ZoneSnapshot> {
@@ -1752,6 +1851,7 @@ impl Manager {
             zi.external_track = None;
             zi.external_artwork_url = None;
             zi.restored_unplayed = false;
+            zi.engine_dirty = false;
             zi.active_quality = Some(eff_q);
             zi.user_stopped = false;
             zi.loaded_at = Instant::now();

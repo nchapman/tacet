@@ -1023,6 +1023,7 @@ mod tests {
             external_track: None,
             external_artwork_url: None,
             restored_unplayed: false,
+            engine_dirty: false,
         }
     }
 

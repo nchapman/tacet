@@ -54,7 +54,14 @@ export function savePlayerToken(token: string): void {
   }
 }
 
-export type BrowserPlayerStatus = "off" | "connecting" | "connected" | "reconnecting";
+export type BrowserPlayerStatus =
+  | "off"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  /** Zone registered but another tab owns the engine (actively playing);
+   *  this tab only controls the zone until the owner goes away. */
+  | "viewer";
 
 function loadOrCreatePlayerId(): string {
   try {
@@ -122,6 +129,9 @@ export interface BrowserPlayerController {
   rename: (nextName: string) => Promise<void>;
   unlockAudio: () => Promise<void>;
   reconnectNow: () => void;
+  /** Take engine ownership from a viewer state (e.g. user pressed play).
+   *  Resolves with the zone id, or null when registration failed. */
+  promote: () => Promise<string | null>;
   /** Re-attach when main server SSE confirms the server is live and our zone is missing. */
   syncWithServerZones?: (zoneIds: ReadonlySet<string>) => void;
 }
@@ -135,6 +145,10 @@ export interface UseBrowserPlayerOptions {
 
 const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 4000] as const;
 const MAX_REGISTER_RETRIES = 6;
+/** Cap on how long promote() waits for its command stream to attach. */
+const PROMOTE_SETTLE_TIMEOUT_MS = 5000;
+/** How often a deferred viewer tab re-checks whether it should take over. */
+const VIEWER_RETRY_MS = 15000;
 
 export function isRetryableRegistrationError(err: unknown): boolean {
   if (err instanceof TacetAPIError) {
@@ -161,9 +175,18 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
   const engineRef = useRef<BrowserAudioEngine | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
   const reregisterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // While deferred as a viewer, re-check ownership periodically: the owning
+  // tab may die (or this deferral itself may have been against a stale
+  // stream), and the zone must not stay parked on a dead engine.
+  const viewerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptRef = useRef(0);
   const retryExhaustedRef = useRef(false);
   const connectGenRef = useRef(0);
+  // Settles when the current connection's command stream attaches
+  // ("connected") or is deferred to a live owner ("viewer"). promote() waits
+  // on it so a retried action only fires once the server can route commands.
+  const streamSettledRef = useRef<(() => void) | null>(null);
+  const streamSettledPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
   const statusRef = useRef<BrowserPlayerStatus>(status);
@@ -180,6 +203,10 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     if (reregisterTimerRef.current !== null) {
       clearTimeout(reregisterTimerRef.current);
       reregisterTimerRef.current = null;
+    }
+    if (viewerRetryTimerRef.current !== null) {
+      clearTimeout(viewerRetryTimerRef.current);
+      viewerRetryTimerRef.current = null;
     }
     unsubRef.current?.();
     unsubRef.current = null;
@@ -292,6 +319,11 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
         }
 
         const activeEngine = engine;
+        let settleStream: (() => void) | null = null;
+        streamSettledPromiseRef.current = new Promise<void>((resolve) => {
+          settleStream = resolve;
+        });
+        streamSettledRef.current = () => settleStream?.();
         unsubRef.current = tacetClient.subscribePlayerCommands(reg.zoneId, {
           onConnected: () => {
             if (gen !== connectGenRef.current) return;
@@ -301,8 +333,40 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
               clearTimeout(reregisterTimerRef.current);
               reregisterTimerRef.current = null;
             }
+            if (viewerRetryTimerRef.current !== null) {
+              clearTimeout(viewerRetryTimerRef.current);
+              viewerRetryTimerRef.current = null;
+            }
             setStatus("connected");
             setError(null);
+            settleStream?.();
+          },
+          onViewer: () => {
+            if (gen !== connectGenRef.current) return;
+            settleStream?.();
+            // A live owner is actively playing in another tab. Keep the zone
+            // registered but drop the local engine; the server defers all
+            // command routing to the owner until that stream dies.
+            unsubRef.current?.();
+            unsubRef.current = null;
+            engineRef.current?.dispose();
+            engineRef.current = null;
+            setStatus("viewer");
+            setError(null);
+            // Re-check periodically: if the owner disappears or this deferral
+            // was against a stale stream, the next attempt attaches and this
+            // tab becomes the engine owner again.
+            if (viewerRetryTimerRef.current === null) {
+              viewerRetryTimerRef.current = setTimeout(
+                () => {
+                  viewerRetryTimerRef.current = null;
+                  if (gen === connectGenRef.current && loadEnabled()) {
+                    void connect(loadPlayerName(), false, false);
+                  }
+                },
+                VIEWER_RETRY_MS,
+              );
+            }
           },
           onCommand: (cmd) => {
             if (gen !== connectGenRef.current) return;
@@ -312,6 +376,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
             if (gen !== connectGenRef.current) return;
             // Another tab in this browser took over the player session; stop
             // locally without persisting "0" so the active tab stays enabled.
+            settleStream?.();
             retryExhaustedRef.current = false;
             stopSession();
             setEnabled(false);
@@ -486,11 +551,28 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     await engineRef.current?.resumeFromGesture();
   }, []);
 
+  const promote = useCallback(async (): Promise<string | null> => {
+    // Viewer tabs promote on explicit user intent (e.g. pressing play after the
+    // owning tab went away). A full connect re-attaches the command stream;
+    // the server hands ownership over because no live owner is playing.
+    const zoneId = await connect(loadPlayerName(), false, false);
+    if (zoneId === null) return null;
+    // Registration alone does not attach the engine stream — wait until the
+    // server has actually routed us (attached, or deferred to a revived
+    // owner) so the caller's retried action is not fired into the void.
+    await Promise.race([
+      streamSettledPromiseRef.current,
+      new Promise<void>((resolve) => setTimeout(resolve, PROMOTE_SETTLE_TIMEOUT_MS)),
+    ]);
+    return zoneId;
+  }, [connect]);
+
   const reconnectNow = useCallback(() => {
     if (
       suppressedRef.current ||
       !loadEnabled() ||
       statusRef.current === "connecting" ||
+      statusRef.current === "viewer" ||
       reregisterTimerRef.current !== null ||
       reconnectAttemptRef.current >= MAX_REGISTER_RETRIES
     ) {
@@ -502,10 +584,24 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
 
   const syncWithServerZones = useCallback(
     (zoneIds: ReadonlySet<string>) => {
+      // A viewer whose zone left the server (restart, grace reaping) must
+      // re-register: its transport actions would fail with ZONE_NOT_FOUND.
+      const zid = zoneIdRef.current;
+      if (
+        statusRef.current === "viewer" &&
+        !suppressedRef.current &&
+        loadEnabled() &&
+        zid &&
+        !zoneIds.has(zid)
+      ) {
+        void connect(loadPlayerName(), false, false);
+        return;
+      }
       if (
         suppressedRef.current ||
         !loadEnabled() ||
         statusRef.current === "connecting" ||
+        statusRef.current === "viewer" ||
         reregisterTimerRef.current !== null
       ) {
         return;
@@ -520,7 +616,6 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
         void connect(loadPlayerName(), false, false);
         return;
       }
-      const zid = zoneIdRef.current;
       if (enabledRef.current && zid && !zoneIds.has(zid)) {
         reconnectNow();
       }
@@ -541,6 +636,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
     rename,
     unlockAudio,
     reconnectNow,
+    promote,
     syncWithServerZones,
   };
 }

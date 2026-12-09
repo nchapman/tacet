@@ -452,6 +452,83 @@ describe("useBrowserPlayer (hook)", () => {
     expect(window.localStorage.getItem(ENABLED_KEY)).not.toBe("0");
   });
 
+  it("becomes a viewer when another tab owns an actively playing engine", async () => {
+    await render();
+    await connectSession();
+    await act(async () => {
+      cmdHandlers.onViewer?.({ zoneId: "player:abc" });
+    });
+    expect(state!.status).toBe("viewer");
+    // The zone stays registered so the tab can still control it…
+    expect(state!.zoneId).toBe("player:abc");
+    expect(state!.enabled).toBe(true);
+    // …but no local engine session is kept, and reconnect logic must not fight
+    // the server's deferral.
+    expect(unsub).toHaveBeenCalled();
+    await act(async () => {
+      state!.reconnectNow();
+    });
+    expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(1);
+  });
+
+  it("promote() re-attaches the engine from viewer state", async () => {
+    await render();
+    await connectSession();
+    await act(async () => {
+      cmdHandlers.onViewer?.({ zoneId: "player:abc" });
+    });
+    expect(state!.status).toBe("viewer");
+    // promote() only resolves once its command stream attaches, so a caller
+    // retrying a failed action is not fired before the server can route it.
+    let promoted: string | null = null;
+    let settled = false;
+    await act(async () => {
+      const pending = state!.promote().then((zid) => {
+        promoted = zid;
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(settled).toBe(false);
+      cmdHandlers.onConnected?.({ zoneId: "player:abc", streamId: 2 });
+      await pending;
+    });
+    expect(promoted).toBe("player:abc");
+    expect(settled).toBe(true);
+    expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(2);
+    expect(state!.status).toBe("connected");
+  });
+
+  it("viewer re-checks ownership after the retry interval and takes over on success", async () => {
+    await render();
+    await connectSession();
+    await act(async () => {
+      cmdHandlers.onViewer?.({ zoneId: "player:abc" });
+    });
+    expect(state!.status).toBe("viewer");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    // The retry re-registers and re-subscribes; once it connects the tab is
+    // the engine owner again.
+    expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(2);
+    await connectSession();
+    expect(state!.status).toBe("connected");
+  });
+
+  it("viewer re-registers when the server no longer knows its zone", async () => {
+    await render();
+    await connectSession();
+    await act(async () => {
+      cmdHandlers.onViewer?.({ zoneId: "player:abc" });
+    });
+    await act(async () => {
+      state!.syncWithServerZones?.(new Set(["player:someone-else"]));
+    });
+    expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(2);
+    await connectSession();
+    expect(state!.status).toBe("connected");
+  });
+
   it("suppressed mode keeps the player unregistered and unregisters when native audio takes over", async () => {
     await render({ suppressed: true });
     expect(tacetClient.registerPlayer).not.toHaveBeenCalled();

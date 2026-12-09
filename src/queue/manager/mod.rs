@@ -64,6 +64,12 @@ pub(super) struct ZoneInner {
     /// Lets a renderer still playing our restored queue keep Tacet's rich Track, without treating
     /// a freshly-queued, never-started zone as owning playback. Cleared on first load.
     pub(super) restored_unplayed: bool,
+    /// True when the controller's engine has no media loaded — e.g. a browser
+    /// player tab refreshed or closed and reattached with an empty engine.
+    /// Forces the next play to (re)load the current track instead of sending a
+    /// bare play command the engine would reject with "no track loaded".
+    /// Cleared whenever media is loaded onto the engine.
+    pub(super) engine_dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,9 +354,6 @@ impl Manager {
             let zones = self.zones.read().unwrap_or_else(|e| e.into_inner());
             for (zid, z) in zones.iter() {
                 let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if zi.ctrl.info().kind == "player" {
-                    continue;
-                }
                 if zi.queue.is_empty() && zi.repeat == RepeatMode::Off && !zi.shuffle {
                     out.remove(zid);
                 } else {
@@ -559,15 +562,12 @@ impl Manager {
                     .and_then(|s| s.audio_quality)
                     .and_then(|q| AudioQuality::parse(&q))
                     .unwrap_or(AudioQuality::Original);
-                let restored = if info.kind != "player" {
-                    self.saved_queues
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&zone_id)
-                        .cloned()
-                } else {
-                    None
-                };
+                let restored = self
+                    .saved_queues
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&zone_id)
+                    .cloned();
                 let had_persisted_queue = restored.is_some();
                 let (queue, original_queue, current_index, shuffle, repeat) = match restored {
                     Some(pq) => {
@@ -620,6 +620,7 @@ impl Manager {
                         external_track: None,
                         external_artwork_url: None,
                         restored_unplayed: had_persisted_queue,
+                        engine_dirty: false,
                     }),
                 });
                 g.insert(zone_id.clone(), z);
