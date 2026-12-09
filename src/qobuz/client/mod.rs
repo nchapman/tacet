@@ -56,7 +56,8 @@ pub(super) struct ClientInner {
     pub(super) user_name: String,
     pub(super) subscription: String,
     pub(super) format_id: i32,
-    pub(super) url_cache: HashMap<i64, StreamInfo>,
+    /// Signed stream URLs keyed by `(track_id, format_id)`.
+    pub(super) url_cache: HashMap<(i64, i32), StreamInfo>,
     pub(super) track_cache: HashMap<i64, Track>,
 }
 
@@ -160,6 +161,12 @@ impl Client {
     pub fn max_quality(&self) -> String {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         quality_label(g.format_id).into()
+    }
+
+    /// Configured max-quality format id (the ceiling for any per-stream request).
+    pub fn configured_format(&self) -> i32 {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.format_id
     }
 
     pub fn set_max_quality(&self, quality: &str) -> Result<()> {

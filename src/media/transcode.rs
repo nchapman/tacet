@@ -9,6 +9,8 @@ use tokio::sync::Semaphore;
 
 use crate::library::Track;
 
+use super::transcode_cache::CacheWriter;
+
 #[derive(Debug, Clone, Default)]
 pub struct TranscoderInfo {
     pub ffmpeg_path: Option<PathBuf>,
@@ -339,17 +341,28 @@ pub struct StreamRange {
     pub max_pad_bytes: u64,
 }
 
+/// Where a transcode's output can be cached: the LRU cache plus a stable identity
+/// for the source (local file path+stamp, or Qobuz track id + source format).
+pub struct CacheTarget<'a> {
+    pub cache: Arc<super::transcode_cache::TranscodeCache>,
+    pub identity: &'a str,
+}
+
 /// Spawns `ffmpeg` to transcode `input` (file path or HTTPS URL) according to `spec`
 /// and streams stdout chunks into an `axum::body::Body`.
 ///
 /// Pre-reads the first chunk before returning `Ok(Body)` so immediate ffmpeg errors
 /// surface as HTTP 502 instead of an empty 200/206 response. Kills/reaps `ffmpeg`
 /// immediately if the HTTP client disconnects (`tx.closed()`).
+///
+/// When `tee` is provided, output bytes are also written to its temp file; the file
+/// is committed only if the stream runs to clean EOF, otherwise discarded.
 pub async fn spawn_ffmpeg_stream(
     ffmpeg_path: &Path,
     input: &str,
     spec: &TranscodeSpec,
     range: StreamRange,
+    tee: Option<CacheWriter>,
 ) -> std::io::Result<axum::body::Body> {
     let permit = tokio::time::timeout(
         Duration::from_secs(15),
@@ -439,7 +452,7 @@ pub async fn spawn_ffmpeg_stream(
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(16);
     tokio::spawn(async move {
         let _permit = permit;
-        pump_ffmpeg_stdout(child, stdout, first, range, tx).await;
+        pump_ffmpeg_stdout(child, stdout, first, range, tx, tee).await;
     });
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -477,31 +490,80 @@ async fn pump_ffmpeg_stdout(
     first: Vec<u8>,
     range: StreamRange,
     tx: tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+    mut tee: Option<CacheWriter>,
 ) {
-    let mut ok = true;
-    if !range.header_slice.is_empty() {
-        ok = tx
-            .send(Ok(bytes::Bytes::from(range.header_slice)))
-            .await
-            .is_ok();
-    }
     let mut pcm_written = first.len() as u64;
-    if ok && !first.is_empty() {
-        ok = tx.send(Ok(bytes::Bytes::from(first))).await.is_ok();
-    }
-
+    let mut ok = send_prelude(&range, &first, &tx, &mut tee).await;
     if ok {
-        pcm_written = stream_pcm_loop(&mut stdout, &tx, pcm_written, range.pcm_want).await;
-        if let Some(want) = range.pcm_want
-            && pcm_written < want
-            && want - pcm_written <= range.max_pad_bytes
-        {
-            pad_silence(&tx, want - pcm_written).await;
-        }
+        let (loop_bytes, clean) =
+            stream_pcm_loop(&mut stdout, &tx, pcm_written, range.pcm_want, &mut tee).await;
+        pcm_written += loop_bytes;
+        ok = clean;
+        pad_trailing_silence(&tx, range.pcm_want, pcm_written, range.max_pad_bytes).await;
     }
+    commit_transcode_cache(tee, ok).await;
 
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+/// Sends the WAV header (if any) and the pre-read first chunk, teeing the chunk to
+/// the cache writer. Returns false once the client is gone or a send fails.
+async fn send_prelude(
+    range: &StreamRange,
+    first: &[u8],
+    tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+    tee: &mut Option<CacheWriter>,
+) -> bool {
+    if !range.header_slice.is_empty()
+        && tx
+            .send(Ok(bytes::Bytes::from(range.header_slice.clone())))
+            .await
+            .is_err()
+    {
+        return false;
+    }
+    if first.is_empty() {
+        return true;
+    }
+    if tx
+        .send(Ok(bytes::Bytes::copy_from_slice(first)))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    if let Some(t) = tee.as_mut() {
+        t.write_chunk(first).await;
+    }
+    true
+}
+
+/// Pads up to `max_pad_bytes` of silence when ffmpeg ends slightly short of an
+/// exact-length WAV request.
+async fn pad_trailing_silence(
+    tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+    pcm_want: Option<u64>,
+    pcm_written: u64,
+    max_pad_bytes: u64,
+) {
+    if let Some(want) = pcm_want
+        && pcm_written < want
+        && want - pcm_written <= max_pad_bytes
+    {
+        pad_silence(tx, want - pcm_written).await;
+    }
+}
+
+/// Commits the cached copy only when the whole stream reached clean EOF; a client
+/// disconnect, read error, or poisoned writer discards the temp file instead.
+async fn commit_transcode_cache(tee: Option<CacheWriter>, clean: bool) {
+    if let Some(t) = tee.filter(|_| clean) {
+        match t.finish().await {
+            Ok(path) => tracing::debug!(?path, "transcode cache: committed entry"),
+            Err(e) => tracing::warn!(error = %e, "transcode cache: commit failed"),
+        }
+    }
 }
 
 async fn stream_pcm_loop(
@@ -509,21 +571,26 @@ async fn stream_pcm_loop(
     tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
     mut pcm_written: u64,
     pcm_want: Option<u64>,
-) -> u64 {
+    tee: &mut Option<CacheWriter>,
+) -> (u64, bool) {
+    // Returns `(bytes streamed this loop, clean)`. `clean` is true when ffmpeg's
+    // stdout ended at a natural boundary (EOF or the requested length); false on
+    // client disconnect or read error, which disqualifies the output for caching.
+    let start = pcm_written;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let cap = match pcm_want {
-            Some(want) if pcm_written >= want => break,
+            Some(want) if pcm_written >= want => return (pcm_written - start, true),
             Some(want) => ((want - pcm_written) as usize).min(buf.len()),
             None => buf.len(),
         };
         let read_res = tokio::select! {
             biased;
-            _ = tx.closed() => return pcm_written,
+            _ = tx.closed() => return (pcm_written - start, false),
             res = stdout.read(&mut buf[..cap]) => res,
         };
         match read_res {
-            Ok(0) => break,
+            Ok(0) => return (pcm_written - start, true),
             Ok(n) => {
                 pcm_written += n as u64;
                 if tx
@@ -531,16 +598,18 @@ async fn stream_pcm_loop(
                     .await
                     .is_err()
                 {
-                    return pcm_written;
+                    return (pcm_written - start, false);
+                }
+                if let Some(t) = tee.as_mut() {
+                    t.write_chunk(&buf[..n]).await;
                 }
             }
             Err(e) => {
                 let _ = tx.send(Err(e)).await;
-                return pcm_written;
+                return (pcm_written - start, false);
             }
         }
     }
-    pcm_written
 }
 
 async fn pad_silence(tx: &tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>, mut rem: u64) {

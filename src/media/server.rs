@@ -14,6 +14,8 @@ use url::Url;
 
 use crate::library::Catalog;
 use crate::qobuz::Client as QobuzClient;
+use crate::qobuz::types::parse_quality;
+use crate::queue::{AudioQuality, desired_qobuz_format};
 use crate::upnp::{DLNA_FEATURES_SEEKABLE, DLNA_FEATURES_TRANSCODED};
 
 use super::art::{
@@ -21,8 +23,10 @@ use super::art::{
     is_art_hash, parse_art_bucket,
 };
 use super::transcode::{
-    StreamRange, TranscodeSpec, detect_transcoder, parse_transcode_spec, spawn_ffmpeg_stream,
+    CacheTarget, StreamRange, TranscodeSpec, detect_transcoder, parse_transcode_spec,
+    spawn_ffmpeg_stream,
 };
+use super::transcode_cache::TranscodeCache;
 
 const MAX_REMOTE_ART_BYTES: usize = 10 << 20;
 
@@ -30,10 +34,15 @@ pub struct MediaHandler {
     catalog: Arc<Catalog>,
     qobuz: Option<Arc<QobuzClient>>,
     art: RwLockArt,
+    transcode_cache: Mutex<Option<Arc<TranscodeCache>>>,
+    probe_cache: Mutex<Vec<(String, crate::library::AudioProps)>>,
     relay_http: reqwest::Client,
     remote_art_http: reqwest::Client,
     prewarm_cancel: Mutex<Option<CancellationToken>>,
 }
+
+/// Max memoized probe results before oldest entries are evicted.
+const PROBE_CACHE_MAX: usize = 256;
 
 struct RwLockArt(std::sync::RwLock<Arc<ArtCache>>);
 
@@ -94,6 +103,8 @@ impl MediaHandler {
             catalog,
             qobuz,
             art: RwLockArt(std::sync::RwLock::new(ArtCache::new(None))),
+            transcode_cache: Mutex::new(None),
+            probe_cache: Mutex::new(Vec::new()),
             relay_http,
             remote_art_http,
             prewarm_cancel: Mutex::new(None),
@@ -102,6 +113,63 @@ impl MediaHandler {
 
     pub fn set_art_cache_dir(&self, dir: PathBuf) {
         self.art.set(ArtCache::new(Some(dir)));
+    }
+
+    /// Enables the LRU transcode output cache under `dir`. `max_bytes == 0` disables it.
+    /// Prunes stale entries immediately so restarts don't accumulate garbage.
+    /// Returns whether the cache is active.
+    pub fn set_transcode_cache(&self, dir: PathBuf, max_bytes: u64) -> bool {
+        let cache = TranscodeCache::new(dir, max_bytes);
+        if let Some(ref c) = cache {
+            c.prune();
+        }
+        let enabled = cache.is_some();
+        *self
+            .transcode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cache;
+        enabled
+    }
+
+    fn transcode_cache(&self) -> Option<Arc<TranscodeCache>> {
+        self.transcode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Total sample count for WAV transcode length calculation, memoized per
+    /// (path, size, mtime) so repeated WAV requests don't re-probe the same files.
+    async fn wav_total_samples(&self, path: &str) -> u64 {
+        let key = local_cache_identity(path).await;
+        if key == path {
+            // File is unreadable; probe_audio would fail anyway.
+            return 0;
+        }
+        if let Some((_, props)) = self
+            .probe_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, _)| *k == key)
+        {
+            return props.total_samples;
+        }
+        let owned = path.to_string();
+        let props = tokio::task::spawn_blocking(move || {
+            crate::library::probe_audio(std::path::Path::new(&owned))
+        })
+        .await
+        .unwrap_or_default();
+        {
+            let mut cache = self.probe_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(k, _)| k != &key);
+            if cache.len() >= PROBE_CACHE_MAX {
+                cache.remove(0);
+            }
+            cache.push((key, props.clone()));
+        }
+        props.total_samples
     }
 
     pub fn close(&self) {
@@ -183,12 +251,7 @@ impl MediaHandler {
             .unwrap_or("");
         let tc_info = detect_transcoder();
         let total_samples = if quality.trim().eq_ignore_ascii_case("wav") {
-            let fp = track.file_path.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::library::probe_audio(std::path::Path::new(&fp)).total_samples
-            })
-            .await
-            .unwrap_or(0)
+            self.wav_total_samples(&track.file_path).await
         } else {
             0
         };
@@ -205,8 +268,21 @@ impl MediaHandler {
                 return (StatusCode::SERVICE_UNAVAILABLE, "ffmpeg unavailable").into_response();
             };
             let seek_sec = query.get("t").and_then(|s| s.parse::<f64>().ok());
-            return serve_transcode(ffmpeg, &track.file_path, method, headers, &spec, seek_sec)
-                .await;
+            let cache_id = local_cache_identity(&track.file_path).await;
+            let target = self.transcode_cache().map(|c| CacheTarget {
+                cache: c,
+                identity: &cache_id,
+            });
+            return serve_transcode(
+                ffmpeg,
+                &track.file_path,
+                method,
+                headers,
+                &spec,
+                seek_sec,
+                target,
+            )
+            .await;
         }
 
         serve_local_file_range(method, &track.file_path, &track.mime, headers).await
@@ -228,7 +304,18 @@ impl MediaHandler {
         let Ok(track_id) = clean.parse::<i64>() else {
             return (StatusCode::BAD_REQUEST, "invalid qobuz track id").into_response();
         };
-        let info = match qb.stream_url(track_id).await {
+        // `src=<format>` caps the requested Qobuz format (sent by the queue manager for
+        // transcodes). Without it, lossy transcodes still default to CD-quality FLAC;
+        // passthrough uses the configured max quality.
+        let quality = query.get("q").map(String::as_str).unwrap_or("");
+        let src_format = match query.get("src").and_then(|s| parse_quality(s).ok()) {
+            Some(fid) => fid,
+            None => {
+                let eff = AudioQuality::parse(quality).unwrap_or(AudioQuality::Original);
+                desired_qobuz_format(eff, &crate::library::Track::default()).unwrap_or(0)
+            }
+        };
+        let info = match qb.stream_url_as(track_id, src_format).await {
             Ok(i) => i,
             Err(e) => {
                 tracing::warn!(error = %e, "qobuz stream URL lookup failed");
@@ -236,7 +323,6 @@ impl MediaHandler {
             }
         };
 
-        let quality = query.get("q").map(String::as_str).unwrap_or("");
         let container = query
             .get("container")
             .or_else(|| query.get("c"))
@@ -262,7 +348,15 @@ impl MediaHandler {
                 return (StatusCode::SERVICE_UNAVAILABLE, "ffmpeg unavailable").into_response();
             };
             let seek_sec = query.get("t").and_then(|s| s.parse::<f64>().ok());
-            return serve_transcode(ffmpeg, &info.url, method, headers, &spec, seek_sec).await;
+            // The resolved source format is part of the identity: switching the
+            // Qobuz max-quality setting changes what a given transcode consumes.
+            let cache_id = format!("qobuz:{track_id}:{}", info.format_id);
+            let target = self.transcode_cache().map(|c| CacheTarget {
+                cache: c,
+                identity: &cache_id,
+            });
+            return serve_transcode(ffmpeg, &info.url, method, headers, &spec, seek_sec, target)
+                .await;
         }
 
         if query
@@ -630,6 +724,7 @@ async fn serve_transcode(
     headers: &HeaderMap,
     spec: &TranscodeSpec,
     seek_sec: Option<f64>,
+    cache_target: Option<CacheTarget<'_>>,
 ) -> Response {
     let is_remote = input.starts_with("http://") || input.starts_with("https://");
     let seekable_wav = !is_remote
@@ -638,6 +733,32 @@ async fn serve_transcode(
         && spec.sample_rate > 0
         && spec.channels > 0
         && spec.bits_per_sample > 0;
+
+    // Only whole lossy outputs are cacheable: WAV is huge and already seekable, and
+    // seeked requests produce a fragment of the track that must not be reused.
+    let cacheable =
+        cache_target.is_some() && !seekable_wav && spec.quality != "wav" && seek_sec.is_none();
+    let cache_key = if cacheable {
+        cache_target
+            .as_ref()
+            .map(|t| TranscodeCache::key(t.identity, spec))
+    } else {
+        None
+    };
+    if let (Some(t), Some(key)) = (cache_target.as_ref(), cache_key.as_deref())
+        && let Some(hit) = t.cache.lookup(key).await
+    {
+        return serve_local_file_range(method, hit.to_string_lossy().as_ref(), spec.mime, headers)
+            .await;
+    }
+    let tee = if cacheable && method != Method::HEAD {
+        match (cache_target.as_ref(), cache_key.as_deref()) {
+            (Some(t), Some(k)) => t.cache.begin_write(k).await.ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     if !seekable_wav {
         if method == Method::HEAD {
@@ -653,7 +774,7 @@ async fn serve_transcode(
             seek_sec,
             ..Default::default()
         };
-        return match spawn_ffmpeg_stream(ffmpeg, input, spec, range).await {
+        return match spawn_ffmpeg_stream(ffmpeg, input, spec, range, tee).await {
             Ok(body) => {
                 dlna_headers_response(spec.mime, DLNA_FEATURES_TRANSCODED, spec.exact_length, body)
             }
@@ -753,9 +874,26 @@ async fn serve_seekable_wav(
         seek_sec,
         max_pad_bytes,
     };
-    match spawn_ffmpeg_stream(ffmpeg, input, spec, range).await {
+    match spawn_ffmpeg_stream(ffmpeg, input, spec, range, None).await {
         Ok(body) => build_resp(body),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("transcode failed: {e}")).into_response(),
+    }
+}
+
+/// Cache identity for a local file: path plus size/mtime so replacements on disk
+/// invalidate cached transcodes.
+async fn local_cache_identity(path: &str) -> String {
+    match tokio::fs::metadata(path).await {
+        Ok(m) => format!(
+            "{path}|{}|{}",
+            m.len(),
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ),
+        Err(_) => path.to_string(),
     }
 }
 

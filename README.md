@@ -10,7 +10,7 @@ A headless, self-hosted music server and control point for lossless hi-res playb
 ## Features
 
 - **Multi-zone playback** — discovers and controls UPnP/DLNA renderers (SSDP discovery, GENA events, gapless `SetNextAVTransportURI`), native Linkplay device queues (WiiM, Audio Pro, Arylic), Google Cast devices and speaker groups (mDNS), and browser or custom HTTP/SSE players.
-- **Bit-perfect by default, transcode when needed** — serves original `.flac`, `.wav`, `.aiff`, `.m4a`/ALAC, `.dsf`, `.mp3`, `.ogg`, and `.opus` files over HTTP with `Range` support, plus optional per-zone `ffmpeg` transcoding to WAV, Opus (96–256 kbps), or AAC-LC.
+- **Bit-perfect by default, transcode when needed** — serves original `.flac`, `.wav`, `.aiff`, `.m4a`/ALAC, `.dsf`, `.mp3`, `.ogg`, and `.opus` files over HTTP with `Range` support, plus optional per-zone `ffmpeg` transcoding to WAV, Opus (96–256 kbps), or AAC-LC. Completed lossy transcodes land in an LRU disk cache so replays are served instantly (and seekable) without re-encoding, and Qobuz streams request only the format a transcode actually needs instead of always pulling hi-res masters.
 - **Unified local + Qobuz library** — indexes local folders into SQLite (`library.db`) with live filesystem watching and scheduled incremental rescans, merged alongside synced Qobuz favorites, search, and artist discographies.
 - **Two Qobuz delivery modes** — `direct` hands signed HTTPS CDN URLs straight to your renderer (zero audio traffic through the server), or `relay` terminates TLS on the server and forwards untouched FLAC over plain LAN HTTP.
 - **Embedded web UI & REST/SSE API** — responsive React web remote served at `/`, backed by a versioned `/api/v1` API, live Server-Sent Events (`/api/v1/events`), and an OpenAPI 3.1 spec (`/api/v1/openapi.yaml`).
@@ -125,6 +125,7 @@ Every CLI flag can also be set via an environment variable. Explicit CLI flags a
 | `--stream-mode` | `TACET_STREAM_MODE` | `relay` | Default Qobuz delivery mode: `relay` or `direct` |
 | `--cors-origin` | `TACET_CORS_ORIGIN` | *(desktop origins)* | Override the default packaged desktop origins (`tauri://localhost` and `http://tauri.localhost`) with one external client origin |
 | `--event-log` | `TACET_EVENT_LOG` | *(empty)* | Path (or `-` for stderr) to write raw JSONL playback/GENA/poll/SSE events |
+| `--transcode-cache-mb` | `TACET_TRANSCODE_CACHE_MB` | `2048` | Max megabytes of the LRU transcode output cache under `<data-dir>/cache/transcode`; completed lossy transcodes are reused on replay and served with seek/Range support (`0` disables) |
 | *(Docker only)* | `PUID` / `PGID` | `1000` | UID/GID used by the container entrypoint when dropping root privileges |
 
 Environment-only variables (no CLI flag):

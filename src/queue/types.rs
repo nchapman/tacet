@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::library::{PlayContext, Track};
+use crate::qobuz::types::{FORMAT_FLAC_16_44, FORMAT_FLAC_24_96, FORMAT_FLAC_192};
 use crate::upnp::RendererInfo;
 
 #[derive(Debug, Error)]
@@ -198,6 +199,36 @@ pub fn transcoded_mime(quality: AudioQuality, container: &str) -> &'static str {
         "adts" | "aac" => "audio/aac",
         _ => "audio/ogg",
     }
+}
+
+/// Pick the Qobuz delivery format for a stream whose effective quality is known, so we
+/// never pull hi-res masters we are going to throw away. Returns `None` when the
+/// configured max quality should be used (bit-perfect passthrough / direct handoff).
+///
+/// - Lossy transcodes (Opus/AAC) only need CD-quality FLAC: the output is resampled
+///   to 48 kHz lossy regardless of the source resolution.
+/// - WAV transcodes request the format matching the track's own resolution, so a
+///   CD-quality track never downloads a hi-res master.
+pub fn desired_qobuz_format(requested: AudioQuality, track: &Track) -> Option<i32> {
+    if requested.is_opus() {
+        return Some(FORMAT_FLAC_16_44);
+    }
+    if requested == AudioQuality::Wav {
+        let sr = track.sample_rate;
+        let bd = track.bit_depth;
+        if sr <= 0 && bd <= 0 {
+            // Resolution unknown: defer to the configured max quality.
+            return None;
+        }
+        return Some(if sr > 96_000 || bd > 24 {
+            FORMAT_FLAC_192
+        } else if sr > 44_100 || bd > 16 {
+            FORMAT_FLAC_24_96
+        } else {
+            FORMAT_FLAC_16_44
+        });
+    }
+    None
 }
 
 fn sink_has_exact_codec(protocols: &[String], container_mime: &str, codec: &str) -> bool {
@@ -423,4 +454,65 @@ pub struct Event {
     pub event_type: String,
     pub zone_id: String,
     pub data: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(sr: i32, bd: i32) -> Track {
+        Track {
+            sample_rate: sr,
+            bit_depth: bd,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lossy_transcodes_request_cd_quality_qobuz_format() {
+        // Opus output is resampled to 48 kHz lossy regardless of source resolution,
+        // so hi-res Qobuz masters are wasted bandwidth.
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Opus256, &track(192_000, 24)),
+            Some(FORMAT_FLAC_16_44)
+        );
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Opus96, &track(0, 0)),
+            Some(FORMAT_FLAC_16_44)
+        );
+    }
+
+    #[test]
+    fn wav_transcode_matches_track_resolution() {
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Wav, &track(44_100, 16)),
+            Some(FORMAT_FLAC_16_44)
+        );
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Wav, &track(48_000, 16)),
+            Some(FORMAT_FLAC_24_96)
+        );
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Wav, &track(96_000, 24)),
+            Some(FORMAT_FLAC_24_96)
+        );
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Wav, &track(192_000, 24)),
+            Some(FORMAT_FLAC_192)
+        );
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Wav, &track(0, 24)),
+            Some(FORMAT_FLAC_24_96)
+        );
+        // Unknown resolution defers to the configured max quality.
+        assert_eq!(desired_qobuz_format(AudioQuality::Wav, &track(0, 0)), None);
+    }
+
+    #[test]
+    fn passthrough_uses_configured_max_quality() {
+        assert_eq!(
+            desired_qobuz_format(AudioQuality::Original, &track(192_000, 24)),
+            None
+        );
+    }
 }

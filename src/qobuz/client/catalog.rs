@@ -12,8 +12,8 @@ use super::{
 };
 use crate::qobuz::types::{
     Artist, ArtistDetail, QAlbum, QArtist, QDiscoverAudioInfo, QDiscoverRights, QImage, QTrack,
-    QobuzError, Result, SearchResult, StreamInfo, decode_qobuz_json, is_primary_artist_album_or_ep,
-    norm_match_key, normalize_sample_rate_hz,
+    QobuzError, Result, SearchResult, StreamInfo, clamp_format, decode_qobuz_json,
+    is_primary_artist_album_or_ep, norm_match_key, normalize_sample_rate_hz,
 };
 
 #[derive(Default)]
@@ -405,16 +405,25 @@ impl Client {
         String::new()
     }
 
+    /// Stream URL at the configured max quality.
     pub async fn stream_url(&self, track_id: i64) -> Result<StreamInfo> {
+        self.stream_url_as(track_id, 0).await
+    }
+
+    /// Stream URL for a specific requested format, clamped so it never exceeds the
+    /// configured max quality. `requested_format <= 0` selects the configured max.
+    pub async fn stream_url_as(&self, track_id: i64, requested_format: i32) -> Result<StreamInfo> {
         self.require_auth()?;
         let now = Instant::now();
         let (format_id, secrets) = {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = g.url_cache.get(&track_id) {
+            let format_id = clamp_format(requested_format, g.format_id);
+            let cache_key = (track_id, format_id);
+            if let Some(cached) = g.url_cache.get(&cache_key) {
                 if now < cached.expires_at {
                     return Ok(cached.clone());
                 }
-                g.url_cache.remove(&track_id);
+                g.url_cache.remove(&cache_key);
             }
             let mut secrets = Vec::with_capacity(1 + g.alt_secrets.len());
             if !g.app_secret.is_empty() {
@@ -425,7 +434,7 @@ impl Client {
                     secrets.push(s.clone());
                 }
             }
-            (g.format_id, secrets)
+            (format_id, secrets)
         };
 
         if secrets.is_empty() {
@@ -443,7 +452,7 @@ impl Client {
                     if i == 0 || primary_auth_failed {
                         g.app_secret = secret.clone();
                     }
-                    put_url_cache_locked(&mut g.url_cache, track_id, info.clone());
+                    put_url_cache_locked(&mut g.url_cache, (track_id, format_id), info.clone());
                     return Ok(info);
                 }
                 Err(e) => {
@@ -762,7 +771,11 @@ struct QArtistPageResp {
     similar_artists: Option<QPageSimilarWrap>,
 }
 
-fn put_url_cache_locked(cache: &mut HashMap<i64, StreamInfo>, track_id: i64, info: StreamInfo) {
+fn put_url_cache_locked(
+    cache: &mut HashMap<(i64, i32), StreamInfo>,
+    key: (i64, i32),
+    info: StreamInfo,
+) {
     let now = Instant::now();
     cache.retain(|_, v| now < v.expires_at);
     if cache.len() >= MAX_URL_CACHE_ENTRIES
@@ -770,7 +783,7 @@ fn put_url_cache_locked(cache: &mut HashMap<i64, StreamInfo>, track_id: i64, inf
     {
         cache.remove(&oldest_key);
     }
-    cache.insert(track_id, info);
+    cache.insert(key, info);
 }
 
 pub(crate) fn strip_bracketed_suffix(s: &str) -> &str {
@@ -898,6 +911,7 @@ mod match_tests {
 mod api_tests {
     use super::*;
     use crate::qobuz::client::{Client, Config};
+    use crate::qobuz::types::{FORMAT_FLAC_16_44, FORMAT_FLAC_192};
     use axum::Router;
     use axum::extract::Query;
     use axum::http::StatusCode;
@@ -1134,6 +1148,61 @@ mod api_tests {
         let again = c.stream_url(55).await.unwrap();
         assert_eq!(again.url, info.url);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_url_as_requests_per_format_cache_and_clamps_to_configured_max() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = {
+            let hits_c = Arc::clone(&hits);
+            let seen_c = Arc::clone(&seen);
+            Router::new().route(
+                "/track/getFileUrl",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let hits = Arc::clone(&hits_c);
+                    let seen = Arc::clone(&seen_c);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let fid = params.get("format_id").cloned().unwrap_or_default();
+                        seen.lock().unwrap().push(fid.clone());
+                        axum::Json(serde_json::json!({
+                            "url": format!("https://stream.example/{fid}.flac"),
+                            "mime_type": "audio/flac",
+                            "bit_depth": 16,
+                            "sampling_rate": 44.1,
+                            "duration": 300,
+                            "format_id": fid.parse::<i32>().unwrap_or(27)
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+        };
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+
+        // Explicit format 6 (CD FLAC) is requested and cached under (track, 6).
+        let info = c.stream_url_as(7, FORMAT_FLAC_16_44).await.unwrap();
+        assert_eq!(info.url, "https://stream.example/6.flac");
+        // Repeated request hits the per-format cache.
+        c.stream_url_as(7, FORMAT_FLAC_16_44).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Requested format 0 selects the configured max (27) as a separate entry.
+        let info = c.stream_url_as(7, 0).await.unwrap();
+        assert_eq!(info.url, "https://stream.example/27.flac");
+        c.stream_url_as(7, FORMAT_FLAC_192).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Lowering the configured max clears the cache; further over-max requests
+        // are clamped down to the new ceiling.
+        c.set_max_quality("flac_16_44").unwrap();
+        let info = c.stream_url_as(7, FORMAT_FLAC_192).await.unwrap();
+        assert_eq!(info.url, "https://stream.example/6.flac");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(*seen.lock().unwrap(), vec!["6", "27", "6"]);
         srv.abort();
     }
 

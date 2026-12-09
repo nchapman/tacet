@@ -19,12 +19,13 @@ use crate::library::{
 };
 use crate::media::detect_transcoder;
 use crate::qobuz::Client as QobuzClient;
+use crate::qobuz::types::quality_label;
 use crate::upnp::{Controller, GenaClient, MediaItem, RendererInfo, TransportStatus};
 
 use super::types::{
     AudioQuality, Event, Item, ItemsEvent, PlaybackEvent, PlaybackState, QueueError, RepeatMode,
     Result, StreamMode, ZoneErrorEvent, ZoneErrorPayload, ZoneSnapshot, check_endpoint_mime,
-    is_dsd_track, resolve_track_quality, transcoded_mime,
+    desired_qobuz_format, is_dsd_track, resolve_track_quality, transcoded_mime,
 };
 
 pub(super) struct ZoneInner {
@@ -1073,6 +1074,12 @@ impl Manager {
                 let mut u = format!("{base}/media/qobuz/{qid}.flac");
                 if eff_q.needs_transcode() {
                     append_transcode_params(&mut u, eff_q, container);
+                    // Ask for the cheapest Qobuz format that still feeds this transcode
+                    // well instead of always pulling the configured hi-res master.
+                    if let Some(fid) = desired_qobuz_format(eff_q, track) {
+                        u.push_str("&src=");
+                        u.push_str(quality_label(fid));
+                    }
                     mime = transcoded_mime(eff_q, container).into();
                     seekable = false;
                     transcoded = true;

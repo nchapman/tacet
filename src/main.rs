@@ -62,6 +62,10 @@ struct Cli {
     /// Optional path (or '-' for stderr) for structured JSONL event logging
     #[arg(long, env = "TACET_EVENT_LOG", default_value = "")]
     event_log: String,
+
+    /// Max megabytes for the LRU transcode output cache (0 disables it)
+    #[arg(long, env = "TACET_TRANSCODE_CACHE_MB", default_value_t = 2048)]
+    transcode_cache_mb: u64,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -188,6 +192,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.set_public_url(cli.public_url.trim());
     }
     state.media.set_art_cache_dir(cache_dir.join("art"));
+    let tc_cache_dir = cache_dir.join("transcode");
+    if state.media.set_transcode_cache(
+        tc_cache_dir.clone(),
+        cli.transcode_cache_mb.saturating_mul(1 << 20),
+    ) {
+        tracing::info!(
+            dir = ?tc_cache_dir,
+            max_mb = cli.transcode_cache_mb,
+            "transcode output cache enabled"
+        );
+    }
 
     // 5. Background workers, AutoScanner, initial scan, manual renderers, UPnP & Cast monitors
     start_background_workers(&catalog, &state, &data_dir);

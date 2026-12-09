@@ -46,6 +46,32 @@ pub fn quality_label(format_id: i32) -> &'static str {
     }
 }
 
+/// Quality ladder position (lower = cheaper/lower resolution). Unknown formats rank 0
+/// so they always lose clamps against known formats.
+pub fn format_rank(format_id: i32) -> u8 {
+    match format_id {
+        FORMAT_MP3_320 => 1,
+        FORMAT_FLAC_16_44 => 2,
+        FORMAT_FLAC_24_96 => 3,
+        FORMAT_FLAC_192 => 4,
+        _ => 0,
+    }
+}
+
+/// Returns `preferred` unless it is unset/unknown or outranks `ceiling`, in which
+/// case `ceiling` wins. `ceiling <= 0` means "no ceiling".
+pub fn clamp_format(preferred: i32, ceiling: i32) -> i32 {
+    if ceiling <= 0 {
+        return preferred.max(0);
+    }
+    let rank = format_rank(preferred);
+    if preferred <= 0 || rank == 0 || rank > format_rank(ceiling) {
+        ceiling
+    } else {
+        preferred
+    }
+}
+
 pub fn parse_quality(q: &str) -> Result<i32> {
     match q.trim().to_ascii_lowercase().as_str() {
         "mp3_320" => Ok(FORMAT_MP3_320),
@@ -1224,5 +1250,27 @@ mod tests {
 
         let empty: PersistedCredentials = serde_json::from_str("{}").unwrap();
         assert!(empty.app_id.is_empty() && empty.alt_secrets.is_empty());
+    }
+
+    #[test]
+    fn clamp_format_never_exceeds_ceiling() {
+        // Known formats are clamped to the configured max quality.
+        assert_eq!(
+            clamp_format(FORMAT_FLAC_192, FORMAT_FLAC_16_44),
+            FORMAT_FLAC_16_44
+        );
+        assert_eq!(
+            clamp_format(FORMAT_FLAC_24_96, FORMAT_MP3_320),
+            FORMAT_MP3_320
+        );
+        assert_eq!(
+            clamp_format(FORMAT_MP3_320, FORMAT_FLAC_16_44),
+            FORMAT_MP3_320
+        );
+        // Ceiling <= 0 means "no ceiling".
+        assert_eq!(clamp_format(FORMAT_FLAC_192, 0), FORMAT_FLAC_192);
+        // Unset/unrecognized requests fall back to the ceiling.
+        assert_eq!(clamp_format(0, FORMAT_FLAC_16_44), FORMAT_FLAC_16_44);
+        assert_eq!(clamp_format(99, FORMAT_MP3_320), FORMAT_MP3_320);
     }
 }
