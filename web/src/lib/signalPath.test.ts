@@ -187,7 +187,7 @@ describe("buildSignalPath", () => {
     expect(stages[0]).toMatchObject({
       title: "Qobuz Stream",
       detail: "FLAC 16-bit / 44.1 kHz",
-      meta: "Stereo · CD-quality source",
+      meta: "Stereo",
     });
   });
 

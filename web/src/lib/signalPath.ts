@@ -173,9 +173,6 @@ export function buildSignalPath({
   const transcodeSource = transcodePreferred
     ? clampQobuzFormat(transcodePreferred, qobuzMaxQuality)
     : null;
-  const sourceNote =
-    transcodeSource === "flac_16_44" ? "CD-quality source" : undefined;
-
   const stages: SignalPathStage[] = [
     {
       icon: isQobuz ? "cloud" : "hardDrive",
@@ -183,10 +180,9 @@ export function buildSignalPath({
       detail: transcodeSource
         ? QOBUZ_FORMAT_LABELS[transcodeSource]
         : sourceQuality || (isQobuz ? "Qobuz catalog" : "Local storage"),
-      meta:
-        transcodeSource
-          ? [fmtChannels(track.channels), sourceNote].filter(Boolean).join(" · ") || undefined
-          : sourceMeta || undefined,
+      meta: transcodeSource
+        ? fmtChannels(track.channels) || undefined
+        : sourceMeta || undefined,
       accent: isQobuz ? "sky" : "emerald",
     },
   ];
