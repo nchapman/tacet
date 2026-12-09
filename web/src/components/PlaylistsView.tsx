@@ -18,9 +18,15 @@ interface PlaylistsViewProps {
   qobuzConnected?: boolean;
   onOpenPlaylist: (playlistId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
+  onNotify?: (title: string, detail?: string) => void;
 }
 
-export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay }: PlaylistsViewProps) {
+export function PlaylistsView({
+  qobuzConnected,
+  onOpenPlaylist,
+  onPlay,
+  onNotify,
+}: PlaylistsViewProps) {
   const qc = useQueryClient();
   const addToPlaylist = useAddToPlaylist();
   const [sourceFilter, setSourceFilter] = useState<PlaylistSourceFilter>("all");
@@ -43,14 +49,18 @@ export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay }: Playli
           total: res.total,
         });
         void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
+        // Only real fetch failures report an error; throttled visits are silent.
+        if (res.error) {
+          onNotify?.("Qobuz Sync Failed", res.error);
+        }
       })
       .catch(() => {
-        // The local list is already rendered; sync failures stay silent.
+        // The local list is already rendered; transport failures stay silent.
       });
     return () => {
       cancelled = true;
     };
-  }, [qobuzConnected, qc]);
+  }, [qobuzConnected, qc, onNotify]);
 
   const allPlaylists = data?.playlists ?? [];
   const hasQobuz = allPlaylists.some((p) => p.source === "qobuz");
