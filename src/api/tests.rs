@@ -2680,6 +2680,7 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
         StreamMode::Relay,
     );
     let state = AppState::new(Arc::clone(&cat), Some(qb), mgr, None, String::new());
+    let throttle_holder = Arc::clone(&state);
     let app = build_router(state);
 
     // 1. Create hybrid playlist [qobuz:101, local:bootleg, qobuz:102] with syncToQobuz=true.
@@ -2754,7 +2755,11 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
             "album": { "id": "a1", "title": "Album", "artist": { "id": 1, "name": "Artist" } }
         }));
     }
+    // This test intentionally syncs twice back-to-back to prove idempotency;
+    // clear the on-demand throttle before each request so both actually fetch.
+    *throttle_holder.last_playlist_sync.lock().unwrap() = None;
     let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    *throttle_holder.last_playlist_sync.lock().unwrap() = None;
     let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
     let after_zero =
         json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
@@ -3201,4 +3206,37 @@ async fn group_create_rejects_hidden_member() {
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert_eq!(json_body(resp).await["error"]["code"], "ZONE_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn playlist_sync_endpoint_throttles_repeated_visits() {
+    let (base_url, _calls, _srv) = start_mock_qobuz_playlists_server().await;
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url,
+        app_id: "test_app".into(),
+        app_secret: "test_secret".into(),
+        auth_token: "test_token".into(),
+        ..Default::default()
+    });
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(
+        Arc::clone(&cat),
+        Some(Arc::clone(&qb)),
+        4320,
+        StreamMode::Relay,
+    );
+    let state = AppState::new(cat, Some(qb), mgr, None, String::new());
+    let app = build_router(state);
+
+    // First visit fetches from Qobuz.
+    let first = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    assert_eq!(first["synced"], 2);
+    assert_eq!(first["total"], 2);
+    assert!(first["error"].is_null());
+
+    // An immediate second visit is throttled: locally stored playlists come back
+    // with synced=0 instead of re-fetching (a re-fetch would report synced=2).
+    let second = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    assert_eq!(second["synced"], 0);
+    assert_eq!(second["total"], 2);
 }

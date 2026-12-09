@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListMusic, Loader2, Play, Plus, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { ListMusic, Loader2, Play, Plus } from "lucide-react";
+import { useEffect, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtTotalDuration } from "@/api/format";
 import type { PlaylistSummary, QueueSource } from "@/api/types";
@@ -9,7 +9,6 @@ import { useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/PageHeader";
-import { Tip } from "@/components/ui/tooltip";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -19,18 +18,39 @@ interface PlaylistsViewProps {
   qobuzConnected?: boolean;
   onOpenPlaylist: (playlistId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
-  onNotify?: (title: string, detail?: string) => void;
 }
 
-export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay, onNotify }: PlaylistsViewProps) {
+export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay }: PlaylistsViewProps) {
   const qc = useQueryClient();
   const addToPlaylist = useAddToPlaylist();
   const [sourceFilter, setSourceFilter] = useState<PlaylistSourceFilter>("all");
-  const [syncing, setSyncing] = useState(false);
   const { data, isLoading, error } = useQuery({
     queryKey: queryKeys.playlists.list(),
     queryFn: ({ signal }) => tacetClient.listPlaylists({ signal }),
   });
+
+  // On-demand sync on visit; the server throttles remote fetches, and locally
+  // stored playlists render immediately while it runs.
+  useEffect(() => {
+    if (!qobuzConnected) return;
+    let cancelled = false;
+    tacetClient
+      .syncPlaylists()
+      .then((res) => {
+        if (cancelled) return;
+        qc.setQueryData(queryKeys.playlists.list(), {
+          playlists: res.playlists,
+          total: res.total,
+        });
+        void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
+      })
+      .catch(() => {
+        // The local list is already rendered; sync failures stay silent.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [qobuzConnected, qc]);
 
   const allPlaylists = data?.playlists ?? [];
   const hasQobuz = allPlaylists.some((p) => p.source === "qobuz");
@@ -39,24 +59,6 @@ export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay, onNotify
     effectiveFilter === "all"
       ? allPlaylists
       : allPlaylists.filter((p) => p.source === effectiveFilter);
-
-  const handleSyncQobuz = async () => {
-    if (syncing) return;
-    setSyncing(true);
-    try {
-      const res = await tacetClient.syncPlaylists();
-      qc.setQueryData(queryKeys.playlists.list(), { playlists: res.playlists, total: res.total });
-      void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
-      onNotify?.(
-        "Qobuz Playlists Synced",
-        `${fmtCount(res.synced)} ${res.synced === 1 ? "playlist" : "playlists"}`,
-      );
-    } catch (err) {
-      onNotify?.("Sync Failed", queryErrorMessage(err));
-    } finally {
-      setSyncing(false);
-    }
-  };
 
   const handleNewPlaylist = () => {
     addToPlaylist?.openAddToPlaylist({
@@ -95,19 +97,6 @@ export function PlaylistsView({ qobuzConnected, onOpenPlaylist, onPlay, onNotify
                   </button>
                 ))}
               </div>
-            )}
-            {qobuzConnected && (
-              <Tip label="Sync Qobuz Playlists">
-                <button
-                  type="button"
-                  disabled={syncing}
-                  aria-label="Sync Qobuz playlists"
-                  onClick={() => void handleSyncQobuz()}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-muted-foreground transition-colors hover:border-white/25 hover:bg-white/[0.12] hover:text-foreground disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
-                </button>
-              </Tip>
             )}
             <button
               type="button"

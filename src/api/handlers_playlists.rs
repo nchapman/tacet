@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -107,8 +108,22 @@ fn convert_qobuz_tracks(tracks: Vec<QobuzSyncedPlaylistTrack>) -> Vec<SyncedRemo
         .collect()
 }
 
+/// Minimum gap between remote playlist fetches triggered by the on-demand
+/// endpoint. Library syncs always fetch; this only dampens screen visits.
+const ON_DEMAND_SYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub async fn sync_qobuz_playlists_inner(st: &AppState) -> ApiResult<usize> {
     let _guard = st.qobuz_playlist_lock.lock().await;
+    sync_qobuz_playlists_locked(st).await
+}
+
+/// Fetches and stores Qobuz playlists. The caller must hold `qobuz_playlist_lock`.
+async fn sync_qobuz_playlists_locked(st: &AppState) -> ApiResult<usize> {
+    // Record the attempt up front: on-demand visits stay dampened even when the
+    // remote endpoint fails, so a flapping Qobuz can't turn every visit into a fetch.
+    *st.last_playlist_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let qb = require_qobuz_connected(st)?;
     let start_gen = qb.auth_gen();
     let remote = qb.sync_user_playlists().await?;
@@ -367,13 +382,34 @@ pub async fn list_playlists(State(st): State<Arc<AppState>>) -> ApiResult<Json<s
     })))
 }
 
+/// On-demand playlist sync for the playlist screen: fetches from Qobuz when the
+/// last fetch is older than [`ON_DEMAND_SYNC_MIN_INTERVAL`], otherwise returns the
+/// locally stored playlists. Remote failures degrade to local data with an
+/// `error` field instead of failing the request.
 pub async fn sync_playlists(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
-    let synced = sync_qobuz_playlists_inner(&st).await?;
+    let _guard = st.qobuz_playlist_lock.lock().await;
+    let fresh = st
+        .last_playlist_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|t| t.elapsed() < ON_DEMAND_SYNC_MIN_INTERVAL);
+    // Re-check after acquiring the lock is implicit: concurrent callers queue here,
+    // so the first syncer records the timestamp before later ones evaluate it.
+    let result = if fresh {
+        Ok(0)
+    } else {
+        sync_qobuz_playlists_locked(&st).await
+    };
     let items = st.catalog.list_playlists().map_err(map_playlist_err)?;
+    let (synced, error) = match result {
+        Ok(n) => (n, serde_json::Value::Null),
+        Err(e) => (0, serde_json::Value::String(e.message)),
+    };
     Ok(Json(serde_json::json!({
         "synced": synced,
         "playlists": items,
         "total": items.len(),
+        "error": error,
     })))
 }
 

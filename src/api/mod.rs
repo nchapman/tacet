@@ -80,6 +80,8 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     pub oauth_state: Mutex<HashMap<String, Instant>>,
     pub qobuz_playlist_lock: tokio::sync::Mutex<()>,
+    /// Last remote playlist fetch time, used to throttle on-demand sync requests.
+    pub last_playlist_sync: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -136,6 +138,7 @@ impl AppState {
             shutdown: CancellationToken::new(),
             oauth_state: Mutex::new(HashMap::new()),
             qobuz_playlist_lock: tokio::sync::Mutex::new(()),
+            last_playlist_sync: Mutex::new(None),
         })
     }
 

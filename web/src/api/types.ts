@@ -435,6 +435,8 @@ export interface SyncPlaylistsResponse {
   synced: number;
   playlists: PlaylistSummary[];
   total: number;
+  /** Set when the remote fetch failed; locally stored playlists are still returned. */
+  error?: string | null;
 }
 
 export interface PlaylistSuggestionsResponse {
