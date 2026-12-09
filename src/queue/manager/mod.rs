@@ -1076,7 +1076,7 @@ impl Manager {
                     append_transcode_params(&mut u, eff_q, container);
                     // Ask for the cheapest Qobuz format that still feeds this transcode
                     // well instead of always pulling the configured hi-res master.
-                    if let Some(fid) = desired_qobuz_format(eff_q, track) {
+                    if let Some(fid) = desired_qobuz_format(eff_q) {
                         u.push_str("&src=");
                         u.push_str(quality_label(fid));
                     }

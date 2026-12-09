@@ -59,19 +59,12 @@ const QOBUZ_FORMAT_LABELS: Record<QobuzQuality, string> = {
 
 /**
  * Qobuz source format the server fetches for lossy transcodes, mirroring the
- * server-side policy: CD-quality FLAC feeds Opus/AAC, WAV transcodes match the
- * track resolution, and passthrough keeps the configured max.
+ * server-side policy: CD-quality FLAC feeds Opus/AAC. WAV transcodes and
+ * passthrough ask Qobuz for the best available master, which is the catalog
+ * best (Qobuz falls back gracefully when a format is unavailable).
  */
-function preferredQobuzFormat(track: Track, activeQ: AudioQuality): QobuzQuality | null {
+function preferredQobuzFormat(activeQ: AudioQuality): QobuzQuality | null {
   if (activeQ.startsWith("opus_")) return "flac_16_44";
-  if (activeQ === "wav") {
-    const sr = track.sampleRate ?? 0;
-    const bd = track.bitDepth ?? 0;
-    if (sr <= 0 && bd <= 0) return null; // unknown resolution: server uses its max
-    if (sr > 96_000 || bd > 24) return "flac_24_192";
-    if (sr > 44_100 || bd > 16) return "flac_24_96";
-    return "flac_16_44";
-  }
   return null;
 }
 
@@ -174,22 +167,14 @@ export function buildSignalPath({
     .filter(Boolean)
     .join(" · ");
 
-  // Transcodes fetch a specific (usually cheaper) Qobuz source format; show that
+  // Opus/AAC transcodes fetch a specific (cheaper) Qobuz source format; show that
   // instead of the track's best available format so the path tells the truth.
-  const transcodePreferred =
-    isQobuz && (isOpus || isWav) ? preferredQobuzFormat(track, activeQ) : null;
+  const transcodePreferred = isQobuz && isOpus ? preferredQobuzFormat(activeQ) : null;
   const transcodeSource = transcodePreferred
     ? clampQobuzFormat(transcodePreferred, qobuzMaxQuality)
     : null;
-  // Only call the source "matched" when it survived clamping at the track's level.
-  const matchedSource =
-    transcodeSource !== null && transcodeSource === transcodePreferred;
   const sourceNote =
-    transcodeSource && transcodeSource === "flac_16_44" && isOpus
-      ? "CD-quality source"
-      : matchedSource && isWav
-        ? "track-matched source"
-        : undefined;
+    transcodeSource === "flac_16_44" ? "CD-quality source" : undefined;
 
   const stages: SignalPathStage[] = [
     {

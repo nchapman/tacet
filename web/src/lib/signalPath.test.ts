@@ -206,7 +206,9 @@ describe("buildSignalPath", () => {
     });
   });
 
-  it("reports the track-matched Qobuz source for WAV transcodes", () => {
+  it("shows the catalog best Qobuz source for WAV transcodes", () => {
+    // WAV transcodes ask Qobuz for the best available master, so the catalog
+    // best format is what actually gets fetched.
     const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
     const { stages } = buildSignalPath({
       track: qobuzTrack,
@@ -217,22 +219,6 @@ describe("buildSignalPath", () => {
 
     expect(stages[0]).toMatchObject({
       detail: "FLAC 24-bit / 96 kHz",
-      meta: "Stereo · track-matched source",
-    });
-  });
-
-  it("drops the track-matched note when a WAV source was clamped", () => {
-    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
-    const { stages } = buildSignalPath({
-      track: qobuzTrack,
-      zone: makeZone({ activeQuality: "wav" }),
-      isBrowserActive: true,
-      qobuzMaxQuality: "mp3_320",
-    });
-
-    expect(stages[0]).toMatchObject({
-      detail: "MP3 320 kbps",
-      meta: "Stereo",
     });
   });
 

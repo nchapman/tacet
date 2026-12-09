@@ -312,7 +312,7 @@ impl MediaHandler {
             Some(fid) => fid,
             None => {
                 let eff = AudioQuality::parse(quality).unwrap_or(AudioQuality::Original);
-                desired_qobuz_format(eff, &crate::library::Track::default()).unwrap_or(0)
+                desired_qobuz_format(eff).unwrap_or(0)
             }
         };
         let info = match qb.stream_url_as(track_id, src_format).await {
