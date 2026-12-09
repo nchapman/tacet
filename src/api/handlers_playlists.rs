@@ -638,7 +638,7 @@ pub async fn delete_playlist(
     })))
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub async fn add_playlist_tracks(
     State(st): State<Arc<AppState>>,
     Path(playlist_id): Path<String>,

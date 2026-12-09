@@ -1434,7 +1434,7 @@ impl Manager {
         Ok(self.snapshot_zone(zone_id, &z))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub async fn set_shuffle(&self, zone_id: &str, enabled: bool) -> Result<ZoneSnapshot> {
         let z = self
             .get_zone(zone_id)

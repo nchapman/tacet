@@ -1465,7 +1465,6 @@ fn art_response(mime: &'static str, bytes: Bytes, cache_ctrl: &str) -> Response 
 /// `https://192.168.x.x/data/lmp_cover_...jpeg`) so browsers can display external playback art.
 /// The upstream URL is read exclusively from server-side `ZoneManager` state (never from user input)
 /// and must resolve to the zone's own allowed LAN renderer IP.
-#[allow(clippy::too_many_lines)]
 pub async fn get_external_art(
     State(st): State<Arc<AppState>>,
     Path(zone_id): Path<String>,

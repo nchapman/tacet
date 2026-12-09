@@ -32,7 +32,7 @@ pub fn score_table_z(
 /// plus an `Artist` fallback table. Positive Artist-fallback z is discounted so items missing
 /// their exact table don't outscore exact matches. `scores` must be pre-sized to the entry
 /// count; positions not covered by either table are left untouched.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn score_local_index(
     engine: &RecommenderEngine,
     primary_table: EntityTable,

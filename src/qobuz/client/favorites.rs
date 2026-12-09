@@ -763,7 +763,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn prewarm_library_warms_artist_and_album_caches_once_per_unique_input() {
         let search_hits = Arc::new(AtomicUsize::new(0));
         let album_hits = Arc::new(AtomicUsize::new(0));

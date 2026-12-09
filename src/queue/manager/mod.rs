@@ -528,7 +528,7 @@ impl Manager {
         true
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn register_renderer(&self, ctrl: Arc<dyn Controller>) {
         let info = ctrl.info();
         let zone_id = info.id.clone();

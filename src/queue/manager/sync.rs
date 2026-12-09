@@ -21,7 +21,7 @@ struct PreloadTarget {
 
 impl Manager {
     /// Handles push events from UPnP GENA or remote HTTP/SSE players.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn apply_device_event(self: &Arc<Self>, ev: DeviceEvent) {
         self.log_event("gena", &ev.renderer_id, &ev);
         let Some(z) = self.get_zone(&ev.renderer_id) else {
@@ -266,7 +266,7 @@ impl Manager {
         Some(Arc::clone(&zi.ctrl))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub(super) async fn poll_one_zone(&self, zone_id: String, z: Arc<Zone>) {
         let Some(ctrl) = self.poll_controller_if_due(&zone_id, &z) else {
             return;
@@ -757,7 +757,7 @@ fn device_advanced_index(zi: &ZoneInner, st: &crate::upnp::TransportStatus) -> b
         && zi.last_command_at.elapsed() > Duration::from_secs(3)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn apply_poll_status(
     zi: &mut ZoneInner,
     zone_id: &str,

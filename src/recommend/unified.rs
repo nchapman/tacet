@@ -990,7 +990,6 @@ fn collect_local_albums(
 
 /// Generates local artist candidates by scoring the cached local artist index against the seed
 /// query, so Similar Artists works without Qobuz.
-#[allow(clippy::too_many_arguments)]
 fn collect_local_artists(
     svc: &RecommendService,
     rq: &RecQuerySeed,

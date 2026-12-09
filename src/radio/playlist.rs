@@ -443,7 +443,7 @@ fn fallback_playlist_candidates(
     out
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 async fn qobuz_playlist_candidates(
     seed_tracks: &[Track],
     catalog: &Arc<Catalog>,
@@ -618,7 +618,7 @@ fn tally_source_counts(
 }
 
 /// Generate model-assisted track suggestions to continue an existing playlist.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub async fn suggest_for_playlist(
     catalog: &Arc<Catalog>,
     qobuz: Option<&Arc<QobuzClient>>,

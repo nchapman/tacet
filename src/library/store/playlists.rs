@@ -476,7 +476,7 @@ fn demote_or_delete_remote_playlist(tx: &rusqlite::Transaction<'_>, pid: &str) -
 /// Replace remote items for `pid` using canonical item IDs (`pli:{pid}:{ext}`), while:
 /// 1. Preserving matched `local:...` track IDs/metadata for existing synced items.
 /// 2. Preserving local-only (`external_item_id = ''`) items at their interleaved anchors.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn sync_remote_items_preserving_local(
     tx: &rusqlite::Transaction<'_>,
     pid: &str,

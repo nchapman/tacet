@@ -2249,7 +2249,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
     ack_handle.abort();
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 async fn start_mock_qobuz_playlists_server() -> (
     String,
     Arc<std::sync::Mutex<Vec<String>>>,
@@ -2371,7 +2371,7 @@ async fn start_mock_qobuz_playlists_server() -> (
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     let (base_url, calls, srv) = start_mock_qobuz_playlists_server().await;
     let qb = crate::qobuz::Client::new(crate::qobuz::Config {
@@ -2561,7 +2561,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
     use axum::{Router, routing::get};
     use std::collections::HashMap;

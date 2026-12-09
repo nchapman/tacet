@@ -1423,7 +1423,7 @@ async fn stale_poll_position_after_seek_is_ignored_while_settling() {
     mgr.close();
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 #[tokio::test]
 async fn start_radio_queue_trims_native_tail_with_inclusive_end_without_restarting() {
     struct StrictRangeNative {

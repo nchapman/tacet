@@ -142,7 +142,6 @@ pub fn parse_notify_body(service: &str, body: &[u8]) -> DeviceEvent {
     ev
 }
 
-#[allow(clippy::cognitive_complexity)]
 fn parse_last_change_xml(raw: &str, ev: &mut DeviceEvent) {
     let clean = sanitize_xml(raw);
     let mut reader = lenient_reader(&clean);
