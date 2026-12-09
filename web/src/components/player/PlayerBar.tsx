@@ -2,7 +2,7 @@ import { Laptop, ListOrdered, Loader2, Maximize2, Pause, Play, Speaker, Users } 
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { fmtCount, fmtDuration, fmtOutputQuality, rendererLossyCodec } from "@/api/format";
-import type { Group, RadioSeedKind, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { Group, QobuzQuality, RadioSeedKind, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { computeRelativeGroupVolumes, groupAverageVolume, groupRowLabel } from "@/lib/grouping";
 import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
@@ -28,6 +28,7 @@ interface PlayerBarProps {
   discovering: boolean;
   transcodeAvailable: boolean;
   streamMode?: StreamMode;
+  qobuzMaxQuality?: QobuzQuality;
   queueOpen: boolean;
   browserPlayer: BrowserPlayerController;
   onTransport: (action: TransportAction) => void;
@@ -69,6 +70,7 @@ export const PlayerBar = memo(function PlayerBar({
   discovering,
   transcodeAvailable,
   streamMode,
+  qobuzMaxQuality,
   queueOpen,
   browserPlayer,
   onTransport,
@@ -239,6 +241,7 @@ export const PlayerBar = memo(function PlayerBar({
                       isBrowserActive={isBrowserActive}
                       localOutput={browserPlayer.outputInfo}
                       streamMode={streamMode}
+                      qobuzMaxQuality={qobuzMaxQuality}
                       variant="led"
                     />
                   )}
@@ -480,6 +483,7 @@ export const PlayerBar = memo(function PlayerBar({
         discovering={discovering}
         browserPlayer={browserPlayer}
         streamMode={streamMode}
+        qobuzMaxQuality={qobuzMaxQuality}
         qualLabel={qualLabel}
         shownPos={shownPos}
         duration={duration}

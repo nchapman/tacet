@@ -1,7 +1,7 @@
 import { Cloud, Cpu, HardDrive, Radio, SlidersHorizontal, Speaker, Waves } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { StreamMode, Track, ZoneSnapshot } from "@/api/types";
+import type { QobuzQuality, StreamMode, Track, ZoneSnapshot } from "@/api/types";
 import { SignalBadge } from "@/components/ui/SignalBadge";
 import { buildSignalPath, type SignalStageIcon } from "@/lib/signalPath";
 import { cn } from "@/lib/utils";
@@ -23,6 +23,7 @@ interface SignalPathPopoverProps {
   isBrowserActive: boolean;
   localOutput?: { deviceName?: string; exclusive?: boolean };
   streamMode?: StreamMode;
+  qobuzMaxQuality?: QobuzQuality;
   variant?: "pill" | "led";
 }
 
@@ -33,6 +34,7 @@ export function SignalPathPopover({
   isBrowserActive,
   localOutput,
   streamMode,
+  qobuzMaxQuality,
   variant = "pill",
 }: SignalPathPopoverProps) {
   const [open, setOpen] = useState(false);
@@ -114,6 +116,7 @@ export function SignalPathPopover({
     isBrowserActive,
     localOutput,
     streamMode,
+    qobuzMaxQuality,
   });
 
   return (

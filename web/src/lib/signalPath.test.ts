@@ -175,6 +175,81 @@ describe("buildSignalPath", () => {
     expect(shared.stages.at(-1)?.meta).toBeUndefined();
   });
 
+  it("shows the CD-quality Qobuz source a transcode actually fetches", () => {
+    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
+    const { stages } = buildSignalPath({
+      track: qobuzTrack,
+      zone: makeZone({ activeQuality: "opus_160" }),
+      isBrowserActive: true,
+      qobuzMaxQuality: "flac_24_192",
+    });
+
+    expect(stages[0]).toMatchObject({
+      title: "Qobuz Stream",
+      detail: "FLAC 16-bit / 44.1 kHz",
+      meta: "Stereo · CD-quality source",
+    });
+  });
+
+  it("clamps the reported Qobuz source to the configured max quality", () => {
+    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
+    const { stages } = buildSignalPath({
+      track: qobuzTrack,
+      zone: makeZone({ activeQuality: "opus_96" }),
+      isBrowserActive: true,
+      qobuzMaxQuality: "mp3_320",
+    });
+
+    expect(stages[0]).toMatchObject({
+      detail: "MP3 320 kbps",
+      meta: "Stereo",
+    });
+  });
+
+  it("reports the track-matched Qobuz source for WAV transcodes", () => {
+    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
+    const { stages } = buildSignalPath({
+      track: qobuzTrack,
+      zone: makeZone({ activeQuality: "wav" }),
+      isBrowserActive: true,
+      qobuzMaxQuality: "flac_24_192",
+    });
+
+    expect(stages[0]).toMatchObject({
+      detail: "FLAC 24-bit / 96 kHz",
+      meta: "Stereo · track-matched source",
+    });
+  });
+
+  it("drops the track-matched note when a WAV source was clamped", () => {
+    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
+    const { stages } = buildSignalPath({
+      track: qobuzTrack,
+      zone: makeZone({ activeQuality: "wav" }),
+      isBrowserActive: true,
+      qobuzMaxQuality: "mp3_320",
+    });
+
+    expect(stages[0]).toMatchObject({
+      detail: "MP3 320 kbps",
+      meta: "Stereo",
+    });
+  });
+
+  it("keeps the catalog best format for Qobuz passthrough", () => {
+    const qobuzTrack: Track = { ...flacHiResTrack, provider: "qobuz", source: "qobuz" };
+    const { stages } = buildSignalPath({
+      track: qobuzTrack,
+      zone: makeZone({ activeQuality: "original" }),
+      isBrowserActive: true,
+      qobuzMaxQuality: "flac_24_192",
+    });
+
+    expect(stages[0]).toMatchObject({
+      detail: "FLAC 24-bit / 96 kHz",
+    });
+  });
+
   it("identifies Google Cast transport", () => {
     const { stages } = buildSignalPath({
       track: flacHiResTrack,

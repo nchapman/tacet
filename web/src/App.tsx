@@ -512,6 +512,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
           discovering={tacet.discovering}
           transcodeAvailable={Boolean(tacet.settings.transcodeAvailable)}
           streamMode={tacet.settings.streamMode}
+          qobuzMaxQuality={tacet.settings.qobuzMaxQuality}
           queueOpen={queueOpen}
           browserPlayer={browserPlayer}
           onTransport={handleTransport}

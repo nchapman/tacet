@@ -1,7 +1,7 @@
 import { ChevronDown, Laptop, ListOrdered, Minimize2, Speaker } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
-import type { Group, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
+import type { Group, QobuzQuality, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
@@ -26,6 +26,7 @@ interface NowPlayingOverlayProps {
   discovering: boolean;
   browserPlayer: BrowserPlayerController;
   streamMode?: StreamMode;
+  qobuzMaxQuality?: QobuzQuality;
   qualLabel: string;
   shownPos: number;
   duration: number;
@@ -76,6 +77,7 @@ export function NowPlayingOverlay({
   discovering,
   browserPlayer,
   streamMode,
+  qobuzMaxQuality,
   qualLabel,
   shownPos,
   duration,
@@ -361,6 +363,7 @@ export function NowPlayingOverlay({
                       isBrowserActive={isBrowserActive}
                       localOutput={browserPlayer.outputInfo}
                       streamMode={streamMode}
+                      qobuzMaxQuality={qobuzMaxQuality}
                     />
                   ) : (
                     <span />

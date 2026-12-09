@@ -1,5 +1,11 @@
 import { fmtQuality, isHiResOutput, rendererLossyCodec } from "@/api/format";
-import type { AudioQuality, StreamMode, Track, ZoneSnapshot } from "@/api/types";
+import type {
+  AudioQuality,
+  QobuzQuality,
+  StreamMode,
+  Track,
+  ZoneSnapshot,
+} from "@/api/types";
 import { desktop, localPlayerLabel } from "@/lib/platform";
 
 export type SignalStageIcon =
@@ -32,6 +38,47 @@ export interface SignalPathInput {
   isBrowserActive: boolean;
   localOutput?: { deviceName?: string; exclusive?: boolean };
   streamMode?: StreamMode;
+  /** Configured Qobuz max quality; transcodes clamp their source fetch to it. */
+  qobuzMaxQuality?: QobuzQuality;
+}
+
+/** Qobuz format hierarchy; higher rank = more resolution/bandwidth. */
+const QOBUZ_QUALITY_RANK: Record<QobuzQuality, number> = {
+  mp3_320: 1,
+  flac_16_44: 2,
+  flac_24_96: 3,
+  flac_24_192: 4,
+};
+
+const QOBUZ_FORMAT_LABELS: Record<QobuzQuality, string> = {
+  mp3_320: "MP3 320 kbps",
+  flac_16_44: "FLAC 16-bit / 44.1 kHz",
+  flac_24_96: "FLAC 24-bit / 96 kHz",
+  flac_24_192: "FLAC 24-bit / 192 kHz",
+};
+
+/**
+ * Qobuz source format the server fetches for lossy transcodes, mirroring the
+ * server-side policy: CD-quality FLAC feeds Opus/AAC, WAV transcodes match the
+ * track resolution, and passthrough keeps the configured max.
+ */
+function preferredQobuzFormat(track: Track, activeQ: AudioQuality): QobuzQuality | null {
+  if (activeQ.startsWith("opus_")) return "flac_16_44";
+  if (activeQ === "wav") {
+    const sr = track.sampleRate ?? 0;
+    const bd = track.bitDepth ?? 0;
+    if (sr <= 0 && bd <= 0) return null; // unknown resolution: server uses its max
+    if (sr > 96_000 || bd > 24) return "flac_24_192";
+    if (sr > 44_100 || bd > 16) return "flac_24_96";
+    return "flac_16_44";
+  }
+  return null;
+}
+
+/** Never requests a Qobuz format above the configured max quality. */
+function clampQobuzFormat(preferred: QobuzQuality, ceiling?: QobuzQuality): QobuzQuality {
+  if (!ceiling || !(ceiling in QOBUZ_QUALITY_RANK)) return preferred;
+  return QOBUZ_QUALITY_RANK[preferred] > QOBUZ_QUALITY_RANK[ceiling] ? ceiling : preferred;
 }
 
 function fmtSize(bytes?: number): string {
@@ -91,6 +138,7 @@ export function buildSignalPath({
   isBrowserActive,
   localOutput,
   streamMode,
+  qobuzMaxQuality,
 }: SignalPathInput): { pathStatus: SignalPathStatus; stages: SignalPathStage[] } {
   const provider = (track.provider || track.source || "local").toLowerCase();
   const isQobuz = provider === "qobuz";
@@ -126,12 +174,34 @@ export function buildSignalPath({
     .filter(Boolean)
     .join(" · ");
 
+  // Transcodes fetch a specific (usually cheaper) Qobuz source format; show that
+  // instead of the track's best available format so the path tells the truth.
+  const transcodePreferred =
+    isQobuz && (isOpus || isWav) ? preferredQobuzFormat(track, activeQ) : null;
+  const transcodeSource = transcodePreferred
+    ? clampQobuzFormat(transcodePreferred, qobuzMaxQuality)
+    : null;
+  // Only call the source "matched" when it survived clamping at the track's level.
+  const matchedSource =
+    transcodeSource !== null && transcodeSource === transcodePreferred;
+  const sourceNote =
+    transcodeSource && transcodeSource === "flac_16_44" && isOpus
+      ? "CD-quality source"
+      : matchedSource && isWav
+        ? "track-matched source"
+        : undefined;
+
   const stages: SignalPathStage[] = [
     {
       icon: isQobuz ? "cloud" : "hardDrive",
       title: isQobuz ? "Qobuz Stream" : "Local File",
-      detail: sourceQuality || (isQobuz ? "Qobuz catalog" : "Local storage"),
-      meta: sourceMeta || undefined,
+      detail: transcodeSource
+        ? QOBUZ_FORMAT_LABELS[transcodeSource]
+        : sourceQuality || (isQobuz ? "Qobuz catalog" : "Local storage"),
+      meta:
+        transcodeSource
+          ? [fmtChannels(track.channels), sourceNote].filter(Boolean).join(" · ") || undefined
+          : sourceMeta || undefined,
       accent: isQobuz ? "sky" : "emerald",
     },
   ];
