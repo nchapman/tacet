@@ -1,31 +1,36 @@
 //! Daily Picks — one album row that rotates every day.
 //!
-//! v1 pipeline, modeled on the unified Similar and Radio paths:
-//! 1. Seed a `tacet-rec` query from recent completed plays (recency-weighted). With little or
-//!    no history, fall back to a library-centroid seed so brand-new users still get picks.
+//! Pipeline, modeled on the unified Similar and Radio paths:
+//! 1. Seed a `tacet-rec` query from recent completed plays, aggregated per track so repeat
+//!    listens compound (recency half-life weighted). With too little history, use the cached
+//!    whole-library `TasteProfile` so brand-new users still get taste-shaped picks; only
+//!    without a profile do we fall back to a library-centroid seed.
 //! 2. Score the full local album index against the query (offline-safe) and merge Qobuz
 //!    similar-album candidates anchored on the most recently played albums when connected.
-//! 3. Rank with the shared fusion scoring, suppress albums played in the last few days,
-//!    cap one album per artist, and apply a small date-seeded jitter so the row reshuffles
-//!    daily but is stable within a day.
+//!    Qobuz arrivals are scored against the same query so they compete on one scale.
+//! 3. Rank with the shared fusion scoring, suppress any album played in the last few days
+//!    (any outcome), cap one album per artist, and sample the row from a deeper pool with a
+//!    date-seeded RNG so membership visibly rotates daily but stays stable within a day.
 //!
-//! Degrades gracefully: no engine → daily-shuffled library rediscovery; no Qobuz → local pool.
+//! Degrades gracefully: no engine → daily-sampled library rediscovery; no Qobuz → local pool.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
+use rand::RngExt;
+use rand::SeedableRng;
 use serde::Serialize;
 use std::hash::{Hash, Hasher};
-use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions, SeedSpec, SeedType};
+use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions, ResolvedQuery, SeedSpec, SeedType};
 use tokio::sync::Mutex;
 
-use crate::library::{Album, Catalog};
+use crate::library::{Album, Catalog, PlayOutcome, Track};
 use crate::recommend::RecommendService;
 use crate::recommend::fusion::{RankSignal, rank_score};
 use crate::recommend::local_candidates::{score_local_index, top_k_positions};
-use crate::recommend::local_index::{resolve_album_row, resolve_track_row};
+use crate::recommend::local_index::{resolve_album_row, resolve_artist_row, resolve_track_row};
 use crate::recommend::profile::rerank_options_with_profile;
 use crate::recommend::resolver::resolve_cached_qobuz_album_id;
 
@@ -36,21 +41,29 @@ pub const DAILY_PICKS_MAX_LIMIT: usize = 24;
 const HISTORY_EVENT_LIMIT: i32 = 120;
 /// Maximum history tracks contributing seeds to the query.
 const MAX_HISTORY_SEEDS: usize = 12;
-/// Minimum history seeds before we trust history over the library centroid.
+/// Minimum resolvable history tracks before history counts as a usable taste signal.
 const MIN_HISTORY_SEEDS: usize = 3;
-/// Library albums contributing seeds in the no-history fallback.
+/// Minimum distinct albums behind history seeds (three tracks of one album is not a taste).
+const MIN_HISTORY_ALBUMS: usize = 2;
+/// Library albums contributing seeds in the no-profile, no-history fallback.
 const MAX_LIBRARY_SEEDS: usize = 40;
 /// Recency half-life (days) for history seed weights.
 const SEED_HALF_LIFE_DAYS: f64 = 14.0;
-/// Albums with a completed play inside this window are suppressed from the row.
+/// Cap on the summed recency weight of one track, so marathon replays can't dominate seeds.
+const MAX_SEED_WEIGHT: f64 = 3.0;
+/// Albums played (any outcome) inside this window are suppressed from the row.
 const RECENT_PLAY_SUPPRESS_HOURS: i64 = 72;
 /// Matches the Similar Albums candidate filter so short releases behave identically.
 const MIN_ALBUM_TRACKS: i32 = 4;
-/// Most recently played albums used as anchors for Qobuz similar-album fetches.
+/// Most recently completed-played albums used as anchors for Qobuz similar-album fetches.
+/// These are query seeds, not recommendations — suppression does not apply to them.
 const QOBUZ_ANCHOR_LIMIT: usize = 2;
 const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Multiplicative score jitter amplitude; keeps daily ordering stable but reshuffles ties.
-const DAILY_JITTER: f32 = 0.04;
+/// Pool depth multiplier: the row is sampled from the top `limit * POOL_DEPTH` candidates so
+/// daily rotation is visible while quality stays bounded by the cutoff.
+const POOL_DEPTH: usize = 3;
+/// Rank-decay temperature for sampling weights: pool position `i` gets weight `exp(-i/TAU)`.
+const SAMPLE_TAU: f64 = 6.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,11 +76,13 @@ pub struct DailyPicksResponse {
 
 /// Seeding inputs gathered from listening history.
 struct PickSeeds {
-    /// `tacet-rec` seeds built from recency-weighted history tracks.
-    history_seeds: Vec<SeedSpec>,
-    /// Album IDs played within the suppression window (excluded from picks and anchors).
+    /// Recency-weighted history tracks, heaviest first (converted to `SeedSpec`s with the engine).
+    seed_tracks: Vec<(Track, f64)>,
+    /// Distinct albums behind `seed_tracks`.
+    seed_album_count: usize,
+    /// Album IDs played (any outcome) within the suppression window; excluded from picks.
     suppressed_album_ids: HashSet<String>,
-    /// Newest-first album IDs from history, used as Qobuz anchors.
+    /// Newest-first album IDs from completed plays, used as Qobuz anchors.
     anchor_album_ids: Vec<String>,
 }
 
@@ -91,43 +106,58 @@ fn recency_weight(played_at: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
     w.max(0.05)
 }
 
-/// Deterministic per-day jitter in `[-DAILY_JITTER, DAILY_JITTER]` derived from the album id,
-/// so ordering never depends on HashMap iteration order or input sequence.
-fn daily_jitter(album_id: &str, date_seed: u64) -> f32 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "tacet-daily-jitter".hash(&mut hasher);
-    album_id.hash(&mut hasher);
-    date_seed.hash(&mut hasher);
-    let unit = (hasher.finish() % 20_001) as f32 / 10_000.0 - 1.0; // [-1, 1]
-    unit * DAILY_JITTER
-}
-
-/// Sort by score (with deterministic date-seeded jitter and album-id tie-breaks), cap one
-/// album per artist, allow same-artist albums to backfill, and cap at `limit`. Pure so it is
-/// directly testable and independent of candidate map ordering.
-pub fn select_daily_picks(scored: &mut [(Album, f32)], limit: usize, date_seed: u64) -> Vec<Album> {
-    for (album, score) in scored.iter_mut() {
-        *score *= 1.0 + daily_jitter(&album.id, date_seed);
+/// Sort candidates by score (album-id tie-breaks for determinism), then draw the row from the
+/// top `limit * POOL_DEPTH` with date-seeded weighted sampling without replacement:
+/// pool position `i` wins with weight `exp(-i/SAMPLE_TAU)` (Efraimidis–Spirakis keys). The
+/// top pick appears most days while deeper gems rotate in, and the output is stable for a
+/// given seed regardless of input order.
+pub fn select_daily_picks<R: rand::Rng>(
+    scored: &mut [(Album, f32)],
+    limit: usize,
+    rng: &mut R,
+) -> Vec<Album> {
+    if limit == 0 || scored.is_empty() {
+        return Vec::new();
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
 
+    let pool_end = scored.len().min(limit.saturating_mul(POOL_DEPTH));
+    let mut keys: Vec<(f64, Album)> = Vec::with_capacity(pool_end);
+    for (rank, (alb, _)) in scored.iter().take(pool_end).enumerate() {
+        let weight = (-(rank as f64) / SAMPLE_TAU).exp();
+        let u: f64 = rng.random::<f64>().max(f64::EPSILON);
+        keys.push((u.powf(1.0 / weight), alb.clone()));
+    }
+    keys.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let order: Vec<Album> = keys.into_iter().map(|(_, a)| a).collect();
+    space_and_select(&order, limit)
+}
+
+/// Cap one album per artist, defer same-artist duplicates, then backfill the remainder of the
+/// pool when distinct artists can't fill the row. Pure so the rules are directly testable.
+fn space_and_select(order: &[Album], limit: usize) -> Vec<Album> {
     let mut out = Vec::with_capacity(limit);
     let mut seen_artists: HashSet<String> = HashSet::new();
-    let mut deferred_same_artist: Vec<Album> = Vec::new();
-    for (alb, _) in scored.iter_mut() {
+    for alb in order {
         if out.len() >= limit {
             break;
         }
         let ak = crate::recommend::dedup::artist_spacing_key(&alb.artist);
         if !ak.is_empty() && !seen_artists.insert(ak) {
-            deferred_same_artist.push(alb.clone());
             continue;
         }
         out.push(alb.clone());
     }
     if out.len() < limit {
-        for alb in deferred_same_artist.into_iter().take(limit - out.len()) {
-            out.push(alb);
+        // Pool exhausted of distinct artists: allow repeats rather than ship a short row.
+        for alb in order {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|o| o.id == alb.id) {
+                out.push(alb.clone());
+            }
         }
     }
     out
@@ -151,23 +181,19 @@ fn seed_specs_from_tracks(
 }
 
 /// Gather history seeds, suppression set, and Qobuz anchors from recent play events.
-fn collect_pick_seeds(catalog: &Catalog, engine: Option<&RecommenderEngine>) -> PickSeeds {
+/// Seeds aggregate recency-weighted completed plays per track so repeat listens compound;
+/// suppression covers any outcome (an album bailed on yesterday should not resurface today).
+fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
     let now = Utc::now();
     let suppress_since = now - chrono::Duration::hours(RECENT_PLAY_SUPPRESS_HOURS);
 
     let (events, _) = catalog
-        .play_history(
-            HISTORY_EVENT_LIMIT,
-            0,
-            Some(crate::library::PlayOutcome::Completed),
-            None,
-        )
+        .play_history(HISTORY_EVENT_LIMIT, 0, None, None)
         .unwrap_or_default();
 
     let mut suppressed_album_ids = HashSet::new();
     let mut anchor_album_ids: Vec<String> = Vec::new();
-    let mut seed_tracks: Vec<(crate::library::Track, f64)> = Vec::new();
-    let mut seen_tracks: HashSet<String> = HashSet::new();
+    let mut track_weights: HashMap<String, (Track, f64)> = HashMap::new();
     let mut seen_anchors: HashSet<String> = HashSet::new();
 
     // play_history returns newest-first.
@@ -177,25 +203,43 @@ fn collect_pick_seeds(catalog: &Catalog, engine: Option<&RecommenderEngine>) -> 
             if ev.played_at >= suppress_since {
                 suppressed_album_ids.insert(album_id.to_string());
             }
-            if seen_anchors.insert(album_id.to_string()) {
+            if ev.outcome == PlayOutcome::Completed && seen_anchors.insert(album_id.to_string()) {
                 anchor_album_ids.push(album_id.to_string());
             }
         }
-        if seed_tracks.len() < MAX_HISTORY_SEEDS
-            && seen_tracks.insert(ev.track_id.clone())
-            && let Some(track) = catalog.track(&ev.track_id)
-        {
-            seed_tracks.push((track, recency_weight(ev.played_at, now)));
+        if ev.outcome != PlayOutcome::Completed {
+            continue;
+        }
+        let weight = recency_weight(ev.played_at, now);
+        match track_weights.get_mut(&ev.track_id) {
+            Some(entry) => entry.1 = (entry.1 + weight).min(MAX_SEED_WEIGHT),
+            None => {
+                if let Some(track) = catalog.track(&ev.track_id) {
+                    track_weights.insert(ev.track_id.clone(), (track, weight));
+                }
+            }
         }
     }
 
-    let history_seeds = engine
-        .map(|eng| seed_specs_from_tracks(eng, &seed_tracks))
-        .unwrap_or_default();
+    // Highest total recency weight first; frequency and recency blend through the sum.
+    let mut seed_tracks: Vec<(Track, f64)> = track_weights.into_values().collect();
+    // Tie-break on track id so equal weights (e.g. several tracks saturated at
+    // MAX_SEED_WEIGHT) truncate deterministically instead of by HashMap order.
+    seed_tracks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    seed_tracks.truncate(MAX_HISTORY_SEEDS);
+    let seed_album_count = seed_tracks
+        .iter()
+        .filter_map(|(tr, _)| {
+            let id = tr.album_id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect::<HashSet<_>>()
+        .len();
 
     anchor_album_ids.truncate(QOBUZ_ANCHOR_LIMIT);
     PickSeeds {
-        history_seeds,
+        seed_tracks,
+        seed_album_count,
         suppressed_album_ids,
         anchor_album_ids,
     }
@@ -281,7 +325,9 @@ fn collect_local_album_cands(
     cands
 }
 
-/// Merge Qobuz similar-album candidates anchored on the most recently played albums.
+/// Merge Qobuz similar-album candidates anchored on the most recently played albums. Anchors
+/// are query seeds — deliberately *not* filtered by suppression, since the whole point is to
+/// explore around what the user listens to now; suppression applies to returned items only.
 async fn merge_qobuz_album_cands(
     svc: &RecommendService,
     anchors: &[String],
@@ -294,10 +340,6 @@ async fn merge_qobuz_album_cands(
     };
     let mut merged = false;
     for anchor_id in anchors {
-        // Anchors are recent listens: never recommend an anchor back.
-        if suppressed.contains(anchor_id) {
-            continue;
-        }
         let Some(anchor) = svc.catalog.album(anchor_id) else {
             continue;
         };
@@ -336,6 +378,58 @@ async fn merge_qobuz_album_cands(
     merged
 }
 
+/// Score merged candidates that lack a `rec_z` (Qobuz arrivals) against the same query so they
+/// compete on one scale with local index hits instead of the damped rank fallback. Exact
+/// release group first, artist fallback — mirroring the unified Similar Albums rerank pass.
+fn score_unscored_cands(
+    engine: &RecommenderEngine,
+    query: &ResolvedQuery,
+    opts: &RerankOptions,
+    cands: &mut HashMap<String, AlbumCand>,
+) {
+    let mut keys: Vec<String> = cands
+        .iter()
+        .filter(|(_, c)| c.signal.rec_z.is_none())
+        .map(|(k, _)| k.clone())
+        .collect();
+    keys.sort(); // deterministic pool positions regardless of HashMap iteration order
+
+    let mut alb_pos = Vec::new();
+    let mut alb_rows = Vec::new();
+    let mut art_pos = Vec::new();
+    let mut art_rows = Vec::new();
+    for (pos, key) in keys.iter().enumerate() {
+        let alb = &cands[key].album;
+        if let Some((_, row, _)) = resolve_album_row(engine, alb) {
+            alb_pos.push(pos);
+            alb_rows.push(row);
+        } else if let Some((_, row, _)) = resolve_artist_row(engine, &alb.artist, &alb.mb_artist_id)
+        {
+            art_pos.push(pos);
+            art_rows.push(row);
+        }
+    }
+    let mut scores = vec![f32::NEG_INFINITY; keys.len()];
+    score_local_index(
+        engine,
+        EntityTable::ReleaseGroup,
+        &alb_rows,
+        &alb_pos,
+        &art_rows,
+        &art_pos,
+        query,
+        opts,
+        &mut scores,
+    );
+    for (pos, key) in keys.iter().enumerate() {
+        if scores[pos].is_finite()
+            && let Some(c) = cands.get_mut(key)
+        {
+            c.signal.rec_z = Some(scores[pos]);
+        }
+    }
+}
+
 /// Build one day's picks. Returns items plus which signals contributed.
 pub async fn build_daily_picks(
     svc: &RecommendService,
@@ -346,9 +440,9 @@ pub async fn build_daily_picks(
     let engine = svc.engine();
     let catalog = &svc.catalog;
 
-    let seeds = collect_pick_seeds(catalog, engine.as_deref());
+    let seeds = collect_pick_seeds(catalog);
 
-    // No recommender: fall back to a daily-shuffled library rediscovery row.
+    // No recommender: fall back to a daily-sampled library rediscovery row.
     let Some(engine) = engine else {
         let (albums, _) = catalog
             .query_albums(&crate::library::AlbumFilter {
@@ -356,12 +450,15 @@ pub async fn build_daily_picks(
                 ..Default::default()
             })
             .unwrap_or_default();
+        // Uniform date-seeded scores stand in for model scores so the sampled pool
+        // spans the whole library instead of degenerating into album-id order.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(daily_rng_seed(&date));
         let mut scored: Vec<(Album, f32)> = albums
             .into_iter()
             .filter(|a| a.available && !seeds.suppressed_album_ids.contains(&a.id))
-            .map(|a| (a, 1.0))
+            .map(|a| (a, rng.random::<f32>()))
             .collect();
-        let items = select_daily_picks(&mut scored, limit, daily_rng_seed(&date));
+        let items = select_daily_picks(&mut scored, limit, &mut rng);
         return DailyPicksResponse {
             date,
             items,
@@ -369,20 +466,30 @@ pub async fn build_daily_picks(
         };
     };
 
-    let using_history = seeds.history_seeds.len() >= MIN_HISTORY_SEEDS;
-    let seed_specs = if using_history {
-        seeds.history_seeds.clone()
-    } else {
-        collect_library_seeds(catalog, &engine)
+    // Query ladder: history seeds → whole-library TasteProfile → library centroid.
+    let history_seeds = seed_specs_from_tracks(&engine, &seeds.seed_tracks);
+    let using_history =
+        history_seeds.len() >= MIN_HISTORY_SEEDS && seeds.seed_album_count >= MIN_HISTORY_ALBUMS;
+    let profile = svc.taste_profile();
+    let library_centroid = || {
+        let seed_specs = collect_library_seeds(catalog, &engine);
+        (!seed_specs.is_empty())
+            .then(|| engine.resolve_query(&seed_specs, &[]))
+            .flatten()
     };
-    if seed_specs.is_empty() {
-        return DailyPicksResponse {
-            date,
-            items: Vec::new(),
-            signals: Vec::new(),
-        };
-    }
-    let Some(query) = engine.resolve_query(&seed_specs, &[]) else {
+    let (query, taste_signal) = if using_history {
+        (engine.resolve_query(&history_seeds, &[]), "history")
+    } else if let Some(pq) = profile
+        .as_deref()
+        .and_then(|p| engine.resolve_profile_query(p, &[]).ok().flatten())
+    {
+        (Some(pq), "taste")
+    } else {
+        // A degenerate or unresolvable profile must not dead-end the ladder; fall
+        // through to library-centroid seeds rather than shipping an empty row.
+        (library_centroid(), "library")
+    };
+    let Some(query) = query else {
         return DailyPicksResponse {
             date,
             items: Vec::new(),
@@ -390,13 +497,7 @@ pub async fn build_daily_picks(
         };
     };
 
-    let mut signals = Vec::new();
-    if using_history {
-        signals.push("history".to_string());
-    } else {
-        signals.push("library".to_string());
-    }
-    signals.push("recommender".to_string());
+    let mut signals = vec![taste_signal.to_string(), "recommender".to_string()];
 
     let opts = rerank_options_with_profile(svc.taste_profile().as_deref());
     let mut cands = collect_local_album_cands(
@@ -418,6 +519,8 @@ pub async fn build_daily_picks(
     .await
     {
         signals.push("qobuz".to_string());
+        // Put Qobuz arrivals on the same scale so they can compete with local hits.
+        score_unscored_cands(&engine, &query, &opts, &mut cands);
     }
 
     let mut scored: Vec<(Album, f32)> = cands
@@ -427,7 +530,8 @@ pub async fn build_daily_picks(
             (c.album, r.score)
         })
         .collect();
-    let items = select_daily_picks(&mut scored, limit, daily_rng_seed(&date));
+    let mut rng = rand::rngs::StdRng::seed_from_u64(daily_rng_seed(&date));
+    let items = select_daily_picks(&mut scored, limit, &mut rng);
 
     DailyPicksResponse {
         date,
@@ -447,6 +551,9 @@ struct CachedPicks {
     date: String,
     generation: u64,
     limit: usize,
+    /// Whether the recommender engine was loaded when this row was built; a row produced
+    /// before the bundle finished loading must not persist once the engine is ready.
+    engine_ready: bool,
     resp: Arc<DailyPicksResponse>,
 }
 
@@ -462,11 +569,13 @@ impl DailyPicksService {
         let today = Utc::now().date_naive();
         let date = today.format("%Y-%m-%d").to_string();
         let generation = self.recommend.catalog.catalog_generation();
+        let engine_ready = self.recommend.engine().is_some();
 
         if let Some(hit) = self.cache.lock().await.as_ref()
             && hit.date == date
             && hit.generation == generation
             && hit.limit == limit
+            && hit.engine_ready == engine_ready
         {
             return Arc::clone(&hit.resp);
         }
@@ -476,6 +585,7 @@ impl DailyPicksService {
             date,
             generation,
             limit,
+            engine_ready,
             resp: Arc::clone(&resp),
         });
         resp
@@ -516,21 +626,23 @@ mod tests {
             .map(|i| (mk_album(&format!("a{i}"), &format!("Artist {i}")), 1.0))
             .collect();
         let ids = |runs: Vec<Album>| runs.into_iter().map(|a| a.id).collect::<Vec<_>>();
-        let mut a1 = albums.clone();
-        let run_a = ids(select_daily_picks(&mut a1, 6, daily_rng_seed("2026-12-10")));
-        let mut a2 = albums.clone();
-        let run_a_again = ids(select_daily_picks(&mut a2, 6, daily_rng_seed("2026-12-10")));
-        assert_eq!(run_a, run_a_again);
-
-        let mut b1 = albums;
-        let run_b = ids(select_daily_picks(&mut b1, 6, daily_rng_seed("2026-12-11")));
-        assert_ne!(run_a, run_b, "jitter should rotate the row across days");
+        let run = |date: &str| {
+            let mut a = albums.clone();
+            let mut rng = rand::rngs::StdRng::seed_from_u64(daily_rng_seed(date));
+            ids(select_daily_picks(&mut a, 6, &mut rng))
+        };
+        assert_eq!(run("2026-12-10"), run("2026-12-10"));
+        assert_ne!(
+            run("2026-12-10"),
+            run("2026-12-11"),
+            "sampling should rotate the row across days"
+        );
     }
 
     #[test]
     fn selection_does_not_depend_on_input_order() {
         // Candidates arrive from HashMaps whose iteration order varies between builds;
-        // jitter and tie-breaks must be keyed on album id, not position.
+        // sorting and sampling must be keyed on score/id, not input position.
         let albums: Vec<(Album, f32)> = (0..12)
             .map(|i| {
                 (
@@ -540,38 +652,45 @@ mod tests {
             })
             .collect();
         let ids = |runs: Vec<Album>| runs.into_iter().map(|a| a.id).collect::<Vec<_>>();
-        let seed = daily_rng_seed("2026-12-10");
 
         let mut forward = albums.clone();
-        let out_forward = ids(select_daily_picks(&mut forward, 6, seed));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let out_forward = ids(select_daily_picks(&mut forward, 6, &mut rng));
 
         let mut reversed: Vec<(Album, f32)> = albums.into_iter().rev().collect();
-        let out_reversed = ids(select_daily_picks(&mut reversed, 6, seed));
+        let mut rng2 = rand::rngs::StdRng::seed_from_u64(5);
+        let out_reversed = ids(select_daily_picks(&mut reversed, 6, &mut rng2));
 
         assert_eq!(out_forward, out_reversed);
     }
 
     #[test]
-    fn selection_caps_one_album_per_artist_and_backfills() {
-        let mut scored: Vec<(Album, f32)> = vec![
-            (mk_album("a1", "Same Artist"), 1.0),
-            (mk_album("a2", "Same Artist"), 0.9),
-            (mk_album("a3", "Other Artist"), 0.8),
-            (mk_album("a4", "Third Artist"), 0.7),
+    fn spacing_prefers_distinct_artists_and_backfills_when_pool_runs_out() {
+        let order = vec![
+            mk_album("a1", "Same Artist"),
+            mk_album("a2", "Same Artist"),
+            mk_album("a3", "Other Artist"),
+            mk_album("a4", "Third Artist"),
         ];
-        let out = select_daily_picks(&mut scored, 3, 7);
+        let out = space_and_select(&order, 3);
         assert_eq!(out.len(), 3);
-        // Same-artist duplicate is deferred, and all distinct artists make the row.
+        // The same-artist duplicate only appears when distinct artists can't fill the row.
         let artists: HashSet<String> = out.iter().map(|a| a.artist.clone()).collect();
         assert_eq!(artists.len(), 3);
+
+        // Exhausted pool: repeat rather than ship a short row.
+        let thin = vec![mk_album("a1", "Solo Artist"), mk_album("a2", "Solo Artist")];
+        let out = space_and_select(&thin, 2);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
     fn selection_handles_empty_and_tiny_inputs() {
         let mut empty: Vec<(Album, f32)> = Vec::new();
-        assert!(select_daily_picks(&mut empty, 6, 1).is_empty());
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        assert!(select_daily_picks(&mut empty, 6, &mut rng).is_empty());
         let mut one = vec![(mk_album("a1", "A"), 1.0)];
-        let out = select_daily_picks(&mut one, 6, 1);
+        let out = select_daily_picks(&mut one, 6, &mut rng);
         assert_eq!(out.len(), 1);
     }
 }
