@@ -339,7 +339,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               element={
                 <HomeRoute
                   libraryStatus={tacet.libraryStatus}
-                  discoverGenreIds={discoverGenreIds}
+                  qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
                   onOpenAlbum={handleOpenAlbum}
                   onNavigate={navigateSection}
                   onPlay={handlePlay}
@@ -445,6 +445,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                 <QobuzView
                   status={tacet.qobuzStatus}
                   onStatusChange={tacet.setQobuzStatus}
+                  discoverGenreIds={discoverGenreIds}
                   onOpenAlbum={handleOpenAlbum}
                   onPlay={handlePlay}
                   onOpenSearch={handleOpenSearch}

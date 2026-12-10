@@ -1,16 +1,25 @@
-import { Compass, Search, Sparkles } from "lucide-react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { ArrowRight, Compass, Search, Sparkles } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
-import type { Album, QobuzStatus, QueueSource } from "@/api/types";
+import type { Album, DiscoverShelf, QobuzStatus, QueueSource } from "@/api/types";
+import { AlbumShelf } from "@/components/AlbumShelf";
+import { shelfIcon } from "@/components/shelfIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { AlbumCardSkeleton, usePagedAlbumGrid, VirtualAlbumGrid } from "@/components/VirtualAlbumGrid";
+import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryKeys } from "@/lib/query";
+import { discoverShelfPath } from "@/routes";
+
+const SHELF_ROW_LIMIT = 6;
 
 interface QobuzViewProps {
   status: QobuzStatus | null;
   onStatusChange: (status: QobuzStatus) => void;
+  discoverGenreIds: number[];
   onOpenAlbum: (album: Album) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onOpenSearch: () => void;
@@ -19,6 +28,7 @@ interface QobuzViewProps {
 export function QobuzView({
   status,
   onStatusChange,
+  discoverGenreIds,
   onOpenAlbum,
   onPlay,
   onOpenSearch,
@@ -51,6 +61,18 @@ export function QobuzView({
     queryParams: { provider: "qobuz", sort: "added" },
     enabled: Boolean(status?.authenticated),
   });
+
+  // Unified editorial discovery shelves (ex-Qobuz tab content, moved off Home).
+  const discoverQuery = useQuery({
+    queryKey: queryKeys.discover.feed(discoverGenreIds),
+    queryFn: ({ signal }) =>
+      tacetClient.getDiscover(discoverGenreIds.length > 0 ? discoverGenreIds : undefined, { signal }),
+    staleTime: QOBUZ_SEARCH_STALE_TIME_MS,
+    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
+    enabled: Boolean(status?.authenticated),
+    placeholderData: keepPreviousData,
+  });
+  const discoverShelves: DiscoverShelf[] = discoverQuery.data?.shelves ?? [];
 
   const errMsg = loginErr || gridErr;
 
@@ -173,12 +195,41 @@ export function QobuzView({
       </PageHeader>
 
       <PageBody scrollRef={scrollRef}>
-        <div className="mx-auto max-w-7xl px-4 sm:px-8 pt-6 space-y-6">
+        <div className="mx-auto max-w-7xl px-4 sm:px-8 pt-6 space-y-10">
           {errMsg && (
             <div role="alert" className="rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-3 text-sm text-red-200">
               {errMsg}
             </div>
           )}
+
+          {/* Unified Editorial Discovery Shelves — ordered by update cadence */}
+          {discoverShelves.map((shelf) => {
+            const items = shelf.items.slice(0, SHELF_ROW_LIMIT);
+            if (items.length === 0) return null;
+            return (
+              <AlbumShelf
+                key={shelf.slug}
+                icon={shelfIcon(shelf.slug)}
+                title={shelf.title}
+                subtitle={shelf.subtitle}
+                albums={items}
+                showInLibraryBadge
+                onOpenAlbum={onOpenAlbum}
+                onPlay={onPlay}
+                action={
+                  shelf.hasMore || shelf.items.length > SHELF_ROW_LIMIT ? (
+                    <Link
+                      to={discoverShelfPath(shelf.slug)}
+                      className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
+                    >
+                      <span>See all</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Link>
+                  ) : undefined
+                }
+              />
+            );
+          })}
 
           {total > 0 && (
             <div className="flex items-baseline gap-2">

@@ -1,31 +1,18 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import {
-  ArrowRight,
-  CalendarPlus,
-  Compass,
-  Crown,
-  Disc3,
-  Flame,
-  Gem,
-  LibraryBig,
-  Sparkles,
-  TrendingUp,
-  Trophy,
-} from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { ArrowRight, CalendarPlus, Disc3, Flame } from "lucide-react";
 import { memo } from "react";
 import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
-import type { Album, DiscoverShelf, HeavyRotationAlbum, LibraryStatus, QueueSource } from "@/api/types";
+import type { Album, HeavyRotationAlbum, LibraryStatus, QueueSource } from "@/api/types";
 import { AlbumShelf } from "@/components/AlbumShelf";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
-import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
-import { discoverShelfPath } from "@/routes";
+import { queryErrorMessage, queryKeys } from "@/lib/query";
 
 interface HomeViewProps {
   libraryStatus: LibraryStatus | null;
-  discoverGenreIds: number[];
+  qobuzConnected: boolean;
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
@@ -33,25 +20,6 @@ interface HomeViewProps {
 
 const HOME_ROW_LIMIT = 6;
 const RECENTLY_ADDED_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-
-function shelfIcon(slug: string) {
-  switch (slug) {
-    case "new-releases":
-      return <Sparkles className="h-4 w-4 text-sky-400" />;
-    case "most-streamed":
-      return <TrendingUp className="h-4 w-4 text-rose-400" />;
-    case "album-of-the-week":
-      return <Crown className="h-4 w-4 text-[#dfc07b]" />;
-    case "qobuzissims":
-      return <Gem className="h-4 w-4 text-[#dfc07b]" />;
-    case "press-awards":
-      return <Trophy className="h-4 w-4 text-amber-400" />;
-    case "ideal-discography":
-      return <LibraryBig className="h-4 w-4 text-violet-400" />;
-    default:
-      return <Compass className="h-4 w-4 text-white/80" />;
-  }
-}
 
 function isWithinRecentWindow(addedAt?: string): boolean {
   if (!addedAt) return false;
@@ -62,7 +30,7 @@ function isWithinRecentWindow(addedAt?: string): boolean {
 
 export const HomeView = memo(function HomeView({
   libraryStatus,
-  discoverGenreIds,
+  qobuzConnected,
   onOpenAlbum,
   onNavigate,
   onPlay,
@@ -76,15 +44,6 @@ export const HomeView = memo(function HomeView({
     queryFn: ({ signal }) =>
       tacetClient.listLibraryAlbums({ sort: "added", groupVersions: true, limit: HOME_ROW_LIMIT }, { signal }),
   });
-  const discoverQuery = useQuery({
-    queryKey: queryKeys.discover.feed(discoverGenreIds),
-    queryFn: ({ signal }) =>
-      tacetClient.getDiscover(discoverGenreIds.length > 0 ? discoverGenreIds : undefined, { signal }),
-    staleTime: QOBUZ_SEARCH_STALE_TIME_MS,
-    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
-    placeholderData: keepPreviousData,
-  });
-
   const allRotation: HeavyRotationAlbum[] = rotationQuery.data?.items ?? [];
   const rotation = allRotation.slice(0, HOME_ROW_LIMIT);
   const hasMoreRotation = allRotation.length > HOME_ROW_LIMIT;
@@ -92,8 +51,6 @@ export const HomeView = memo(function HomeView({
   const recent: Album[] = recentQuery.data?.items ?? [];
   const showRecentlyAdded = recent.length > 0 && isWithinRecentWindow(recent[0]?.addedAt);
 
-  const discover = discoverQuery.data;
-  const discoverShelves: DiscoverShelf[] = discover?.shelves ?? [];
   const loading = rotationQuery.isPending || recentQuery.isPending;
   const errMsg = queryErrorMessage(rotationQuery.error ?? recentQuery.error);
   const libraryEmpty = !loading && recent.length === 0 && (libraryStatus?.albums ?? 0) === 0;
@@ -159,7 +116,7 @@ export const HomeView = memo(function HomeView({
         )}
 
         {/* Empty library onboarding state */}
-        {libraryEmpty && !discover?.connected && (
+        {libraryEmpty && !qobuzConnected && (
           <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-8 text-center">
             <Disc3 className="mx-auto h-9 w-9 text-white/20 mb-3" />
             <h2 className="text-base font-medium text-foreground">Your library is empty</h2>
@@ -177,38 +134,6 @@ export const HomeView = memo(function HomeView({
           </div>
         )}
 
-        {/* Unified Editorial Discovery Shelves — ordered by update cadence */}
-        {discover?.connected && discoverShelves.length > 0 && (
-          <div className="space-y-10">
-            {discoverShelves.map((shelf) => {
-              const items = shelf.items.slice(0, HOME_ROW_LIMIT);
-              if (items.length === 0) return null;
-              return (
-                <AlbumShelf
-                  key={shelf.slug}
-                  icon={shelfIcon(shelf.slug)}
-                  title={shelf.title}
-                  subtitle={shelf.subtitle}
-                  albums={items}
-                  showInLibraryBadge
-                  onOpenAlbum={onOpenAlbum}
-                  onPlay={onPlay}
-                  action={
-                    shelf.hasMore || shelf.items.length > HOME_ROW_LIMIT ? (
-                      <Link
-                        to={discoverShelfPath(shelf.slug)}
-                        className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
-                      >
-                        <span>See all</span>
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </Link>
-                    ) : undefined
-                  }
-                />
-              );
-            })}
-          </div>
-        )}
         </div>
       </PageBody>
     </div>

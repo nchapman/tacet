@@ -1,4 +1,4 @@
-import { Disc3, Home, ListMusic, Loader2, Music, Search, Settings, Users } from "lucide-react";
+import { Compass, Disc3, Home, ListMusic, Loader2, Music, Search, Settings, Users } from "lucide-react";
 import { memo } from "react";
 import { Link } from "react-router";
 import { fmtCount } from "@/api/format";
@@ -20,6 +20,7 @@ const LIBRARY_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }>
   { id: "albums", label: "Albums", icon: Disc3 },
   { id: "songs", label: "Songs", icon: Music },
   { id: "playlists", label: "Playlists", icon: ListMusic },
+  { id: "qobuz", label: "Qobuz", icon: Compass },
 ];
 
 export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onNavigate }: SidebarProps) {
