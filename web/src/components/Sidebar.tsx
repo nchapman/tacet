@@ -20,7 +20,6 @@ const LIBRARY_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }>
   { id: "albums", label: "Albums", icon: Disc3 },
   { id: "songs", label: "Songs", icon: Music },
   { id: "playlists", label: "Playlists", icon: ListMusic },
-  { id: "qobuz", label: "Qobuz", icon: Compass },
 ];
 
 export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onNavigate }: SidebarProps) {
@@ -78,6 +77,13 @@ export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onN
             label="Search"
             shortcut="⌘K"
             onClick={() => onNavigate?.("search")}
+          />
+          <NavItem
+            to={SECTION_PATHS.qobuz}
+            active={activeSection === "qobuz"}
+            icon={Compass}
+            label="Qobuz"
+            onClick={() => onNavigate?.("qobuz")}
           />
         </div>
 
