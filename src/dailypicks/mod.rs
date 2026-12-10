@@ -1,8 +1,9 @@
 //! Daily Picks — one album row that rotates every day.
 //!
-//! The loop: taste centroids (personalization data) → randomly sampled representative
-//! library albums near each centroid → Qobuz similar-album fetches around those anchors →
-//! rank all candidates against the same taste query → date-seeded sampling for the row.
+//! The loop: taste centroids (recent-listening centroid first, then far-out library
+//! clusters) → randomly sampled representative library albums near each centroid → Qobuz
+//! similar-album fetches per direction → per-direction quota draws from each direction's
+//! top window, interleaved so the row spans related and exploratory picks.
 //! Albums presented recently are remembered in the catalog (`daily_pick_seen`) and excluded
 //! for a repeat-suppression window, so the row keeps surfacing new discoveries.
 //!
@@ -22,11 +23,14 @@ use std::hash::{Hash, Hasher};
 use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions, ResolvedQuery, SeedSpec, SeedType};
 use tokio::sync::Mutex;
 
-use crate::library::{Album, Catalog, PlayOutcome, Track};
+pub mod lab;
+
+use crate::library::normalize_isrc;
+use crate::library::{Album, Catalog, PlayOutcome, Track, TrackFilter};
 use crate::recommend::RecommendService;
 use crate::recommend::fusion::{RankSignal, rank_score};
 use crate::recommend::local_candidates::{score_local_index, top_k_positions};
-use crate::recommend::local_index::{resolve_album_row, resolve_artist_row, resolve_track_row};
+use crate::recommend::local_index::{resolve_album_row, resolve_track_row};
 use crate::recommend::profile::rerank_options_with_profile;
 use crate::recommend::resolver::resolve_cached_qobuz_album_id;
 
@@ -55,6 +59,8 @@ const PICK_REPEAT_WINDOW_DAYS: i64 = 30;
 const MAX_ANCHOR_CENTROIDS: usize = 3;
 /// Representative albums drawn per centroid neighborhood.
 const REPRESENTATIVES_PER_CENTER: usize = 2;
+/// Candidates per direction (anchor centroid) eligible for the seeded quota draw.
+const DIRECTION_TOP_WINDOW: usize = 6;
 /// Library albums considered (closest first) when drawing representatives per centroid.
 const CENTER_POOL_DEPTH: usize = 12;
 /// Matches the Similar Albums candidate filter so short releases behave identically.
@@ -237,6 +243,65 @@ fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
     }
 }
 
+/// Embedding for a library album: the exact release-group row when present, otherwise the
+/// average of its resolvable track embeddings (most library rows lack `mb_release_group_id`,
+/// while ISRC/MBID track resolution covers nearly everything).
+pub fn album_embedding_of(
+    engine: &RecommenderEngine,
+    catalog: &Catalog,
+    alb: &Album,
+) -> Option<Vec<f32>> {
+    if let Some((_, idx, _)) = resolve_album_row(engine, alb) {
+        let e = engine.album_embedding(idx);
+        if e.iter().any(|v| *v != 0.0) {
+            return Some(e);
+        }
+    }
+    let (tracks, _) = catalog
+        .query_tracks(&TrackFilter {
+            album_id: alb.id.clone(),
+            limit: 100,
+            ..Default::default()
+        })
+        .ok()?;
+    let mut acc: Option<Vec<f32>> = None;
+    let mut n = 0usize;
+    for t in tracks {
+        let mbid = t.mb_recording_id.trim();
+        let isrc = normalize_isrc(&t.isrc);
+        let resolved = if mbid.is_empty() {
+            None
+        } else {
+            engine.resolve_track_index(mbid)
+        }
+        .or_else(|| {
+            if isrc.is_empty() {
+                None
+            } else {
+                engine.resolve_track_index(&isrc)
+            }
+        });
+        let Some((_, idx)) = resolved else { continue };
+        let emb = engine.track_embedding(idx);
+        match acc.as_mut() {
+            None => acc = Some(emb),
+            Some(a) if a.len() == emb.len() => {
+                for (slot, v) in a.iter_mut().zip(&emb) {
+                    *slot += *v;
+                }
+            }
+            _ => continue,
+        }
+        n += 1;
+    }
+    if let (Some(a), true) = (&mut acc, n > 1) {
+        for slot in a.iter_mut() {
+            *slot /= n as f32;
+        }
+    }
+    acc.filter(|a| a.iter().any(|v| *v != 0.0))
+}
+
 /// Weighted average of the recent-listening track embeddings — where the listener's taste
 /// currently sits. None when no seed track resolves to an embedding.
 fn recent_listening_centroid(
@@ -370,11 +435,7 @@ fn sample_taste_anchors<R: rand::Rng>(
         if !alb.available || excluded.contains(&alb.id) {
             continue;
         }
-        let Some((_, idx)) = engine.resolve_album_index(&alb.id) else {
-            continue;
-        };
-        let emb = engine.album_embedding(idx);
-        if emb.iter().any(|v| *v != 0.0) {
+        if let Some(emb) = album_embedding_of(engine, catalog, &alb) {
             embedded.push((alb, emb));
         }
     }
@@ -551,58 +612,6 @@ async fn fetch_qobuz_similar_cands(
     out
 }
 
-/// Score merged candidates that lack a `rec_z` (Qobuz arrivals) against the same query so they
-/// compete on one scale with local index hits instead of the damped rank fallback. Exact
-/// release group first, artist fallback — mirroring the unified Similar Albums rerank pass.
-fn score_unscored_cands(
-    engine: &RecommenderEngine,
-    query: &ResolvedQuery,
-    opts: &RerankOptions,
-    cands: &mut HashMap<String, AlbumCand>,
-) {
-    let mut keys: Vec<String> = cands
-        .iter()
-        .filter(|(_, c)| c.signal.rec_z.is_none())
-        .map(|(k, _)| k.clone())
-        .collect();
-    keys.sort(); // deterministic pool positions regardless of HashMap iteration order
-
-    let mut alb_pos = Vec::new();
-    let mut alb_rows = Vec::new();
-    let mut art_pos = Vec::new();
-    let mut art_rows = Vec::new();
-    for (pos, key) in keys.iter().enumerate() {
-        let alb = &cands[key].album;
-        if let Some((_, row, _)) = resolve_album_row(engine, alb) {
-            alb_pos.push(pos);
-            alb_rows.push(row);
-        } else if let Some((_, row, _)) = resolve_artist_row(engine, &alb.artist, &alb.mb_artist_id)
-        {
-            art_pos.push(pos);
-            art_rows.push(row);
-        }
-    }
-    let mut scores = vec![f32::NEG_INFINITY; keys.len()];
-    score_local_index(
-        engine,
-        EntityTable::ReleaseGroup,
-        &alb_rows,
-        &alb_pos,
-        &art_rows,
-        &art_pos,
-        query,
-        opts,
-        &mut scores,
-    );
-    for (pos, key) in keys.iter().enumerate() {
-        if scores[pos].is_finite()
-            && let Some(c) = cands.get_mut(key)
-        {
-            c.signal.rec_z = Some(scores[pos]);
-        }
-    }
-}
-
 /// Build one day's picks. Returns items plus which signals contributed.
 pub async fn build_daily_picks(
     svc: &RecommendService,
@@ -638,76 +647,61 @@ pub async fn build_daily_picks(
     let mut hard_excluded = seeds.suppressed_album_ids.clone();
     let soft_excluded = catalog.recent_picked_album_ids(seen_since.timestamp());
 
-    let opts = rerank_options_with_profile(svc.taste_profile().as_deref());
-    let mut cands: HashMap<String, AlbumCand> = HashMap::new();
-    let mut relaxed_cands: Vec<(String, AlbumCand)> = Vec::new();
-
+    // Quota row: each anchor direction contributes its own share, interleaved.
+    let mut picks: Vec<Album> = Vec::new();
+    let mut relaxed_seen: Vec<Album> = Vec::new();
     if svc.connected_qobuz().is_some() {
-        collect_anchor_cands(
+        let (p, relaxed) = collect_anchor_picks(
             svc,
             &engine,
             &query,
-            &opts,
             &date,
             limit,
             recent_listening_centroid(&engine, &seeds.seed_tracks),
             &mut hard_excluded,
             &soft_excluded,
-            &mut cands,
-            &mut signals,
-            &mut relaxed_cands,
         )
         .await;
+        if !p.is_empty() {
+            signals.push("qobuz".to_string());
+        }
+        picks = p;
+        relaxed_seen = relaxed;
     }
 
-    // Rank the local album index against the same query whenever Qobuz did not produce a
-    // full row, and merge into the same candidate map.
-    if cands.len() < limit {
-        let local = collect_local_album_cands(
+    // Rank the local album index against the same query whenever the row is short.
+    if picks.len() < limit {
+        append_local_topup(
             svc,
             &engine,
             &query,
-            &opts,
-            &union_hard_soft(&hard_excluded, &soft_excluded),
-            limit.saturating_mul(4).max(24),
+            &hard_excluded,
+            &soft_excluded,
+            &mut picks,
+            limit,
         );
-        for (key, cand) in local {
-            cands.entry(key).or_insert(cand);
-        }
-        if cands.is_empty() {
-            // Small-library exhaustion: the repeat window has claimed everything. Relax
-            // to play-suppression only rather than ship an empty row.
-            let relaxed = collect_local_album_cands(
-                svc,
-                &engine,
-                &query,
-                &opts,
-                &hard_excluded,
-                limit.saturating_mul(4).max(24),
-            );
-            for (key, cand) in relaxed {
-                cands.entry(key).or_insert(cand);
+    }
+
+    // Still short? Let Qobuz arrivals already shown inside the window top up the row.
+    if picks.len() < limit {
+        for alb in relaxed_seen {
+            if picks.len() >= limit {
+                break;
             }
-        }
-        // Still short? Let Qobuz arrivals already shown inside the window top up the
-        // row rather than leaving it thin.
-        if cands.len() < limit && !relaxed_cands.is_empty() {
-            for (key, cand) in relaxed_cands {
-                cands.entry(key).or_insert(cand);
+            if !picks.iter().any(|p| p.id == alb.id) {
+                picks.push(alb);
             }
-            score_unscored_cands(&engine, &query, &opts, &mut cands);
         }
     }
 
-    let mut scored: Vec<(Album, f32)> = cands
-        .into_values()
-        .map(|c| {
-            let r = rank_score(&c.signal, true);
-            (c.album, r.score)
-        })
-        .collect();
-    let mut rng = rand::rngs::StdRng::seed_from_u64(daily_rng_seed(&date));
-    let items = select_daily_picks(&mut scored, limit, &mut rng);
+    // Absolute last resort: every exclusion tier covered the library (tiny library whose
+    // albums were all recently played). Never ship an empty row while content exists.
+    if picks.is_empty() {
+        return library_rediscovery_fallback(catalog, &HashSet::new(), limit, &date);
+    }
+
+    // One album per artist where possible; backfill repeats rather than ship short.
+    let items = space_and_select(&picks, limit);
 
     // Remember today's picks so the repeat window can exclude them.
     let pick_ids: Vec<String> = items.iter().map(|a| a.id.clone()).collect();
@@ -751,25 +745,70 @@ fn resolve_taste_query(
         .map(|q| (q, "library"))
 }
 
-/// Taste-centroid anchor path: sample representative library albums around each taste
-/// centroid, fetch Qobuz similar-albums for them, and score arrivals on the shared scale.
-/// Adds sampled anchors to `hard_excluded` so an anchor is never recommended back.
-#[allow(clippy::too_many_arguments)]
-async fn collect_anchor_cands(
+/// Fill a short row from the local album index ranked against the same query. Relaxes to
+/// play-suppression-only when the repeat window has claimed every candidate.
+fn append_local_topup(
     svc: &RecommendService,
     engine: &RecommenderEngine,
     query: &ResolvedQuery,
-    opts: &RerankOptions,
+    hard_excluded: &HashSet<String>,
+    soft_excluded: &HashSet<String>,
+    picks: &mut Vec<Album>,
+    limit: usize,
+) {
+    let opts = rerank_options_with_profile(svc.taste_profile().as_deref());
+    let mut local = collect_local_album_cands(
+        svc,
+        engine,
+        query,
+        &opts,
+        &union_hard_soft(hard_excluded, soft_excluded),
+        limit.saturating_mul(4).max(24),
+    );
+    if local.is_empty() {
+        local = collect_local_album_cands(
+            svc,
+            engine,
+            query,
+            &opts,
+            hard_excluded,
+            limit.saturating_mul(4).max(24),
+        );
+    }
+    let mut local_albums: Vec<(Album, f32)> = local
+        .into_values()
+        .map(|c| {
+            let r = rank_score(&c.signal, true);
+            (c.album, r.score)
+        })
+        .collect();
+    local_albums.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    for (alb, _) in local_albums {
+        if picks.len() >= limit {
+            break;
+        }
+        if !picks.iter().any(|p| p.id == alb.id) {
+            picks.push(alb);
+        }
+    }
+}
+
+/// Per-direction quota selection: sample representative library albums around each taste
+/// centroid, fetch Qobuz similar-albums per direction, and draw each direction's share of
+/// the row from its own top window (date-seeded, without replacement). Round-robin
+/// interleaving keeps the row spanning directions instead of one lane sweeping it.
+/// Returns (fresh picks, seen-window arrivals held back for top-up only).
+#[allow(clippy::too_many_arguments)]
+async fn collect_anchor_picks(
+    svc: &RecommendService,
+    engine: &RecommenderEngine,
+    query: &ResolvedQuery,
     date: &str,
     limit: usize,
     recent_centroid: Option<Vec<f32>>,
     hard_excluded: &mut HashSet<String>,
     soft_excluded: &HashSet<String>,
-    cands: &mut HashMap<String, AlbumCand>,
-    signals: &mut Vec<String>,
-    // Qobuz arrivals already shown inside the repeat window, held back for top-up only.
-    relaxed_cands: &mut Vec<(String, AlbumCand)>,
-) {
+) -> (Vec<Album>, Vec<Album>) {
     // Centroid 1 is where listening sits right now; the remaining anchor centroids are
     // library clusters picked far from it (and from each other) for exploration.
     // Without a recent centroid, fall back to spread-selected profile centers, or the
@@ -808,20 +847,74 @@ async fn collect_anchor_cands(
     );
     // Anchors are query seeds: never recommend an anchor itself back.
     hard_excluded.extend(anchors.iter().cloned());
-    let fetched = fetch_qobuz_similar_cands(svc, &anchors, hard_excluded, limit * 2).await;
-    if fetched.is_empty() {
-        return;
-    }
-    signals.push("qobuz".to_string());
-    for (key, cand) in fetched {
-        if soft_excluded.contains(&cand.album.id) {
-            relaxed_cands.push((key, cand));
-        } else {
-            cands.entry(key).or_insert(cand);
+
+    // One direction per centroid: its anchors' similar-album arrivals form the pool.
+    let dirs = anchors
+        .len()
+        .div_ceil(REPRESENTATIVES_PER_CENTER)
+        .min(centroids.len());
+    let per_direction = limit.div_ceil(dirs.max(1));
+    let seed_base = daily_rng_seed(date).wrapping_mul(17);
+
+    let mut windows: Vec<Vec<Album>> = Vec::new();
+    let mut relaxed_seen: Vec<Album> = Vec::new();
+    let mut claimed: HashSet<String> = hard_excluded.clone();
+    for dir_anchors in anchors.chunks(REPRESENTATIVES_PER_CENTER).take(dirs) {
+        let fetched =
+            fetch_qobuz_similar_cands(svc, dir_anchors, &claimed, DIRECTION_TOP_WINDOW * 2).await;
+        let mut window = Vec::new();
+        for (_, cand) in fetched {
+            if !claimed.insert(cand.album.id.clone()) {
+                continue;
+            }
+            if soft_excluded.contains(&cand.album.id) {
+                relaxed_seen.push(cand.album);
+            } else {
+                window.push(cand.album);
+            }
         }
+        windows.push(window);
     }
-    // Put Qobuz arrivals on the same scale so they can compete with local hits.
-    score_unscored_cands(engine, query, opts, cands);
+
+    (
+        quota_select(&windows, per_direction, seed_base),
+        relaxed_seen,
+    )
+}
+
+/// Draw each direction's share from its top window with the date-seeded rng (without
+/// replacement), then round-robin interleave the draws so no single direction can sweep
+/// the row.
+fn quota_select(windows: &[Vec<Album>], per_direction: usize, seed_base: u64) -> Vec<Album> {
+    let mut draws: Vec<Vec<Album>> = Vec::new();
+    for (d, window) in windows.iter().enumerate() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed_base.wrapping_add(d as u64 * 101));
+        let mut pool: Vec<Album> = window.iter().take(DIRECTION_TOP_WINDOW).cloned().collect();
+        let mut chosen = Vec::new();
+        while chosen.len() < per_direction && !pool.is_empty() {
+            let i = rng.random_range(0..pool.len());
+            chosen.push(pool.remove(i));
+        }
+        draws.push(chosen);
+    }
+    let mut out: Vec<Album> = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut progressed = false;
+        for d in &draws {
+            if let Some(a) = d.get(i)
+                && !out.iter().any(|o| o.id == a.id)
+            {
+                out.push(a.clone());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Merge two exclusion sets without caring which is hard vs soft.
@@ -1062,6 +1155,50 @@ mod tests {
         // The first pick is the heaviest (index 0); the near-duplicate never enters.
         assert_eq!(chosen[0], a);
         assert!(!chosen.contains(&vec![0.9, 0.1, 0.0]));
+    }
+
+    #[test]
+    fn quota_select_gives_each_direction_its_share_and_interleaves() {
+        let windows: Vec<Vec<Album>> = (0..3)
+            .map(|d| {
+                (0..8)
+                    .map(|i| mk_album(&format!("d{d}a{i}"), &format!("A{i}")))
+                    .collect()
+            })
+            .collect();
+        let row = quota_select(&windows, 2, 42);
+        assert_eq!(row.len(), 6, "two draws per direction, three directions");
+        // Round-robin: each consecutive pair of rounds covers every direction exactly once
+        // (draw order within a round depends on the seeded rng).
+        let prefixes: Vec<String> = row.iter().map(|a| a.id.chars().take(2).collect()).collect();
+        let sorted_round = |r: &[String]| {
+            let mut v = r.to_vec();
+            v.sort();
+            v
+        };
+        assert_eq!(sorted_round(&prefixes[0..3]), vec!["d0", "d1", "d2"]);
+        assert_eq!(sorted_round(&prefixes[3..6]), vec!["d0", "d1", "d2"]);
+        // Every album belongs to some direction window; no duplicates.
+        let ids: HashSet<String> = row.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids.len(), row.len());
+        // Seeded stability and cross-seed rotation.
+        let again = quota_select(&windows, 2, 42);
+        let other = quota_select(&windows, 2, 43);
+        let mut want: Vec<&str> = ids.iter().map(String::as_str).collect();
+        want.sort();
+        let mut got: Vec<&str> = again.iter().map(|a| a.id.as_str()).collect();
+        got.sort();
+        assert_eq!(want, got, "same seed must reproduce the row");
+        assert!(!row.is_empty() && !other.is_empty());
+    }
+
+    #[test]
+    fn quota_select_handles_empty_and_thin_directions() {
+        let windows = vec![Vec::new(), vec![mk_album("only", "Solo")]];
+        let row = quota_select(&windows, 2, 7);
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].id, "only");
+        assert!(quota_select(&[], 2, 7).is_empty());
     }
 
     #[test]

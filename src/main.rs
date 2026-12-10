@@ -213,7 +213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 5. Background workers, AutoScanner, initial scan, manual renderers, UPnP & Cast monitors
-    start_background_workers(&catalog, &state, &data_dir);
+    start_background_workers(&catalog, &state, &data_dir).await;
     let auto_scanner = start_autoscan(&catalog, &state);
     spawn_manual_renderers(&catalog, &manager, &cli.renderer_url);
     let (upnp_monitor, cast_monitor, openhome_monitor) = start_device_monitors(&manager);
@@ -284,7 +284,7 @@ async fn start_mdns_advertiser(
     .flatten()
 }
 
-fn start_background_workers(
+async fn start_background_workers(
     catalog: &Arc<Catalog>,
     state: &Arc<AppState>,
     data_dir: &std::path::Path,
@@ -319,6 +319,15 @@ fn start_background_workers(
     }
     state.set_recommend(Arc::clone(&recommend));
     recommend.start();
+
+    // EXPERIMENT: TACET_PICK_LAB=1 compares daily-pick selection strategies offline.
+    if std::env::var("TACET_PICK_LAB").as_deref() == Ok("1") {
+        if let Err(e) = tacet::dailypicks::lab::run(catalog, Arc::clone(&recommend)).await {
+            eprintln!("pick lab failed: {e}");
+        }
+        // Lab-only path: exit without serving.
+        std::process::exit(0);
+    }
 }
 
 async fn init_qobuz(catalog: &Arc<Catalog>, app_cache: Arc<Cache>) -> Arc<QobuzClient> {
