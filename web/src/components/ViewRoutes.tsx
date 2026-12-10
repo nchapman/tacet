@@ -26,12 +26,16 @@ export function HomeRoute({
   onOpenAlbum,
   onNavigate,
   onPlay,
+  onStartRadio,
+  radioLoadingKey,
 }: {
   libraryStatus: ReturnType<typeof useTacet>["libraryStatus"];
   qobuzConnected: boolean;
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioLoadingKey?: string | null;
 }) {
   const [searchParams] = useSearchParams();
   // Backward-compatible redirect for legacy /?tab=qobuz OAuth callback URLs.
@@ -45,6 +49,8 @@ export function HomeRoute({
       onOpenAlbum={onOpenAlbum}
       onNavigate={onNavigate}
       onPlay={onPlay}
+      onStartRadio={onStartRadio}
+      radioLoadingKey={radioLoadingKey}
     />
   );
 }

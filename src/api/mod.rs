@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::Cache;
+use crate::dailymixes::DailyMixesService;
 use crate::dailypicks::DailyPicksService;
 use crate::groups::GroupManager;
 use crate::library::{
@@ -67,6 +68,7 @@ pub struct AppState {
     pub enrichment: RwLock<Option<Arc<EnrichmentWorker>>>,
     pub recommend: RwLock<Option<Arc<RecommendService>>>,
     pub daily_picks: RwLock<Option<Arc<DailyPicksService>>>,
+    pub daily_mixes: RwLock<Option<Arc<DailyMixesService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
@@ -126,6 +128,7 @@ impl AppState {
             enrichment: RwLock::new(None),
             recommend: RwLock::new(None),
             daily_picks: RwLock::new(None),
+            daily_mixes: RwLock::new(None),
             radio: RwLock::new(radio),
             qobuz,
             manager,
@@ -188,12 +191,21 @@ impl AppState {
     pub fn set_recommend(&self, svc: Arc<RecommendService>) {
         *self.daily_picks.write().unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(DailyPicksService::new(Arc::clone(&svc))));
+        *self.daily_mixes.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(DailyMixesService::new(Arc::clone(&svc))));
         *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
         self.rebuild_radio_engine();
     }
 
     pub fn daily_picks(&self) -> Option<Arc<DailyPicksService>> {
         self.daily_picks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn daily_mixes(&self) -> Option<Arc<DailyMixesService>> {
+        self.daily_mixes
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -545,6 +557,7 @@ fn library_routes() -> Router<Arc<AppState>> {
             get(handlers_library::heavy_rotation),
         )
         .route("/api/v1/daily-picks", get(handlers_library::daily_picks))
+        .route("/api/v1/daily-mixes", get(handlers_library::daily_mixes))
         .route(
             "/api/v1/library/history",
             get(handlers_library::library_history),

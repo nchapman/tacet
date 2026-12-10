@@ -86,9 +86,9 @@ pub struct DailyPicksResponse {
 }
 
 /// Seeding inputs gathered from listening history.
-struct PickSeeds {
+pub(crate) struct PickSeeds {
     /// Recency-weighted history tracks, heaviest first (converted to `SeedSpec`s with the engine).
-    seed_tracks: Vec<(Track, f64)>,
+    pub(crate) seed_tracks: Vec<(Track, f64)>,
     /// Distinct albums behind `seed_tracks`.
     seed_album_count: usize,
     /// Album IDs played (any outcome) within the suppression window; excluded from picks.
@@ -101,7 +101,7 @@ struct AlbumCand {
 }
 
 /// Deterministic per-day RNG seed derived from the UTC date.
-fn daily_rng_seed(date: &str) -> u64 {
+pub(crate) fn daily_rng_seed(date: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     "tacet-daily-picks".hash(&mut hasher);
     date.hash(&mut hasher);
@@ -192,7 +192,7 @@ fn seed_specs_from_tracks(
 /// Gather history seeds and the suppression set from recent play events.
 /// Seeds aggregate recency-weighted completed plays per track so repeat listens compound;
 /// suppression covers any outcome (an album bailed on yesterday should not resurface today).
-fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
+pub(crate) fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
     let now = Utc::now();
     let suppress_since = now - chrono::Duration::hours(RECENT_PLAY_SUPPRESS_HOURS);
 
@@ -306,7 +306,7 @@ pub fn album_embedding_of(
 
 /// Weighted average of the recent-listening track embeddings — where the listener's taste
 /// currently sits. None when no seed track resolves to an embedding.
-fn recent_listening_centroid(
+pub(crate) fn recent_listening_centroid(
     engine: &RecommenderEngine,
     seed_tracks: &[(Track, f64)],
 ) -> Option<Vec<f32>> {
@@ -352,7 +352,7 @@ fn recent_listening_centroid(
 /// already-chosen ones is smallest (max–min separation). When `from` is given (the recent-
 /// listening centroid), chosen centers must also stay far from it — the closest clusters
 /// lose. Order follows the greedy picks, heaviest first, so weight still breaks ties.
-fn select_spread_centroids(
+pub(crate) fn select_spread_centroids(
     centers: &[tacet_rec::ProfileCenter],
     k: usize,
     from: Option<&[f32]>,

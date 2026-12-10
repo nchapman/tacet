@@ -335,6 +335,23 @@ pub async fn daily_picks(
     })?))
 }
 
+/// GET /api/v1/daily-mixes — artist-seeded radio mixes that rotate every day.
+///
+/// Returns `{ date, mixes }`; empty mixes when no recommender is attached or no library
+/// artist has embeddings yet. Cached per local day inside `DailyMixesService`.
+pub async fn daily_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
+    let Some(svc) = st.daily_mixes() else {
+        return Ok(Json(serde_json::json!({
+            "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            "mixes": [],
+        })));
+    };
+    let resp = svc.mixes().await;
+    Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
+        ApiError::internal("serialize_error", e.to_string())
+    })?))
+}
+
 pub async fn heavy_rotation(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,

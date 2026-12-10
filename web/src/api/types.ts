@@ -195,6 +195,21 @@ export interface DailyPicksResponse {
   signals: string[];
 }
 
+/** One artist-seeded radio mix in the daily mixes shelf. */
+export interface DailyMix {
+  /** 1-based position in the day's shelf. */
+  mixNumber: number;
+  artistName: string;
+  artworkUrl?: string;
+  reason: string;
+}
+
+/** GET /api/v1/daily-mixes — artist-seeded radio mixes that rotate daily. */
+export interface DailyMixesResponse {
+  date: string;
+  mixes: DailyMix[];
+}
+
 /** One row of GET /api/v1/library/history (a single logged play). */
 export interface PlayHistoryEntry {
   id: number;

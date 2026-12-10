@@ -1,9 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
-import { Disc3, History, Sparkles } from "lucide-react";
+import { Disc3, History, Radio, Sparkles } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
-import type { Album, LibraryStatus, QueueSource } from "@/api/types";
+import type {
+  Album,
+  DailyMix,
+  LibraryStatus,
+  QueueSource,
+  RadioSeedKind,
+  RadioStartOptions,
+} from "@/api/types";
 import { AlbumGrid } from "@/components/AlbumShelf";
+import { radioSeedKey } from "@/components/RadioButton";
+import { AlbumArt } from "@/components/ui/artwork";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
@@ -16,6 +25,8 @@ interface HomeViewProps {
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioLoadingKey?: string | null;
 }
 
 type ActivityTab = "played" | "added";
@@ -58,6 +69,8 @@ export const HomeView = memo(function HomeView({
   onOpenAlbum,
   onNavigate,
   onPlay,
+  onStartRadio,
+  radioLoadingKey,
 }: HomeViewProps) {
   const [activityTab, setActivityTab] = useState<ActivityTab>("played");
 
@@ -76,6 +89,11 @@ export const HomeView = memo(function HomeView({
   const dailyPicksQuery = useQuery({
     queryKey: queryKeys.dailyPicks(DAILY_PICKS_LIMIT),
     queryFn: ({ signal }) => tacetClient.getDailyPicks(DAILY_PICKS_LIMIT, { signal }),
+    staleTime: DAILY_PICKS_STALE_MS,
+  });
+  const dailyMixesQuery = useQuery({
+    queryKey: queryKeys.dailyMixes(),
+    queryFn: ({ signal }) => tacetClient.getDailyMixes({ signal }),
     staleTime: DAILY_PICKS_STALE_MS,
   });
 
@@ -164,6 +182,26 @@ export const HomeView = memo(function HomeView({
           </section>
         )}
 
+        {/* Daily mixes — artist-seeded radio mixes that rotate every day */}
+        {(dailyMixesQuery.data?.mixes.length ?? 0) > 0 && (
+          <section aria-label="Daily mixes" className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Radio className="h-4 w-4 text-emerald-400" />
+              <h2 className="text-lg font-semibold tracking-tight text-white">Daily mixes</h2>
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              {(dailyMixesQuery.data?.mixes ?? []).map((mix) => (
+                <MixCard
+                  key={mix.mixNumber}
+                  mix={mix}
+                  onStartRadio={onStartRadio}
+                  radioLoadingKey={radioLoadingKey}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
         {/* Empty library onboarding state */}
         {libraryEmpty && !qobuzConnected && (
           <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-8 text-center">
@@ -196,5 +234,48 @@ export const HomeView = memo(function HomeView({
         </div>
       </PageBody>
     </div>
+  );
+});
+
+/** One daily mix card: artist artwork, mix number, and a play-on-click radio trigger. */
+const MixCard = memo(function MixCard({
+  mix,
+  onStartRadio,
+  radioLoadingKey,
+}: {
+  mix: DailyMix;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioLoadingKey?: string | null;
+}) {
+  const loading = radioLoadingKey === radioSeedKey("artist", mix.artistName, "daily-mix");
+  return (
+    <button
+      type="button"
+      disabled={!onStartRadio}
+      onClick={() => onStartRadio?.("artist", mix.artistName, { keySuffix: "daily-mix" })}
+      className={cn(
+        "group flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-4 text-left transition",
+        "hover:bg-white/[0.06] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/40",
+        !onStartRadio && "cursor-default opacity-70",
+      )}
+    >
+      <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-lg">
+        <AlbumArt artworkUrl={mix.artworkUrl} alt={mix.artistName} size="lg" className="h-full w-full" />
+        <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-transparent transition group-hover:bg-black/40 group-hover:text-white">
+          {loading ? (
+            <Radio className="h-6 w-6 animate-pulse" />
+          ) : (
+            <Radio className="h-6 w-6" />
+          )}
+        </span>
+      </div>
+      <div className="min-w-0">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+          Daily mix {mix.mixNumber}
+        </p>
+        <p className="truncate text-sm font-semibold text-white">{mix.artistName}</p>
+        <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{mix.reason}</p>
+      </div>
+    </button>
   );
 });

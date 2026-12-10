@@ -11,6 +11,7 @@ import type {
   DiscoverZonesResponse,
   EnrichmentStatus,
   GenreSummary,
+  DailyMixesResponse,
   DailyPicksResponse,
   HeavyRotationAlbum,
   PlayHistoryEntry,
@@ -760,6 +761,10 @@ export class TacetClient {
 
   getDailyPicks(limit = 6, opts?: RequestOptions): Promise<DailyPicksResponse> {
     return this.request("/api/v1/daily-picks", {}, { limit }, opts);
+  }
+
+  getDailyMixes(opts?: RequestOptions): Promise<DailyMixesResponse> {
+    return this.request("/api/v1/daily-mixes", {}, {}, opts);
   }
 
   searchLibrary(
