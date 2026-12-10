@@ -237,6 +237,62 @@ fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
     }
 }
 
+/// Choose up to `k` profile centers that are far apart in embedding space: start from the
+/// heaviest center, then greedily add the remaining center whose cosine similarity to all
+/// already-chosen ones is smallest (max–min separation). Order follows the greedy picks,
+/// heaviest first, so weight still breaks ties.
+fn select_spread_centroids(centers: &[tacet_rec::ProfileCenter], k: usize) -> Vec<Vec<f32>> {
+    if centers.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..centers.len())
+        .filter(|&i| centers[i].vector.iter().any(|v| *v != 0.0))
+        .collect();
+    order.sort_by(|a, b| {
+        centers[*b]
+            .weight
+            .total_cmp(&centers[*a].weight)
+            .then(a.cmp(b))
+    });
+
+    let norm = |v: &[f32]| -> f32 {
+        v.iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            .sqrt()
+            .max(f32::EPSILON)
+    };
+    let sim = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() / (norm(a) * norm(b))
+    };
+
+    let mut chosen: Vec<usize> = Vec::new();
+    while chosen.len() < k.min(order.len()) {
+        let best = order
+            .iter()
+            .filter(|c| !chosen.contains(c))
+            .map(|cand| {
+                let max_sim = chosen
+                    .iter()
+                    .map(|&s| sim(&centers[*cand].vector, &centers[s].vector))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (*cand, max_sim)
+            })
+            // Maximize separation = minimize the largest similarity to the chosen set;
+            // keep input-order preference on exact ties.
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        match best {
+            Some((idx, _)) => chosen.push(idx),
+            None => break,
+        }
+    }
+
+    chosen
+        .into_iter()
+        .map(|i| centers[i].vector.clone())
+        .collect()
+}
+
 /// Sample representative library albums around each taste centroid. Random draws from the
 /// neighborhood of each interest cluster (not just its closest hits) so daily builds probe
 /// the Qobuz similar-album graph from diverse angles instead of re-anchoring the same albums.
@@ -388,17 +444,20 @@ fn collect_local_album_cands(
 /// Merge Qobuz similar-album candidates anchored on taste-representative library albums.
 /// Anchors are query seeds — deliberately *not* filtered by suppression, since the whole
 /// point is to explore around the user's taste clusters; suppression applies to returned items.
-async fn merge_qobuz_album_cands(
+/// Fetch Qobuz similar-album candidates around the anchors, hard-suppressed only. The
+/// caller applies the soft (pick-seen) filter and decides when relaxed repeats may be
+/// used to top up a short pool.
+async fn fetch_qobuz_similar_cands(
     svc: &RecommendService,
     anchors: &[String],
     suppressed: &HashSet<String>,
     limit: usize,
-    cands: &mut HashMap<String, AlbumCand>,
-) -> bool {
+) -> Vec<(String, AlbumCand)> {
     let Some(qb) = svc.connected_qobuz() else {
-        return false;
+        return Vec::new();
     };
-    let mut merged = false;
+    let mut out: Vec<(String, AlbumCand)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     for anchor_id in anchors {
         let Some(anchor) = svc.catalog.album(anchor_id) else {
             continue;
@@ -422,20 +481,22 @@ async fn merge_qobuz_album_cands(
                 continue;
             }
             let key = crate::recommend::dedup::album_dedupe_key(&alb);
-            if key == "|" {
+            if key == "|" || !seen_keys.insert(key.clone()) {
                 continue;
             }
-            cands.entry(key).or_insert_with(|| AlbumCand {
-                album: alb,
-                signal: RankSignal {
-                    qobuz_rank: Some(rank),
-                    ..Default::default()
+            out.push((
+                key,
+                AlbumCand {
+                    album: alb,
+                    signal: RankSignal {
+                        qobuz_rank: Some(rank),
+                        ..Default::default()
+                    },
                 },
-            });
-            merged = true;
+            ));
         }
     }
-    merged
+    out
 }
 
 /// Score merged candidates that lack a `rec_z` (Qobuz arrivals) against the same query so they
@@ -527,6 +588,7 @@ pub async fn build_daily_picks(
 
     let opts = rerank_options_with_profile(svc.taste_profile().as_deref());
     let mut cands: HashMap<String, AlbumCand> = HashMap::new();
+    let mut relaxed_cands: Vec<(String, AlbumCand)> = Vec::new();
 
     if svc.connected_qobuz().is_some() {
         collect_anchor_cands(
@@ -540,6 +602,7 @@ pub async fn build_daily_picks(
             &soft_excluded,
             &mut cands,
             &mut signals,
+            &mut relaxed_cands,
         )
         .await;
     }
@@ -572,6 +635,14 @@ pub async fn build_daily_picks(
             for (key, cand) in relaxed {
                 cands.entry(key).or_insert(cand);
             }
+        }
+        // Still short? Let Qobuz arrivals already shown inside the window top up the
+        // row rather than leaving it thin.
+        if cands.len() < limit && !relaxed_cands.is_empty() {
+            for (key, cand) in relaxed_cands {
+                cands.entry(key).or_insert(cand);
+            }
+            score_unscored_cands(&engine, &query, &opts, &mut cands);
         }
     }
 
@@ -642,13 +713,17 @@ async fn collect_anchor_cands(
     soft_excluded: &HashSet<String>,
     cands: &mut HashMap<String, AlbumCand>,
     signals: &mut Vec<String>,
+    // Qobuz arrivals already shown inside the repeat window, held back for top-up only.
+    relaxed_cands: &mut Vec<(String, AlbumCand)>,
 ) {
-    // Centroids: profile cluster centers when available, otherwise the resolved
-    // query vector (history-seeded or library-centroid).
-    let centroids: Vec<Vec<f32>> = match svc.taste_profile().as_deref() {
-        Some(p) if !p.centers.is_empty() => p.centers.iter().map(|c| c.vector.clone()).collect(),
-        _ => vec![query.query_vector.clone()],
-    };
+    // Centroids: well-separated taste-profile cluster centers when available, otherwise
+    // the resolved query vector (history-seeded or library-centroid).
+    let profile = svc.taste_profile();
+    let centroids = profile
+        .as_deref()
+        .map(|p| select_spread_centroids(&p.centers, MAX_ANCHOR_CENTROIDS))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| vec![query.query_vector.clone()]);
 
     let mut anchor_excluded = hard_excluded.clone();
     anchor_excluded.extend(soft_excluded.iter().cloned());
@@ -663,11 +738,20 @@ async fn collect_anchor_cands(
     );
     // Anchors are query seeds: never recommend an anchor itself back.
     hard_excluded.extend(anchors.iter().cloned());
-    if merge_qobuz_album_cands(svc, &anchors, hard_excluded, limit * 2, cands).await {
-        signals.push("qobuz".to_string());
-        // Put Qobuz arrivals on the same scale so they can compete with local hits.
-        score_unscored_cands(engine, query, opts, cands);
+    let fetched = fetch_qobuz_similar_cands(svc, &anchors, hard_excluded, limit * 2).await;
+    if fetched.is_empty() {
+        return;
     }
+    signals.push("qobuz".to_string());
+    for (key, cand) in fetched {
+        if soft_excluded.contains(&cand.album.id) {
+            relaxed_cands.push((key, cand));
+        } else {
+            cands.entry(key).or_insert(cand);
+        }
+    }
+    // Put Qobuz arrivals on the same scale so they can compete with local hits.
+    score_unscored_cands(engine, query, opts, cands);
 }
 
 /// Merge two exclusion sets without caring which is hard vs soft.
@@ -879,5 +963,46 @@ mod tests {
         let mut one = vec![(mk_album("a1", "A"), 1.0)];
         let out = select_daily_picks(&mut one, 6, &mut rng);
         assert_eq!(out.len(), 1);
+    }
+
+    fn mk_center(weight: f32, vector: Vec<f32>) -> tacet_rec::ProfileCenter {
+        tacet_rec::ProfileCenter {
+            weight,
+            vector,
+            top_genres: Vec::new(),
+            item_count: 0,
+        }
+    }
+
+    #[test]
+    fn spread_selection_skips_duplicate_direction_centers() {
+        // Three near-duplicate centers plus two well-separated ones; with k=3 the
+        // duplicates must lose to the orthogonal directions.
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0];
+        let c = vec![0.0, 0.0, 1.0];
+        let centers = vec![
+            mk_center(1.0, a.clone()),
+            mk_center(1.0, vec![0.9, 0.1, 0.0]), // near-duplicate of a, same weight order
+            mk_center(1.0, b),
+            mk_center(1.0, c),
+        ];
+        let chosen = select_spread_centroids(&centers, 3);
+        assert_eq!(chosen.len(), 3);
+        // The first pick is the heaviest (index 0); the near-duplicate never enters.
+        assert_eq!(chosen[0], a);
+        assert!(!chosen.contains(&vec![0.9, 0.1, 0.0]));
+    }
+
+    #[test]
+    fn spread_selection_handles_fewer_centers_zero_vectors_and_empty() {
+        let centers = vec![
+            mk_center(0.5, vec![1.0, 0.0]),
+            mk_center(0.5, vec![0.0, 0.0]), // degenerate: filtered out
+        ];
+        let chosen = select_spread_centroids(&centers, 3);
+        assert_eq!(chosen, vec![vec![1.0, 0.0]]);
+        assert!(select_spread_centroids(&[], 3).is_empty());
+        assert!(select_spread_centroids(&centers, 0).is_empty());
     }
 }
