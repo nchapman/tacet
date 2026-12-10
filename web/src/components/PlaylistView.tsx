@@ -348,6 +348,7 @@ export function PlaylistView({
           remoteId={remoteId}
           onBack={onBack}
           onOpenPlaylist={onOpenPlaylist ?? onBack}
+          onPlay={onPlay}
         />
       );
     }

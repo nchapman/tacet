@@ -513,7 +513,7 @@ struct QueueSource {
     track_ids: Vec<String>,
 }
 
-fn resolve_playlist_source(
+async fn resolve_playlist_source(
     st: &AppState,
     playlist_id: &str,
     default_start: i32,
@@ -522,9 +522,45 @@ fn resolve_playlist_source(
     if id.is_empty() {
         return Err(ApiError::bad_request("source.playlistId is required"));
     }
-    let detail = st.catalog.get_playlist(id)?.ok_or_else(|| {
-        ApiError::not_found("PLAYLIST_NOT_FOUND", format!("playlist {id:?} not found"))
-    })?;
+    let detail = match st.catalog.get_playlist(id)? {
+        Some(detail) => detail,
+        None => {
+            // A `qobuz:<id>` that is not synced locally may still be a public
+            // Qobuz playlist — stream it straight from the catalog.
+            let Some(rest) = id.strip_prefix("qobuz:") else {
+                return Err(ApiError::not_found(
+                    "PLAYLIST_NOT_FOUND",
+                    format!("playlist {id:?} not found"),
+                ));
+            };
+            let num: i64 = rest
+                .parse()
+                .map_err(|_| ApiError::bad_request(format!("invalid playlist id {id:?}")))?;
+            if num <= 0 {
+                return Err(ApiError::bad_request(format!("invalid playlist id {id:?}")));
+            }
+            let qb = st.qobuz.as_ref().ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "QOBUZ_UNAVAILABLE",
+                    "qobuz not configured",
+                    false,
+                )
+            })?;
+            let tracks: Vec<Track> = qb
+                .get_qobuz_playlist_tracks(num)
+                .await?
+                .into_iter()
+                // Skip region-restricted / unplayable items, like the local path does.
+                .filter(|t| t.track.available)
+                .map(|t| t.track)
+                .collect();
+            if tracks.is_empty() {
+                return Err(ApiError::bad_request("playlist has no playable tracks"));
+            }
+            return Ok((tracks, default_start.max(0)));
+        }
+    };
     let qobuz_connected = st.qobuz.as_ref().is_some_and(|q| q.is_connected());
     let want_start = default_start.max(0) as usize;
     let mut out = Vec::with_capacity(detail.items.len());
@@ -594,7 +630,7 @@ async fn resolve_source(
             })?;
             Ok((alb.tracks, default_start))
         }
-        "playlist" => resolve_playlist_source(st, &src.playlist_id, default_start),
+        "playlist" => resolve_playlist_source(st, &src.playlist_id, default_start).await,
         "tracks" => {
             if src.track_ids.is_empty() {
                 return Err(ApiError::bad_request("source.trackIds must not be empty"));

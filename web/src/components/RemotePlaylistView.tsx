@@ -1,6 +1,7 @@
-import { ArrowLeft, ListMusic, Loader2, Plus } from "lucide-react";
+import { ArrowLeft, ListMusic, Loader2, Play, Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fmtCount, fmtTotalDuration } from "@/api/format";
+import type { QueueSource } from "@/api/types";
 import { tacetClient } from "@/api/client";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -15,10 +16,12 @@ export function RemotePlaylistView({
   remoteId,
   onBack,
   onOpenPlaylist,
+  onPlay,
 }: {
   remoteId: number;
   onBack: () => void;
   onOpenPlaylist: (playlistId: string) => void;
+  onPlay?: (source: QueueSource, startIndex?: number) => void;
 }) {
   const qc = useQueryClient();
   const { data, isLoading, error } = useQuery({
@@ -101,9 +104,23 @@ export function RemotePlaylistView({
                 {fmtCount(data.trackCount)} {data.trackCount === 1 ? "song" : "songs"}
               </span>
             </div>
-            <div className="pt-1">
+            <div className="pt-1 flex items-center justify-center sm:justify-start gap-2">
+              {onPlay && data.items.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() =>
+                    onPlay({ type: "playlist", playlistId: `qobuz:${data.playlistId}` }, 0)
+                  }
+                  className="rounded-full bg-white text-black hover:bg-white/90 px-4"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Play
+                </Button>
+              )}
               <Button
                 type="button"
+                variant="outline"
                 size="sm"
                 disabled={saving}
                 onClick={() => importMutation.mutate()}
@@ -132,10 +149,27 @@ export function RemotePlaylistView({
             return (
               <div
                 key={`${item.trackId}:${idx}`}
-                className="flex items-baseline gap-3 rounded-lg px-2 py-1.5 hover:bg-white/[0.04]"
+                className="group flex items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-white/[0.04]"
               >
-                <span className="w-6 shrink-0 text-right text-xs tabular-nums text-muted-foreground/70">
-                  {idx + 1}
+                <span className="relative w-6 shrink-0">
+                  <span className="block text-right text-xs tabular-nums text-muted-foreground/70">
+                    {idx + 1}
+                  </span>
+                  {onPlay && (
+                    <button
+                      type="button"
+                      aria-label={`Play ${item.title || item.trackId}`}
+                      onClick={() =>
+                        onPlay(
+                          { type: "playlist", playlistId: `qobuz:${data.playlistId}` },
+                          idx,
+                        )
+                      }
+                      className="absolute inset-0 flex items-center justify-center rounded bg-zinc-900/90 text-white opacity-0 group-hover:opacity-100 cursor-pointer transition-opacity"
+                    >
+                      <Play className="h-3 w-3 fill-current" />
+                    </button>
+                  )}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm text-white">{item.title || item.trackId}</div>

@@ -306,7 +306,16 @@ export function PlaylistRoute({
       currentTrackId={currentTrackId}
       qobuzConnected={qobuzConnected}
       defaultSyncToQobuz={defaultSyncToQobuz}
-      onBack={() => void routerNavigate("/playlists")}
+      onBack={() => {
+        // Return to whatever screen opened the playlist (search, another
+        // playlist); fall back to the playlists list on a cold deep link.
+        const idx = Number(window.history.state?.idx ?? 0);
+        if (idx > 0) {
+          void routerNavigate(-1);
+        } else {
+          void routerNavigate("/playlists");
+        }
+      }}
       onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
       onOpenAlbumId={onOpenAlbumId}
       onOpenArtist={onOpenArtist}

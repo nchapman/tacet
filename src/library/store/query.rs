@@ -262,7 +262,11 @@ impl LibraryStore {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
 
-        let candidate_limit = (limit * 4).max(32);
+        // Fetch a generous candidate set: stage-1 SQL ordering is alphabetical,
+        // so a tight cap would drop the best relevance match before ranking.
+        // Scoring a few hundred rows in Rust is sub-millisecond.
+        const MAX_SEARCH_CANDIDATES: i32 = 2000;
+        let candidate_limit = MAX_SEARCH_CANDIDATES;
         let (artists, _) = list_artists_conn(
             conn,
             &FacetFilter {
@@ -290,6 +294,10 @@ impl LibraryStore {
         )?;
 
         let norm_q = normalize_search_text(&q);
+        if norm_q.is_empty() {
+            // Punctuation-only queries normalize to nothing; match nothing.
+            return Ok(res);
+        }
         let q_tokens: Vec<&str> = norm_q.split_whitespace().collect();
         let scored_artists = rank_artists(artists, &norm_q, &q_tokens);
         let scored_albums = rank_albums(albums, &norm_q, &q_tokens);
@@ -888,7 +896,7 @@ pub(super) fn normalize_search_text(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn score_search_text(candidate: &str, norm_q: &str, q_tokens: &[&str]) -> i32 {
+pub(super) fn score_search_text(candidate: &str, norm_q: &str, q_tokens: &[&str]) -> i32 {
     if norm_q.is_empty() {
         return 0;
     }
@@ -1730,6 +1738,80 @@ mod tests {
 
         let none = store.unified_search("classical", 10).unwrap();
         assert!(none.playlists.is_empty());
+    }
+
+    #[test]
+    fn playlist_search_scores_like_other_sections() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        // "Vol. 2" is created second so recency would put it first under the
+        // old two-pass ordering.
+        store
+            .create_playlist("Jazz Nights Vol. 2", "", &[])
+            .unwrap();
+        store.create_playlist("Jazz Nights", "", &[]).unwrap();
+        store
+            .create_playlist("Late Sets", "smooth jazz after hours", &[])
+            .unwrap();
+
+        // Exact name wins over the more recently updated partial match.
+        let res = store.unified_search("jazz nights", 10).unwrap();
+        let names: Vec<&str> = res.playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names.first(), Some(&"Jazz Nights"));
+
+        // Reordered tokens match via the all-tokens-prefix tier.
+        let res = store.unified_search("night jazz", 10).unwrap();
+        assert!(res.playlists.iter().any(|p| p.name == "Jazz Nights"));
+
+        // A description-only match never outranks any name match.
+        let res = store.unified_search("jazz", 10).unwrap();
+        let names: Vec<&str> = res.playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names.last(), Some(&"Late Sets"));
+        assert!(names.contains(&"Jazz Nights"));
+    }
+
+    #[test]
+    fn punctuation_only_query_matches_nothing() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        store.create_playlist("Jazz Nights", "", &[]).unwrap();
+        let res = store.unified_search("!!!", 10).unwrap();
+        assert!(res.playlists.is_empty());
+        assert!(res.artists.is_empty());
+        assert!(res.albums.is_empty());
+        assert!(res.tracks.is_empty());
+    }
+
+    #[test]
+    fn unified_search_keeps_candidates_beyond_the_old_32_cap() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        // 40 albums/tracks all matching "jazz" via genre; the pre-fix
+        // candidate cap of 32 would drop the alphabetically late ones before
+        // ranking ever sees them.
+        let mut albums = Vec::new();
+        let mut tracks = Vec::new();
+        for i in 0..40 {
+            let id = format!("local:a{i:02}");
+            albums.push(mk_album(
+                &id,
+                &format!("Album {i:02}"),
+                &format!("Artist {i:02}"),
+                "Jazz",
+                2000,
+            ));
+            let mut tr = mk_track(
+                &format!("local:t{i:02}"),
+                &id,
+                &format!("Song {i:02}"),
+                &format!("Artist {i:02}"),
+                &format!("Album {i:02}"),
+            );
+            tr.genre = "Jazz".into();
+            tracks.push(tr);
+        }
+        seed_local(&store, &albums, &tracks);
+
+        let res = store.unified_search("jazz", 50).unwrap();
+        assert_eq!(res.tracks.len(), 40);
+        assert_eq!(res.albums.len(), 40);
     }
 
     #[test]

@@ -3240,3 +3240,70 @@ async fn playlist_sync_endpoint_throttles_repeated_visits() {
     assert_eq!(second["synced"], 0);
     assert_eq!(second["total"], 2);
 }
+
+#[tokio::test]
+async fn remote_qobuz_playlist_source_streams_without_local_import() {
+    use axum::routing::get;
+
+    // Mock Qobuz serving a two-track public playlist via /playlist/get.
+    let mock = axum::Router::new().route(
+        "/playlist/get",
+        get(|| async {
+            axum::Json(serde_json::json!({
+                "name": "Public Mix",
+                "tracks": {"total": 2, "items": [
+                    {"playlist_track_id": 11, "id": 901, "title": "Remote One", "duration": 200,
+                     "artist": {"id": 5, "name": "Remote Artist"},
+                     "album": {"id": "a1", "title": "Remote Album"}},
+                    {"playlist_track_id": 12, "id": 902, "title": "Remote Two", "duration": 180,
+                     "artist": {"id": 5, "name": "Remote Artist"},
+                     "album": {"id": "a1", "title": "Remote Album"}},
+                ]}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url: format!("http://{addr}"),
+        app_id: "100".into(),
+        app_secret: "sec".into(),
+        auth_token: "tok".into(),
+        cache: Some(
+            crate::cache::Cache::open(":memory:", crate::cache::CacheOptions::default()).unwrap(),
+        ),
+        ..Default::default()
+    });
+    let state = AppState::new(cat, Some(qb), mgr, None, String::new());
+    let players = Arc::clone(&state.players);
+    let app = build_router(state);
+
+    let (zone_id, token, ack_handle) =
+        register_ack_player(&app, &players, "Desk", "desk_remote_pl").await;
+
+    // The zone is private to its registered host peer; drive it with the
+    // owner token like a web client would.
+    let rep = send_owner(
+        &app,
+        Method::POST,
+        &format!("/api/v1/zones/{zone_id}/queue/items"),
+        r#"{"source":{"type":"playlist","playlistId":"qobuz:777"},"position":"end"}"#,
+        &token,
+    )
+    .await;
+    let body =
+        String::from_utf8_lossy(&to_bytes(rep.into_body(), usize::MAX).await.unwrap()).to_string();
+    let z_json: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|_| panic!("enqueue failed: {body}"));
+    let items = z_json["queue"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["track"]["title"], "Remote One");
+    assert_eq!(items[1]["track"]["title"], "Remote Two");
+
+    ack_handle.abort();
+    srv.abort();
+}

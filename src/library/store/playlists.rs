@@ -666,7 +666,7 @@ impl LibraryStore {
         playlist_summaries(conn)
     }
 
-    /// Name/description matches against every playlist, ranked name-first.
+    /// Name/description matches against every playlist, ranked by relevance.
     pub fn search_playlists(&self, query: &str, limit: i32) -> Result<Vec<PlaylistSummary>> {
         let q = normalize_search_text(query);
         if q.is_empty() || limit <= 0 {
@@ -687,32 +687,41 @@ impl LibraryStore {
     }
 }
 
-/// Name-first ranked matches for an already-normalized query. Description-only
-/// matches rank below name matches; each group keeps list order (recent first).
+/// Ranked matches for an already-normalized query, using the same scoring
+/// ladder as artist/album/track search: name hits first (exact name boosted),
+/// description hits discounted so they never outrank any name hit. Ties keep
+/// list order (most recently updated first).
 pub(super) fn rank_playlist_matches(
     conn: &Connection,
     q_norm: &str,
     limit: usize,
 ) -> Result<Vec<PlaylistSummary>> {
-    let hits = playlist_summaries(conn)?;
-    let mut out: Vec<PlaylistSummary> = Vec::new();
-    for name_matches in [true, false] {
-        for p in &hits {
-            if out.len() >= limit {
-                break;
-            }
-            let name_hit = normalize_search_text(&p.name).contains(q_norm);
-            let matches = if name_matches {
-                name_hit
-            } else {
-                !name_hit && normalize_search_text(&p.description).contains(q_norm)
-            };
-            if matches {
-                out.push(p.clone());
-            }
-        }
+    if q_norm.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
+    let hits = playlist_summaries(conn)?;
+    let mut scored: Vec<(i32, PlaylistSummary)> = hits
+        .into_iter()
+        .filter_map(|p| {
+            let name_sc = super::query::score_search_text(&p.name, q_norm, &q_tokens);
+            let sc = if name_sc > 0 {
+                name_sc
+                    + if normalize_search_text(&p.name) == q_norm {
+                        40
+                    } else {
+                        0
+                    }
+            } else {
+                // Mirror the artist/album-metadata discount used for tracks.
+                super::query::score_search_text(&p.description, q_norm, &q_tokens) / 4
+            };
+            (sc > 0).then_some((sc, p))
+        })
+        .collect();
+    scored.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));
+    scored.truncate(limit);
+    Ok(scored.into_iter().map(|(_, p)| p).collect())
 }
 
 /// All playlist rows as summaries (item counts, durations, mosaic artwork).
