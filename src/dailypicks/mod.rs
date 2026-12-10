@@ -237,11 +237,59 @@ fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
     }
 }
 
+/// Weighted average of the recent-listening track embeddings — where the listener's taste
+/// currently sits. None when no seed track resolves to an embedding.
+fn recent_listening_centroid(
+    engine: &RecommenderEngine,
+    seed_tracks: &[(Track, f64)],
+) -> Option<Vec<f32>> {
+    let mut acc: Vec<f32> = Vec::new();
+    let mut wsum = 0.0f64;
+    for (track, weight) in seed_tracks {
+        let mbid = track.mb_recording_id.trim();
+        let isrc = crate::library::normalize_isrc(&track.isrc);
+        let resolved = if mbid.is_empty() {
+            None
+        } else {
+            engine.resolve_track_index(mbid)
+        }
+        .or_else(|| {
+            if isrc.is_empty() {
+                None
+            } else {
+                engine.resolve_track_index(&isrc)
+            }
+        });
+        // Unresolvable tracks are skipped, not fatal.
+        let Some((_, idx)) = resolved else { continue };
+        let emb = engine.track_embedding(idx);
+        if acc.is_empty() {
+            acc = vec![0.0; emb.len()];
+        }
+        for (slot, v) in acc.iter_mut().zip(&emb) {
+            *slot += (*v as f64 * weight) as f32;
+        }
+        wsum += weight;
+    }
+    if wsum <= 0.0 || acc.is_empty() {
+        return None;
+    }
+    for slot in &mut acc {
+        *slot /= wsum as f32;
+    }
+    Some(acc)
+}
+
 /// Choose up to `k` profile centers that are far apart in embedding space: start from the
 /// heaviest center, then greedily add the remaining center whose cosine similarity to all
-/// already-chosen ones is smallest (max–min separation). Order follows the greedy picks,
-/// heaviest first, so weight still breaks ties.
-fn select_spread_centroids(centers: &[tacet_rec::ProfileCenter], k: usize) -> Vec<Vec<f32>> {
+/// already-chosen ones is smallest (max–min separation). When `from` is given (the recent-
+/// listening centroid), chosen centers must also stay far from it — the closest clusters
+/// lose. Order follows the greedy picks, heaviest first, so weight still breaks ties.
+fn select_spread_centroids(
+    centers: &[tacet_rec::ProfileCenter],
+    k: usize,
+    from: Option<&[f32]>,
+) -> Vec<Vec<f32>> {
     if centers.is_empty() || k == 0 {
         return Vec::new();
     }
@@ -272,11 +320,15 @@ fn select_spread_centroids(centers: &[tacet_rec::ProfileCenter], k: usize) -> Ve
             .iter()
             .filter(|c| !chosen.contains(c))
             .map(|cand| {
-                let max_sim = chosen
-                    .iter()
-                    .map(|&s| sim(&centers[*cand].vector, &centers[s].vector))
-                    .fold(f32::NEG_INFINITY, f32::max);
-                (*cand, max_sim)
+                // Similarity floor = closest of {recent-listening centroid, chosen centers}.
+                let mut m = f32::NEG_INFINITY;
+                if let Some(f) = from {
+                    m = m.max(sim(&centers[*cand].vector, f));
+                }
+                for &s in &chosen {
+                    m = m.max(sim(&centers[*cand].vector, &centers[s].vector));
+                }
+                (*cand, m)
             })
             // Maximize separation = minimize the largest similarity to the chosen set;
             // keep input-order preference on exact ties.
@@ -598,6 +650,7 @@ pub async fn build_daily_picks(
             &opts,
             &date,
             limit,
+            recent_listening_centroid(&engine, &seeds.seed_tracks),
             &mut hard_excluded,
             &soft_excluded,
             &mut cands,
@@ -709,6 +762,7 @@ async fn collect_anchor_cands(
     opts: &RerankOptions,
     date: &str,
     limit: usize,
+    recent_centroid: Option<Vec<f32>>,
     hard_excluded: &mut HashSet<String>,
     soft_excluded: &HashSet<String>,
     cands: &mut HashMap<String, AlbumCand>,
@@ -716,14 +770,30 @@ async fn collect_anchor_cands(
     // Qobuz arrivals already shown inside the repeat window, held back for top-up only.
     relaxed_cands: &mut Vec<(String, AlbumCand)>,
 ) {
-    // Centroids: well-separated taste-profile cluster centers when available, otherwise
-    // the resolved query vector (history-seeded or library-centroid).
+    // Centroid 1 is where listening sits right now; the remaining anchor centroids are
+    // library clusters picked far from it (and from each other) for exploration.
+    // Without a recent centroid, fall back to spread-selected profile centers, or the
+    // resolved query vector (history-seeded or library-centroid).
     let profile = svc.taste_profile();
-    let centroids = profile
-        .as_deref()
-        .map(|p| select_spread_centroids(&p.centers, MAX_ANCHOR_CENTROIDS))
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| vec![query.query_vector.clone()]);
+    let mut centroids: Vec<Vec<f32>> = Vec::new();
+    if let Some(rc) = recent_centroid.filter(|v| v.iter().any(|x| *x != 0.0)) {
+        centroids.push(rc.clone());
+        centroids.extend(
+            profile
+                .as_deref()
+                .map(|p| select_spread_centroids(&p.centers, MAX_ANCHOR_CENTROIDS - 1, Some(&rc)))
+                .unwrap_or_default(),
+        );
+    } else {
+        centroids = profile
+            .as_deref()
+            .map(|p| select_spread_centroids(&p.centers, MAX_ANCHOR_CENTROIDS, None))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_default();
+    }
+    if centroids.is_empty() {
+        centroids.push(query.query_vector.clone());
+    }
 
     let mut anchor_excluded = hard_excluded.clone();
     anchor_excluded.extend(soft_excluded.iter().cloned());
@@ -987,11 +1057,34 @@ mod tests {
             mk_center(1.0, b),
             mk_center(1.0, c),
         ];
-        let chosen = select_spread_centroids(&centers, 3);
+        let chosen = select_spread_centroids(&centers, 3, None);
         assert_eq!(chosen.len(), 3);
         // The first pick is the heaviest (index 0); the near-duplicate never enters.
         assert_eq!(chosen[0], a);
         assert!(!chosen.contains(&vec![0.9, 0.1, 0.0]));
+    }
+
+    #[test]
+    fn spread_selection_anchors_away_from_recent_listening() {
+        // With a recent-listening centroid, the first pick must be the cluster farthest
+        // from it, and the center closest to current listening loses entirely.
+        let a = vec![1.0, 0.0, 0.0]; // near current listening
+        let b = vec![0.0, 1.0, 0.0];
+        let c = vec![0.0, 0.0, 1.0];
+        let centers = vec![
+            mk_center(1.0, a.clone()),
+            mk_center(1.0, b),
+            mk_center(1.0, c),
+        ];
+        let recent = vec![0.95, 0.05, 0.0]; // sits on top of `a`
+        let chosen = select_spread_centroids(&centers, 2, Some(&recent));
+        assert_eq!(chosen.len(), 2);
+        assert!(
+            !chosen.contains(&a),
+            "current-listening cluster must not anchor"
+        );
+        assert!(chosen.contains(&vec![0.0, 1.0, 0.0]));
+        assert!(chosen.contains(&vec![0.0, 0.0, 1.0]));
     }
 
     #[test]
@@ -1000,9 +1093,9 @@ mod tests {
             mk_center(0.5, vec![1.0, 0.0]),
             mk_center(0.5, vec![0.0, 0.0]), // degenerate: filtered out
         ];
-        let chosen = select_spread_centroids(&centers, 3);
+        let chosen = select_spread_centroids(&centers, 3, None);
         assert_eq!(chosen, vec![vec![1.0, 0.0]]);
-        assert!(select_spread_centroids(&[], 3).is_empty());
-        assert!(select_spread_centroids(&centers, 0).is_empty());
+        assert!(select_spread_centroids(&[], 3, None).is_empty());
+        assert!(select_spread_centroids(&centers, 0, None).is_empty());
     }
 }
