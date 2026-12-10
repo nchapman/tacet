@@ -16,8 +16,8 @@ interface SidebarProps {
 }
 
 const LIBRARY_ITEMS: Array<{ id: AppSection; label: string; icon: typeof Home }> = [
-  { id: "albums", label: "Albums", icon: Disc3 },
   { id: "artists", label: "Artists", icon: Users },
+  { id: "albums", label: "Albums", icon: Disc3 },
   { id: "songs", label: "Songs", icon: Music },
   { id: "playlists", label: "Playlists", icon: ListMusic },
 ];
