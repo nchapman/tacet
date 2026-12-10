@@ -351,7 +351,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               element={<HeavyRotationView onOpenAlbum={handleOpenAlbum} onPlay={handlePlay} />}
             />
             <Route
-              path="/discover/:slug"
+              path="/qobuz/discover/:slug"
               element={
                 <DiscoverShelfView
                   discoverGenreIds={discoverGenreIds}

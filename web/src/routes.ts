@@ -93,7 +93,7 @@ export function albumPath(
 }
 
 export function discoverShelfPath(slug: string): string {
-  return `/discover/${encodeURIComponent(slug)}`;
+  return `/qobuz/discover/${encodeURIComponent(slug)}`;
 }
 
 export function artistPath(artistName: string, qobuzArtistId?: number): string {
