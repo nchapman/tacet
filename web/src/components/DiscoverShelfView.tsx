@@ -66,11 +66,11 @@ export const DiscoverShelfView = memo(function DiscoverShelfView({
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader>
         <Link
-          to="/"
+          to="/qobuz"
           className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground/85 hover:text-white transition-colors"
         >
           <ArrowLeft className="h-4 w-4" />
-          <span>Home</span>
+          <span>Qobuz</span>
         </Link>
       </PageHeader>
 

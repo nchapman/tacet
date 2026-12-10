@@ -178,8 +178,8 @@ export function QobuzSettingsSection({
             title="Discovery Genres"
             subtitle={
               discoverGenreIds.length === 0
-                ? "Showing editorial picks across all genres on Home"
-                : `Filtering Home discovery shelves to ${fmtCount(discoverGenreIds.length)} favorite ${discoverGenreIds.length === 1 ? "genre" : "genres"}`
+                ? "Showing editorial picks across all genres in the Qobuz section"
+                : `Filtering Qobuz discovery shelves to ${fmtCount(discoverGenreIds.length)} favorite ${discoverGenreIds.length === 1 ? "genre" : "genres"}`
             }
             action={
               discoverGenreIds.length > 0 ? (

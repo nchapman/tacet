@@ -121,16 +121,26 @@ export const HomeView = memo(function HomeView({
             <Disc3 className="mx-auto h-9 w-9 text-white/20 mb-3" />
             <h2 className="text-base font-medium text-foreground">Your library is empty</h2>
             <p className="mt-1 text-sm text-muted-foreground max-w-md mx-auto">
-              Point <code className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-xs">--music-dir</code> at your NAS library or connect your Qobuz account in Settings.
+              Point <code className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-xs">--music-dir</code> at your NAS library, or browse and stream from Qobuz.
             </p>
-            <Button
-              type="button"
-              variant="secondary"
-              className="mt-4 rounded-full"
-              onClick={() => onNavigate("settings")}
-            >
-              Open Settings
-            </Button>
+            <div className="mt-4 flex items-center justify-center gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                className="rounded-full"
+                onClick={() => onNavigate("qobuz")}
+              >
+                Browse Qobuz
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                className="rounded-full"
+                onClick={() => onNavigate("settings")}
+              >
+                Open Settings
+              </Button>
+            </div>
           </div>
         )}
 
