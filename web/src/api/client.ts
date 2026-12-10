@@ -12,6 +12,7 @@ import type {
   EnrichmentStatus,
   GenreSummary,
   HeavyRotationAlbum,
+  PlayHistoryEntry,
   LibraryAlbumsQuery,
   LibraryArtistsQuery,
   LibrarySearchResult,
@@ -747,6 +748,13 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<{ days: number; items: HeavyRotationAlbum[] }> {
     return this.request("/api/v1/library/heavy-rotation", {}, { days, limit }, opts);
+  }
+
+  getHistory(
+    limit = 50,
+    opts?: RequestOptions,
+  ): Promise<{ items: PlayHistoryEntry[]; total: number; limit: number; offset: number }> {
+    return this.request("/api/v1/library/history", {}, { limit }, opts);
   }
 
   searchLibrary(

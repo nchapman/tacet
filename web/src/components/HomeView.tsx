@@ -1,14 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, CalendarPlus, Disc3, Flame } from "lucide-react";
-import { memo } from "react";
-import { Link } from "react-router";
+import { Disc3, History } from "lucide-react";
+import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
-import type { Album, HeavyRotationAlbum, LibraryStatus, QueueSource } from "@/api/types";
-import { AlbumShelf } from "@/components/AlbumShelf";
+import type { Album, LibraryStatus, QueueSource } from "@/api/types";
+import { AlbumGrid } from "@/components/AlbumShelf";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { cn } from "@/lib/utils";
 
 interface HomeViewProps {
   libraryStatus: LibraryStatus | null;
@@ -18,14 +18,35 @@ interface HomeViewProps {
   onPlay: (source: QueueSource, startIndex?: number) => void;
 }
 
-const HOME_ROW_LIMIT = 6;
-const RECENTLY_ADDED_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+type ActivityTab = "played" | "added";
 
-function isWithinRecentWindow(addedAt?: string): boolean {
-  if (!addedAt) return false;
-  const ts = Date.parse(addedAt);
-  if (Number.isNaN(ts)) return false;
-  return Date.now() - ts <= RECENTLY_ADDED_WINDOW_MS;
+const ACTIVITY_ROW_LIMIT = 12;
+/** Play events fetched for the Played tab; dedupe by album leaves room to fill the grid. */
+const HISTORY_FETCH_LIMIT = 48;
+
+/** Map a play event to the album it belongs to, newest play first, deduped. */
+function albumsFromHistory(
+  entries: { albumId?: string; album?: string; artist?: string; albumArtist?: string; artworkUrl?: string; provider?: string }[],
+  limit: number,
+): Album[] {
+  const out: Album[] = [];
+  const seen = new Set<string>();
+  for (const ev of entries) {
+    const id = ev.albumId?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      source: id.startsWith("qobuz:") ? "qobuz" : "local",
+      sourceType: id.startsWith("qobuz:") ? "remote" : "local",
+      title: ev.album?.trim() || "Unknown album",
+      artist: ev.artist?.trim() || ev.albumArtist?.trim() || "Unknown artist",
+      artworkUrl: ev.artworkUrl || undefined,
+      trackCount: 0,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 export const HomeView = memo(function HomeView({
@@ -35,25 +56,32 @@ export const HomeView = memo(function HomeView({
   onNavigate,
   onPlay,
 }: HomeViewProps) {
-  const rotationQuery = useQuery({
-    queryKey: queryKeys.library.heavyRotation(90, HOME_ROW_LIMIT + 1),
-    queryFn: ({ signal }) => tacetClient.getHeavyRotation(90, HOME_ROW_LIMIT + 1, { signal }),
+  const [activityTab, setActivityTab] = useState<ActivityTab>("played");
+
+  const historyQuery = useQuery({
+    queryKey: queryKeys.library.history(HISTORY_FETCH_LIMIT),
+    queryFn: ({ signal }) => tacetClient.getHistory(HISTORY_FETCH_LIMIT, { signal }),
   });
   const recentQuery = useQuery({
-    queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: HOME_ROW_LIMIT }),
+    queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: ACTIVITY_ROW_LIMIT }),
     queryFn: ({ signal }) =>
-      tacetClient.listLibraryAlbums({ sort: "added", groupVersions: true, limit: HOME_ROW_LIMIT }, { signal }),
+      tacetClient.listLibraryAlbums(
+        { sort: "added", groupVersions: true, limit: ACTIVITY_ROW_LIMIT },
+        { signal },
+      ),
   });
-  const allRotation: HeavyRotationAlbum[] = rotationQuery.data?.items ?? [];
-  const rotation = allRotation.slice(0, HOME_ROW_LIMIT);
-  const hasMoreRotation = allRotation.length > HOME_ROW_LIMIT;
 
-  const recent: Album[] = recentQuery.data?.items ?? [];
-  const showRecentlyAdded = recent.length > 0 && isWithinRecentWindow(recent[0]?.addedAt);
+  const playedAlbums = useMemo(
+    () => albumsFromHistory(historyQuery.data?.items ?? [], ACTIVITY_ROW_LIMIT),
+    [historyQuery.data],
+  );
+  const addedAlbums: Album[] = recentQuery.data?.items ?? [];
+  const activityAlbums = activityTab === "played" ? playedAlbums : addedAlbums;
 
-  const loading = rotationQuery.isPending || recentQuery.isPending;
-  const errMsg = queryErrorMessage(rotationQuery.error ?? recentQuery.error);
-  const libraryEmpty = !loading && recent.length === 0 && (libraryStatus?.albums ?? 0) === 0;
+  const loading = historyQuery.isPending || recentQuery.isPending;
+  const errMsg = queryErrorMessage(historyQuery.error ?? recentQuery.error);
+  const libraryEmpty = !loading && addedAlbums.length === 0 && (libraryStatus?.albums ?? 0) === 0;
+  const hasActivity = playedAlbums.length > 0 || addedAlbums.length > 0;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -72,47 +100,45 @@ export const HomeView = memo(function HomeView({
           </div>
         )}
 
-        {/* Heavy Rotation — single frecency-ranked row */}
-        {rotation.length > 0 && (
-          <AlbumShelf
-            icon={<Flame className="h-4 w-4 text-amber-400" />}
-            title="Heavy Rotation"
-            albums={rotation}
-            onOpenAlbum={onOpenAlbum}
-            onPlay={onPlay}
-            action={
-              hasMoreRotation ? (
-                <Link
-                  to="/heavy-rotation"
-                  className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
-                >
-                  <span>More</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </Link>
-              ) : undefined
-            }
-          />
-        )}
-
-        {/* Recently Added — single row, shown only when an album was added in the last 7 days */}
-        {showRecentlyAdded && (
-          <AlbumShelf
-            icon={<CalendarPlus className="h-4 w-4 text-emerald-400" />}
-            title="Recently Added"
-            albums={recent}
-            onOpenAlbum={onOpenAlbum}
-            onPlay={onPlay}
-            action={
+        {/* Recent activity — played / added tabs, newest first */}
+        {hasActivity && (
+          <section aria-label="Recent activity" className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <History className="h-4 w-4 text-sky-400" />
+                  <h2 className="text-lg font-semibold tracking-tight text-white">Recent activity</h2>
+                </div>
+                <div className="flex items-center gap-1" role="tablist" aria-label="Recent activity filter">
+                  {(["played", "added"] as const).map((tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      role="tab"
+                      aria-selected={activityTab === tab}
+                      onClick={() => setActivityTab(tab)}
+                      className={cn(
+                        "rounded-full px-3 py-1 text-xs font-semibold uppercase tracking-wide transition-colors cursor-pointer",
+                        activityTab === tab
+                          ? "bg-white/[0.14] text-white"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {tab}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => onNavigate("albums")}
                 className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
               >
                 <span>See all</span>
-                <ArrowRight className="h-3.5 w-3.5" />
               </button>
-            }
-          />
+            </div>
+            <AlbumGrid albums={activityAlbums} onOpenAlbum={onOpenAlbum} onPlay={onPlay} />
+          </section>
         )}
 
         {/* Empty library onboarding state */}

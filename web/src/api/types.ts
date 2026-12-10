@@ -187,6 +187,28 @@ export interface HeavyRotationAlbum extends Album {
   lastPlayed?: string;
 }
 
+/** One row of GET /api/v1/library/history (a single logged play). */
+export interface PlayHistoryEntry {
+  id: number;
+  trackId: string;
+  albumId?: string;
+  provider: string;
+  title: string;
+  artist: string;
+  albumArtist?: string;
+  album?: string;
+  genre?: string;
+  isrc?: string;
+  artworkUrl?: string;
+  zoneId: string;
+  sourceContext: string;
+  startedAt: string;
+  playedAt: string;
+  listenedSec: number;
+  durationSec: number;
+  outcome: "completed" | "skipped" | "partial";
+}
+
 export interface LibraryAlbumsQuery {
   q?: string;
   source?: "all" | "local" | "remote";

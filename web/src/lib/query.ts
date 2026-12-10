@@ -113,6 +113,7 @@ export const queryKeys = {
   library: {
     all: ["library"] as const,
     heavyRotation: (days: number, limit: number) => ["library", "heavy-rotation", { days, limit }] as const,
+    history: (limit: number) => ["library", "history", { limit }] as const,
     albums: (params: {
       source?: string;
       provider?: string;
