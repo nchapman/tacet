@@ -2,6 +2,7 @@ pub mod advertise;
 pub mod api;
 pub mod cache;
 pub mod cast;
+pub mod dailypicks;
 pub mod device_naming;
 pub mod groups;
 pub mod library;

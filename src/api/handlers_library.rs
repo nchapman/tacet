@@ -309,6 +309,32 @@ pub async fn library_genres(
     })))
 }
 
+/// GET /api/v1/daily-picks — one daily-rotating personalized album row.
+///
+/// Returns `{ date, items, signals }`; empty items when no recommender is attached or the
+/// library is empty. Cached per UTC day inside `DailyPicksService`.
+pub async fn daily_picks(
+    State(st): State<Arc<AppState>>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (limit, _) = parse_page(
+        &qv,
+        crate::dailypicks::DAILY_PICKS_DEFAULT_LIMIT as i32,
+        crate::dailypicks::DAILY_PICKS_MAX_LIMIT as i32,
+    );
+    let Some(svc) = st.daily_picks() else {
+        return Ok(Json(serde_json::json!({
+            "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            "items": [],
+            "signals": [],
+        })));
+    };
+    let resp = svc.picks(limit as usize).await;
+    Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
+        ApiError::internal("serialize_error", e.to_string())
+    })?))
+}
+
 pub async fn heavy_rotation(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,

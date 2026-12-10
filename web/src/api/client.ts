@@ -11,6 +11,7 @@ import type {
   DiscoverZonesResponse,
   EnrichmentStatus,
   GenreSummary,
+  DailyPicksResponse,
   HeavyRotationAlbum,
   PlayHistoryEntry,
   LibraryAlbumsQuery,
@@ -755,6 +756,10 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<{ items: PlayHistoryEntry[]; total: number; limit: number; offset: number }> {
     return this.request("/api/v1/library/history", {}, { limit }, opts);
+  }
+
+  getDailyPicks(limit = 6, opts?: RequestOptions): Promise<DailyPicksResponse> {
+    return this.request("/api/v1/daily-picks", {}, { limit }, opts);
   }
 
   searchLibrary(

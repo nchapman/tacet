@@ -187,6 +187,14 @@ export interface HeavyRotationAlbum extends Album {
   lastPlayed?: string;
 }
 
+/** GET /api/v1/daily-picks — one daily-rotating personalized album row. */
+export interface DailyPicksResponse {
+  /** UTC date (YYYY-MM-DD) the picks were generated for. */
+  date: string;
+  items: Album[];
+  signals: string[];
+}
+
 /** One row of GET /api/v1/library/history (a single logged play). */
 export interface PlayHistoryEntry {
   id: number;

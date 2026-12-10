@@ -138,6 +138,7 @@ export const queryKeys = {
         : (["qobuz", "artist", "name", target.name.toLowerCase()] as const),
     search: (q: string) => ["qobuz", "search", q.toLowerCase()] as const,
   },
+  dailyPicks: (limit: number) => ["daily-picks", { limit }] as const,
   discover: {
     all: ["discover"] as const,
     feed: (genreIds: number[] = []) =>

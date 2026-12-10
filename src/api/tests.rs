@@ -1362,6 +1362,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
         "/api/v1/library/artists",
         "/api/v1/library/genres",
         "/api/v1/library/heavy-rotation",
+        "/api/v1/daily-picks",
         "/api/v1/library/search?q=Miles",
         "/api/v1/qobuz/status",
     ] {

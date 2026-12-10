@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::Cache;
+use crate::dailypicks::DailyPicksService;
 use crate::groups::GroupManager;
 use crate::library::{
     AutoScanConfig, AutoScanner, Catalog, PREF_LIBRARY_SCAN_INTERVAL_MIN,
@@ -65,6 +66,7 @@ pub struct AppState {
     pub auto_scanner: RwLock<Option<Arc<AutoScanner>>>,
     pub enrichment: RwLock<Option<Arc<EnrichmentWorker>>>,
     pub recommend: RwLock<Option<Arc<RecommendService>>>,
+    pub daily_picks: RwLock<Option<Arc<DailyPicksService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
@@ -123,6 +125,7 @@ impl AppState {
             auto_scanner: RwLock::new(None),
             enrichment: RwLock::new(None),
             recommend: RwLock::new(None),
+            daily_picks: RwLock::new(None),
             radio: RwLock::new(radio),
             qobuz,
             manager,
@@ -183,8 +186,17 @@ impl AppState {
     }
 
     pub fn set_recommend(&self, svc: Arc<RecommendService>) {
+        *self.daily_picks.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(DailyPicksService::new(Arc::clone(&svc))));
         *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
         self.rebuild_radio_engine();
+    }
+
+    pub fn daily_picks(&self) -> Option<Arc<DailyPicksService>> {
+        self.daily_picks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn recommend(&self) -> Option<Arc<RecommendService>> {
@@ -532,6 +544,7 @@ fn library_routes() -> Router<Arc<AppState>> {
             "/api/v1/library/heavy-rotation",
             get(handlers_library::heavy_rotation),
         )
+        .route("/api/v1/daily-picks", get(handlers_library::daily_picks))
         .route(
             "/api/v1/library/history",
             get(handlers_library::library_history),

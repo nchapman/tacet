@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Disc3, History } from "lucide-react";
+import { Disc3, History, Sparkles } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, QueueSource } from "@/api/types";
@@ -21,6 +21,9 @@ interface HomeViewProps {
 type ActivityTab = "played" | "added";
 
 const ACTIVITY_ROW_LIMIT = 6;
+const DAILY_PICKS_LIMIT = 6;
+/** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
+const DAILY_PICKS_STALE_MS = 60 * 60_000;
 /** Play events fetched for the Played tab; dedupe by album leaves room to fill the row. */
 const HISTORY_FETCH_LIMIT = 24;
 
@@ -69,6 +72,11 @@ export const HomeView = memo(function HomeView({
         { sort: "added", groupVersions: true, limit: ACTIVITY_ROW_LIMIT },
         { signal },
       ),
+  });
+  const dailyPicksQuery = useQuery({
+    queryKey: queryKeys.dailyPicks(DAILY_PICKS_LIMIT),
+    queryFn: ({ signal }) => tacetClient.getDailyPicks(DAILY_PICKS_LIMIT, { signal }),
+    staleTime: DAILY_PICKS_STALE_MS,
   });
 
   const playedAlbums = useMemo(
@@ -138,6 +146,21 @@ export const HomeView = memo(function HomeView({
               </button>
             </div>
             <AlbumGrid albums={activityAlbums} onOpenAlbum={onOpenAlbum} onPlay={onPlay} />
+          </section>
+        )}
+
+        {/* Daily picks — one daily-rotating personalized row */}
+        {(dailyPicksQuery.data?.items.length ?? 0) > 0 && (
+          <section aria-label="Daily picks" className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-violet-400" />
+              <h2 className="text-lg font-semibold tracking-tight text-white">Daily picks</h2>
+            </div>
+            <AlbumGrid
+              albums={dailyPicksQuery.data?.items ?? []}
+              onOpenAlbum={onOpenAlbum}
+              onPlay={onPlay}
+            />
           </section>
         )}
 
