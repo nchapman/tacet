@@ -55,7 +55,7 @@ export function RemotePlaylistView({
         </p>
         <Button type="button" variant="outline" size="sm" onClick={onBack}>
           <ArrowLeft className="h-4 w-4" />
-          Back to Playlists
+          Back
         </Button>
       </div>
     );
@@ -72,7 +72,7 @@ export function RemotePlaylistView({
           className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          Playlists
+          Back
         </button>
 
         {/* Hero */}

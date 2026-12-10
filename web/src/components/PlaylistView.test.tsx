@@ -326,7 +326,7 @@ describe("PlaylistView loading, error, and static states", () => {
     await renderView(<PlaylistView {...props} />, qc);
 
     expect(container.textContent).toContain("Server exploded");
-    await click(buttonByText("Back to Playlists")!);
+    await click(buttonByText("Back")!);
     expect(props.onBack).toHaveBeenCalledTimes(1);
   });
 
@@ -904,7 +904,7 @@ describe("PlaylistView edge cases", () => {
     await renderView(<PlaylistView {...baseProps()} />, qc);
 
     expect(container.textContent).toContain("Playlist not found");
-    expect(buttonByText("Back to Playlists")).toBeDefined();
+    expect(buttonByText("Back")).toBeDefined();
   });
 
   it("falls back to a remote view for unsynced qobuz:<id> keys and imports on Save", async () => {
