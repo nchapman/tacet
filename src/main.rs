@@ -324,8 +324,9 @@ async fn start_background_workers(
     if std::env::var("TACET_PICK_LAB").as_deref() == Ok("1") {
         if let Err(e) = tacet::dailypicks::lab::run(catalog, Arc::clone(&recommend)).await {
             eprintln!("pick lab failed: {e}");
+            // Lab-only path: exit without serving.
+            std::process::exit(1);
         }
-        // Lab-only path: exit without serving.
         std::process::exit(0);
     }
 }

@@ -345,6 +345,11 @@ impl Catalog {
         self.store.recent_picked_album_ids(since_unix)
     }
 
+    /// Picks within `[since_unix, before_unix)` ordered by earliest presentation first.
+    pub fn recent_picks(&self, since_unix: i64, before_unix: i64) -> Vec<(String, i64)> {
+        self.store.recent_picks(since_unix, before_unix)
+    }
+
     pub fn record_daily_picks(
         &self,
         album_ids: &[String],

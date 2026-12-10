@@ -737,6 +737,44 @@ impl LibraryStore {
         out
     }
 
+    /// Album IDs surfaced as daily picks within `[since_unix, before_unix)`, ordered by
+    /// earliest presentation first. The upper bound keeps a day's row stable: picks
+    /// recorded by today's build must not suppress themselves from today's rebuilds.
+    pub fn recent_picks(&self, since_unix: i64, before_unix: i64) -> Vec<(String, i64)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = inner.conn.as_ref() else {
+            return Vec::new();
+        };
+        let mut stmt =
+            match conn.prepare("SELECT album_id, presented_at FROM daily_pick_seen WHERE presented_at >= ?1 AND presented_at < ?2 ORDER BY presented_at ASC")
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "daily_pick_seen query failed; repeat suppression disabled"
+                    );
+                    return Vec::new();
+                }
+            };
+        let rows = stmt.query_map(params![since_unix, before_unix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        });
+        let mut out = Vec::new();
+        match rows {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok(pair) => out.push(pair),
+                        Err(e) => tracing::warn!(error = %e, "daily_pick_seen row read failed"),
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "daily_pick_seen iteration failed"),
+        }
+        out
+    }
+
     /// Records albums surfaced in today's daily picks and prunes entries older than
     /// `prune_before_unix` so the repeat-suppression window stays bounded.
     pub fn record_daily_picks(

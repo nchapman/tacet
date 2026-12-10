@@ -4,8 +4,10 @@
 //! clusters) → randomly sampled representative library albums near each centroid → Qobuz
 //! similar-album fetches per direction → per-direction quota draws from each direction's
 //! top window, interleaved so the row spans related and exploratory picks.
-//! Albums presented recently are remembered in the catalog (`daily_pick_seen`) and excluded
-//! for a repeat-suppression window, so the row keeps surfacing new discoveries.
+//! Albums presented recently are remembered in the catalog (`daily_pick_seen`); only *picks*
+//! are repeat-suppressed — anchors are invisible query seeds, so the repeat window never
+//! gates them. Only picks presented before today suppress, so a day's row stays stable
+//! across mid-day rebuilds.
 //!
 //! Centroid sources degrade gracefully: history-seeded query → whole-library `TasteProfile`
 //! centers → library-centroid seeds. No engine → daily-sampled library rediscovery;
@@ -15,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use rand::RngExt;
 use rand::SeedableRng;
 use serde::Serialize;
@@ -413,14 +415,15 @@ fn select_spread_centroids(
 /// Sample representative library albums around each taste centroid. Random draws from the
 /// neighborhood of each interest cluster (not just its closest hits) so daily builds probe
 /// the Qobuz similar-album graph from diverse angles instead of re-anchoring the same albums.
-/// Returns album IDs, globally deduplicated across centroids.
+/// Returns one anchor group per centroid, globally deduplicated across centroids; empty
+/// groups mean that direction could not yield anchors.
 fn sample_taste_anchors<R: rand::Rng>(
     catalog: &Catalog,
     engine: &RecommenderEngine,
     centroids: &[Vec<f32>],
     rng: &mut R,
     excluded: &HashSet<String>,
-) -> Vec<String> {
+) -> Vec<Vec<String>> {
     let (albums, _) = catalog
         .query_albums(&crate::library::AlbumFilter {
             group_versions: true,
@@ -440,7 +443,7 @@ fn sample_taste_anchors<R: rand::Rng>(
         }
     }
 
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<Vec<String>> = Vec::new();
     let mut picked: HashSet<String> = HashSet::new();
     for center in centroids.iter().take(MAX_ANCHOR_CENTROIDS) {
         let norm = center
@@ -461,15 +464,15 @@ fn sample_taste_anchors<R: rand::Rng>(
         near.truncate(CENTER_POOL_DEPTH);
 
         let mut pool: Vec<Album> = near.into_iter().map(|(_, a)| a).collect();
-        let mut taken = 0;
-        while taken < REPRESENTATIVES_PER_CENTER && !pool.is_empty() {
+        let mut group = Vec::new();
+        while group.len() < REPRESENTATIVES_PER_CENTER && !pool.is_empty() {
             let i = rng.random_range(0..pool.len());
             let alb = pool.remove(i);
             if picked.insert(alb.id.clone()) {
-                out.push(alb.id);
-                taken += 1;
+                group.push(alb.id);
             }
         }
+        out.push(group);
     }
     out
 }
@@ -645,7 +648,17 @@ pub async fn build_daily_picks(
     let now = Utc::now();
     let seen_since = now - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
     let mut hard_excluded = seeds.suppressed_album_ids.clone();
-    let soft_excluded = catalog.recent_picked_album_ids(seen_since.timestamp());
+    // Only picks presented *before today* suppress: recording today's row must not
+    // reshuffle it on mid-day rebuilds (restarts, rescans, different limits).
+    let seen_rows = catalog.recent_picks(seen_since.timestamp(), day_start_unix(today));
+    let soft_excluded: HashSet<String> = seen_rows.iter().map(|(id, _)| id.clone()).collect();
+    // Relaxation order: oldest presentation first, so repeats can't keep favoring
+    // yesterday's lane while the rest of the library ages out.
+    let seen_rank: HashMap<String, usize> = seen_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id.clone(), i))
+        .collect();
 
     // Quota row: each anchor direction contributes its own share, interleaved.
     let mut picks: Vec<Album> = Vec::new();
@@ -682,8 +695,10 @@ pub async fn build_daily_picks(
         );
     }
 
-    // Still short? Let Qobuz arrivals already shown inside the window top up the row.
-    if picks.len() < limit {
+    // Still short? Let Qobuz arrivals already shown inside the window top up the row,
+    // oldest-shown first.
+    if picks.len() < limit && !relaxed_seen.is_empty() {
+        relaxed_seen.sort_by_key(|a| seen_rank.get(&a.id).copied().unwrap_or(usize::MAX));
         for alb in relaxed_seen {
             if picks.len() >= limit {
                 break;
@@ -834,37 +849,45 @@ async fn collect_anchor_picks(
         centroids.push(query.query_vector.clone());
     }
 
-    let mut anchor_excluded = hard_excluded.clone();
-    anchor_excluded.extend(soft_excluded.iter().cloned());
+    // Anchors are query seeds that are never presented, so the repeat window must not
+    // gate them — otherwise the anchor pool erodes toward empty and directions collapse
+    // onto a single lane. Repeat suppression applies to *arrivals* (the picks) instead.
     let mut anchor_rng =
         rand::rngs::StdRng::seed_from_u64(daily_rng_seed(date).wrapping_mul(31).wrapping_add(7));
-    let anchors = sample_taste_anchors(
+    let anchor_groups = sample_taste_anchors(
         &svc.catalog,
         engine,
         &centroids,
         &mut anchor_rng,
-        &anchor_excluded,
+        hard_excluded,
     );
     // Anchors are query seeds: never recommend an anchor itself back.
-    hard_excluded.extend(anchors.iter().cloned());
+    let all_anchors: Vec<String> = anchor_groups.iter().flatten().cloned().collect();
+    hard_excluded.extend(all_anchors.iter().cloned());
 
-    // One direction per centroid: its anchors' similar-album arrivals form the pool.
-    let dirs = anchors
-        .len()
-        .div_ceil(REPRESENTATIVES_PER_CENTER)
-        .min(centroids.len());
+    // One direction per non-empty anchor group; the quota spreads over surviving
+    // directions so a thin lane cannot silently hand its share to another.
+    let dirs = anchor_groups.iter().filter(|g| !g.is_empty()).count();
     let per_direction = limit.div_ceil(dirs.max(1));
     let seed_base = daily_rng_seed(date).wrapping_mul(17);
 
     let mut windows: Vec<Vec<Album>> = Vec::new();
     let mut relaxed_seen: Vec<Album> = Vec::new();
     let mut claimed: HashSet<String> = hard_excluded.clone();
-    for dir_anchors in anchors.chunks(REPRESENTATIVES_PER_CENTER).take(dirs) {
+    // Claim by dedupe key as well so alternate editions of an anchor or of an earlier
+    // direction's pick cannot leak into another window.
+    let mut claimed_keys: HashSet<String> = all_anchors
+        .iter()
+        .filter_map(|id| svc.catalog.album(id))
+        .map(|a| crate::recommend::dedup::album_dedupe_key(&a))
+        .collect();
+    for group in anchor_groups.iter().filter(|g| !g.is_empty()) {
         let fetched =
-            fetch_qobuz_similar_cands(svc, dir_anchors, &claimed, DIRECTION_TOP_WINDOW * 2).await;
+            fetch_qobuz_similar_cands(svc, group, &claimed, DIRECTION_TOP_WINDOW * 2).await;
         let mut window = Vec::new();
         for (_, cand) in fetched {
-            if !claimed.insert(cand.album.id.clone()) {
+            let key = crate::recommend::dedup::album_dedupe_key(&cand.album);
+            if !claimed.insert(cand.album.id.clone()) || !claimed_keys.insert(key) {
                 continue;
             }
             if soft_excluded.contains(&cand.album.id) {
@@ -917,6 +940,16 @@ fn quota_select(windows: &[Vec<Album>], per_direction: usize, seed_base: u64) ->
     out
 }
 
+/// Local midnight for `today` — upper bound of the "presented before today" window.
+/// `.earliest()` resolves DST-ambiguous or non-existent midnights instead of failing.
+fn day_start_unix(today: NaiveDate) -> i64 {
+    today
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| dt.and_local_timezone(Local).earliest())
+        .map(|d| d.timestamp())
+        .unwrap_or(0)
+}
+
 /// Merge two exclusion sets without caring which is hard vs soft.
 fn union_hard_soft(a: &HashSet<String>, b: &HashSet<String>) -> HashSet<String> {
     let mut out = a.clone();
@@ -942,7 +975,14 @@ fn library_rediscovery_fallback(
         .unwrap_or_default();
     let now = Utc::now();
     let seen_since = now - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
-    let soft = catalog.recent_picked_album_ids(seen_since.timestamp());
+    let soft: HashSet<String> = match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(d) => catalog
+            .recent_picks(seen_since.timestamp(), day_start_unix(d))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+        Err(_) => HashSet::new(),
+    };
     let mut rng = rand::rngs::StdRng::seed_from_u64(daily_rng_seed(date));
     let mut scored: Vec<(Album, f32)> = albums
         .into_iter()
@@ -1000,7 +1040,9 @@ impl DailyPicksService {
     }
 
     pub async fn picks(&self, limit: usize) -> Arc<DailyPicksResponse> {
-        let today = Utc::now().date_naive();
+        // Local calendar: the row rotates at local midnight, matching the day boundary
+        // used for repeat suppression so a single calendar defines "today".
+        let today = Local::now().date_naive();
         let date = today.format("%Y-%m-%d").to_string();
         let generation = self.recommend.catalog.catalog_generation();
         let engine_ready = self.recommend.engine().is_some();

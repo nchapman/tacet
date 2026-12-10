@@ -1134,3 +1134,20 @@ fn daily_pick_seen_window_records_and_prunes() {
             .contains("local:c")
     );
 }
+
+#[test]
+fn recent_picks_upper_bound_keeps_same_day_rows_stable() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let day_start = 1_700_000_000i64;
+    let recorded_at = day_start + 3_600; // presented later the same day
+    let window_start = day_start - 30 * 86_400;
+
+    cat.record_daily_picks(&["local:a".into()], recorded_at, window_start)
+        .unwrap();
+
+    // A rebuild later the same day sees no suppression: today's row cannot suppress itself.
+    assert!(cat.recent_picks(window_start, day_start).is_empty());
+    // From the next day on, it suppresses — ordered by presentation time.
+    let picks = cat.recent_picks(window_start, day_start + 86_400);
+    assert_eq!(picks, vec![("local:a".to_string(), recorded_at)]);
+}

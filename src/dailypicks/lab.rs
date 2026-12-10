@@ -16,8 +16,8 @@ use crate::library::{Album, Catalog};
 use crate::recommend::RecommendService;
 
 use super::{
-    MAX_ANCHOR_CENTROIDS, REPRESENTATIVES_PER_CENTER, collect_pick_seeds, daily_rng_seed,
-    recent_listening_centroid, sample_taste_anchors, select_spread_centroids,
+    MAX_ANCHOR_CENTROIDS, collect_pick_seeds, daily_rng_seed, recent_listening_centroid,
+    sample_taste_anchors, select_spread_centroids,
 };
 
 const SIM_DAYS: usize = 5;
@@ -66,17 +66,13 @@ pub async fn run(
     let seeds = collect_pick_seeds(catalog);
     let hard_excluded = seeds.suppressed_album_ids.clone();
 
-    // Albums shown in earlier simulated days feed the seen-window of later days.
-    let mut seen: HashSet<String> = HashSet::new();
-
     let mut out = String::new();
     out.push_str("# Daily Picks selection-strategy lab\n\n");
     out.push_str(&format!("- row length: {}\n\n", ROW_LEN));
 
     for day in 0..SIM_DAYS {
         let date = Utc::now().date_naive() + chrono::Duration::days(day as i64 + 1);
-        let pools =
-            build_day_pools(catalog, &engine, &svc, &seeds, &date, &hard_excluded, &seen).await?;
+        let pools = build_day_pools(catalog, &engine, &svc, &seeds, &date, &hard_excluded).await?;
 
         out.push_str(&format!("\n## {}\n\n", pools.date));
         for (dir, pool) in pools.pools.iter().enumerate() {
@@ -98,13 +94,6 @@ pub async fn run(
         for (name, row) in &rows {
             out.push_str(&format_strategy_row(catalog, name, row, &engine));
         }
-
-        // Later days must not re-show what earlier days surfaced.
-        for (_, row) in rows {
-            for alb in row.albums {
-                seen.insert(alb.id);
-            }
-        }
     }
 
     std::fs::write(OUT_PATH, &out)?;
@@ -121,7 +110,6 @@ async fn build_day_pools(
     seeds: &super::PickSeeds,
     date: &NaiveDate,
     hard_excluded: &HashSet<String>,
-    seen: &HashSet<String>,
 ) -> Result<DayPools, Box<dyn std::error::Error>> {
     let date_s = date.format("%Y-%m-%d").to_string();
 
@@ -149,18 +137,19 @@ async fn build_day_pools(
         return Err("no centroids available".into());
     }
 
-    // Sample anchors per centroid (excluding plays and previously shown picks).
-    let mut anchor_excluded = hard_excluded.clone();
-    anchor_excluded.extend(seen.iter().cloned());
+    // Sample anchors per centroid. Like production, the repeat window gates arrivals,
+    // not anchors — anchors are query seeds that are never presented.
+    let anchor_excluded = hard_excluded.clone();
     let mut rng =
         rand::rngs::StdRng::seed_from_u64(daily_rng_seed(&date_s).wrapping_mul(31).wrapping_add(7));
-    let anchors = sample_taste_anchors(catalog, engine, &centroids, &mut rng, &anchor_excluded);
+    let anchor_groups =
+        sample_taste_anchors(catalog, engine, &centroids, &mut rng, &anchor_excluded);
     println!(
         "day {}: {} centroids, profile centers: {}, anchors: {:?}",
         date_s,
         centroids.len(),
         svc.taste_profile().map(|p| p.centers.len()).unwrap_or(0),
-        anchors
+        anchor_groups
     );
     // DIAGNOSTIC: neighborhood sizes per centroid.
     {
@@ -255,16 +244,10 @@ async fn build_day_pools(
         .ok_or("qobuz not connected — lab requires it")?;
     let mut pools: Vec<Vec<Arrival>> = Vec::new();
     let mut claimed: HashSet<String> = anchor_excluded.clone();
-    let mut anchor_iter = anchors.into_iter();
-    for _dir in 0..MAX_ANCHOR_CENTROIDS {
+    for group in anchor_groups.iter().filter(|g| !g.is_empty()) {
         let mut dir_pool: Vec<Arrival> = Vec::new();
-        // Two anchors per direction like production (REPRESENTATIVES_PER_CENTER).
-        let dir_anchors: Vec<String> = anchor_iter
-            .by_ref()
-            .take(REPRESENTATIVES_PER_CENTER)
-            .collect();
-        for anchor_id in dir_anchors {
-            let Some(anchor) = catalog.album(&anchor_id) else {
+        for anchor_id in group {
+            let Some(anchor) = catalog.album(anchor_id) else {
                 continue;
             };
             let qid = crate::recommend::resolver::resolve_cached_qobuz_album_id(
