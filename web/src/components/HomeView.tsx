@@ -20,9 +20,9 @@ interface HomeViewProps {
 
 type ActivityTab = "played" | "added";
 
-const ACTIVITY_ROW_LIMIT = 12;
-/** Play events fetched for the Played tab; dedupe by album leaves room to fill the grid. */
-const HISTORY_FETCH_LIMIT = 48;
+const ACTIVITY_ROW_LIMIT = 6;
+/** Play events fetched for the Played tab; dedupe by album leaves room to fill the row. */
+const HISTORY_FETCH_LIMIT = 24;
 
 /** Map a play event to the album it belongs to, newest play first, deduped. */
 function albumsFromHistory(
