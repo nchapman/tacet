@@ -1,7 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import type { Album, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
+import type {
+  Album,
+  MixSummary,
+  QueuePosition,
+  QueueSource,
+  RadioSeedKind,
+  RadioStartOptions,
+} from "@/api/types";
 import { AlbumView } from "@/components/AlbumView";
 import { ArtistsView } from "@/components/ArtistsView";
 import { HomeView } from "@/components/HomeView";
@@ -26,16 +33,14 @@ export function HomeRoute({
   onOpenAlbum,
   onNavigate,
   onPlay,
-  onStartRadio,
-  radioLoadingKey,
+  onOpenMix,
 }: {
   libraryStatus: ReturnType<typeof useTacet>["libraryStatus"];
   qobuzConnected: boolean;
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
-  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
-  radioLoadingKey?: string | null;
+  onOpenMix: (mix: MixSummary) => void;
 }) {
   const [searchParams] = useSearchParams();
   // Backward-compatible redirect for legacy /?tab=qobuz OAuth callback URLs.
@@ -49,8 +54,7 @@ export function HomeRoute({
       onOpenAlbum={onOpenAlbum}
       onNavigate={onNavigate}
       onPlay={onPlay}
-      onStartRadio={onStartRadio}
-      radioLoadingKey={radioLoadingKey}
+      onOpenMix={onOpenMix}
     />
   );
 }

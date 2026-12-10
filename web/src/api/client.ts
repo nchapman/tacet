@@ -11,9 +11,10 @@ import type {
   DiscoverZonesResponse,
   EnrichmentStatus,
   GenreSummary,
-  DailyMixesResponse,
   DailyPicksResponse,
   HeavyRotationAlbum,
+  MixDetail,
+  MixesResponse,
   PlayHistoryEntry,
   LibraryAlbumsQuery,
   LibraryArtistsQuery,
@@ -763,8 +764,12 @@ export class TacetClient {
     return this.request("/api/v1/daily-picks", {}, { limit }, opts);
   }
 
-  getDailyMixes(opts?: RequestOptions): Promise<DailyMixesResponse> {
-    return this.request("/api/v1/daily-mixes", {}, {}, opts);
+  getMixes(opts?: RequestOptions): Promise<MixesResponse> {
+    return this.request("/api/v1/mixes", {}, {}, opts);
+  }
+
+  getMix(mixId: string, opts?: RequestOptions): Promise<MixDetail> {
+    return this.request(`/api/v1/mixes/${encodeURIComponent(mixId)}`, {}, {}, opts);
   }
 
   searchLibrary(

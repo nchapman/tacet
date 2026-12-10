@@ -335,21 +335,50 @@ pub async fn daily_picks(
     })?))
 }
 
-/// GET /api/v1/daily-mixes — artist-seeded radio mixes that rotate every day.
+/// GET /api/v1/mixes — the day's mix shelf (currently the daily auto-picked mixes).
 ///
 /// Returns `{ date, mixes }`; empty mixes when no recommender is attached or no library
-/// artist has embeddings yet. Cached per local day inside `DailyMixesService`.
-pub async fn daily_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
-    let Some(svc) = st.daily_mixes() else {
+/// artist has embeddings yet.
+pub async fn list_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
+    let Some(svc) = st.mixes() else {
         return Ok(Json(serde_json::json!({
             "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
             "mixes": [],
         })));
     };
-    let resp = svc.mixes().await;
+    let resp = svc.list().await;
     Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
         ApiError::internal("serialize_error", e.to_string())
     })?))
+}
+
+/// GET /api/v1/mixes/:id — one mix materialized into its tracklist via the radio engine.
+///
+/// The tracklist is cached per mix id, so preview, playback, and save all see the same
+/// tracks.
+pub async fn mix_detail(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let Some(svc) = st.mixes() else {
+        return Err(ApiError::not_found(
+            "mix_not_found",
+            format!("mix {id} not found"),
+        ));
+    };
+    let radio = st.radio();
+    match svc.detail(&id, &radio).await {
+        Ok(detail) => {
+            Ok(Json(serde_json::to_value(&*detail).map_err(|e| {
+                ApiError::internal("serialize_error", e.to_string())
+            })?))
+        }
+        Err(crate::mixes::MixError::NotFound(_)) => Err(ApiError::not_found(
+            "mix_not_found",
+            format!("mix {id} not found"),
+        )),
+        Err(e) => Err(ApiError::internal("mix_unavailable", e.to_string())),
+    }
 }
 
 pub async fn heavy_rotation(

@@ -1,12 +1,14 @@
 import { Volume2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
+import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import type { Album, QueueItem, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumsView } from "@/components/AlbumsView";
 import { AppTitlebar } from "@/components/AppTitlebar";
 import { ConnectModal } from "@/components/ConnectModal";
 import { DiscoverShelfView } from "@/components/DiscoverShelfView";
 import { HeavyRotationView } from "@/components/HeavyRotationView";
+import { MixesView } from "@/components/MixesView";
+import { MixView } from "@/components/MixView";
 import { PlayerBar } from "@/components/player/PlayerBar";
 import { DesktopQueueDrawer, MobileQueueSheet } from "@/components/player/QueueDrawer";
 import { AddToPlaylistProvider } from "@/components/playlists/AddToPlaylistContext";
@@ -33,7 +35,16 @@ import { useLocalPlayer } from "@/hooks/useLocalPlayer";
 import type { ConnectionStatus } from "@/hooks/useTacet";
 import { useToast } from "@/hooks/useToast";
 import { windowChrome } from "@/lib/windowChrome";
-import { albumPath, artistPath, playlistPath, SECTION_LABELS, SECTION_PATHS, sectionFromPathname } from "@/routes";
+import {
+  albumPath,
+  artistPath,
+  decodeMixKey,
+  mixPath,
+  playlistPath,
+  SECTION_LABELS,
+  SECTION_PATHS,
+  sectionFromPathname,
+} from "@/routes";
 
 const EMPTY_QUEUE: QueueItem[] = [];
 
@@ -41,6 +52,42 @@ export interface AppProps {
   onChangeServer?: () => void;
   onConnectionChange?: (connection: ConnectionStatus) => void;
   onPlaybackActiveChange?: (active: boolean) => void;
+}
+
+/** Reads the :mixId route param inside the router context. */
+function MixRouteElement({
+  currentTrackId,
+  onPlay,
+  onAdd,
+  onOpenAlbumId,
+  onOpenArtist,
+  onOpenPlaylist,
+  onStartRadio,
+  radioLoadingKey,
+}: {
+  currentTrackId?: string;
+  onPlay: (source: QueueSource, startIndex?: number) => void;
+  onAdd: (source: QueueSource, position?: QueuePosition) => void;
+  onOpenAlbumId: (albumId: string) => void;
+  onOpenArtist: (artistName: string, qobuzArtistId?: number) => void;
+  onOpenPlaylist: (playlistId: string) => void;
+  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
+  radioLoadingKey?: string | null;
+}) {
+  const { mixId } = useParams();
+  return (
+    <MixView
+      mixId={decodeMixKey(mixId ?? "")}
+      currentTrackId={currentTrackId}
+      onPlay={onPlay}
+      onAdd={onAdd}
+      onOpenAlbumId={onOpenAlbumId}
+      onOpenArtist={onOpenArtist}
+      onOpenPlaylist={onOpenPlaylist}
+      onStartRadio={onStartRadio}
+      radioLoadingKey={radioLoadingKey}
+    />
+  );
 }
 
 export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange }: AppProps) {
@@ -343,6 +390,29 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   onOpenAlbum={handleOpenAlbum}
                   onNavigate={navigateSection}
                   onPlay={handlePlay}
+                  onOpenMix={(mix) => void routerNavigate(mixPath(mix.id))}
+                />
+              }
+            />
+            <Route
+              path="/mixes"
+              element={
+                <MixesView
+                  onOpenMix={(mix) => void routerNavigate(mixPath(mix.id))}
+                  onPlay={handlePlay}
+                />
+              }
+            />
+            <Route
+              path="/mixes/:mixId"
+              element={
+                <MixRouteElement
+                  currentTrackId={tacet.activeZone?.currentTrack?.id}
+                  onPlay={handlePlay}
+                  onAdd={handleAdd}
+                  onOpenAlbumId={handleOpenAlbumId}
+                  onOpenArtist={openArtist}
+                  onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
                   onStartRadio={handleStartRadio}
                   radioLoadingKey={tacet.radioLoadingKey}
                 />

@@ -195,19 +195,27 @@ export interface DailyPicksResponse {
   signals: string[];
 }
 
-/** One artist-seeded radio mix in the daily mixes shelf. */
-export interface DailyMix {
+/** One mix on the day's shelf: a playlist-shaped artifact built from an artist seed. */
+export interface MixSummary {
+  /** Stable per-day id: `<generator>:<date>:<n>`. */
+  id: string;
+  /** Generator that produced the mix ("daily"). */
+  source: string;
   /** 1-based position in the day's shelf. */
   mixNumber: number;
   artistName: string;
   artworkUrl?: string;
-  reason: string;
 }
 
-/** GET /api/v1/daily-mixes — artist-seeded radio mixes that rotate daily. */
-export interface DailyMixesResponse {
+/** GET /api/v1/mixes — the day's mix shelf. */
+export interface MixesResponse {
   date: string;
-  mixes: DailyMix[];
+  mixes: MixSummary[];
+}
+
+/** GET /api/v1/mixes/:id — a mix materialized into its tracklist. */
+export interface MixDetail extends MixSummary {
+  tracks: Track[];
 }
 
 /** One row of GET /api/v1/library/history (a single logged play). */

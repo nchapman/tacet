@@ -72,6 +72,14 @@ export function decodeAlbumKey(rawParam: string): string {
   return rawParam;
 }
 
+export function mixPath(mixId: string): string {
+  return `/mixes/${encodeURIComponent(mixId)}`;
+}
+
+export function decodeMixKey(rawParam: string): string {
+  return decodeURIComponent(rawParam);
+}
+
 export function playlistPath(playlistId: string): string {
   return `/playlists/${encodeAlbumKey(playlistId)}`;
 }

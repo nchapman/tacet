@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::Cache;
-use crate::dailymixes::DailyMixesService;
 use crate::dailypicks::DailyPicksService;
 use crate::groups::GroupManager;
 use crate::library::{
@@ -33,6 +32,7 @@ use crate::library::{
     PREF_LIBRARY_WATCH_ENABLED, PREF_QOBUZ_MAX_QUALITY, PREF_STREAM_MODE,
 };
 use crate::media::{MediaHandler, detect_transcoder};
+use crate::mixes::MixService;
 use crate::player::Registry as PlayerRegistry;
 use crate::qobuz::{Client as QobuzClient, FORMAT_FLAC_192, quality_label};
 use crate::queue::{Manager as QueueManager, StreamMode};
@@ -68,7 +68,7 @@ pub struct AppState {
     pub enrichment: RwLock<Option<Arc<EnrichmentWorker>>>,
     pub recommend: RwLock<Option<Arc<RecommendService>>>,
     pub daily_picks: RwLock<Option<Arc<DailyPicksService>>>,
-    pub daily_mixes: RwLock<Option<Arc<DailyMixesService>>>,
+    pub mixes: RwLock<Option<Arc<MixService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
@@ -128,7 +128,7 @@ impl AppState {
             enrichment: RwLock::new(None),
             recommend: RwLock::new(None),
             daily_picks: RwLock::new(None),
-            daily_mixes: RwLock::new(None),
+            mixes: RwLock::new(None),
             radio: RwLock::new(radio),
             qobuz,
             manager,
@@ -191,8 +191,8 @@ impl AppState {
     pub fn set_recommend(&self, svc: Arc<RecommendService>) {
         *self.daily_picks.write().unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(DailyPicksService::new(Arc::clone(&svc))));
-        *self.daily_mixes.write().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(DailyMixesService::new(Arc::clone(&svc))));
+        *self.mixes.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(MixService::new(Arc::clone(&svc))));
         *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
         self.rebuild_radio_engine();
     }
@@ -204,11 +204,8 @@ impl AppState {
             .clone()
     }
 
-    pub fn daily_mixes(&self) -> Option<Arc<DailyMixesService>> {
-        self.daily_mixes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    pub fn mixes(&self) -> Option<Arc<MixService>> {
+        self.mixes.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn recommend(&self) -> Option<Arc<RecommendService>> {
@@ -557,7 +554,8 @@ fn library_routes() -> Router<Arc<AppState>> {
             get(handlers_library::heavy_rotation),
         )
         .route("/api/v1/daily-picks", get(handlers_library::daily_picks))
-        .route("/api/v1/daily-mixes", get(handlers_library::daily_mixes))
+        .route("/api/v1/mixes", get(handlers_library::list_mixes))
+        .route("/api/v1/mixes/{id}", get(handlers_library::mix_detail))
         .route(
             "/api/v1/library/history",
             get(handlers_library::library_history),
