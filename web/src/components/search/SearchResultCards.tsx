@@ -1,4 +1,4 @@
-import { Disc3, ListMusic, ListPlus, Play, SkipForward, UserRound } from "lucide-react";
+import { Disc3, ListPlus, Play, SkipForward, UserRound } from "lucide-react";
 import { fmtAlbumQuality, fmtCount, fmtDuration, fmtQuality, isHiRes } from "@/api/format";
 import type {
   Album,
@@ -9,6 +9,7 @@ import type {
   RadioSeedKind,
   Track,
 } from "@/api/types";
+import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { RadioIconButton } from "@/components/RadioButton";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -351,58 +352,59 @@ export function ArtistResultCard({
   );
 }
 
+/** Album-style playlist card matching the playlists list view (PlaylistCard). */
 export function PlaylistResultCard({
   name,
   subtitle,
   artworkUrl,
   mosaicArtworkUrls,
   onClick,
+  onPlay,
 }: {
   name: string;
   subtitle: string;
   artworkUrl?: string;
   mosaicArtworkUrls?: string[];
   onClick: () => void;
+  onPlay?: () => void;
 }) {
-  const mosaic = (mosaicArtworkUrls ?? []).filter((u) => u && u !== artworkUrl);
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="group flex flex-col items-center rounded-xl border border-white/[0.06] bg-white/[0.03] p-4 text-center transition-colors hover:bg-white/[0.07] cursor-pointer"
-    >
-      <div className="relative h-24 w-24 overflow-hidden rounded-lg border border-white/10 bg-white/[0.06] shadow-md transition-transform duration-300 group-hover:scale-[1.03]">
-        {artworkUrl || mosaic.length > 0 ? (
-          <>
-            <AlbumArt
-              artworkUrl={artworkUrl ?? mosaic[0]}
-              alt={name}
-              className="absolute inset-0 h-full w-full object-cover"
-            />
-            {mosaic[0] && (
-              <AlbumArt
-                artworkUrl={mosaic[0]}
-                alt=""
-                className="absolute bottom-0 right-0 h-1/2 w-1/2 object-cover ring-1 ring-black/40"
-              />
-            )}
-            {mosaic[1] && (
-              <AlbumArt
-                artworkUrl={mosaic[1]}
-                alt=""
-                className="absolute bottom-0 left-0 h-1/2 w-1/2 object-cover ring-1 ring-black/40"
-              />
-            )}
-          </>
-        ) : (
-          <div className="flex h-full w-full items-center justify-center text-muted-foreground/70">
-            <ListMusic className="h-8 w-8" />
-          </div>
+    <div className="group flex flex-col gap-2.5">
+      <div className="relative aspect-square w-full overflow-hidden rounded-xl ring-1 ring-white/[0.08] bg-zinc-900">
+        <button
+          type="button"
+          onClick={onClick}
+          aria-label={`Open ${name}`}
+          className="block h-full w-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+        >
+          <PlaylistArtwork
+            artworkUrl={artworkUrl}
+            mosaicArtworkUrls={mosaicArtworkUrls}
+            alt={name}
+            className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+        </button>
+        {onPlay && (
+          <button
+            type="button"
+            aria-label={`Play ${name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPlay();
+            }}
+            className="absolute bottom-2.5 right-2.5 flex h-10 w-10 items-center justify-center rounded-full bg-white text-black shadow-lg opacity-0 translate-y-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 cursor-pointer"
+          >
+            <Play className="h-4 w-4 fill-current ml-0.5" />
+          </button>
         )}
       </div>
-      <div className="mt-3 w-full truncate text-sm font-medium text-white">{name}</div>
-      <div className="mt-0.5 w-full truncate text-xs text-muted-foreground">{subtitle}</div>
-    </button>
+      <button type="button" onClick={onClick} className="min-w-0 text-left cursor-pointer">
+        <div className="truncate text-sm font-medium text-foreground group-hover:text-white">
+          {name}
+        </div>
+        <div className="truncate text-xs text-muted-foreground">{subtitle}</div>
+      </button>
+    </div>
   );
 }
 

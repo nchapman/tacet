@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import { fmtCount } from "@/api/format";
 import type { Album, QobuzArtist, QobuzStatus, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
+import { ALBUM_GRID_CLASS } from "@/components/AlbumShelf";
 import {
   ArtistResultCard,
   PlaylistResultCard,
@@ -228,7 +229,7 @@ export function SearchView({
                   {visibleLibPlaylists.length > 0 && (
                     <div className="space-y-3">
                       <h3 className="text-sm font-semibold text-white">Playlists</h3>
-                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                      <div className={ALBUM_GRID_CLASS}>
                         {visibleLibPlaylists.slice(0, 6).map((pl) => (
                           <PlaylistResultCard
                             key={pl.id}
@@ -237,6 +238,9 @@ export function SearchView({
                             artworkUrl={pl.artworkUrl}
                             mosaicArtworkUrls={pl.mosaicArtworkUrls}
                             onClick={() => onOpenPlaylist(pl.id)}
+                            onPlay={() =>
+                              onPlay({ type: "playlist", playlistId: pl.id }, 0)
+                            }
                           />
                         ))}
                       </div>
@@ -320,7 +324,7 @@ export function SearchView({
                     {dedupedQobuz.playlists.length > 0 && (
                       <div className="space-y-3">
                         <h3 className="text-sm font-semibold text-white">Playlists</h3>
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                        <div className={ALBUM_GRID_CLASS}>
                           {dedupedQobuz.playlists.slice(0, 6).map((pl) => (
                             <PlaylistResultCard
                               key={pl.playlistId}
