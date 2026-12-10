@@ -1,16 +1,14 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ArrowRight, Compass, Search, Sparkles } from "lucide-react";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
-import { fmtCount } from "@/api/format";
 import type { Album, DiscoverShelf, QobuzStatus, QueueSource } from "@/api/types";
 import { AlbumShelf } from "@/components/AlbumShelf";
 import { shelfIcon } from "@/components/shelfIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
-import { AlbumCardSkeleton, usePagedAlbumGrid, VirtualAlbumGrid } from "@/components/VirtualAlbumGrid";
 import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { discoverShelfPath } from "@/routes";
 
@@ -40,9 +38,6 @@ export function QobuzView({
   const [loggingIn, setLoggingIn] = useState(false);
   const [loginErr, setLoginErr] = useState("");
 
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const gridRef = useRef<HTMLDivElement>(null);
-
   useEffect(() => {
     if (status !== null) return;
     const ctrl = new AbortController();
@@ -55,14 +50,7 @@ export function QobuzView({
     return () => ctrl.abort();
   }, [status, onStatusChange]);
 
-  const { total, initialLoading, errMsg: gridErr, win, pagesByIndex } = usePagedAlbumGrid({
-    scrollRef,
-    gridRef,
-    queryParams: { provider: "qobuz", sort: "added" },
-    enabled: Boolean(status?.authenticated),
-  });
-
-  // Unified editorial discovery shelves (ex-Qobuz tab content, moved off Home).
+  // Unified editorial discovery shelves — this section is pure Qobuz discovery.
   const discoverQuery = useQuery({
     queryKey: queryKeys.discover.feed(discoverGenreIds),
     queryFn: ({ signal }) =>
@@ -74,7 +62,7 @@ export function QobuzView({
   });
   const discoverShelves: DiscoverShelf[] = discoverQuery.data?.shelves ?? [];
 
-  const errMsg = loginErr || gridErr;
+  const errMsg = loginErr;
 
   const handleTokenLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -194,7 +182,7 @@ export function QobuzView({
         </div>
       </PageHeader>
 
-      <PageBody scrollRef={scrollRef}>
+      <PageBody>
         <div className="mx-auto max-w-7xl px-4 sm:px-8 pt-6 space-y-10">
           {errMsg && (
             <div role="alert" className="rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-3 text-sm text-red-200">
@@ -231,48 +219,20 @@ export function QobuzView({
             );
           })}
 
-          {total > 0 && (
-            <div className="flex items-baseline gap-2">
-              <h2 className="text-base font-semibold tracking-tight text-white">Synced Qobuz Favorites</h2>
-              <span className="text-xs font-mono text-muted-foreground">{fmtCount(total)}</span>
+          {/* Nothing to show yet — point at global search instead. */}
+          {discoverQuery.isError === false && discoverShelves.length === 0 && (
+            <div className="flex flex-col items-center justify-center py-20 text-center">
+              <Compass className="h-10 w-10 text-white/20 mb-3" />
+              <p className="text-sm font-medium text-foreground/85">Explore the Qobuz catalog</p>
+              <p className="mt-1 text-xs text-muted-foreground max-w-sm">
+                Use Global Search to find any artist, album, or track on Qobuz alongside your local library.
+              </p>
+              <Button type="button" variant="secondary" size="sm" className="mt-4 rounded-full" onClick={onOpenSearch}>
+                <Search className="h-3.5 w-3.5" />
+                Open Search
+              </Button>
             </div>
           )}
-
-          <div ref={gridRef}>
-            {initialLoading && total === 0 ? (
-              <div
-                className="grid"
-                style={{
-                  gridTemplateColumns: `repeat(${win.columns}, minmax(0, 1fr))`,
-                  columnGap: "20px",
-                  rowGap: "28px",
-                }}
-              >
-                {Array.from({ length: 12 }).map((_, i) => (
-                  <AlbumCardSkeleton key={i} />
-                ))}
-              </div>
-            ) : total > 0 ? (
-              <VirtualAlbumGrid
-                win={win}
-                pagesByIndex={pagesByIndex}
-                onOpenAlbum={onOpenAlbum}
-                onPlay={onPlay}
-              />
-            ) : (
-              <div className="flex flex-col items-center justify-center py-20 text-center">
-                <Compass className="h-10 w-10 text-white/20 mb-3" />
-                <p className="text-sm font-medium text-foreground/85">Explore the Qobuz catalog</p>
-                <p className="mt-1 text-xs text-muted-foreground max-w-sm">
-                  Use Global Search to find any artist, album, or track on Qobuz alongside your local library.
-                </p>
-                <Button type="button" variant="secondary" size="sm" className="mt-4 rounded-full" onClick={onOpenSearch}>
-                  <Search className="h-3.5 w-3.5" />
-                  Open Search
-                </Button>
-              </div>
-            )}
-          </div>
         </div>
       </PageBody>
     </div>
