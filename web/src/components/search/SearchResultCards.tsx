@@ -17,7 +17,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ExplicitBadge } from "@/components/ui/ExplicitBadge";
 import { Tip } from "@/components/ui/tooltip";
-import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
+import {
+  useAlbumHoverPrefetch,
+  useArtistHoverPrefetch,
+  usePlaylistHoverPrefetch,
+} from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 
 export function TopResultCard({
@@ -354,6 +358,7 @@ export function ArtistResultCard({
 
 /** Album-style playlist card matching the playlists list view (PlaylistCard). */
 export function PlaylistResultCard({
+  playlistId,
   name,
   subtitle,
   artworkUrl,
@@ -361,6 +366,7 @@ export function PlaylistResultCard({
   onClick,
   onPlay,
 }: {
+  playlistId: string;
   name: string;
   subtitle: string;
   artworkUrl?: string;
@@ -368,8 +374,9 @@ export function PlaylistResultCard({
   onClick: () => void;
   onPlay?: () => void;
 }) {
+  const hoverPrefetch = usePlaylistHoverPrefetch(playlistId);
   return (
-    <div className="group flex flex-col gap-2.5">
+    <div className="group flex flex-col gap-2.5" {...hoverPrefetch}>
       <div className="relative aspect-square w-full overflow-hidden rounded-xl ring-1 ring-white/[0.08] bg-zinc-900">
         <button
           type="button"

@@ -233,6 +233,7 @@ export function SearchView({
                         {visibleLibPlaylists.slice(0, 6).map((pl) => (
                           <PlaylistResultCard
                             key={pl.id}
+                            playlistId={pl.id}
                             name={pl.name}
                             subtitle={`${fmtCount(pl.trackCount)} ${pl.trackCount === 1 ? "song" : "songs"}`}
                             artworkUrl={pl.artworkUrl}
@@ -328,6 +329,7 @@ export function SearchView({
                           {dedupedQobuz.playlists.slice(0, 6).map((pl) => (
                             <PlaylistResultCard
                               key={pl.playlistId}
+                              playlistId={`qobuz:${pl.playlistId}`}
                               name={pl.name}
                               subtitle={`${fmtCount(pl.trackCount)} ${pl.trackCount === 1 ? "song" : "songs"}`}
                               artworkUrl={pl.artworkUrl}

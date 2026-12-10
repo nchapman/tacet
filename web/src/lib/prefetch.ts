@@ -4,6 +4,7 @@ import type { Album, QobuzArtistDetail } from "@/api/types";
 import { createHoverIntent, type HoverIntentHandlers } from "@/lib/hoverIntent";
 import {
   DEFAULT_GC_TIME_MS,
+  DEFAULT_STALE_TIME_MS,
   QOBUZ_ALBUM_GC_TIME_MS,
   QOBUZ_ALBUM_STALE_TIME_MS,
   QOBUZ_ARTIST_GC_TIME_MS,
@@ -126,6 +127,58 @@ export function prefetchArtist(name: string, qobuzArtistId?: number): void {
       qobuzArtistQueryOptions(qobuzArtistId ? { id: qobuzArtistId } : { name: trimmed }),
     );
   }
+}
+
+/**
+ * Shared query options for local playlist detail so PlaylistRoute, the playlists
+ * list, and hover-intent prefetches always hit the same cache key and fetch path.
+ */
+export function playlistDetailQueryOptions(playlistId: string) {
+  return {
+    queryKey: queryKeys.playlists.detail(playlistId),
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      tacetClient.getPlaylist(playlistId, { signal }),
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
+  };
+}
+
+/** Shared query options for public Qobuz playlist detail (see RemotePlaylistView). */
+export function qobuzPlaylistQueryOptions(remoteId: number) {
+  return {
+    queryKey: ["qobuz", "playlist", remoteId] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      tacetClient.qobuzPlaylist(remoteId, { signal }),
+    // Public playlists can change upstream; keep the historical 5-minute window.
+    staleTime: 5 * 60_000,
+    gcTime: DEFAULT_GC_TIME_MS,
+  };
+}
+
+export function prefetchPlaylist(playlistId: string): void {
+  if (isSaveDataEnabled()) return;
+  const trimmed = playlistId.trim();
+  if (!trimmed) return;
+  if (trimmed.startsWith("qobuz:")) {
+    if (!qobuzConnectedFlag) return;
+    const remoteId = Number(trimmed.slice("qobuz:".length));
+    if (!Number.isFinite(remoteId) || remoteId <= 0) return;
+    void queryClient.prefetchQuery(qobuzPlaylistQueryOptions(remoteId));
+    return;
+  }
+  void queryClient.prefetchQuery(playlistDetailQueryOptions(trimmed));
+}
+
+export function usePlaylistHoverPrefetch(playlistId?: string | null): HoverIntentHandlers {
+  const trimmed = playlistId?.trim() ?? "";
+  const handlers = useMemo(() => {
+    if (!trimmed) return NOOP_HANDLERS;
+    return createHoverIntent(() => prefetchPlaylist(trimmed));
+  }, [trimmed]);
+
+  useEffect(() => () => handlers.onMouseLeave(), [handlers]);
+
+  return handlers;
 }
 
 const NOOP_HANDLERS: HoverIntentHandlers = {

@@ -19,8 +19,12 @@ import {
   artistAlbumsQueryOptions,
   prefetchAlbum,
   prefetchArtist,
+  playlistDetailQueryOptions,
+  prefetchPlaylist,
   qobuzArtistQueryOptions,
+  qobuzPlaylistQueryOptions,
   setPrefetchQobuzConnected,
+  usePlaylistHoverPrefetch,
   useAlbumHoverPrefetch,
   useArtistHoverPrefetch,
 } from "./prefetch";
@@ -297,6 +301,11 @@ describe("hover prefetch hooks", () => {
     return null;
   }
 
+  function PlaylistHarness({ id }: { id?: string | null }) {
+    handlers = usePlaylistHoverPrefetch(id);
+    return null;
+  }
+
   const hover = async () => {
     act(() => handlers.onMouseEnter({ clientX: 10, clientY: 10 }));
     await act(async () => {
@@ -354,6 +363,23 @@ describe("hover prefetch hooks", () => {
     expect(qobuzSpy).toHaveBeenCalledWith({ id: 42, limit: 50 }, expect.objectContaining({ signal: expect.anything() }));
   });
 
+  it("prefetches the playlist detail on settled hover", async () => {
+    const spy = vi.spyOn(tacetClient, "getPlaylist").mockResolvedValue({ id: "pl1" } as never);
+    act(() => root.render(createElement(PlaylistHarness, { id: "pl1" })));
+    await hover();
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
+  it("returns inert handlers for blank playlist ids", async () => {
+    const spy = vi.spyOn(tacetClient, "getPlaylist");
+    act(() => root.render(createElement(PlaylistHarness, { id: "  " })));
+    act(() => handlers.onFocus());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
   it("returns inert handlers for blank artist names", async () => {
     const spy = vi.spyOn(tacetClient, "listLibraryAlbums");
     act(() => root.render(createElement(ArtistHarness, { name: "   " })));
@@ -362,5 +388,69 @@ describe("hover prefetch hooks", () => {
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe("playlist query options", () => {
+  it("shares the local detail cache key and fetch path with PlaylistView", async () => {
+    const detail = { id: "pl1" } as never;
+    const spy = vi.spyOn(tacetClient, "getPlaylist").mockResolvedValue(detail);
+    const opts = playlistDetailQueryOptions("pl1");
+    expect(opts.queryKey).toEqual(queryKeys.playlists.detail("pl1"));
+    await expect(opts.queryFn({ signal })).resolves.toEqual(detail);
+    expect(spy).toHaveBeenCalledWith("pl1", { signal });
+  });
+
+  it("keeps the 5-minute stale window on public qobuz playlists", async () => {
+    const detail = { playlistId: 9 } as never;
+    const spy = vi.spyOn(tacetClient, "qobuzPlaylist").mockResolvedValue(detail);
+    const opts = qobuzPlaylistQueryOptions(9);
+    expect(opts.queryKey).toEqual(["qobuz", "playlist", 9]);
+    await expect(opts.queryFn({ signal })).resolves.toEqual(detail);
+    expect(spy).toHaveBeenCalledWith(9, { signal });
+    expect(opts.staleTime).toBe(5 * 60_000);
+  });
+});
+
+describe("prefetchPlaylist", () => {
+  it("warms the local playlist detail cache under the shared cache key", async () => {
+    const detail = { id: "pl1", name: "Mix" } as never;
+    const spy = vi.spyOn(tacetClient, "getPlaylist").mockResolvedValue(detail);
+    prefetchPlaylist("  pl1  ");
+    await vi.waitFor(() => {
+      expect(queryClient.getQueryData(queryKeys.playlists.detail("pl1"))).toEqual(detail);
+    });
+    expect(spy).toHaveBeenCalledWith("pl1", expect.objectContaining({ signal: expect.anything() }));
+  });
+
+  it("routes qobuz:<id> ids through qobuzPlaylist only when connected", async () => {
+    const spy = vi.spyOn(tacetClient, "qobuzPlaylist").mockResolvedValue({ playlistId: 9 } as never);
+    prefetchPlaylist("qobuz:9");
+    expect(spy).not.toHaveBeenCalled();
+    setPrefetchQobuzConnected(true);
+    prefetchPlaylist("qobuz:9");
+    await vi.waitFor(() => {
+      expect(queryClient.getQueryData(["qobuz", "playlist", 9])).toEqual({ playlistId: 9 });
+    });
+    expect(spy).toHaveBeenCalledWith(9, expect.objectContaining({ signal: expect.anything() }));
+  });
+
+  it("ignores malformed or non-positive qobuz ids and empty input", () => {
+    const spy = vi.spyOn(tacetClient, "qobuzPlaylist");
+    const libSpy = vi.spyOn(tacetClient, "getPlaylist");
+    prefetchPlaylist("qobuz:0");
+    prefetchPlaylist("qobuz:-5");
+    prefetchPlaylist("qobuz:abc");
+    prefetchPlaylist("");
+    expect(spy).not.toHaveBeenCalled();
+    expect(libSpy).not.toHaveBeenCalled();
+  });
+
+  it("skips prefetching entirely when the user has save-data enabled", () => {
+    vi.stubGlobal("navigator", { connection: { saveData: true } });
+    const spy = vi.spyOn(tacetClient, "getPlaylist");
+    prefetchPlaylist("pl1");
+    expect(spy).not.toHaveBeenCalled();
+    expect(queryClient.getQueryData(queryKeys.playlists.detail("pl1"))).toBeUndefined();
   });
 });

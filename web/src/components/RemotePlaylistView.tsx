@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fmtCount, fmtTotalDuration } from "@/api/format";
 import type { QueueSource } from "@/api/types";
 import { tacetClient } from "@/api/client";
+import { qobuzPlaylistQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
@@ -24,11 +25,7 @@ export function RemotePlaylistView({
   onPlay?: (source: QueueSource, startIndex?: number) => void;
 }) {
   const qc = useQueryClient();
-  const { data, isLoading, error } = useQuery({
-    queryKey: ["qobuz", "playlist", remoteId],
-    queryFn: ({ signal }) => tacetClient.qobuzPlaylist(remoteId, { signal }),
-    staleTime: 5 * 60 * 1000,
-  });
+  const { data, isLoading, error } = useQuery(qobuzPlaylistQueryOptions(remoteId));
 
   const importMutation = useMutation({
     mutationFn: () => tacetClient.importQobuzPlaylist(remoteId),

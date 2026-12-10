@@ -32,6 +32,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tip } from "@/components/ui/tooltip";
+import { playlistDetailQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -80,10 +81,7 @@ export function PlaylistView({
     setConfirmSyncAction(null);
   }, [playlistId]);
 
-  const { data: playlist, isLoading, error } = useQuery({
-    queryKey: queryKeys.playlists.detail(playlistId),
-    queryFn: ({ signal }) => tacetClient.getPlaylist(playlistId, { signal }),
-  });
+  const { data: playlist, isLoading, error } = useQuery(playlistDetailQueryOptions(playlistId));
 
   // Default local playlists to Local suggestions and Qobuz playlists to Qobuz suggestions,
   // while letting the user switch freely between All, Local, and Qobuz.

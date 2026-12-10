@@ -9,6 +9,7 @@ import { useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistArtwork } from "@/components/playlists/PlaylistArtwork";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { usePlaylistHoverPrefetch } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -189,9 +190,10 @@ function PlaylistCard({
   onPlay: () => void;
 }) {
   const durationLabel = playlist.durationSec > 0 ? fmtTotalDuration(playlist.durationSec) : null;
+  const hoverPrefetch = usePlaylistHoverPrefetch(playlist.id);
 
   return (
-    <div className="group flex flex-col gap-2.5">
+    <div className="group flex flex-col gap-2.5" {...hoverPrefetch}>
       <div className="relative aspect-square w-full overflow-hidden rounded-xl ring-1 ring-white/[0.08] bg-zinc-900">
         <button
           type="button"
