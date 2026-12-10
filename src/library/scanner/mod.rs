@@ -340,6 +340,21 @@ impl Catalog {
         self.store.recent_played_track_ids(since_unix)
     }
 
+    /// Album IDs surfaced as daily picks at or after `since_unix` (repeat suppression).
+    pub fn recent_picked_album_ids(&self, since_unix: i64) -> HashSet<String> {
+        self.store.recent_picked_album_ids(since_unix)
+    }
+
+    pub fn record_daily_picks(
+        &self,
+        album_ids: &[String],
+        at_unix: i64,
+        prune_before_unix: i64,
+    ) -> Result<()> {
+        self.store
+            .record_daily_picks(album_ids, at_unix, prune_before_unix)
+    }
+
     pub fn recent_played_artists(&self, since_unix: i64) -> Result<HashMap<String, i64>> {
         self.store.recent_played_artists(since_unix)
     }

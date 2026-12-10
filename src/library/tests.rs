@@ -1099,3 +1099,38 @@ fn prefer_local_albums_matches_by_normalized_upc_before_title() {
     assert!(out[0].in_library);
     assert_eq!(out[0].artwork_url, "https://example.com/art.jpg");
 }
+
+#[test]
+fn daily_pick_seen_window_records_and_prunes() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let now = 1_700_000_000i64;
+    let window_start = now - 30 * 86_400;
+
+    assert!(cat.recent_picked_album_ids(window_start).is_empty());
+
+    cat.record_daily_picks(
+        &["local:a".into(), "local:b".into(), "  ".into()],
+        now,
+        window_start,
+    )
+    .unwrap();
+    let seen = cat.recent_picked_album_ids(window_start);
+    assert!(seen.contains("local:a"));
+    assert!(seen.contains("local:b"));
+    assert_eq!(seen.len(), 2, "blank ids must not be recorded");
+
+    // Re-recording refreshes presented_at (upsert), and pruning drops expired rows.
+    let old = now - 60 * 86_400;
+    cat.record_daily_picks(&["local:c".into()], old, window_start)
+        .unwrap();
+    assert!(
+        !cat.recent_picked_album_ids(window_start)
+            .contains("local:c")
+    );
+    cat.record_daily_picks(&["local:c".into()], now, window_start)
+        .unwrap();
+    assert!(
+        cat.recent_picked_album_ids(window_start)
+            .contains("local:c")
+    );
+}

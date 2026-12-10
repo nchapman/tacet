@@ -1,3 +1,5 @@
+mod canon_probe;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -129,6 +131,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ort=warn")),
         )
         .init();
+
+    // EXPERIMENT (uncommitted): TACET_CANON_PROBE=1 interrogates the recommender's own
+    // "greatest albums" knowledge instead of starting the server. Remove once done.
+    if std::env::var("TACET_CANON_PROBE").is_ok() {
+        return canon_probe::run();
+    }
 
     let cli = Cli::parse();
     if let Err(msg) = validate_cli(&cli) {

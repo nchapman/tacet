@@ -449,6 +449,19 @@ CREATE TABLE IF NOT EXISTS device_settings (
         name: "device_last_known_name",
         sql: "ALTER TABLE device_settings ADD COLUMN last_known_name TEXT;",
     },
+    Migration {
+        version: 10,
+        name: "daily_pick_seen",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS daily_pick_seen (
+    album_id      TEXT PRIMARY KEY,
+    presented_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_pick_seen_at
+    ON daily_pick_seen(presented_at);
+"#,
+    },
 ];
 
 /// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).

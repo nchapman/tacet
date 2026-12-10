@@ -702,6 +702,68 @@ impl LibraryStore {
         Ok(out)
     }
 
+    /// Album IDs surfaced as daily picks at or after `since_unix`.
+    pub fn recent_picked_album_ids(&self, since_unix: i64) -> HashSet<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = inner.conn.as_ref() else {
+            return HashSet::new();
+        };
+        let mut stmt =
+            match conn.prepare("SELECT album_id FROM daily_pick_seen WHERE presented_at >= ?1") {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "daily_pick_seen query failed; repeat suppression disabled"
+                    );
+                    return HashSet::new();
+                }
+            };
+        let rows = stmt.query_map(params![since_unix], |r| r.get::<_, String>(0));
+        let mut out = HashSet::new();
+        match rows {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok(id) => {
+                            out.insert(id);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "daily_pick_seen row read failed"),
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "daily_pick_seen iteration failed"),
+        }
+        out
+    }
+
+    /// Records albums surfaced in today's daily picks and prunes entries older than
+    /// `prune_before_unix` so the repeat-suppression window stays bounded.
+    pub fn record_daily_picks(
+        &self,
+        album_ids: &[String],
+        at_unix: i64,
+        prune_before_unix: i64,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        for id in album_ids {
+            if id.trim().is_empty() {
+                continue;
+            }
+            conn.execute(
+                "INSERT INTO daily_pick_seen (album_id, presented_at) VALUES (?1, ?2)
+                 ON CONFLICT(album_id) DO UPDATE SET presented_at = ?2",
+                params![id.trim(), at_unix],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM daily_pick_seen WHERE presented_at < ?1",
+            params![prune_before_unix],
+        )?;
+        Ok(())
+    }
+
     /// Lowercased artist -> most recent `played_at` unix timestamp since `since_unix`.
     pub fn recent_played_artists(&self, since_unix: i64) -> Result<HashMap<String, i64>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
