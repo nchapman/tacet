@@ -43,6 +43,7 @@ import type {
   PlaylistSuggestionsResponse,
   PlaylistsUpdatedEvent,
   PlaylistTrackInput,
+  RemotePlaylistDetail,
   Settings,
   DeviceSettings,
   HiddenDevice,
@@ -987,6 +988,21 @@ export class TacetClient {
 
   getPlaylist(playlistId: string, opts?: RequestOptions): Promise<PlaylistDetail> {
     return this.request(`/api/v1/playlists/${encodeURIComponent(playlistId)}`, {}, undefined, opts);
+  }
+
+  /** Read-only detail of a public Qobuz playlist (any owner). */
+  qobuzPlaylist(playlistId: number, opts?: RequestOptions): Promise<RemotePlaylistDetail> {
+    return this.request(`/api/v1/qobuz/playlists/${playlistId}`, {}, undefined, opts);
+  }
+
+  /** Save a public Qobuz playlist into the library as an editable local playlist. */
+  importQobuzPlaylist(playlistId: number, opts?: RequestOptions): Promise<PlaylistDetail> {
+    return this.request(
+      "/api/v1/playlists/import-qobuz",
+      { method: "POST", body: JSON.stringify({ playlistId }) },
+      undefined,
+      opts,
+    );
   }
 
   createPlaylist(

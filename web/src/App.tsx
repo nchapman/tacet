@@ -370,6 +370,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   onOpenAlbum={handleOpenAlbum}
                   onOpenAlbumId={handleOpenAlbumId}
                   onOpenArtist={openArtist}
+                  onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
                   onPlay={handlePlay}
                   onAdd={handleAdd}
                   onStartRadio={handleStartRadio}

@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::query::normalize_search_text;
 use super::{LibraryStore, TRACK_SELECT_COLS, row_to_track, unix_to_dt};
 use crate::library::types::{
     LibraryError, Result, SOURCE_LOCAL, SOURCE_QOBUZ, SOURCE_TYPE_LOCAL, SOURCE_TYPE_REMOTE, Track,
@@ -62,6 +63,10 @@ pub struct PlaylistTrackInput {
 pub struct PlaylistSummary {
     pub id: String,
     pub source: String,
+    /// Numeric Qobuz playlist id when the row mirrors a Qobuz playlist
+    /// (synced rows or imported public playlists); empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_id: String,
     pub is_read_only: bool,
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -347,6 +352,7 @@ fn build_detail(conn: &Connection, pl: RawPlaylistRow) -> Result<PlaylistDetail>
     let summary = PlaylistSummary {
         id: pl.id,
         source: pl.source,
+        external_id: pl.external_id,
         is_read_only: pl.is_read_only,
         name: pl.name,
         description: pl.description,
@@ -359,6 +365,42 @@ fn build_detail(conn: &Connection, pl: RawPlaylistRow) -> Result<PlaylistDetail>
         last_played_at: pl.last_played_at.and_then(unix_to_dt),
     };
     Ok(PlaylistDetail { summary, items })
+}
+
+/// Insert playlist items with catalog-resolved snapshot columns, in order.
+fn insert_playlist_items(
+    tx: &rusqlite::Transaction<'_>,
+    playlist_id: &str,
+    items: &[PlaylistTrackInput],
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    for (idx, item) in items.iter().enumerate() {
+        let tid = item.track_id.trim();
+        let (title, artist, album, album_id, dur, art, isrc) =
+            fill_snapshot_from_catalog(tx, item)?;
+        let item_id = new_id("pli");
+        tx.execute(
+            "INSERT INTO playlist_items
+                (id, playlist_id, position, track_id, added_at,
+                 title, artist, album, album_id, duration_sec, artwork_url, isrc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                item_id,
+                playlist_id,
+                idx as i32,
+                tid,
+                now,
+                title,
+                artist,
+                album,
+                album_id,
+                dur,
+                art,
+                isrc
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn fill_snapshot_from_catalog(
@@ -621,87 +663,18 @@ impl LibraryStore {
     pub fn list_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        playlist_summaries(conn)
+    }
 
-        let mut stmt = conn.prepare(
-            "SELECT id, source, external_id, is_read_only, name, description, artwork_url,
-                    created_at, updated_at, last_played_at
-             FROM playlists
-             ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
-        )?;
-        let raw_playlists: Vec<RawPlaylistRow> = stmt
-            .query_map([], |r| {
-                Ok(RawPlaylistRow {
-                    id: r.get(0)?,
-                    source: r.get(1)?,
-                    external_id: r.get(2)?,
-                    is_read_only: r.get::<_, i64>(3)? != 0,
-                    name: r.get(4)?,
-                    description: r.get(5)?,
-                    artwork_url: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                    last_played_at: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
-
-        if raw_playlists.is_empty() {
+    /// Name/description matches against every playlist, ranked name-first.
+    pub fn search_playlists(&self, query: &str, limit: i32) -> Result<Vec<PlaylistSummary>> {
+        let q = normalize_search_text(query);
+        if q.is_empty() || limit <= 0 {
             return Ok(Vec::new());
         }
-
-        // Single query for item stats + artwork URLs across all playlists.
-        let mut stats: HashMap<String, (i32, i32, Vec<String>, HashSet<String>)> = HashMap::new();
-        let mut item_stmt = conn.prepare(
-            "SELECT pi.playlist_id,
-                    COALESCE(NULLIF(t.duration_sec, 0), pi.duration_sec),
-                    COALESCE(NULLIF(t.artwork_url, ''), pi.artwork_url)
-             FROM playlist_items pi
-             LEFT JOIN tracks t ON t.id = pi.track_id AND t.available = 1
-             ORDER BY pi.playlist_id, pi.position ASC, pi.added_at ASC",
-        )?;
-        let item_rows = item_stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i32>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for r in item_rows {
-            let (pid, dur, art) = r?;
-            let entry = stats
-                .entry(pid)
-                .or_insert_with(|| (0, 0, Vec::new(), HashSet::new()));
-            entry.0 += 1;
-            entry.1 = entry.1.saturating_add(dur.max(0));
-            if entry.2.len() < 4 && !art.is_empty() && entry.3.insert(art.clone()) {
-                entry.2.push(art);
-            }
-        }
-        drop(item_stmt);
-
-        let mut out = Vec::with_capacity(raw_playlists.len());
-        for pl in raw_playlists {
-            let (track_count, duration_sec, mosaic_artwork_urls) = stats
-                .remove(&pl.id)
-                .map(|(c, d, m, _)| (c, d, m))
-                .unwrap_or_default();
-            out.push(PlaylistSummary {
-                id: pl.id,
-                source: pl.source,
-                is_read_only: pl.is_read_only,
-                name: pl.name,
-                description: pl.description,
-                artwork_url: pl.artwork_url,
-                mosaic_artwork_urls,
-                track_count,
-                duration_sec,
-                created_at: unix_to_dt(pl.created_at).unwrap_or_else(Utc::now),
-                updated_at: unix_to_dt(pl.updated_at).unwrap_or_else(Utc::now),
-                last_played_at: pl.last_played_at.and_then(unix_to_dt),
-            });
-        }
-        Ok(out)
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        rank_playlist_matches(conn, &q, limit as usize)
     }
 
     pub fn get_playlist(&self, id: &str) -> Result<Option<PlaylistDetail>> {
@@ -712,7 +685,122 @@ impl LibraryStore {
         };
         build_detail(conn, pl).map(Some)
     }
+}
 
+/// Name-first ranked matches for an already-normalized query. Description-only
+/// matches rank below name matches; each group keeps list order (recent first).
+pub(super) fn rank_playlist_matches(
+    conn: &Connection,
+    q_norm: &str,
+    limit: usize,
+) -> Result<Vec<PlaylistSummary>> {
+    let hits = playlist_summaries(conn)?;
+    let mut out: Vec<PlaylistSummary> = Vec::new();
+    for name_matches in [true, false] {
+        for p in &hits {
+            if out.len() >= limit {
+                break;
+            }
+            let name_hit = normalize_search_text(&p.name).contains(q_norm);
+            let matches = if name_matches {
+                name_hit
+            } else {
+                !name_hit && normalize_search_text(&p.description).contains(q_norm)
+            };
+            if matches {
+                out.push(p.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// All playlist rows as summaries (item counts, durations, mosaic artwork).
+pub(super) fn playlist_summaries(conn: &Connection) -> Result<Vec<PlaylistSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source, external_id, is_read_only, name, description, artwork_url,
+                created_at, updated_at, last_played_at
+         FROM playlists
+         ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
+    )?;
+    let raw_playlists: Vec<RawPlaylistRow> = stmt
+        .query_map([], |r| {
+            Ok(RawPlaylistRow {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                external_id: r.get(2)?,
+                is_read_only: r.get::<_, i64>(3)? != 0,
+                name: r.get(4)?,
+                description: r.get(5)?,
+                artwork_url: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+                last_played_at: r.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+
+    if raw_playlists.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Single query for item stats + artwork URLs across all playlists.
+    let mut stats: HashMap<String, (i32, i32, Vec<String>, HashSet<String>)> = HashMap::new();
+    let mut item_stmt = conn.prepare(
+        "SELECT pi.playlist_id,
+                    COALESCE(NULLIF(t.duration_sec, 0), pi.duration_sec),
+                    COALESCE(NULLIF(t.artwork_url, ''), pi.artwork_url)
+             FROM playlist_items pi
+             LEFT JOIN tracks t ON t.id = pi.track_id AND t.available = 1
+             ORDER BY pi.playlist_id, pi.position ASC, pi.added_at ASC",
+    )?;
+    let item_rows = item_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i32>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for r in item_rows {
+        let (pid, dur, art) = r?;
+        let entry = stats
+            .entry(pid)
+            .or_insert_with(|| (0, 0, Vec::new(), HashSet::new()));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(dur.max(0));
+        if entry.2.len() < 4 && !art.is_empty() && entry.3.insert(art.clone()) {
+            entry.2.push(art);
+        }
+    }
+    drop(item_stmt);
+
+    let mut out = Vec::with_capacity(raw_playlists.len());
+    for pl in raw_playlists {
+        let (track_count, duration_sec, mosaic_artwork_urls) = stats
+            .remove(&pl.id)
+            .map(|(c, d, m, _)| (c, d, m))
+            .unwrap_or_default();
+        out.push(PlaylistSummary {
+            id: pl.id,
+            source: pl.source,
+            external_id: pl.external_id,
+            is_read_only: pl.is_read_only,
+            name: pl.name,
+            description: pl.description,
+            artwork_url: pl.artwork_url,
+            mosaic_artwork_urls,
+            track_count,
+            duration_sec,
+            created_at: unix_to_dt(pl.created_at).unwrap_or_else(Utc::now),
+            updated_at: unix_to_dt(pl.updated_at).unwrap_or_else(Utc::now),
+            last_played_at: pl.last_played_at.and_then(unix_to_dt),
+        });
+    }
+    Ok(out)
+}
+
+impl LibraryStore {
     pub fn create_playlist(
         &self,
         name: &str,
@@ -738,23 +826,64 @@ impl LibraryStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
             params![id, SOURCE_LOCAL, name, description, now],
         )?;
+        insert_playlist_items(&tx, &id, items)?;
+        tx.commit()?;
 
-        for (idx, item) in items.iter().enumerate() {
-            let tid = item.track_id.trim();
-            let (title, artist, album, album_id, dur, art, isrc) =
-                fill_snapshot_from_catalog(&tx, item)?;
-            let item_id = new_id("pli");
-            tx.execute(
-                "INSERT INTO playlist_items
-                    (id, playlist_id, position, track_id, added_at,
-                     title, artist, album, album_id, duration_sec, artwork_url, isrc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    item_id, id, idx as i32, tid, now, title, artist, album, album_id, dur, art,
-                    isrc
-                ],
-            )?;
+        let pl = fetch_raw_playlist(conn, &id)?.ok_or(LibraryError::NotFound)?;
+        build_detail(conn, pl)
+    }
+
+    /// Save a public Qobuz playlist into the library as an editable local
+    /// playlist. Idempotent: re-importing the same Qobuz id returns the
+    /// existing playlist untouched.
+    pub fn import_remote_playlist(
+        &self,
+        external_id: &str,
+        name: &str,
+        description: &str,
+        artwork_url: &str,
+        items: &[PlaylistTrackInput],
+    ) -> Result<PlaylistDetail> {
+        let external_id = external_id.trim().to_string();
+        if external_id.is_empty() || !external_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(LibraryError::InvalidArgument(
+                "external_id must be a numeric Qobuz playlist id".into(),
+            ));
         }
+        let name = validate_name(name)?;
+        let description = validate_description(description)?;
+        if items.len() > MAX_PLAYLIST_ITEMS {
+            return Err(LibraryError::InvalidArgument(format!(
+                "playlist exceeds maximum of {MAX_PLAYLIST_ITEMS} items"
+            )));
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+
+        // Match any synced (source='qobuz') or previously imported
+        // (source='local') copy so re-imports never duplicate rows.
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM playlists WHERE external_id = ?1 AND source IN (?2, ?3)",
+                params![external_id, SOURCE_LOCAL, SOURCE_QOBUZ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let pl = fetch_raw_playlist(conn, &id)?.ok_or(LibraryError::NotFound)?;
+            return build_detail(conn, pl);
+        }
+
+        let now = Utc::now().timestamp();
+        let id = new_id(SOURCE_LOCAL);
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO playlists (id, source, external_id, name, description, artwork_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![id, SOURCE_LOCAL, external_id, name, description, artwork_url.trim(), now],
+        )?;
+        insert_playlist_items(&tx, &id, items)?;
         tx.commit()?;
 
         let pl = fetch_raw_playlist(conn, &id)?.ok_or(LibraryError::NotFound)?;
@@ -1580,5 +1709,93 @@ mod tests {
         assert_eq!(detail.items.len(), 2);
         assert_eq!(detail.items[0].track_id, "qobuz:10");
         assert_eq!(detail.items[1].track_id, "qobuz:20");
+    }
+
+    #[test]
+    fn search_playlists_matches_name_first_then_description() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        store
+            .create_playlist("Late Night Jazz", "", &[mk_input("t1", "A")])
+            .unwrap();
+        store
+            .create_playlist(
+                "Morning Coffee",
+                "best jazz for focus",
+                &[mk_input("t2", "B")],
+            )
+            .unwrap();
+        store
+            .create_playlist("Road Trip", "jazz and rock", &[])
+            .unwrap();
+        store.create_playlist("Rock Hits", "", &[]).unwrap();
+
+        let hits = store.search_playlists("jazz", 10).unwrap();
+        // "jazz" appears in names of the first two and descriptions of the
+        // others; name matches come first, description matches after.
+        let names: Vec<&str> = hits.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"Late Night Jazz"));
+        assert!(names.contains(&"Morning Coffee"));
+        assert!(names.contains(&"Road Trip"));
+        assert!(!names.contains(&"Rock Hits"));
+        let name_hit_idx = names.iter().position(|n| *n == "Late Night Jazz").unwrap();
+        let desc_only_idx = names.iter().position(|n| *n == "Road Trip").unwrap();
+        assert!(name_hit_idx < desc_only_idx);
+
+        // Limit applies across all groups.
+        assert_eq!(store.search_playlists("jazz", 1).unwrap().len(), 1);
+        assert!(store.search_playlists("  ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_remote_playlist_is_idempotent() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let items = [
+            mk_input("qobuz:10", "Track A"),
+            mk_input("qobuz:20", "Track B"),
+        ];
+
+        let first = store
+            .import_remote_playlist("555", "Public Mix", "a mix", "https://img/x.jpg", &items)
+            .unwrap();
+        assert_eq!(first.summary.source, SOURCE_LOCAL);
+        assert!(!first.summary.is_read_only);
+        assert_eq!(first.summary.track_count, 2);
+        assert_eq!(first.items[0].track_id, "qobuz:10");
+
+        // Re-importing the same Qobuz id returns the same playlist without
+        // creating a duplicate row.
+        let second = store
+            .import_remote_playlist("555", "Public Mix", "a mix", "https://img/x.jpg", &items)
+            .unwrap();
+        assert_eq!(second.summary.id, first.summary.id);
+        assert_eq!(store.list_playlists().unwrap().len(), 1);
+
+        // A synced copy of the same Qobuz id also counts as existing, so
+        // importing never duplicates a playlist sync already brought over.
+        store
+            .replace_remote_playlists(
+                SOURCE_QOBUZ,
+                &[SyncedRemotePlaylist {
+                    external_id: "777".to_string(),
+                    name: "Synced Copy".to_string(),
+                    description: String::new(),
+                    artwork_url: String::new(),
+                    is_read_only: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    items: Vec::new(),
+                }],
+            )
+            .unwrap();
+        let synced = store
+            .import_remote_playlist("777", "Public Mix", "a mix", "", &items)
+            .unwrap();
+        assert_eq!(synced.summary.id, "qobuz:777");
+
+        // Non-numeric external ids are rejected.
+        assert!(matches!(
+            store.import_remote_playlist("not-a-number", "X", "", "", &[]),
+            Err(LibraryError::InvalidArgument(_))
+        ));
     }
 }

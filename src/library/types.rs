@@ -335,6 +335,8 @@ pub struct UnifiedSearchResult {
     pub artists: Vec<ArtistSummary>,
     pub albums: Vec<Album>,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub playlists: Vec<crate::library::PlaylistSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

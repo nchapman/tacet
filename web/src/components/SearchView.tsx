@@ -3,7 +3,12 @@ import { useEffect, useRef } from "react";
 import { fmtCount } from "@/api/format";
 import type { Album, QobuzArtist, QobuzStatus, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
 import { AlbumCard } from "@/components/AlbumCard";
-import { ArtistResultCard, TopResultCard, TrackResultRow } from "@/components/search/SearchResultCards";
+import {
+  ArtistResultCard,
+  PlaylistResultCard,
+  TopResultCard,
+  TrackResultRow,
+} from "@/components/search/SearchResultCards";
 import { useUnifiedSearch } from "@/components/search/useUnifiedSearch";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { cn } from "@/lib/utils";
@@ -17,6 +22,7 @@ interface SearchViewProps {
   onOpenAlbum: (album: Album) => void;
   onOpenAlbumId?: (albumId: string) => void;
   onOpenArtist: (name: string, qobuzArtistId?: number) => void;
+  onOpenPlaylist: (playlistId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
@@ -32,6 +38,7 @@ export function SearchView({
   onOpenAlbum,
   onOpenAlbumId,
   onOpenArtist,
+  onOpenPlaylist,
   onPlay,
   onAdd,
   onStartRadio,
@@ -56,6 +63,7 @@ export function SearchView({
     libIsPlaceholder,
     visibleLibArtists,
     visibleLibAlbums,
+    visibleLibPlaylists,
     hasLibMatches,
     dedupedQobuz,
     qobuzLoading,
@@ -216,6 +224,24 @@ export function SearchView({
                       </div>
                     </div>
                   )}
+
+                  {visibleLibPlaylists.length > 0 && (
+                    <div className="space-y-3">
+                      <h3 className="text-sm font-semibold text-white">Playlists</h3>
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                        {visibleLibPlaylists.slice(0, 6).map((pl) => (
+                          <PlaylistResultCard
+                            key={pl.id}
+                            name={pl.name}
+                            subtitle={`${fmtCount(pl.trackCount)} ${pl.trackCount === 1 ? "song" : "songs"}`}
+                            artworkUrl={pl.artworkUrl}
+                            mosaicArtworkUrls={pl.mosaicArtworkUrls}
+                            onClick={() => onOpenPlaylist(pl.id)}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -285,6 +311,23 @@ export function SearchView({
                               showInLibraryBadge
                               onOpen={onOpenAlbum}
                               onPlay={onPlay}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {dedupedQobuz.playlists.length > 0 && (
+                      <div className="space-y-3">
+                        <h3 className="text-sm font-semibold text-white">Playlists</h3>
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                          {dedupedQobuz.playlists.slice(0, 6).map((pl) => (
+                            <PlaylistResultCard
+                              key={pl.playlistId}
+                              name={pl.name}
+                              subtitle={`${fmtCount(pl.trackCount)} ${pl.trackCount === 1 ? "song" : "songs"}`}
+                              artworkUrl={pl.artworkUrl}
+                              onClick={() => onOpenPlaylist(`qobuz:${pl.playlistId}`)}
                             />
                           ))}
                         </div>

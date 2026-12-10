@@ -136,6 +136,8 @@ pub struct SearchResult {
     pub artists: Vec<Artist>,
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<super::QobuzPlaylistSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -591,6 +591,10 @@ fn playlist_routes() -> Router<Arc<AppState>> {
             post(handlers_playlists::sync_playlists),
         )
         .route(
+            "/api/v1/playlists/import-qobuz",
+            post(handlers_playlists::import_qobuz_playlist),
+        )
+        .route(
             "/api/v1/playlists/{playlistId}",
             get(handlers_playlists::get_playlist)
                 .patch(handlers_playlists::update_playlist)
@@ -635,6 +639,10 @@ fn qobuz_and_discover_routes() -> Router<Arc<AppState>> {
             delete(handlers_library::qobuz_logout),
         )
         .route("/api/v1/qobuz/search", get(handlers_library::qobuz_search))
+        .route(
+            "/api/v1/qobuz/playlists/{id}",
+            get(handlers_playlists::qobuz_playlist_detail),
+        )
         .route("/api/v1/qobuz/artist", get(handlers_library::qobuz_artist))
         .route(
             "/api/v1/qobuz/albums/{id}",

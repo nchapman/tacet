@@ -253,6 +253,7 @@ impl LibraryStore {
             artists: Vec::new(),
             albums: Vec::new(),
             tracks: Vec::new(),
+            playlists: Vec::new(),
         };
         if q.is_empty() {
             return Ok(res);
@@ -303,6 +304,7 @@ impl LibraryStore {
         res.artists = scored_artists.into_iter().take(lim).map(|x| x.0).collect();
         res.albums = scored_albums.into_iter().take(lim).map(|x| x.0).collect();
         res.tracks = scored_tracks.into_iter().take(lim).map(|x| x.0).collect();
+        res.playlists = super::playlists::rank_playlist_matches(conn, &norm_q, lim)?;
         Ok(res)
     }
 }
@@ -869,7 +871,7 @@ pub fn build_fts_query(raw: &str) -> String {
     tokens.join(" ")
 }
 
-fn normalize_search_text(s: &str) -> String {
+pub(super) fn normalize_search_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_space = true;
     for ch in s.chars() {
@@ -1702,6 +1704,32 @@ mod tests {
         assert!(res.albums.len() <= 1);
         assert!(res.tracks.len() <= 1);
         assert!(res.top_result.is_some());
+    }
+
+    #[test]
+    fn unified_search_includes_matching_playlists() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let input = || crate::library::PlaylistTrackInput {
+            track_id: "local:t1".to_string(),
+            title: "So What".to_string(),
+            artist: "Miles Davis".to_string(),
+            album: "Kind of Blue".to_string(),
+            album_id: String::new(),
+            duration_sec: 0,
+            artwork_url: String::new(),
+            isrc: String::new(),
+        };
+        store
+            .create_playlist("Jazz Nights", "late sets", &[input()])
+            .unwrap();
+        store.create_playlist("Rock Hits", "", &[]).unwrap();
+
+        let res = store.unified_search("jazz", 10).unwrap();
+        assert_eq!(res.playlists.len(), 1);
+        assert_eq!(res.playlists[0].name, "Jazz Nights");
+
+        let none = store.unified_search("classical", 10).unwrap();
+        assert!(none.playlists.is_empty());
     }
 
     #[test]

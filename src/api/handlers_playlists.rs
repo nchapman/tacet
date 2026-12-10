@@ -28,6 +28,85 @@ fn map_playlist_err(err: LibraryError) -> ApiError {
     }
 }
 
+/// Fetch a public Qobuz playlist's metadata and tracks for browsing/importing.
+async fn fetch_public_playlist(
+    qb: &QobuzClient,
+    playlist_id: i64,
+) -> ApiResult<(crate::qobuz::QobuzPlaylistSummary, Vec<Track>)> {
+    let (meta, tracks) = tokio::try_join!(
+        qb.get_playlist_meta(playlist_id),
+        qb.get_qobuz_playlist_tracks(playlist_id),
+    )?;
+    Ok((meta, tracks.into_iter().map(|t| t.track).collect()))
+}
+
+fn track_to_input(t: &Track) -> PlaylistTrackInput {
+    PlaylistTrackInput {
+        track_id: t.id.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        album_id: t.album_id.clone(),
+        duration_sec: t.duration_sec,
+        artwork_url: t.artwork_url.clone(),
+        isrc: t.isrc.clone(),
+    }
+}
+
+/// GET /api/v1/qobuz/playlists/{id} — read-only view of a public Qobuz playlist.
+pub async fn qobuz_playlist_detail(
+    State(st): State<Arc<AppState>>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let playlist_id = raw_id
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::bad_request("invalid playlist id"))?;
+    let qb = require_qobuz_connected(&st)?;
+    let (meta, tracks) = fetch_public_playlist(qb, playlist_id).await?;
+    let items: Vec<PlaylistTrackInput> = tracks.iter().map(track_to_input).collect();
+    Ok(Json(serde_json::json!({
+        "playlistId": meta.playlist_id,
+        "name": meta.name,
+        "description": meta.description,
+        "artworkUrl": meta.artwork_url,
+        "trackCount": items.len().max(meta.track_count as usize),
+        "remote": true,
+        "items": items,
+    })))
+}
+
+/// POST /api/v1/playlists/import-qobuz — save a public Qobuz playlist locally.
+pub async fn import_qobuz_playlist(
+    State(st): State<Arc<AppState>>,
+    body: Bytes,
+) -> ApiResult<Json<PlaylistDetail>> {
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(rename = "playlistId")]
+        playlist_id: i64,
+    }
+    let body = parse_strict_json::<Body>(&body)?;
+    let qb = require_qobuz_connected(&st)?;
+    let (meta, tracks) = fetch_public_playlist(qb, body.playlist_id).await?;
+    let items: Vec<PlaylistTrackInput> = tracks.iter().map(track_to_input).collect();
+    let external_id = body.playlist_id.to_string();
+    let detail = st
+        .catalog
+        .import_remote_playlist(
+            &external_id,
+            &meta.name,
+            &meta.description,
+            &meta.artwork_url,
+            &items,
+        )
+        .map_err(map_playlist_err)?;
+    broadcast_playlists_updated(&st, &detail.summary.id);
+    Ok(Json(detail))
+}
+
 fn broadcast_playlists_updated(st: &AppState, playlist_id: &str) {
     st.manager.broadcast(
         "playlists.updated",

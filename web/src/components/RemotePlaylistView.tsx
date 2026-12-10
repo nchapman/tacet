@@ -1,0 +1,158 @@
+import { ArrowLeft, ListMusic, Loader2, Plus } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { fmtCount, fmtTotalDuration } from "@/api/format";
+import { tacetClient } from "@/api/client";
+import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { AlbumArt } from "@/components/ui/artwork";
+import { Button } from "@/components/ui/button";
+
+/**
+ * Read-only browser for a public Qobuz playlist that is not in the library.
+ * Reached when /playlists/qobuz-<id> has no local copy; "Save to Library"
+ * imports it as an editable local playlist and opens it.
+ */
+export function RemotePlaylistView({
+  remoteId,
+  onBack,
+  onOpenPlaylist,
+}: {
+  remoteId: number;
+  onBack: () => void;
+  onOpenPlaylist: (playlistId: string) => void;
+}) {
+  const qc = useQueryClient();
+  const { data, isLoading, error } = useQuery({
+    queryKey: ["qobuz", "playlist", remoteId],
+    queryFn: ({ signal }) => tacetClient.qobuzPlaylist(remoteId, { signal }),
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const importMutation = useMutation({
+    mutationFn: () => tacetClient.importQobuzPlaylist(remoteId),
+    onSuccess: (detail) => {
+      void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
+      onOpenPlaylist(detail.id);
+    },
+  });
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center py-24 text-sm text-muted-foreground">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        Loading playlist…
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
+        <p className="text-sm text-red-300">
+          {error ? queryErrorMessage(error) : "Playlist not found"}
+        </p>
+        <Button type="button" variant="outline" size="sm" onClick={onBack}>
+          <ArrowLeft className="h-4 w-4" />
+          Back to Playlists
+        </Button>
+      </div>
+    );
+  }
+
+  const saving = importMutation.isPending;
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-[1400px] px-4 sm:px-8 py-6 sm:py-8 space-y-8">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Playlists
+        </button>
+
+        {/* Hero */}
+        <div className="flex flex-col sm:flex-row items-center sm:items-end gap-6 sm:gap-8">
+          <div className="h-44 w-44 sm:h-52 sm:w-52 shrink-0 overflow-hidden rounded-2xl ring-1 ring-white/15 shadow-2xl bg-white/[0.06]">
+            {data.artworkUrl ? (
+              <AlbumArt artworkUrl={data.artworkUrl} alt={data.name} className="h-full w-full" />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-muted-foreground/60">
+                <ListMusic className="h-14 w-14" />
+              </div>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1 space-y-3 text-center sm:text-left w-full">
+            <div className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground/70">
+              Qobuz Playlist
+            </div>
+            <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-white break-words">
+              {data.name}
+            </h1>
+            {data.description && (
+              <p className="max-w-2xl text-sm text-muted-foreground line-clamp-3">
+                {data.description}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span>
+                {fmtCount(data.trackCount)} {data.trackCount === 1 ? "song" : "songs"}
+              </span>
+            </div>
+            <div className="pt-1">
+              <Button
+                type="button"
+                size="sm"
+                disabled={saving}
+                onClick={() => importMutation.mutate()}
+                className="rounded-full px-4"
+              >
+                {saving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                {saving ? "Saving…" : "Save to Library"}
+              </Button>
+              {importMutation.isError && (
+                <p className="mt-2 text-xs text-red-300">
+                  {queryErrorMessage(importMutation.error)}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Tracks */}
+        <div className="space-y-1">
+          {data.items.map((item, idx) => {
+            const dur = item.durationSec && item.durationSec > 0 ? fmtTotalDuration(item.durationSec) : null;
+            return (
+              <div
+                key={`${item.trackId}:${idx}`}
+                className="flex items-baseline gap-3 rounded-lg px-2 py-1.5 hover:bg-white/[0.04]"
+              >
+                <span className="w-6 shrink-0 text-right text-xs tabular-nums text-muted-foreground/70">
+                  {idx + 1}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm text-white">{item.title || item.trackId}</div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {[item.artist, item.album].filter(Boolean).join(" · ")}
+                  </div>
+                </div>
+                {dur && (
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground/70">
+                    {dur}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { tacetClient } from "@/api/client";
+import { TacetAPIError, tacetClient } from "@/api/client";
 import type { PlaylistDetail, PlaylistSuggestionsResponse, Track } from "@/api/types";
 import { PlaylistView } from "@/components/PlaylistView";
 import { trackToPlaylistInput } from "@/components/playlists/AddToPlaylistContext";
@@ -126,6 +126,7 @@ function baseProps(
     currentTrackId?: string;
     qobuzConnected?: boolean;
     defaultSyncToQobuz?: boolean;
+    onOpenPlaylist?: (playlistId: string) => void;
   } = {},
 ) {
   return {
@@ -904,6 +905,59 @@ describe("PlaylistView edge cases", () => {
 
     expect(container.textContent).toContain("Playlist not found");
     expect(buttonByText("Back to Playlists")).toBeDefined();
+  });
+
+  it("falls back to a remote view for unsynced qobuz:<id> keys and imports on Save", async () => {
+    const qc = makeQueryClient();
+    vi.spyOn(tacetClient, "getPlaylist").mockRejectedValue(
+      new TacetAPIError(404, {
+        code: "PLAYLIST_NOT_FOUND",
+        message: "playlist not found",
+        retryable: false,
+      }),
+    );
+    const remoteSpy = vi.spyOn(tacetClient, "qobuzPlaylist").mockResolvedValue({
+      playlistId: 777,
+      name: "Public Jazz Mix",
+      description: "from the qobuz catalog",
+      artworkUrl: "",
+      trackCount: 2,
+      remote: true,
+      items: [
+        { trackId: "qobuz:10", title: "Track A", artist: "Artist", durationSec: 180 },
+        { trackId: "qobuz:20", title: "Track B", artist: "Artist", durationSec: 200 },
+      ],
+    });
+    const importSpy = vi.spyOn(tacetClient, "importQobuzPlaylist").mockResolvedValue(
+      mkPlaylist({ id: "local:p9" }),
+    );
+
+    const onOpenPlaylist = vi.fn();
+    await renderView(
+      <PlaylistView {...baseProps({ playlistId: "qobuz:777", onOpenPlaylist })} />,
+      qc,
+    );
+
+    expect(remoteSpy).toHaveBeenCalledWith(777, expect.anything());
+    expect(container.textContent).toContain("Public Jazz Mix");
+    expect(container.textContent).toContain("Track B");
+
+    const saveBtn = buttonByText("Save to Library");
+    expect(saveBtn).toBeDefined();
+    await click(saveBtn!);
+    expect(importSpy).toHaveBeenCalledWith(777);
+    expect(onOpenPlaylist).toHaveBeenCalledWith("local:p9");
+  });
+
+  it("keeps the error state for transient failures on qobuz:<id> keys without remote fallback", async () => {
+    const qc = makeQueryClient();
+    vi.spyOn(tacetClient, "getPlaylist").mockRejectedValue(new Error("network down"));
+    mockSuggestions();
+
+    await renderView(<PlaylistView {...baseProps({ playlistId: "qobuz:777" })} />, qc);
+
+    expect(container.textContent).toContain("network down");
+    expect(buttonByText("Save to Library")).toBeUndefined();
   });
 
   it("notifies when enabling Qobuz sync fails", async () => {

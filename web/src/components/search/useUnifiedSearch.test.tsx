@@ -195,6 +195,76 @@ describe("useUnifiedSearch", () => {
     expect(result!.dedupedQobuz).toBeNull();
   });
 
+  it("deduplicates Qobuz playlists already synced into the library", async () => {
+    vi.spyOn(tacetClient, "searchLibrary").mockResolvedValue({
+      ...sampleLibResult,
+      playlists: [
+        {
+          id: "qobuz:555",
+          source: "qobuz",
+          isReadOnly: true,
+          name: "Jazz Classics",
+          mosaicArtworkUrls: [],
+          trackCount: 20,
+          durationSec: 4200,
+          createdAt: "2024-01-01T00:00:00Z",
+          updatedAt: "2024-01-01T00:00:00Z",
+        },
+        {
+          id: "local:imp",
+          source: "local",
+          externalId: "888",
+          isReadOnly: false,
+          name: "Imported Mix",
+          mosaicArtworkUrls: [],
+          trackCount: 9,
+          durationSec: 2100,
+          createdAt: "2024-01-01T00:00:00Z",
+          updatedAt: "2024-01-01T00:00:00Z",
+        },
+        {
+          id: "local:abc",
+          source: "local",
+          isReadOnly: false,
+          name: "Road Trip Jazz",
+          mosaicArtworkUrls: [],
+          trackCount: 12,
+          durationSec: 3000,
+          createdAt: "2024-01-01T00:00:00Z",
+          updatedAt: "2024-01-01T00:00:00Z",
+        },
+      ],
+    });
+    vi.spyOn(tacetClient, "qobuzSearch").mockResolvedValue({
+      artists: [],
+      albums: [],
+      tracks: [],
+      playlists: [
+        { playlistId: 555, name: "Jazz Classics", trackCount: 20 }, // synced already
+        { playlistId: 888, name: "Imported Mix", trackCount: 9 }, // imported already
+        { playlistId: 777, name: "Focus Mix", trackCount: 33 },
+      ],
+    });
+
+    let result: ReturnType<typeof useUnifiedSearch> | null = null;
+    function Harness() {
+      result = useUnifiedSearch("miles", true);
+      return null;
+    }
+
+    await render(<Harness />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(result!.visibleLibPlaylists.map((p) => p.id)).toEqual([
+      "qobuz:555",
+      "local:imp",
+      "local:abc",
+    ]);
+    expect(result!.dedupedQobuz?.playlists.map((p) => p.playlistId)).toEqual([777]);
+    expect(result!.hasQobuzMatches).toBe(true);
+  });
+
   it("preserves distinct non-Latin (CJK) Qobuz results instead of collapsing them to empty keys", async () => {
     vi.spyOn(tacetClient, "searchLibrary").mockResolvedValue({
       query: "坂本",

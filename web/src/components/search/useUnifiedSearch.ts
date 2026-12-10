@@ -75,6 +75,19 @@ export function useUnifiedSearch(trimmed: string, qobuzConnected: boolean) {
     const libTrackKeys = new Set(
       (libRes?.tracks ?? []).map((t) => normPair(t.artist, t.title)).filter(Boolean),
     );
+    // Synced Qobuz playlists live under `qobuz:<external_id>`; imported ones
+    // are local rows carrying the numeric Qobuz id in externalId.
+    const libQobuzPlaylistIds = new Set(
+      (libRes?.playlists ?? [])
+        .map((p) =>
+          p.source === "qobuz"
+            ? p.id.replace(/^qobuz:/, "")
+            : p.source === "local" && p.externalId
+              ? p.externalId
+              : null,
+        )
+        .filter((id): id is string => Boolean(id)),
+    );
 
     const artists = (qobuzRes.artists ?? []).filter((a) => {
       const k = normKey(a.name);
@@ -90,7 +103,10 @@ export function useUnifiedSearch(trimmed: string, qobuzConnected: boolean) {
       const k = normPair(t.artist, t.title);
       return !k || !libTrackKeys.has(k);
     });
-    return { artists, albums, tracks };
+    const playlists = (qobuzRes.playlists ?? []).filter(
+      (p) => !libQobuzPlaylistIds.has(String(p.playlistId)),
+    );
+    return { artists, albums, tracks, playlists };
   }, [qobuzRes, libRes]);
 
   const visibleLibArtists = useMemo(() => {
@@ -105,15 +121,21 @@ export function useUnifiedSearch(trimmed: string, qobuzConnected: boolean) {
     return list;
   }, [libRes]);
 
+  const visibleLibPlaylists = libRes?.playlists ?? [];
+
   const hasLibMatches =
     Boolean(libRes?.topResult) ||
     (libRes?.artists.length ?? 0) > 0 ||
     (libRes?.albums.length ?? 0) > 0 ||
-    (libRes?.tracks.length ?? 0) > 0;
+    (libRes?.tracks.length ?? 0) > 0 ||
+    visibleLibPlaylists.length > 0;
 
   const hasQobuzMatches =
     Boolean(dedupedQobuz) &&
-    (dedupedQobuz!.artists.length > 0 || dedupedQobuz!.albums.length > 0 || dedupedQobuz!.tracks.length > 0);
+    (dedupedQobuz!.artists.length > 0 ||
+      dedupedQobuz!.albums.length > 0 ||
+      dedupedQobuz!.tracks.length > 0 ||
+      dedupedQobuz!.playlists.length > 0);
 
   return {
     debouncedLib,
@@ -124,6 +146,7 @@ export function useUnifiedSearch(trimmed: string, qobuzConnected: boolean) {
     libIsPlaceholder: libQuery.isPlaceholderData,
     visibleLibArtists,
     visibleLibAlbums,
+    visibleLibPlaylists,
     hasLibMatches,
     dedupedQobuz,
     qobuzLoading,

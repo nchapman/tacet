@@ -56,6 +56,7 @@ export function SearchRoute({
   onOpenAlbum,
   onOpenAlbumId,
   onOpenArtist,
+  onOpenPlaylist,
   onPlay,
   onAdd,
   onStartRadio,
@@ -67,6 +68,7 @@ export function SearchRoute({
   onOpenAlbum: (album: Album) => void;
   onOpenAlbumId: (albumId: string) => void;
   onOpenArtist: (artistName: string, qobuzArtistId?: number) => void;
+  onOpenPlaylist: (playlistId: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
@@ -96,6 +98,7 @@ export function SearchRoute({
       onOpenAlbum={onOpenAlbum}
       onOpenAlbumId={onOpenAlbumId}
       onOpenArtist={onOpenArtist}
+      onOpenPlaylist={onOpenPlaylist}
       onPlay={onPlay}
       onAdd={onAdd}
       onStartRadio={onStartRadio}

@@ -1,4 +1,4 @@
-import { Disc3, ListPlus, Play, SkipForward, UserRound } from "lucide-react";
+import { Disc3, ListMusic, ListPlus, Play, SkipForward, UserRound } from "lucide-react";
 import { fmtAlbumQuality, fmtCount, fmtDuration, fmtQuality, isHiRes } from "@/api/format";
 import type {
   Album,
@@ -342,6 +342,61 @@ export function ArtistResultCard({
         ) : (
           <div className="flex h-full w-full items-center justify-center text-muted-foreground/70">
             <Disc3 className="h-8 w-8" />
+          </div>
+        )}
+      </div>
+      <div className="mt-3 w-full truncate text-sm font-medium text-white">{name}</div>
+      <div className="mt-0.5 w-full truncate text-xs text-muted-foreground">{subtitle}</div>
+    </button>
+  );
+}
+
+export function PlaylistResultCard({
+  name,
+  subtitle,
+  artworkUrl,
+  mosaicArtworkUrls,
+  onClick,
+}: {
+  name: string;
+  subtitle: string;
+  artworkUrl?: string;
+  mosaicArtworkUrls?: string[];
+  onClick: () => void;
+}) {
+  const mosaic = (mosaicArtworkUrls ?? []).filter((u) => u && u !== artworkUrl);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="group flex flex-col items-center rounded-xl border border-white/[0.06] bg-white/[0.03] p-4 text-center transition-colors hover:bg-white/[0.07] cursor-pointer"
+    >
+      <div className="relative h-24 w-24 overflow-hidden rounded-lg border border-white/10 bg-white/[0.06] shadow-md transition-transform duration-300 group-hover:scale-[1.03]">
+        {artworkUrl || mosaic.length > 0 ? (
+          <>
+            <AlbumArt
+              artworkUrl={artworkUrl ?? mosaic[0]}
+              alt={name}
+              className="absolute inset-0 h-full w-full object-cover"
+            />
+            {mosaic[0] && (
+              <AlbumArt
+                artworkUrl={mosaic[0]}
+                alt=""
+                className="absolute bottom-0 right-0 h-1/2 w-1/2 object-cover ring-1 ring-black/40"
+              />
+            )}
+            {mosaic[1] && (
+              <AlbumArt
+                artworkUrl={mosaic[1]}
+                alt=""
+                className="absolute bottom-0 left-0 h-1/2 w-1/2 object-cover ring-1 ring-black/40"
+              />
+            )}
+          </>
+        ) : (
+          <div className="flex h-full w-full items-center justify-center text-muted-foreground/70">
+            <ListMusic className="h-8 w-8" />
           </div>
         )}
       </div>

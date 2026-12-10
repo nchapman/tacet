@@ -3,7 +3,10 @@ pub mod client;
 pub mod discover;
 pub mod types;
 
-pub use client::{Client, Config, QobuzSyncedPlaylist, QobuzSyncedPlaylistTrack, sign_file_url};
+pub use client::{
+    Client, Config, QobuzPlaylistSummary, QobuzSyncedPlaylist, QobuzSyncedPlaylistTrack,
+    sign_file_url,
+};
 pub use discover::DynamicSuggestSeed;
 pub use types::*;
 

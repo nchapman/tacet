@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::library::{Track, normalize_isrc};
 
-use super::{Client, strip_bracketed_suffix};
+use super::{Client, SEARCH_CACHE_TTL, strip_bracketed_suffix};
 use crate::qobuz::types::{QTrack, QobuzError, Result, norm_match_key};
 
 const PAGE_SIZE: usize = 500;
@@ -26,6 +26,18 @@ pub struct QobuzSyncedPlaylist {
 pub struct QobuzSyncedPlaylistTrack {
     pub playlist_track_id: i64,
     pub track: Track,
+}
+
+/// A public playlist from the Qobuz catalog search (`playlist/search`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QobuzPlaylistSummary {
+    pub playlist_id: i64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub artwork_url: String,
+    pub track_count: i32,
 }
 
 #[derive(Deserialize, Default)]
@@ -60,6 +72,8 @@ struct QPlaylistMeta {
     images150: Vec<String>,
     #[serde(default)]
     image_rectangle: Vec<String>,
+    #[serde(default)]
+    tracks_count: i32,
 }
 
 impl QPlaylistMeta {
@@ -76,7 +90,36 @@ impl QPlaylistMeta {
 #[derive(Deserialize, Default)]
 struct PlaylistDetailResp {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    images300: Vec<String>,
+    #[serde(default)]
+    images150: Vec<String>,
+    #[serde(default)]
+    image_rectangle: Vec<String>,
+    #[serde(default)]
     tracks: Option<PlaylistTracksList>,
+}
+
+impl QPlaylistMeta {
+    fn from_detail(
+        name: &str,
+        description: &str,
+        i300: &[String],
+        i150: &[String],
+        rect: &[String],
+    ) -> QPlaylistMeta {
+        QPlaylistMeta {
+            name: name.to_string(),
+            description: description.to_string(),
+            images300: i300.to_vec(),
+            images150: i150.to_vec(),
+            image_rectangle: rect.to_vec(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -95,7 +138,46 @@ struct QPlaylistTrack {
     track: QTrack,
 }
 
+#[derive(Deserialize, Default)]
+struct PublicPlaylistSearchResp {
+    #[serde(default)]
+    playlists: Option<UserPlaylistsList>,
+}
+
 impl Client {
+    /// Search public Qobuz playlists by name/description.
+    pub async fn search_public_playlists(
+        &self,
+        query: &str,
+        limit: i32,
+    ) -> Result<Vec<QobuzPlaylistSummary>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_auth()?;
+        let limit = limit.clamp(1, 50);
+        let resp: PublicPlaylistSearchResp = self
+            .get_cached_json(
+                "/playlist/search",
+                &[("query", query), ("limit", &limit.to_string())],
+                SEARCH_CACHE_TTL,
+            )
+            .await?;
+        let items = resp.playlists.map(|w| w.items).unwrap_or_default();
+        Ok(items
+            .into_iter()
+            .filter(|p| p.id > 0 && !p.name.trim().is_empty())
+            .map(|p| QobuzPlaylistSummary {
+                playlist_id: p.id,
+                name: p.name.trim().to_string(),
+                description: p.description.trim().to_string(),
+                artwork_url: p.best_artwork(),
+                track_count: p.tracks_count.max(0),
+            })
+            .collect())
+    }
+
     async fn fetch_user_playlists_by_filter(
         &self,
         filter: Option<&str>,
@@ -194,6 +276,35 @@ impl Client {
             self.cache_tracks(&cached);
         }
         Ok(out)
+    }
+
+    /// Metadata for any public playlist (not just the user's own).
+    pub async fn get_playlist_meta(&self, playlist_id: i64) -> Result<QobuzPlaylistSummary> {
+        self.require_auth()?;
+        let pid = playlist_id.to_string();
+        let resp: PlaylistDetailResp = self
+            .get_json("/playlist/get", &[("playlist_id", pid.as_str())], true)
+            .await?;
+        if resp.name.trim().is_empty() {
+            return Err(QobuzError::Api {
+                status: 502,
+                body: "qobuz playlist/get response missing playlist name".into(),
+            });
+        }
+        let meta = QPlaylistMeta::from_detail(
+            &resp.name,
+            &resp.description,
+            &resp.images300,
+            &resp.images150,
+            &resp.image_rectangle,
+        );
+        Ok(QobuzPlaylistSummary {
+            playlist_id,
+            name: meta.name.trim().to_string(),
+            description: meta.description.trim().to_string(),
+            artwork_url: meta.best_artwork(),
+            track_count: 0,
+        })
     }
 
     /// Fetch all owned (editable) and subscribed (read-only) Qobuz playlists with their tracks.

@@ -955,9 +955,19 @@ pub async fn qobuz_search(
     })?;
     let q = qv.get("q").cloned().unwrap_or_default();
     let (limit, offset) = parse_page(&qv, 30, 100);
-    let mut res = qb.search(&q, limit, offset).await?;
+    let (search, playlist_search) = tokio::join!(
+        qb.search(&q, limit, offset),
+        qb.search_public_playlists(&q, 12),
+    );
+    let mut res = search?;
     res.albums = st.catalog.prefer_local_albums(res.albums);
     res.tracks = st.catalog.prefer_local_tracks(res.tracks);
+    // Playlist search rides along: a failure there (or an endpoint the Qobuz
+    // account cannot reach) must not take down the whole search page.
+    match playlist_search {
+        Ok(playlists) => res.playlists = playlists,
+        Err(err) => tracing::debug!("qobuz playlist search failed: {err}"),
+    }
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 

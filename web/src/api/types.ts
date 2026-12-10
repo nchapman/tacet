@@ -173,6 +173,7 @@ export interface LibrarySearchResult {
   artists: ArtistSummary[];
   albums: Album[];
   tracks: Track[];
+  playlists?: PlaylistSummary[];
 }
 
 export interface GenreSummary {
@@ -393,6 +394,8 @@ export interface PlaylistTrackInput {
 export interface PlaylistSummary {
   id: string;
   source: string;
+  /** Numeric Qobuz playlist id when this row mirrors a Qobuz playlist (synced or imported). */
+  externalId?: string;
   isReadOnly: boolean;
   name: string;
   description?: string;
@@ -514,6 +517,27 @@ export interface QobuzSearchResult {
   artists: QobuzArtist[];
   tracks: Track[];
   albums: Album[];
+  playlists?: QobuzPlaylistSummary[];
+}
+
+/** A public playlist from the Qobuz catalog (playlist/search). */
+export interface QobuzPlaylistSummary {
+  playlistId: number;
+  name: string;
+  description?: string;
+  artworkUrl?: string;
+  trackCount: number;
+}
+
+/** Read-only detail of a public Qobuz playlist (GET /qobuz/playlists/{id}). */
+export interface RemotePlaylistDetail {
+  playlistId: number;
+  name: string;
+  description?: string;
+  artworkUrl?: string;
+  trackCount: number;
+  remote: true;
+  items: PlaylistTrackInput[];
 }
 
 export interface RegisterPlayerRequest {

@@ -104,6 +104,7 @@ impl Client {
             artists,
             tracks,
             albums,
+            playlists: Vec::new(),
         })
     }
 

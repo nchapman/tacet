@@ -648,6 +648,22 @@ impl Catalog {
         self.store.create_playlist(name, description, items)
     }
 
+    pub fn search_playlists(&self, query: &str, limit: i32) -> Result<Vec<super::PlaylistSummary>> {
+        self.store.search_playlists(query, limit)
+    }
+
+    pub fn import_remote_playlist(
+        &self,
+        external_id: &str,
+        name: &str,
+        description: &str,
+        artwork_url: &str,
+        items: &[super::PlaylistTrackInput],
+    ) -> Result<super::PlaylistDetail> {
+        self.store
+            .import_remote_playlist(external_id, name, description, artwork_url, items)
+    }
+
     pub fn update_playlist(
         &self,
         id: &str,
