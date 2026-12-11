@@ -841,6 +841,14 @@ impl Manager {
         out
     }
 
+    pub(crate) fn zone_renderer_info(&self, zone_id: &str) -> Result<RendererInfo> {
+        let z = self
+            .get_zone(zone_id)
+            .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
+        let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(zi.ctrl.info())
+    }
+
     pub fn zone_snapshot(&self, zone_id: &str) -> Result<ZoneSnapshot> {
         let z = self
             .get_zone(zone_id)

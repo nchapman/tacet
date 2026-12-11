@@ -280,9 +280,25 @@ describe("BrowserAudioEngine", () => {
   });
 });
 
-describe("detectBrowserCodecs fallbacks", () => {
+describe("detectBrowserCodecs", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["application/vnd.apple.mpegurl", "probably"],
+    ["application/x-mpegurl", "maybe"],
+  ] as const)("reports canonical HLS support when %s probes as %s", (mime, support) => {
+    const canPlayType = vi.fn((candidate: string) => candidate === mime ? support : "");
+    expect(detectBrowserCodecs({ canPlayType })).toEqual(["application/vnd.apple.mpegurl"]);
+    if (mime === "application/vnd.apple.mpegurl") {
+      expect(canPlayType).not.toHaveBeenCalledWith("application/x-mpegurl");
+    }
+  });
+
+  it("does not infer HLS support from other playable audio types", () => {
+    const probe = { canPlayType: (mime: string): CanPlayTypeResult => mime === "audio/aac" ? "probably" : "" };
+    expect(detectBrowserCodecs(probe)).toEqual(["audio/aac"]);
   });
 
   it("returns a conservative default list when no Audio probe exists", () => {

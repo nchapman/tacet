@@ -19,6 +19,7 @@ vi.mock("@/hooks/useLocalPlayer", () => ({
 }));
 
 const stream = "https://example.com/live.mp3";
+const hlsStream = "https://example.com/live.m3u8";
 const catalog: RadioCatalog = {
   schema_version: 1,
   generated_at: "2026-12-11T02:11:10+00:00",
@@ -33,6 +34,14 @@ const catalog: RadioCatalog = {
       },
     },
     { id: "public-fm", name: "Public FM", genre: "Public Radio", homepage: "javascript:alert(1)", artwork: null, urls: [], radiobrowser: null },
+  ],
+};
+const catalogV2: RadioCatalog = {
+  ...catalog,
+  schema_version: 2,
+  stations: [
+    { ...catalog.stations[0], streams: [{ url: stream, format: "audio", content_type: "audio/mpeg" }] },
+    { ...catalog.stations[1], urls: [hlsStream], streams: [{ url: hlsStream, format: "hls", content_type: null }] },
   ],
 };
 
@@ -108,7 +117,7 @@ function setGenre(value: string) {
 }
 
 describe("Radio route", () => {
-  it("opens a direct link, loads the raw catalog, and filters without fetching streams", async () => {
+  it.each([catalog, catalogV2])("opens a direct link and filters schema v$schema_version without fetching streams", async (responseCatalog) => {
     let respond!: (res: Response) => void;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
     vi.stubGlobal("fetch", fetchMock);
@@ -117,7 +126,7 @@ describe("Radio route", () => {
     expect(stage().querySelector("h1")?.textContent).toBe("Radio");
     expect(stage().textContent).toContain("Loading radio catalog");
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/radio/catalog", expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    await act(() => respond(Response.json(catalog)));
+    await act(() => respond(Response.json(responseCatalog)));
     await waitForText("Jazz FM");
     expect(stage().textContent).toContain("2 stations");
     expect(stage().textContent).toContain("Jazz · France");
@@ -125,6 +134,7 @@ describe("Radio route", () => {
     expect(links.map((link) => link.href)).toEqual(["https://github.com/nchapman/tacet-radio", "https://example.com/jazz"]);
     expect(links[1].rel).toBe("noopener noreferrer");
     expect(stage().innerHTML).not.toContain(stream);
+    expect(stage().innerHTML).not.toContain(hlsStream);
     expect(stage().textContent).toContain("Choose a playback device in the player bar");
     expect(stationButton("Play Jazz FM").disabled).toBe(true);
     await act(() => stationButton("Play Jazz FM").click());
@@ -180,17 +190,22 @@ describe("Radio route", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("shows queue load errors in the app toaster and re-enables Play", async () => {
+  it("lets the backend decide HLS playability and re-enables Play after a queue error", async () => {
     const zone = makeZone("uuid:den", "Den");
     saveZoneId(zone.zoneId);
     const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(catalog))
-      .mockResolvedValueOnce(Response.json({ error: { message: "Station unavailable" } }, { status: 404 }));
+      .mockResolvedValueOnce(Response.json(catalogV2))
+      .mockResolvedValueOnce(Response.json({ error: { message: "Station unavailable" } }, { status: 422 }));
     vi.stubGlobal("fetch", fetchMock);
     await render("/radio");
     await act(() => events.onZonesUpdated?.({ zones: [zone] }));
     await waitForText("Public FM");
+    expect(stationButton("Play Public FM").disabled).toBe(false);
     await act(() => stationButton("Play Public FM").click());
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/v1/zones/uuid%3Aden/queue", expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify({ source: { type: "radio", stationId: "public-fm" }, startIndex: 0 }),
+    }));
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Station unavailable");
     expect(stationButton("Play Public FM").disabled).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(2);

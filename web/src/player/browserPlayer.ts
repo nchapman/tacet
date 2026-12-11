@@ -31,6 +31,8 @@ export interface BrowserPlayerCallbacks {
   audioFactory?: () => AudioLike;
 }
 
+const HLS_MIME = "application/vnd.apple.mpegurl";
+
 const CANDIDATE_CODECS = [
   "audio/flac",
   "audio/x-flac",
@@ -43,6 +45,7 @@ const CANDIDATE_CODECS = [
   'audio/ogg; codecs="opus"',
   "audio/webm",
   'audio/webm; codecs="opus"',
+  HLS_MIME,
 ];
 
 export function detectBrowserCodecs(audio?: Pick<AudioLike, "canPlayType">): string[] {
@@ -50,7 +53,7 @@ export function detectBrowserCodecs(audio?: Pick<AudioLike, "canPlayType">): str
   if (!probe) return ["audio/flac", "audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg"];
   const supported: string[] = [];
   for (const mime of CANDIDATE_CODECS) {
-    if (probe.canPlayType(mime) !== "") {
+    if (probe.canPlayType(mime) !== "" || (mime === HLS_MIME && probe.canPlayType("application/x-mpegurl") !== "")) {
       supported.push(mime);
     }
   }

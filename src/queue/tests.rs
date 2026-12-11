@@ -697,6 +697,31 @@ fn opus_container_negotiation_and_endpoint_mime_check() {
     ));
 }
 
+#[test]
+fn endpoint_mime_check_matches_radio_aliases_in_player_reports() {
+    let player = crate::upnp::RendererInfo {
+        kind: "player".into(),
+        sink_protocols: [
+            "http-get:*:audio/aacp:*",
+            "http-get:*:application/ogg; codecs=opus:*",
+            "http-get:*:audio/mp3:*",
+            "http-get:*:application/x-mpegURL:*",
+        ]
+        .map(String::from)
+        .to_vec(),
+        ..Default::default()
+    };
+    for mime in [
+        "audio/aac",
+        "audio/ogg",
+        "audio/mpeg; charset=UTF-8",
+        "application/vnd.apple.mpegurl",
+    ] {
+        assert!(check_endpoint_mime(&player, mime).is_ok(), "{mime}");
+    }
+    assert!(check_endpoint_mime(&player, "audio/mpeg4").is_err());
+}
+
 async fn wait_history_count(cat: &Catalog, expected: i64) -> Vec<crate::library::PlayHistoryEntry> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {

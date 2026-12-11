@@ -780,11 +780,17 @@ export interface DiscoverShelfPage {
 
 // The station catalog mirrors the upstream release JSON, including its snake_case fields.
 export interface RadioCatalog {
-  schema_version: 1;
+  schema_version: 1 | 2;
   generated_at: string;
   sources: { name: string; repo: string; license: string; commit: string }[];
   station_count: number;
   stations: RadioCatalogStation[];
+}
+
+export interface RadioCatalogStream {
+  url: string;
+  format: "audio" | "hls" | "playlist" | "unknown";
+  content_type: string | null;
 }
 
 export interface RadioCatalogStation {
@@ -794,6 +800,7 @@ export interface RadioCatalogStation {
   homepage: string | null;
   artwork: string | null;
   urls: string[];
+  streams?: RadioCatalogStream[]; // Per-URL probe results, added in schema v2.
   radiobrowser: {
     stationuuid: string;
     codec: string;

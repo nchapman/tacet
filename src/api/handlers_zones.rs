@@ -607,6 +607,7 @@ async fn resolve_playlist_source(
 
 async fn resolve_source(
     st: &AppState,
+    zone_id: &str,
     src: QueueSource,
     start_index: Option<i32>,
 ) -> ApiResult<(Vec<Track>, i32)> {
@@ -644,7 +645,11 @@ async fn resolve_source(
             resolve_playlist_source(st, &playlist_id, default_start).await
         }
         QueueSource::Radio { station_id } => {
-            let track = st.radio_catalog.resolve_station(&station_id).await?;
+            let renderer = st.manager.zone_renderer_info(zone_id)?;
+            let track = st
+                .radio_catalog
+                .resolve_station(&station_id, &renderer)
+                .await?;
             Ok((vec![track], 0))
         }
         QueueSource::Tracks { track_ids } => {
@@ -704,7 +709,8 @@ pub async fn replace_queue(
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: ReplaceQueueReq = parse_strict_json(&body)?;
     let playlist_id = req.source.playlist_id();
-    let (tracks, start_index) = resolve_source(&st, req.source, Some(req.start_index)).await?;
+    let (tracks, start_index) =
+        resolve_source(&st, &zone_id, req.source, Some(req.start_index)).await?;
     let snap = if playlist_id.is_some() {
         st.manager
             .set_queue_with_context(
@@ -757,7 +763,7 @@ pub async fn add_queue_items(
         ));
     }
     let playlist_id = req.source.playlist_id();
-    let (tracks, _) = resolve_source(&st, req.source, None).await?;
+    let (tracks, _) = resolve_source(&st, &zone_id, req.source, None).await?;
     let autoplay = req.autoplay.unwrap_or(true);
     let snap = if pos.eq_ignore_ascii_case("next") {
         st.manager

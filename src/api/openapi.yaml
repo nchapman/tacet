@@ -277,14 +277,14 @@ paths:
       summary: Get the published internet radio station catalog
       responses:
         "200":
-          description: Tacet Radio release catalog, returned without modification
+          description: Tacet Radio release catalog (schema 1 or 2), returned without modification.
           content:
             application/json:
               schema:
                 type: object
                 required: [schema_version, generated_at, sources, station_count, stations]
                 properties:
-                  schema_version: { type: integer, const: 1 }
+                  schema_version: { type: integer, enum: [1, 2] }
                   generated_at: { type: string, format: date-time }
                   sources:
                     type: array
@@ -292,7 +292,22 @@ paths:
                   station_count: { type: integer, minimum: 0 }
                   stations:
                     type: array
-                    items: { type: object }
+                    items:
+                      type: object
+                      properties:
+                        urls:
+                          type: array
+                          items: { type: string, format: uri }
+                        streams:
+                          type: array
+                          description: Per-URL format and content type supplied by schema version 2.
+                          items:
+                            type: object
+                            required: [url, format, content_type]
+                            properties:
+                              url: { type: string, format: uri }
+                              format: { type: string, enum: [audio, hls, playlist, unknown] }
+                              content_type: { type: string }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/radio/preview:
@@ -1785,7 +1800,12 @@ components:
         - type: object
           additionalProperties: false
           required: [type, stationId]
-          description: A live internet radio station from the published catalog. Stations play directly on the renderer and are not saved in queues across server restarts.
+          description: >
+            A live internet radio station from the published catalog. Tacet selects a
+            stream compatible with the selected zone's reported player capabilities,
+            preferring direct audio to HLS. If no compatible stream is available, the
+            queue request returns 422. The renderer plays the stream directly; radio
+            items are not saved in queues across server restarts.
           properties:
             type: { const: radio }
             stationId: { type: string, minLength: 1, description: Station ID from GET /api/v1/radio/catalog, not a stream URL. }

@@ -124,7 +124,7 @@ async fn rejects_malformed_json_and_incompatible_catalogs() {
     for body in [
         "{not json}".to_owned(),
         r#"[1, "2026-01-01T00:00:00Z", [], 0, []]"#.to_owned(),
-        FIXTURE.replace("\"schema_version\": 1", "\"schema_version\": 2"),
+        FIXTURE.replace("\"schema_version\": 1", "\"schema_version\": 3"),
         FIXTURE.replace("\"stations\": [", "\"not_stations\": ["),
         r#"{"schema_version":1,"generated_at":"2026-01-01T00:00:00Z","sources":[],"station_count":0,"stations":{}}"#.to_owned(),
     ] {
@@ -261,5 +261,106 @@ async fn queue_source_accepts_only_catalog_station_ids() {
     assert_eq!(json["renderer"]["supportsSeek"], false);
     assert!(!String::from_utf8_lossy(&body).contains("live.mp3"));
     assert_eq!(hits.load(Ordering::Relaxed), 1);
+    ack.abort();
+}
+
+#[tokio::test]
+async fn v2_catalog_and_queue_use_compatible_stream_metadata() {
+    use axum::http::Method;
+    use serde_json::{Value, json};
+
+    let mut fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    fixture["schema_version"] = json!(2);
+    fixture["stations"][0]["urls"] = json!(["https://radio.example.com/legacy.mp3"]);
+    fixture["stations"][0]["streams"] = json!([
+        {"url":"https://radio.example.com/hls", "format":"hls", "content_type":"audio/x-mpegurl"},
+        {"url":"https://radio.example.com/playlist.ogg", "format":"playlist", "content_type":"audio/ogg"},
+        {"url":"https://radio.example.com/unknown.ogg", "format":"unknown", "content_type":"audio/ogg"},
+        {"url":"https://radio.example.com/wrapper.ogg", "format":"audio", "content_type":"audio/x-scpls"},
+        {"url":"https://radio.example.com/primary.ogg", "format":"audio", "content_type":"audio/aacp"},
+        {"url":"http://127.0.0.1/unsafe", "format":"audio", "content_type":"audio/ogg"},
+        {"url":"http://radio.example.com/alternate", "format":"audio", "content_type":"Application/Ogg; charset=UTF-8"}
+    ]);
+    let fixture = fixture.to_string();
+    let upstream = Router::new().route(
+        "/catalog.json",
+        get({
+            let fixture = fixture.clone();
+            move || async { fixture }
+        }),
+    );
+    let (app, state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+    let response = request(&app).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), MAX_CATALOG_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), fixture.as_bytes());
+
+    let (zone, token, ack) = super::super::tests::register_ack_player(
+        &app,
+        &state.players,
+        "Station player",
+        "station_v2",
+    )
+    .await;
+    let queue = format!("/api/v1/zones/{zone}/queue");
+    let set_codecs = |codecs: &[&str]| {
+        state
+            .players
+            .update(
+                &zone,
+                &token,
+                serde_json::from_value(json!({"codecs": codecs})).unwrap(),
+            )
+            .unwrap();
+    };
+    set_codecs(&["audio/ogg; codecs=vorbis", "application/x-mpegurl"]);
+    let response = super::super::tests::send_owner(
+        &app,
+        Method::PUT,
+        &queue,
+        r#"{"source":{"type":"radio","stationId":"test-fm"}}"#,
+        &token,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot = state.manager.zone_snapshot(&zone).unwrap();
+    assert_eq!(
+        snapshot.queue[0].track.radio_stream_url,
+        "http://radio.example.com/alternate"
+    );
+    assert_eq!(snapshot.queue[0].track.mime, "audio/ogg");
+
+    set_codecs(&["application/x-mpegurl"]);
+    let items = format!("{queue}/items");
+    let source = r#"{"source":{"type":"radio","stationId":"test-fm"},"autoplay":false}"#;
+    let response =
+        super::super::tests::send_owner(&app, Method::POST, &items, source, &token).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot = state.manager.zone_snapshot(&zone).unwrap();
+    assert_eq!(
+        snapshot.queue[1].track.radio_stream_url,
+        "https://radio.example.com/hls"
+    );
+    assert_eq!(
+        snapshot.queue[1].track.mime,
+        "application/vnd.apple.mpegurl"
+    );
+
+    set_codecs(&["audio/mpeg"]);
+    let response =
+        super::super::tests::send_owner(&app, Method::POST, &items, source, &token).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "CAPABILITY_UNSUPPORTED");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no compatible stream")
+    );
+    assert_eq!(state.manager.zone_snapshot(&zone).unwrap().queue.len(), 2);
     ack.abort();
 }

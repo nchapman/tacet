@@ -228,26 +228,44 @@ fn sink_has_exact_codec(protocols: &[String], container_mime: &str, codec: &str)
     })
 }
 
+pub(crate) const HLS_MIME: &str = "application/vnd.apple.mpegurl";
+
+pub(crate) fn normalize_mime(mime: &str) -> String {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "audio/aacp" => "audio/aac".into(),
+        "application/ogg" => "audio/ogg".into(),
+        "audio/mp3" => "audio/mpeg".into(),
+        "application/mpegurl"
+        | "application/x-mpegurl"
+        | "audio/mpegurl"
+        | "audio/x-mpegurl"
+        | "audio/vnd.apple.mpegurl" => HLS_MIME.into(),
+        _ => mime,
+    }
+}
+
 pub fn sink_supports_mime(protocols: &[String], mime: &str) -> bool {
-    let m = mime.trim().to_ascii_lowercase();
-    let colon = format!(":{m}:");
-    let semi = format!("{m};");
+    let m = normalize_mime(mime);
     protocols.iter().any(|proto| {
-        let p = proto.trim().to_ascii_lowercase();
-        if p == m || p.contains(&colon) || p.starts_with(&semi) {
-            return true;
-        }
-        if (m == "audio/flac" || m == "audio/x-flac")
-            && (p.contains("audio/flac") || p.contains("audio/x-flac"))
-        {
-            return true;
-        }
-        if (m == "audio/mp4" || m == "audio/x-m4a")
-            && (p.contains("audio/mp4") || p.contains("audio/x-m4a") || p.contains("audio/aac"))
-        {
-            return true;
-        }
-        false
+        // Player codec reports are stored as protocolInfo strings, whose content
+        // format field can still contain MIME parameters (e.g. codecs=opus).
+        let mut fields = proto.splitn(4, ':').skip(2);
+        let media = match (fields.next(), fields.next()) {
+            (Some(media), Some(_)) => media,
+            _ => proto.as_str(),
+        };
+        let p = normalize_mime(media);
+        p == m
+            || (matches!(m.as_str(), "audio/flac" | "audio/x-flac")
+                && matches!(p.as_str(), "audio/flac" | "audio/x-flac"))
+            || (matches!(m.as_str(), "audio/mp4" | "audio/x-m4a")
+                && matches!(p.as_str(), "audio/mp4" | "audio/x-m4a" | "audio/aac"))
     })
 }
 
@@ -255,7 +273,7 @@ pub fn check_endpoint_mime(info: &RendererInfo, mime: &str) -> Result<()> {
     if info.kind != "player" || info.sink_protocols.is_empty() {
         return Ok(());
     }
-    let m = mime.trim().to_ascii_lowercase();
+    let m = normalize_mime(mime);
     if m.is_empty() || sink_supports_mime(&info.sink_protocols, &m) {
         return Ok(());
     }
