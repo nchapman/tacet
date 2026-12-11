@@ -139,8 +139,6 @@ pub struct Track {
 
     // Internal fields (never exposed over JSON)
     #[serde(skip)]
-    pub radio_stream_url: String,
-    #[serde(skip)]
     pub file_path: String,
     #[serde(skip)]
     pub file_mtime_ns: i64,

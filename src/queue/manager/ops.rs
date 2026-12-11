@@ -13,7 +13,7 @@ use super::shuffle::{FRESH_SHUFFLE_WINDOW_SECS, fresh_shuffle};
 use super::{Manager, Zone, current_item_pair, is_live_playback};
 use crate::queue::types::{
     AudioQuality, Item, PlaybackState, QueueError, RepeatMode, Result, VolumeEvent, ZoneSnapshot,
-    is_dsd_track,
+    check_radio_mime, is_dsd_track,
 };
 
 impl Manager {
@@ -722,7 +722,7 @@ impl Manager {
                         .unwrap_or(Duration::ZERO);
                     let live_track = tr.as_ref().filter(|t| t.is_live());
                     zi.current_uri = live_track
-                        .map(|t| t.radio_stream_url.clone())
+                        .map(|t| self.radio_media_url(ctrl.as_ref(), t))
                         .unwrap_or_default();
                     zi.external_track = None;
                     zi.external_artwork_url = None;
@@ -1232,6 +1232,15 @@ impl Manager {
         // once so concurrent opposing transfers cannot deadlock.
         {
             let _op = to.op_mu.lock().await;
+            let target_info = to
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ctrl
+                .info();
+            for item in captured.queue.iter().filter(|item| item.track.is_live()) {
+                check_radio_mime(&target_info, &item.track.mime)?;
+            }
             let (ctrl, prev) = self.install_transfer_queue(to_zone_id, &to, &captured);
             if let Err(e) = self
                 .start_current_locked(to_zone_id, &to, &ctrl, true)
@@ -1765,9 +1774,14 @@ impl Manager {
                 && zi.external_track.is_none()
                 && zi.queue.iter().any(|it| !it.track.is_live())
                 && zi.current_index >= 0;
+            let live = is_live_playback(&zi);
+            if has_native_q && live {
+                // Keep the current radio connection; rebuild song URLs on the next load.
+                zi.native_queue_dirty = true;
+            }
             (
                 Arc::clone(&zi.ctrl),
-                has_native_q,
+                has_native_q && !live,
                 self.make_playback_event(zone_id, &zi),
                 Self::device_identity(&zi.ctrl.info()),
             )

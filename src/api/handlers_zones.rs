@@ -646,10 +646,7 @@ async fn resolve_source(
         }
         QueueSource::Radio { station_id } => {
             let renderer = st.manager.zone_renderer_info(zone_id)?;
-            let track = st
-                .radio_catalog
-                .resolve_station(&station_id, &renderer)
-                .await?;
+            let track = st.radio_catalog.queue_track(&station_id, &renderer).await?;
             Ok((vec![track], 0))
         }
         QueueSource::Tracks { track_ids } => {

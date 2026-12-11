@@ -1781,7 +1781,7 @@ fn test_station() -> Track {
         source: crate::library::SOURCE_RADIO.into(),
         title: "Test FM".into(),
         mime: "audio/mpeg".into(),
-        radio_stream_url: "https://radio.example.org/live.mp3".into(),
+        external_id: "test-fm".into(),
         available: true,
         ..Default::default()
     }
@@ -1864,7 +1864,17 @@ async fn live_station_transfer_never_seeks_and_persistence_keeps_song_index() {
     assert_eq!(snap.duration_sec, 0);
     assert_eq!(snap.current_track.unwrap().id, "radio:test-fm");
     assert!(dst.seeks.lock().unwrap().is_empty());
-    assert_eq!(*dst.replaced.lock().unwrap(), vec![(3, 1)]);
+    let changed = mgr
+        .set_audio_quality("upnp:target", AudioQuality::Opus96)
+        .await
+        .unwrap();
+    assert_eq!(changed.audio_quality, AudioQuality::Opus96);
+    assert_eq!(changed.active_quality, Some(AudioQuality::Original));
+    assert_eq!(
+        *dst.replaced.lock().unwrap(),
+        vec![(3, 1)],
+        "changing the song preset must not restart radio"
+    );
     mgr.close();
 
     let raw = catalog
@@ -1884,7 +1894,97 @@ async fn live_station_transfer_never_seeks_and_persistence_keeps_song_index() {
 }
 
 #[tokio::test]
-async fn live_station_loads_into_player_without_relay_or_transcode() {
+async fn live_transfer_rejects_destination_without_the_bound_mime() {
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    let src = ProbeCtrl::probe("upnp:source", false);
+    let zone = "cast:ogg-only";
+    mgr.register_renderer(src);
+    mgr.register_renderer(Arc::new(MockPollNative {
+        info: crate::upnp::RendererInfo {
+            id: zone.into(),
+            kind: "cast".into(),
+            sink_protocols: vec!["http-get:*:application/ogg:*".into()],
+            ..Default::default()
+        },
+        status: Default::default(),
+    }));
+    mgr.set_queue("upnp:source", vec![test_station()], 0, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        mgr.transfer("upnp:source", zone).await,
+        Err(QueueError::CapabilityUnsupported(_))
+    ));
+    assert_eq!(
+        mgr.zone_snapshot("upnp:source").unwrap().state,
+        PlaybackState::Playing
+    );
+    assert!(mgr.zone_snapshot(zone).unwrap().queue.is_empty());
+    mgr.close();
+}
+
+#[tokio::test]
+async fn native_cast_keeps_radio_queue_ownership_with_server_url_and_no_metadata() {
+    use std::time::{Duration, Instant};
+
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Direct,
+    );
+    mgr.set_public_url("http://192.168.1.8:4320/");
+    let zone_id = "cast:radio";
+    let url = "http://192.168.1.8:4320/media/radio/test-fm?mime=audio%2Fmpeg";
+    let ctrl = Arc::new(MockPollNative {
+        info: crate::upnp::RendererInfo {
+            id: zone_id.into(),
+            kind: "cast".into(),
+            supports_seek: true,
+            ..Default::default()
+        },
+        status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+            state: "PLAYING".into(),
+            track_uri: url.into(),
+            has_queue_index: true,
+            queue_index: 1,
+            ..Default::default()
+        }),
+    });
+    mgr.register_renderer(ctrl);
+    mgr.set_audio_quality(zone_id, AudioQuality::Opus96)
+        .await
+        .unwrap();
+    mgr.set_queue(zone_id, vec![test_track(1), test_station()], 0, true)
+        .await
+        .unwrap();
+    let z = mgr.get_zone(zone_id).unwrap();
+    {
+        let mut zi = z.inner.lock().unwrap();
+        zi.loaded_at = Instant::now() - Duration::from_secs(10);
+        zi.last_command_at = zi.loaded_at;
+    }
+    // Cast can report only the new queue index and the content ID, without a title.
+    mgr.test_poll_zone(zone_id).await;
+    let snap = mgr.zone_snapshot(zone_id).unwrap();
+    assert_eq!(snap.current_index, 1);
+    assert_eq!(snap.current_track.unwrap().id, "radio:test-fm");
+    assert_eq!(snap.active_quality, Some(AudioQuality::Original));
+    assert!(!snap.renderer.supports_seek);
+
+    mgr.play_index(zone_id, 0).await.unwrap();
+    mgr.play_index(zone_id, 1).await.unwrap();
+    assert_eq!(z.inner.lock().unwrap().current_uri, url);
+    mgr.close();
+}
+
+#[tokio::test]
+async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = Manager::new(cat, None, 4320, StreamMode::Relay);
     let mgr_reg = Arc::clone(&mgr);
@@ -1910,10 +2010,12 @@ async fn live_station_loads_into_player_without_relay_or_transcode() {
         while let Some(cmd) = stream.commands.recv().await {
             if let Some(media) = cmd.media {
                 saw_media = true;
-                assert_eq!(media.url, "https://radio.example.org/live.mp3");
+                assert_eq!(media.url, "/media/radio/test-fm?mime=audio%2Fmpeg");
                 assert_eq!(media.title, "Test FM");
                 assert_eq!(media.mime, "audio/mpeg");
                 assert_eq!(media.duration_sec, 0);
+                assert_eq!(media.sample_rate, 0);
+                assert_eq!(media.bit_depth, 0);
                 assert!(!media.seekable);
                 assert!(!media.transcoded);
             }

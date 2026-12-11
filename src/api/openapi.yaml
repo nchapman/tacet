@@ -310,6 +310,74 @@ paths:
                               content_type: { type: string }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
+  /media/radio/{stationId}:
+    parameters:
+      - name: stationId
+        in: path
+        required: true
+        description: Station ID from GET /api/v1/radio/catalog, not a stream URL.
+        schema: { type: string, minLength: 1 }
+      - name: mime
+        in: query
+        required: true
+        description: Canonical output MIME bound when the station was queued. Must still be offered by the station.
+        schema: { type: string, enum: [audio/mpeg, audio/aac, audio/mp4, audio/flac, audio/ogg, audio/wav] }
+    get:
+      summary: Relay a live catalog station in the requested audio format
+      description: >
+        Tacet tries a bounded set of public candidates for the requested MIME only.
+        Direct audio and audio resolved from supported PLS/M3U wrappers are passed
+        through unchanged. For HLS, Tacet copies AAC audio into an ADTS stream using
+        FFmpeg without re-encoding. Range and conditional headers are ignored; the
+        stream has no fixed length and is not seekable or cacheable.
+      responses:
+        "200":
+          description: Live radio stream in the requested MIME.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+            Accept-Ranges: { schema: { type: string, const: none } }
+            transferMode.dlna.org: { schema: { type: string, const: Streaming } }
+            contentFeatures.dlna.org:
+              schema: { type: string }
+              description: DLNA features for non-seekable streaming without transcoding.
+          content:
+            audio/mpeg:
+              schema: { type: string, format: binary }
+            audio/aac:
+              schema: { type: string, format: binary }
+            audio/mp4:
+              schema: { type: string, format: binary }
+            audio/flac:
+              schema: { type: string, format: binary }
+            audio/ogg:
+              schema: { type: string, format: binary }
+            audio/wav:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+        "504": { $ref: "#/components/responses/ErrorResponse" }
+    head:
+      summary: Check the catalog entry and radio relay availability
+      description: Does not open a station stream or start an FFmpeg process.
+      responses:
+        "200":
+          description: The catalog has an available candidate for the requested MIME.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+            Accept-Ranges: { schema: { type: string, const: none } }
+            transferMode.dlna.org: { schema: { type: string, const: Streaming } }
+            contentFeatures.dlna.org:
+              schema: { type: string }
+              description: DLNA features for non-seekable streaming without transcoding.
+        "400": { description: Invalid station ID or missing or invalid MIME. }
+        "404": { description: Station not found. }
+        "422": { description: No supported candidate for the requested MIME. }
+        "502": { description: Catalog unavailable. }
+        "503": { description: The MIME requires HLS relay and FFmpeg is unavailable. }
+        "504": { description: Catalog or startup deadline exceeded. }
   /api/v1/radio/preview:
     post:
       summary: Preview a Track, Album, or Artist Radio station without modifying any zone queue
@@ -371,6 +439,7 @@ paths:
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
     delete:
       summary: Clear zone queue and stop playback
@@ -408,6 +477,7 @@ paths:
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/zones/{zoneId}/queue/jump:
     post:
@@ -1487,7 +1557,7 @@ components:
       required: [id, source, title, artist, album, durationSec, mime, ext, available, inLibrary]
       properties:
         id: { type: string, description: "Opaque provider-prefixed ID (local:..., qobuz:..., or radio:...)" }
-        source: { type: string }
+        source: { type: string, description: Live radio tracks have source `radio` and carry the selected relay MIME. }
         sourceType: { type: string, enum: [local, remote] }
         provider: { type: string }
         externalId: { type: string }
@@ -1801,11 +1871,11 @@ components:
           additionalProperties: false
           required: [type, stationId]
           description: >
-            A live internet radio station from the published catalog. Tacet selects a
-            stream compatible with the selected zone's reported player capabilities,
-            preferring direct audio to HLS. If no compatible stream is available, the
-            queue request returns 422. The renderer plays the stream directly; radio
-            items are not saved in queues across server restarts.
+            A live internet radio station from the published catalog. Tacet binds one
+            relay MIME supported by the zone, independent of the zone's quality preset.
+            Returns 422 if no compatible MIME is offered, or 503 if every compatible
+            choice requires HLS relay and FFmpeg is unavailable. Transfers must support
+            the bound MIME. Radio items are not saved across server restarts.
           properties:
             type: { const: radio }
             stationId: { type: string, minLength: 1, description: Station ID from GET /api/v1/radio/catalog, not a stream URL. }
@@ -1874,7 +1944,7 @@ components:
         currentTrack: { $ref: "#/components/schemas/Track" }
         gaplessArmed: { type: boolean }
         eventsActive: { type: boolean }
-        deviceIdentity: { type: string, description: Stable device key for PATCH /api/v1/devices/{id} }
+        deviceIdentity: { type: string, description: "Stable device key for PATCH /api/v1/devices/{id}" }
         icon: { type: string, description: Effective icon key (override or kind-derived) }
         nameOverride:
           type: [string, "null"]
@@ -1884,7 +1954,9 @@ components:
           description: Raw user-set icon override (null = none; the effective icon is kind-derived)
         private: { type: boolean, description: Control restricted to the device's host machine }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
-        activeQuality: { $ref: "#/components/schemas/AudioQuality" }
+        activeQuality:
+          $ref: "#/components/schemas/AudioQuality"
+          description: Active playback quality. Live radio uses Original and ignores the zone quality preset.
         shuffle: { type: boolean }
         repeat: { $ref: "#/components/schemas/RepeatMode" }
     RegisterPlayerRequest:
@@ -2000,7 +2072,9 @@ components:
         gaplessArmed: { type: boolean }
         eventsActive: { type: boolean }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
-        activeQuality: { $ref: "#/components/schemas/AudioQuality" }
+        activeQuality:
+          $ref: "#/components/schemas/AudioQuality"
+          description: Active playback quality. Live radio uses Original and ignores the zone quality preset.
         shuffle: { type: boolean }
         repeat: { $ref: "#/components/schemas/RepeatMode" }
     ErrorEnvelope:

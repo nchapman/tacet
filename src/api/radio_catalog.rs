@@ -3,13 +3,18 @@ mod stations;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State, rejection::QueryRejection};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tokio::sync::Mutex;
+
+use crate::library::Track;
+use crate::media::{RadioRelayKind, radio_hls_available, relay_radio};
+use crate::queue::{QueueError, check_radio_mime};
+use crate::upnp::{DLNA_FEATURES_STREAMING, RendererInfo};
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult};
@@ -20,11 +25,29 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
 const FAILURE_TTL: Duration = Duration::from_secs(15);
+const RADIO_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+const RADIO_HLS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(9);
+const RADIO_START_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(test)]
+type TestRelay = Box<
+    dyn Fn(
+            &str,
+            RadioRelayKind,
+            &str,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<Body>>
+        + Send
+        + Sync,
+>;
 
 pub(super) struct RadioCatalog {
     http: reqwest::Client,
     url: String,
     cache: Mutex<Option<CachedCatalog>>,
+    #[cfg(test)]
+    test_relay: Option<TestRelay>,
+    #[cfg(test)]
+    test_hls_available: Option<bool>,
 }
 
 struct CachedCatalog {
@@ -86,7 +109,148 @@ impl RadioCatalog {
             http,
             url,
             cache: Mutex::new(None),
+            #[cfg(test)]
+            test_relay: None,
+            #[cfg(test)]
+            test_hls_available: None,
         }
+    }
+
+    fn hls_available(&self) -> bool {
+        #[cfg(test)]
+        if let Some(available) = self.test_hls_available {
+            return available;
+        }
+        radio_hls_available()
+    }
+
+    pub(super) async fn queue_track(
+        &self,
+        station_id: &str,
+        renderer: &RendererInfo,
+    ) -> ApiResult<Track> {
+        let mut station = self.resolve_station(station_id).await?;
+        let mut needs_ffmpeg = false;
+        for candidate in &station.candidates {
+            if check_radio_mime(renderer, candidate.mime).is_err() {
+                continue;
+            }
+            if matches!(candidate.kind, RadioRelayKind::Hls) && !self.hls_available() {
+                needs_ffmpeg = true;
+                continue;
+            }
+            station.track.mime = candidate.mime.into();
+            return Ok(station.track);
+        }
+        if needs_ffmpeg {
+            Err(radio_hls_unavailable())
+        } else {
+            Err(QueueError::CapabilityUnsupported(format!(
+                "radio station {station_id:?} has no compatible stream for zone {:?}",
+                renderer.name
+            ))
+            .into())
+        }
+    }
+
+    async fn start_candidate(&self, candidate: &stations::Candidate) -> std::io::Result<Body> {
+        #[cfg(test)]
+        if let Some(relay) = &self.test_relay {
+            return relay(candidate.url.as_str(), candidate.kind, candidate.mime).await;
+        }
+        relay_radio(candidate.url.as_str(), candidate.kind, candidate.mime).await
+    }
+
+    async fn serve_station(
+        &self,
+        station_id: &str,
+        method: Method,
+        mime: &'static str,
+    ) -> ApiResult<Response> {
+        let station = self.resolve_station(station_id).await?;
+        let matching: Vec<_> = station
+            .candidates
+            .iter()
+            .filter(|c| c.mime == mime)
+            .collect();
+        if matching.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "RADIO_STATION_UNSUPPORTED_STREAM",
+                "radio station has no stream for the requested MIME",
+                false,
+            ));
+        }
+        // HLS is last in the ranking. Avoid probing for FFmpeg when a direct
+        // candidate succeeds (including HEAD) and only require it for HLS.
+        if matches!(matching[0].kind, RadioRelayKind::Hls) && !self.hls_available() {
+            return Err(radio_hls_unavailable());
+        }
+        let stream = if method == Method::HEAD {
+            // Preserve the unknown length of a live GET without opening the station.
+            Body::from_stream(futures_util::stream::empty::<std::io::Result<Bytes>>())
+        } else {
+            let mut stream = None;
+            let mut timed_out = false;
+            for candidate in matching.into_iter().take(stations::MAX_CANDIDATES) {
+                let attempt_timeout = if matches!(candidate.kind, RadioRelayKind::Hls) {
+                    if !self.hls_available() {
+                        break;
+                    }
+                    RADIO_HLS_ATTEMPT_TIMEOUT
+                } else {
+                    RADIO_ATTEMPT_TIMEOUT
+                };
+                match tokio::time::timeout(attempt_timeout, self.start_candidate(candidate)).await {
+                    Ok(Ok(body)) => {
+                        stream = Some(Body::from_stream(body.into_data_stream()));
+                        break;
+                    }
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        return Err(ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "RADIO_RELAY_BUSY",
+                            "radio relay is at capacity; try again shortly",
+                            true,
+                        ));
+                    }
+                    Ok(Err(error)) => {
+                        timed_out |= error.kind() == std::io::ErrorKind::TimedOut;
+                        tracing::debug!(station_id, kind = ?error.kind(), "radio relay candidate failed");
+                    }
+                    Err(_) => timed_out = true,
+                }
+            }
+            stream.ok_or_else(|| {
+                if timed_out {
+                    radio_start_timeout()
+                } else {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "RADIO_STREAM_UNAVAILABLE",
+                        "could not start a stream for this radio station",
+                        true,
+                    )
+                }
+            })?
+        };
+        // Range and conditional headers are intentionally ignored: this is a fresh live stream.
+        Ok((
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::ACCEPT_RANGES, "none"),
+                (
+                    header::HeaderName::from_static("transfermode.dlna.org"),
+                    "Streaming",
+                ),
+                (
+                    header::HeaderName::from_static("contentfeatures.dlna.org"),
+                    DLNA_FEATURES_STREAMING,
+                ),
+            ],
+            stream,
+        )
+            .into_response())
     }
 
     async fn load(&self) -> Result<Bytes, StatusCode> {
@@ -149,6 +313,56 @@ impl RadioCatalog {
 pub(super) async fn get_catalog(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
     let body = state.radio_catalog.load().await.map_err(catalog_error)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+#[derive(Deserialize)]
+pub(super) struct RadioQuery {
+    mime: String,
+}
+
+pub(super) async fn media_radio(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    Path(station_id): Path<String>,
+    query: Result<Query<RadioQuery>, QueryRejection>,
+) -> Response {
+    let mime = query
+        .ok()
+        .and_then(|Query(q)| stations::allowed_mime(&q.mime));
+    let result = if let Some(mime) = mime {
+        tokio::time::timeout(
+            RADIO_START_TIMEOUT,
+            state.radio_catalog.serve_station(&station_id, method, mime),
+        )
+        .await
+        .unwrap_or_else(|_| Err(radio_start_timeout()))
+    } else {
+        Err(ApiError::bad_request("a supported radio mime is required"))
+    };
+    let mut response = result.unwrap_or_else(IntoResponse::into_response);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn radio_hls_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "RADIO_RELAY_UNAVAILABLE",
+        "relaying HLS radio as AAC requires FFmpeg on the server",
+        false,
+    )
+}
+
+fn radio_start_timeout() -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        "RADIO_STREAM_TIMEOUT",
+        "radio station startup timed out",
+        true,
+    )
 }
 
 fn catalog_error(status: StatusCode) -> ApiError {

@@ -49,7 +49,7 @@ impl Manager {
                 zi.status.track_uri.as_str()
             };
             let foreign =
-                is_external_playback(&zi, eff_state, eff_uri, ev.track_meta.as_ref(), None);
+                is_external_playback(self, &zi, eff_state, eff_uri, ev.track_meta.as_ref(), None);
             let (vol_changed, mut pb_changed) =
                 apply_event_fields(&mut zi, &ev.renderer_id, &ev, foreign);
             let new_state = PlaybackState::normalize(&zi.status.state);
@@ -289,6 +289,7 @@ impl Manager {
             let prev_dur = zi.status.duration;
             let device_idx = st.has_queue_index.then_some(st.queue_index);
             let foreign = is_external_playback(
+                self,
                 &zi,
                 &st.state,
                 &st.track_uri,
@@ -540,6 +541,7 @@ fn matches_queued_track_title(
 /// either because another controller (another Tacet server, WiiM app, Qobuz/Spotify Connect)
 /// took over the speaker, or because Tacet just connected to a speaker that was already playing.
 fn is_external_playback(
+    manager: &Manager,
     zi: &ZoneInner,
     state: &str,
     track_uri: &str,
@@ -567,7 +569,9 @@ fn is_external_playback(
         && device_queue_index
             .and_then(|idx| zi.queue.get(idx as usize).map(|item| &item.track))
             .or_else(|| current_queue_track(zi))
-            .is_some_and(|track| track.is_live() && track.radio_stream_url == track_uri)
+            .is_some_and(|track| {
+                track.is_live() && manager.radio_media_url(zi.ctrl.as_ref(), track) == track_uri
+            })
     {
         return false;
     }

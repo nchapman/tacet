@@ -375,6 +375,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Media endpoints (no CSRF / permissive for UPnP renderers & audio tags)
         .route("/media/local/{id}", get(media_local).head(media_local))
         .route("/media/qobuz/{id}", get(media_qobuz).head(media_qobuz))
+        .route(
+            "/media/radio/{stationId}",
+            get(radio_catalog::media_radio).head(radio_catalog::media_radio),
+        )
         .route("/media/art/remote", get(media_remote_art))
         .route("/media/art/{id}", get(media_art))
         // UPnP GENA NOTIFY endpoint

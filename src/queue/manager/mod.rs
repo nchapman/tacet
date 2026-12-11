@@ -25,7 +25,7 @@ use crate::upnp::{Controller, GenaClient, MediaItem, RendererInfo, TransportStat
 use super::types::{
     AudioQuality, Event, Item, ItemsEvent, PlaybackEvent, PlaybackState, QueueError, RepeatMode,
     Result, StreamMode, ZoneErrorEvent, ZoneErrorPayload, ZoneSnapshot, check_endpoint_mime,
-    desired_qobuz_format, is_dsd_track, resolve_track_quality, transcoded_mime,
+    check_radio_mime, desired_qobuz_format, is_dsd_track, resolve_track_quality, transcoded_mime,
 };
 
 pub(super) struct ZoneInner {
@@ -1002,6 +1002,28 @@ impl Manager {
             .collect()
     }
 
+    fn media_base_url_for(&self, ctrl: &dyn Controller) -> String {
+        if ctrl.prefer_relative_media() {
+            String::new()
+        } else {
+            self.base_url_for(ctrl)
+        }
+    }
+
+    fn radio_media_url(&self, ctrl: &dyn Controller, track: &Track) -> String {
+        let base = self.media_base_url_for(ctrl);
+        const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'_')
+            .remove(b'.')
+            .remove(b'~');
+        let id = percent_encoding::utf8_percent_encode(&track.external_id, PATH_SEGMENT);
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("mime", &track.mime)
+            .finish();
+        format!("{base}/media/radio/{id}?{query}")
+    }
+
     pub(super) async fn build_media_item(
         &self,
         track: &Track,
@@ -1009,16 +1031,16 @@ impl Manager {
         requested_quality: AudioQuality,
     ) -> Result<(MediaItem, AudioQuality)> {
         if track.is_live() {
-            if track.radio_stream_url.is_empty() {
+            if track.external_id.is_empty() {
                 return Err(QueueError::CapabilityUnsupported(
-                    "radio station has no resolved stream URL".into(),
+                    "radio station has no catalog ID".into(),
                 ));
             }
-            check_endpoint_mime(&ctrl.info(), &track.mime)?;
+            check_radio_mime(&ctrl.info(), &track.mime)?;
             return Ok((
                 MediaItem {
                     id: track.id.clone(),
-                    url: track.radio_stream_url.clone(),
+                    url: self.radio_media_url(ctrl.as_ref(), track),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
@@ -1034,11 +1056,7 @@ impl Manager {
         let tc = detect_transcoder();
         let (eff_q, container) =
             resolve_track_quality(requested_quality, track, &info, tc.available());
-        let base = if ctrl.prefer_relative_media() {
-            String::new()
-        } else {
-            self.base_url_for(ctrl.as_ref())
-        };
+        let base = self.media_base_url_for(ctrl.as_ref());
         let artwork_url = if track.artwork_url.starts_with('/') {
             format!("{base}{}", track.artwork_url)
         } else {

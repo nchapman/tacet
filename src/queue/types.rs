@@ -238,9 +238,15 @@ pub(crate) fn normalize_mime(mime: &str) -> String {
         .trim()
         .to_ascii_lowercase();
     match mime.as_str() {
-        "audio/aacp" => "audio/aac".into(),
-        "application/ogg" => "audio/ogg".into(),
-        "audio/mp3" => "audio/mpeg".into(),
+        "audio/aacp" | "audio/aac+" | "audio/x-aac" | "audio/x-aacp" | "audio/adts"
+        | "audio/x-adts" => "audio/aac".into(),
+        "application/ogg" | "audio/x-ogg" => "audio/ogg".into(),
+        "audio/mp3" | "audio/x-mp3" | "audio/mpeg3" | "audio/x-mpeg" | "audio/x-mpeg3" => {
+            "audio/mpeg".into()
+        }
+        "audio/x-flac" => "audio/flac".into(),
+        "audio/x-m4a" | "audio/m4a" => "audio/mp4".into(),
+        "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "audio/wav".into(),
         "application/mpegurl"
         | "application/x-mpegurl"
         | "audio/mpegurl"
@@ -250,23 +256,37 @@ pub(crate) fn normalize_mime(mime: &str) -> String {
     }
 }
 
+fn protocol_mime(protocol: &str) -> &str {
+    // Player protocolInfo can carry MIME parameters (e.g. codecs=opus).
+    let mut fields = protocol.splitn(4, ':').skip(2);
+    match (fields.next(), fields.next()) {
+        (Some(media), Some(_)) => media,
+        _ => protocol,
+    }
+}
+
 pub fn sink_supports_mime(protocols: &[String], mime: &str) -> bool {
     let m = normalize_mime(mime);
     protocols.iter().any(|proto| {
-        // Player codec reports are stored as protocolInfo strings, whose content
-        // format field can still contain MIME parameters (e.g. codecs=opus).
-        let mut fields = proto.splitn(4, ':').skip(2);
-        let media = match (fields.next(), fields.next()) {
-            (Some(media), Some(_)) => media,
-            _ => proto.as_str(),
-        };
-        let p = normalize_mime(media);
-        p == m
-            || (matches!(m.as_str(), "audio/flac" | "audio/x-flac")
-                && matches!(p.as_str(), "audio/flac" | "audio/x-flac"))
-            || (matches!(m.as_str(), "audio/mp4" | "audio/x-m4a")
-                && matches!(p.as_str(), "audio/mp4" | "audio/x-m4a" | "audio/aac"))
+        let p = normalize_mime(protocol_mime(proto));
+        p == m || (m == "audio/mp4" && p == "audio/aac")
     })
+}
+
+pub(crate) fn check_radio_mime(info: &RendererInfo, mime: &str) -> Result<()> {
+    if mime.starts_with("audio/")
+        && (info.sink_protocols.is_empty()
+            || info.sink_protocols.iter().any(|protocol| {
+                let advertised = normalize_mime(protocol_mime(protocol));
+                advertised == mime || matches!(advertised.as_str(), "*" | "*/*" | "audio/*")
+            }))
+    {
+        return Ok(());
+    }
+    Err(QueueError::CapabilityUnsupported(format!(
+        "radio MIME {mime:?} is not supported by zone {:?}",
+        info.name
+    )))
 }
 
 pub fn check_endpoint_mime(info: &RendererInfo, mime: &str) -> Result<()> {

@@ -83,7 +83,7 @@ fn probe_transcoder() -> TranscoderInfo {
     }
 }
 
-fn which_ffmpeg() -> Option<PathBuf> {
+pub(super) fn which_ffmpeg() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let full = dir.join("ffmpeg");
@@ -377,8 +377,7 @@ pub async fn spawn_ffmpeg_stream(
     })?
     .map_err(|_| std::io::Error::other("transcode semaphore closed"))?;
 
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    let mut cmd = ffmpeg_command(ffmpeg_path);
     if input.starts_with("http://") || input.starts_with("https://") {
         cmd.args([
             "-protocol_whitelist",
@@ -394,29 +393,12 @@ pub async fn spawn_ffmpeg_stream(
     {
         cmd.args(["-ss", &format!("{ss:.9}")]);
     }
-    cmd.args([
-        "-i",
-        input,
-        "-threads",
-        "2",
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-sn",
-        "-dn",
-        "-map_metadata",
-        "-1",
-        "-flush_packets",
-        "1",
-    ]);
+    cmd.args(["-i", input]);
+    map_ffmpeg_audio(&mut cmd, "2");
     cmd.args(&spec.filter_args);
     cmd.args(&spec.codec_args);
     cmd.args(&spec.fmt_args);
     cmd.arg("pipe:1");
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::null());
-    cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
     let mut stdout = child
@@ -435,13 +417,11 @@ pub async fn spawn_ffmpeg_stream(
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            stop_ffmpeg(&mut child).await;
             return Err(e);
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            stop_ffmpeg(&mut child).await;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "ffmpeg timed out before producing audio output",
@@ -459,6 +439,37 @@ pub async fn spawn_ffmpeg_stream(
         rx.recv().await.map(|item| (item, rx))
     });
     Ok(axum::body::Body::from_stream(stream))
+}
+
+pub(super) fn ffmpeg_command(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+pub(super) fn map_ffmpeg_audio(cmd: &mut Command, threads: &str) {
+    cmd.args([
+        "-threads",
+        threads,
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map_metadata",
+        "-1",
+        "-flush_packets",
+        "1",
+    ]);
+}
+
+pub(super) async fn stop_ffmpeg(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 async fn read_initial_chunk(
@@ -503,8 +514,7 @@ async fn pump_ffmpeg_stdout(
     }
     commit_transcode_cache(tee, ok).await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    stop_ffmpeg(&mut child).await;
 }
 
 /// Sends the WAV header (if any) and the pre-read first chunk, teeing the chunk to
