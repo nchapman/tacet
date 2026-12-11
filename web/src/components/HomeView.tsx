@@ -4,7 +4,7 @@ import { shelfIcon } from "@/components/shelfIcon";
 import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
-import { AlbumGrid } from "@/components/AlbumShelf";
+import { PagedAlbumShelf } from "@/components/PagedAlbumShelf";
 import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
@@ -23,16 +23,14 @@ interface HomeViewProps {
 
 type ActivityTab = "played" | "added";
 
-const ACTIVITY_ROW_LIMIT = 6;
-const DAILY_PICKS_LIMIT = 6;
-const RELEASES_LIMIT = 6;
-const POPULAR_LIMIT = 6;
+/** Four six-album desktop pages. Page changes only slice this cached result. */
+const HOME_ALBUM_LIMIT = 24;
 /** The server caches the filtered feed for 3h; matching client staleness avoids refetch churn. */
 const RELEASES_STALE_MS = 3 * 60 * 60_000;
 /** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
 const DAILY_PICKS_STALE_MS = 60 * 60_000;
 /** Play events fetched for the Played tab; dedupe by album leaves room to fill the row. */
-const HISTORY_FETCH_LIMIT = 24;
+const HISTORY_FETCH_LIMIT = HOME_ALBUM_LIMIT * 4;
 
 /** Map a play event to the album it belongs to, newest play first, deduped. */
 function albumsFromHistory(
@@ -76,27 +74,27 @@ export const HomeView = memo(function HomeView({
     queryFn: ({ signal }) => tacetClient.getHistory(HISTORY_FETCH_LIMIT, { signal }),
   });
   const recentQuery = useQuery({
-    queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: ACTIVITY_ROW_LIMIT }),
+    queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: HOME_ALBUM_LIMIT }),
     queryFn: ({ signal }) =>
       tacetClient.listLibraryAlbums(
-        { sort: "added", groupVersions: true, limit: ACTIVITY_ROW_LIMIT },
+        { sort: "added", groupVersions: true, limit: HOME_ALBUM_LIMIT },
         { signal },
       ),
   });
   const dailyPicksQuery = useQuery({
-    queryKey: queryKeys.dailyPicks(DAILY_PICKS_LIMIT),
-    queryFn: ({ signal }) => tacetClient.getDailyPicks(DAILY_PICKS_LIMIT, { signal }),
+    queryKey: queryKeys.dailyPicks(HOME_ALBUM_LIMIT),
+    queryFn: ({ signal }) => tacetClient.getDailyPicks(HOME_ALBUM_LIMIT, { signal }),
     staleTime: DAILY_PICKS_STALE_MS,
   });
   const releasesQuery = useQuery({
-    queryKey: queryKeys.recentReleases(RELEASES_LIMIT, session),
-    queryFn: ({ signal }) => tacetClient.getRecentReleases(RELEASES_LIMIT, { signal }),
+    queryKey: queryKeys.recentReleases(HOME_ALBUM_LIMIT, session),
+    queryFn: ({ signal }) => tacetClient.getRecentReleases(HOME_ALBUM_LIMIT, { signal }),
     enabled: qobuzConnected,
     staleTime: RELEASES_STALE_MS,
   });
   const popularQuery = useQuery({
-    queryKey: queryKeys.popularReleases(POPULAR_LIMIT, session),
-    queryFn: ({ signal }) => tacetClient.getPopularReleases(POPULAR_LIMIT, { signal }),
+    queryKey: queryKeys.popularReleases(HOME_ALBUM_LIMIT, session),
+    queryFn: ({ signal }) => tacetClient.getPopularReleases(HOME_ALBUM_LIMIT, { signal }),
     enabled: qobuzConnected,
     staleTime: RELEASES_STALE_MS,
   });
@@ -107,7 +105,7 @@ export const HomeView = memo(function HomeView({
   });
 
   const playedAlbums = useMemo(
-    () => albumsFromHistory(historyQuery.data?.items ?? [], ACTIVITY_ROW_LIMIT),
+    () => albumsFromHistory(historyQuery.data?.items ?? [], HOME_ALBUM_LIMIT),
     [historyQuery.data],
   );
   const addedAlbums: Album[] = recentQuery.data?.items ?? [];
@@ -137,13 +135,14 @@ export const HomeView = memo(function HomeView({
 
         {/* Recent activity — played / added tabs, newest first */}
         {hasActivity && (
-          <section aria-label="Recently" className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2">
-                  <History className="h-4 w-4 text-sky-400" />
-                  <h2 className="text-lg font-semibold tracking-tight text-white">Recently</h2>
-                </div>
+          <PagedAlbumShelf
+            scope={activityTab}
+            title="Recently"
+            icon={<History className="h-4 w-4 text-sky-400" />}
+            albums={activityAlbums}
+            onOpenAlbum={onOpenAlbum}
+            onPlay={onPlay}
+            tabs={
                 <div className="flex items-center gap-1" role="tablist" aria-label="Recent activity filter">
                   {(["played", "added"] as const).map((tab) => (
                     <button
@@ -153,7 +152,7 @@ export const HomeView = memo(function HomeView({
                       aria-selected={activityTab === tab}
                       onClick={() => setActivityTab(tab)}
                       className={cn(
-                        "rounded-full px-3 py-1 text-xs font-semibold uppercase tracking-wide transition-colors cursor-pointer",
+                        "rounded-full px-1 sm:px-3 py-1 text-xs font-semibold uppercase tracking-wide transition-colors cursor-pointer",
                         activityTab === tab
                           ? "bg-white/[0.14] text-white"
                           : "text-muted-foreground hover:text-foreground",
@@ -163,32 +162,19 @@ export const HomeView = memo(function HomeView({
                     </button>
                   ))}
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate("albums")}
-                className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-              >
-                <span>See all</span>
-              </button>
-            </div>
-            <AlbumGrid albums={activityAlbums} onOpenAlbum={onOpenAlbum} onPlay={onPlay} />
-          </section>
+            }
+          />
         )}
 
         {/* Daily picks — one daily-rotating personalized row */}
         {(dailyPicksQuery.data?.items.length ?? 0) > 0 && (
-          <section aria-label="Daily picks" className="space-y-4">
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-violet-400" />
-              <h2 className="text-lg font-semibold tracking-tight text-white">Daily picks</h2>
-            </div>
-            <AlbumGrid
-              albums={dailyPicksQuery.data?.items ?? []}
-              onOpenAlbum={onOpenAlbum}
-              onPlay={onPlay}
-            />
-          </section>
+          <PagedAlbumShelf
+            title="Daily picks"
+            icon={<Sparkles className="h-4 w-4 text-violet-400" />}
+            albums={dailyPicksQuery.data?.items ?? []}
+            onOpenAlbum={onOpenAlbum}
+            onPlay={onPlay}
+          />
         )}
 
         {/* Mixes — playlist-shaped mixes that rotate every day */}
@@ -208,32 +194,24 @@ export const HomeView = memo(function HomeView({
 
         {/* New releases — Qobuz new releases filtered through the user's taste, newest first */}
         {qobuzConnected && (releasesQuery.data?.items.length ?? 0) > 0 && (
-          <section aria-label="New releases for you" className="space-y-4">
-            <div className="flex items-center gap-2">
-              {shelfIcon("new-releases")}
-              <h2 className="text-lg font-semibold tracking-tight text-white">New releases for you</h2>
-            </div>
-            <AlbumGrid
-              albums={releasesQuery.data?.items ?? []}
-              onOpenAlbum={onOpenAlbum}
-              onPlay={onPlay}
-            />
-          </section>
+          <PagedAlbumShelf
+            title="New releases for you"
+            icon={shelfIcon("new-releases")}
+            albums={releasesQuery.data?.items ?? []}
+            onOpenAlbum={onOpenAlbum}
+            onPlay={onPlay}
+          />
         )}
 
         {/* Popular picks — Qobuz's most-streamed chart filtered through the user's taste */}
         {qobuzConnected && (popularQuery.data?.items.length ?? 0) > 0 && (
-          <section aria-label="Popular picks for you" className="space-y-4">
-            <div className="flex items-center gap-2">
-              {shelfIcon("most-streamed")}
-              <h2 className="text-lg font-semibold tracking-tight text-white">Popular picks for you</h2>
-            </div>
-            <AlbumGrid
-              albums={popularQuery.data?.items ?? []}
-              onOpenAlbum={onOpenAlbum}
-              onPlay={onPlay}
-            />
-          </section>
+          <PagedAlbumShelf
+            title="Popular picks for you"
+            icon={shelfIcon("most-streamed")}
+            albums={popularQuery.data?.items ?? []}
+            onOpenAlbum={onOpenAlbum}
+            onPlay={onPlay}
+          />
         )}
 
         {/* Empty library onboarding state */}

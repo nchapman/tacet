@@ -33,7 +33,7 @@ it("switches both release rows without showing or joining the previous account's
   ));
   try {
     for (const key of [queryKeys.recentReleases, queryKeys.popularReleases]) {
-      client.setQueryData(key(6, qobuzSession(first)), row("first account"), { updatedAt: 1 });
+      client.setQueryData(key(24, qobuzSession(first)), row("first account"), { updatedAt: 1 });
     }
     await render(first);
     expect(container.querySelectorAll('[aria-label="Open first account by artist"]')).toHaveLength(2);
@@ -43,7 +43,7 @@ it("switches both release rows without showing or joining the previous account's
     await act(async () => {
       pending.slice(2).forEach(resolve => resolve("second account"));
       pending.slice(0, 2).forEach(resolve => resolve("late first response"));
-      await vi.waitFor(() => expect(client.getQueryData(queryKeys.popularReleases(6, qobuzSession(second)))).toEqual(row("second account")));
+      await vi.waitFor(() => expect(client.getQueryData(queryKeys.popularReleases(24, qobuzSession(second)))).toEqual(row("second account")));
     });
     expect(container.querySelectorAll('[aria-label="Open second account by artist"]')).toHaveLength(2);
     expect(container.textContent).not.toContain("late first response");
