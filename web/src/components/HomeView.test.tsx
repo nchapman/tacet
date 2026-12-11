@@ -56,3 +56,42 @@ it("switches both release rows without showing or joining the previous account's
     vi.unstubAllGlobals();
   }
 });
+
+it.each([1, 2, 3])("mounts and requests just one %i-column page of Home mixes at a time", async columns => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const mixes = Array.from({ length: 6 }, (_, i) => ({
+    id: `day-${i + 1}`, mixNumber: i + 1, source: "daily", artistName: `Artist ${i + 1}`,
+  }));
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    const id = String(url).split("/mixes/")[1];
+    if (id) requests.push(id);
+    return Response.json({ items: [], tracks: [] });
+  });
+  const style = document.head.appendChild(document.createElement("style"));
+  style.textContent = `.grid { grid-template-columns: ${Array(columns).fill("300px").join(" ")}; }`;
+  const client = createQueryClient();
+  client.setQueryData(queryKeys.mixes.list(), { mixes });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter>
+      <HomeView libraryStatus={null} qobuzStatus={null} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />
+    </MemoryRouter></QueryClientProvider>));
+    const next = container.querySelector<HTMLButtonElement>(`[aria-label="Next page of Today's mixes"]`);
+    for (let start = 0; start < mixes.length; start += columns) {
+      expect(Array.from(container.querySelectorAll('[aria-label^="Play Daily mix"]'), el => el.ariaLabel)).toEqual(
+        mixes.slice(start, start + columns).map(mix => `Play Daily mix ${mix.mixNumber}`),
+      );
+      expect(requests).toEqual(mixes.slice(0, start + columns).map(mix => mix.id));
+      if (start + columns < mixes.length) await act(() => next!.click());
+    }
+    expect(next?.getAttribute("aria-disabled")).toBe("true");
+  } finally {
+    await act(() => root.unmount());
+    client.clear();
+    style.remove();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

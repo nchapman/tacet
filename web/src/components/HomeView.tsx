@@ -5,6 +5,7 @@ import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
 import { PagedAlbumShelf } from "@/components/PagedAlbumShelf";
+import { PagedShelf } from "@/components/PagedShelf";
 import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
@@ -179,17 +180,17 @@ export const HomeView = memo(function HomeView({
 
         {/* Mixes — playlist-shaped mixes that rotate every day */}
         {(mixesQuery.data?.mixes.length ?? 0) > 0 && (
-          <section aria-label="Today's mixes" className="space-y-4">
-            <div className="flex items-center gap-2">
-              <Radio className="h-4 w-4 text-emerald-400" />
-              <h2 className="text-lg font-semibold tracking-tight text-white">Today's mixes</h2>
-            </div>
-            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-5">
-              {(mixesQuery.data?.mixes ?? []).map((mix) => (
-                <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />
-              ))}
-            </div>
-          </section>
+          <PagedShelf
+            title="Today's mixes"
+            icon={<Radio className="h-4 w-4 text-emerald-400" />}
+            items={mixesQuery.data?.mixes ?? []}
+            fallbackColumns={3}
+            renderPage={page => (
+              <div className="grid grid-cols-1 @min-[37.25rem]:grid-cols-2 @min-[56.5rem]:grid-cols-3 gap-5">
+                {page.map(mix => <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />)}
+              </div>
+            )}
+          />
         )}
 
         {/* New releases — Qobuz new releases filtered through the user's taste, newest first */}

@@ -16,8 +16,8 @@ use rand::RngExt;
 use rand::SeedableRng;
 use tacet_rec::RecommenderEngine;
 
-/// Number of mixes generated per day.
-pub const DAILY_MIX_COUNT: usize = 3;
+/// Maximum number of mixes generated per day.
+pub const DAILY_MIX_COUNT: usize = 6;
 /// Candidates considered per exploration direction before the seeded draw.
 const MIX_TOP_WINDOW: usize = 8;
 
@@ -63,7 +63,6 @@ pub fn generate(
     }
 
     let mut out: Vec<DailyMixSeed> = Vec::new();
-    let mut used_keys: Vec<String> = Vec::new();
 
     // Mix 1: current rotation — seeded pick among the top recently-played artists.
     let mut recent: Vec<(String, String)> = Vec::new(); // (key, display name), recency order
@@ -92,54 +91,54 @@ pub fn generate(
                 .unwrap_or_default(),
             artist_name: name,
         });
-        used_keys.push(key);
     }
 
     // Detours: taste centers far from the recent centroid anchor exploration mixes.
     let profile = svc.taste_profile();
-    let mut centers: Vec<Vec<f32>> = Vec::new();
-    if let Some(rc) = crate::dailypicks::recent_listening_centroid(engine, &seeds.seed_tracks)
-        .filter(|v| v.iter().any(|x| *x != 0.0))
-    {
-        centers.extend(
-            profile
-                .as_deref()
-                .map(|p| {
-                    crate::dailypicks::select_spread_centroids(
-                        &p.centers,
-                        DAILY_MIX_COUNT - 1,
-                        Some(&rc),
-                    )
-                })
-                .unwrap_or_default(),
+    let recent_center = crate::dailypicks::recent_listening_centroid(engine, &seeds.seed_tracks)
+        .filter(|v| v.iter().any(|x| *x != 0.0));
+    if let Some(profile) = profile.as_deref() {
+        let centers = crate::dailypicks::select_spread_centroids(
+            &profile.centers,
+            DAILY_MIX_COUNT - out.len(),
+            recent_center.as_deref(),
         );
-    } else {
-        centers.extend(
-            profile
-                .as_deref()
-                .map(|p| {
-                    crate::dailypicks::select_spread_centroids(&p.centers, DAILY_MIX_COUNT, None)
-                })
-                .unwrap_or_default(),
-        );
+        append_detours(&mut out, &pool, &centers, &mut rng);
     }
+    out
+}
 
-    for center in centers {
-        if out.len() >= DAILY_MIX_COUNT {
+fn append_detours<R: rand::Rng>(
+    out: &mut Vec<DailyMixSeed>,
+    pool: &[ArtistEmbedding],
+    centers: &[Vec<f32>],
+    rng: &mut R,
+) {
+    let mut used_keys: Vec<_> = out
+        .iter()
+        .map(|s| norm_artist_key(&s.artist_name))
+        .collect();
+    // Visit every direction before revisiting any, preserving the initial seeded draws.
+    while out.len() < DAILY_MIX_COUNT {
+        let before = out.len();
+        for center in centers {
+            let Some(pick) = draw_nearest_artist(pool, center, &used_keys, rng) else {
+                continue;
+            };
+            used_keys.push(pick.key);
+            out.push(DailyMixSeed {
+                mix_number: out.len() + 1,
+                artist_name: pick.name,
+                artwork_url: pick.artwork_url,
+            });
+            if out.len() == DAILY_MIX_COUNT {
+                return;
+            }
+        }
+        if out.len() == before {
             break;
         }
-        let Some(pick) = draw_nearest_artist(&pool, &center, &used_keys, &mut rng) else {
-            continue;
-        };
-        out.push(DailyMixSeed {
-            mix_number: out.len() + 1,
-            artist_name: pick.name,
-            artwork_url: pick.artwork_url,
-        });
-        used_keys.push(pick.key);
     }
-
-    out
 }
 
 /// Average embedding per library artist over their embedded albums, artwork from the first
@@ -261,6 +260,71 @@ fn norm_artist_key(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detour_shelf(pool_size: usize, centers: &[Vec<f32>]) -> Vec<DailyMixSeed> {
+        let pool: Vec<_> = (0..pool_size)
+            .map(|i| ArtistEmbedding {
+                name: format!("Artist {i}"),
+                key: format!("artist {i}"),
+                embedding: vec![1.0; 1 + i % 2],
+                count: 1,
+                artwork_url: String::new(),
+            })
+            .collect();
+        let mut out = vec![DailyMixSeed {
+            mix_number: 1,
+            artist_name: "Artist 0".into(),
+            artwork_url: String::new(),
+        }];
+        append_detours(
+            &mut out,
+            &pool,
+            centers,
+            &mut rand::rngs::StdRng::seed_from_u64(42),
+        );
+        out
+    }
+
+    #[test]
+    fn revisits_centers_in_order_to_fill_six_distinct_mixes() {
+        let centers = [vec![1.0], vec![1.0, 1.0]];
+        let shelf = detour_shelf(16, &centers);
+        assert_eq!(shelf.len(), 6);
+        let mut names = std::collections::HashSet::new();
+        for (i, mix_seed) in shelf.iter().enumerate() {
+            assert_eq!(mix_seed.mix_number, i + 1);
+            assert!(names.insert(&mix_seed.artist_name));
+            if i > 0 {
+                let artist: usize = mix_seed
+                    .artist_name
+                    .strip_prefix("Artist ")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(artist % 2, (i - 1) % 2);
+            }
+        }
+        let replay = detour_shelf(16, &centers);
+        assert!(
+            shelf
+                .iter()
+                .zip(replay)
+                .all(|(a, b)| a.artist_name == b.artist_name)
+        );
+    }
+
+    #[test]
+    fn exhausted_or_missing_centers_do_not_pad_the_shelf() {
+        let shelf = detour_shelf(4, &[vec![1.0]]);
+        assert_eq!(
+            shelf
+                .iter()
+                .map(|s| s.artist_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Artist 0", "Artist 2"]
+        );
+        assert_eq!(detour_shelf(4, &[]).len(), 1);
+    }
 
     #[test]
     fn norm_artist_key_trims_and_lowercases() {
