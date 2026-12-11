@@ -13,8 +13,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::io::ReaderStream;
 
+use crate::queue::AudioQuality;
+
 use super::radio_input::{self, HLS_SEGMENT_TIMEOUT, RadioInput, RadioInputKind};
-use super::transcode::{ffmpeg_command, map_ffmpeg_audio, stop_ffmpeg, which_ffmpeg};
+use super::transcode::{
+    TranscodeSpec, build_lossy_spec, detect_transcoder, ffmpeg_command, map_ffmpeg_audio,
+    stop_ffmpeg, which_ffmpeg,
+};
 
 // Live connections can hold a slot for hours. Never borrow song transcode permits.
 static RADIO_LISTENERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
@@ -32,7 +37,7 @@ pub enum RadioRelayKind {
     Playlist,
 }
 
-/// Only HLS requires FFmpeg; no encoder is needed for radio.
+/// HLS passthrough needs FFmpeg for remuxing but does not need an encoder.
 pub fn radio_hls_available() -> bool {
     RADIO_FFMPEG.is_some()
 }
@@ -50,14 +55,64 @@ pub async fn relay_radio(url: &str, kind: RadioRelayKind, mime: &str) -> io::Res
             HLS_IDLE_TIMEOUT,
         ),
     };
-    let permit = Arc::clone(&RADIO_LISTENERS)
-        .try_acquire_owned()
-        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "radio relay capacity saturated"))?;
+    let permit = listener_permit()?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let input = timeout_at(deadline, radio_input::open(url, kind, mime))
         .await
         .map_err(|_| timed_out("radio input timed out opening the station"))??;
     start_relay(cmd, input, permit, deadline, idle_timeout).await
+}
+
+fn radio_transcode_container(container: &str) -> bool {
+    matches!(container, "ogg" | "webm" | "mp4" | "adts")
+}
+
+pub(crate) fn radio_transcode_available(container: &str) -> bool {
+    radio_transcode_container(container) && detect_transcoder().available()
+}
+
+/// Starts a pipe-only transcode of direct radio audio. A prior probe does not
+/// authorize encoding: this connection must independently confirm the rate.
+pub(crate) async fn relay_radio_transcoded(
+    url: &str,
+    mime: &str,
+    quality: AudioQuality,
+    container: &str,
+) -> io::Result<Body> {
+    let target = quality.lossy_bitrate_kbps().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "radio transcode requires a lossy quality",
+        )
+    })?;
+    if !radio_transcode_container(container) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported radio transcode container",
+        ));
+    }
+    let permit = listener_permit()?;
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let (input, demuxer) = timeout_at(deadline, radio_input::open_above_bitrate(url, mime, target))
+        .await
+        .map_err(|_| timed_out("radio input timed out opening the station"))??;
+    let info = detect_transcoder();
+    let path = info
+        .ffmpeg_path
+        .as_deref()
+        .filter(|_| info.available())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "radio transcoder unavailable")
+        })?;
+    let spec = build_lossy_spec(quality.as_str(), target, container, false, info);
+    let cmd = radio_transcode_command(path, demuxer, container, &spec);
+    start_relay(Some(cmd), input, permit, deadline, IDLE_TIMEOUT).await
+}
+
+fn listener_permit() -> io::Result<OwnedSemaphorePermit> {
+    Arc::clone(&RADIO_LISTENERS)
+        .try_acquire_owned()
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "radio relay capacity saturated"))
 }
 
 fn radio_ffmpeg() -> io::Result<&'static Path> {
@@ -70,13 +125,42 @@ fn radio_ffmpeg() -> io::Result<&'static Path> {
 }
 
 fn radio_command(ffmpeg: &Path) -> Command {
+    let mut cmd = radio_pipe_command(ffmpeg, "aac,mpegts");
+    // The MPEG-TS input may carry timed ID3; map only its AAC audio.
+    map_ffmpeg_audio(&mut cmd, "1");
+    cmd.args(["-c:a", "copy", "-f", "adts", "pipe:1"]);
+    cmd
+}
+
+fn radio_transcode_command(
+    ffmpeg: &Path,
+    demuxer: &str,
+    container: &str,
+    spec: &TranscodeSpec,
+) -> Command {
+    let mut cmd = radio_pipe_command(ffmpeg, demuxer);
+    map_ffmpeg_audio(&mut cmd, "1");
+    cmd.args(&spec.filter_args)
+        .args(&spec.codec_args)
+        .args(&spec.fmt_args);
+    // Bound muxer buffering for live input that may never reach EOF.
+    match container {
+        "mp4" => cmd.args(["-frag_duration", "1000000"]),
+        "webm" => cmd.args(["-live", "1", "-cluster_time_limit", "1000"]),
+        _ => &mut cmd,
+    };
+    cmd.arg("pipe:1");
+    cmd
+}
+
+fn radio_pipe_command(ffmpeg: &Path, demuxers: &str) -> Command {
     let mut cmd = ffmpeg_command(ffmpeg);
-    // Rust handles every network request and validates segments before they reach FFmpeg.
+    // Rust handles all network requests and validates the audio input.
     cmd.stdin(Stdio::piped()).args([
         "-protocol_whitelist",
         "pipe",
         "-format_whitelist",
-        "aac,mpegts",
+        demuxers,
         "-probesize",
         "32768",
         "-analyzeduration",
@@ -84,9 +168,6 @@ fn radio_command(ffmpeg: &Path) -> Command {
         "-i",
         "pipe:0",
     ]);
-    // The MPEG-TS input may carry timed ID3; map only its AAC audio.
-    map_ffmpeg_audio(&mut cmd, "1");
-    cmd.args(["-c:a", "copy", "-f", "adts", "pipe:1"]);
     cmd
 }
 
@@ -101,7 +182,7 @@ async fn start_relay(
     let (finished, result) = oneshot::channel();
     tokio::spawn(async move {
         let end = match cmd {
-            Some(cmd) => relay_hls(cmd, input, &tx, deadline, idle_timeout).await,
+            Some(cmd) => relay_ffmpeg(cmd, input, &tx, deadline, idle_timeout).await,
             None => tokio::select! {
                 biased;
                 _ = tx.closed() => Ok(()),
@@ -128,7 +209,7 @@ async fn start_relay(
     ))
 }
 
-async fn relay_hls(
+async fn relay_ffmpeg(
     mut cmd: Command,
     input: RadioInput,
     tx: &mpsc::Sender<Bytes>,
@@ -170,7 +251,7 @@ async fn relay_result(result: oneshot::Receiver<io::Result<()>>) -> io::Result<(
 async fn feed_input(mut stdin: ChildStdin, mut input: RadioInput) -> io::Result<()> {
     while let Some(chunk) = input.next().await {
         match stdin.write_all(&chunk?).await {
-            // Let the output pump drain buffered AAC and report FFmpeg's exit status.
+            // Let the output pump drain buffered audio and report FFmpeg's exit status.
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
             result => result?,
         }

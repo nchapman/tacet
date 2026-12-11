@@ -320,26 +320,37 @@ paths:
       - name: mime
         in: query
         required: true
-        description: Canonical output MIME bound when the station was queued. Must still be offered by the station.
+        description: Canonical source MIME bound when the station was queued. Must still be offered by the station.
         schema: { type: string, enum: [audio/mpeg, audio/aac, audio/mp4, audio/flac, audio/ogg, audio/wav] }
+      - name: q
+        in: query
+        description: Lossy bitrate preset. Requires `c` and a direct, non-WAV audio source.
+        schema: { type: string, enum: [opus_96, opus_128, opus_160, opus_256] }
+      - name: c
+        in: query
+        description: Output container. Requires `q`. ADTS carries AAC; the other containers carry Opus.
+        schema: { type: string, enum: [ogg, webm, mp4, adts] }
     get:
-      summary: Relay a live catalog station in the requested audio format
+      summary: Relay a live catalog station
       description: >
-        Tacet tries a bounded set of public candidates for the requested MIME only.
-        Direct audio and audio resolved from supported PLS/M3U wrappers are passed
-        through unchanged. For HLS, Tacet copies AAC audio into an ADTS stream using
-        FFmpeg without re-encoding. Range and conditional headers are ignored; the
-        stream has no fixed length and is not seekable or cacheable.
+        Tacet tries a bounded set of public candidates for the requested source MIME only.
+        Without `q` and `c`, direct audio and audio resolved from supported PLS/M3U
+        wrappers are passed through unchanged, and HLS AAC is remuxed to ADTS without
+        re-encoding. With `q` and `c`, Tacet encodes only direct audio whose actual
+        upstream connection confirms an ICY bitrate strictly above the preset. If no
+        candidate qualifies or starts, the request fails rather than returning a different
+        output MIME. Range and conditional headers are ignored; the stream has no fixed
+        length and is not seekable or cacheable.
       responses:
         "200":
-          description: Live radio stream in the requested MIME.
+          description: Live radio stream with Content-Type for the actual output.
           headers:
             Cache-Control: { schema: { type: string, const: no-store } }
             Accept-Ranges: { schema: { type: string, const: none } }
             transferMode.dlna.org: { schema: { type: string, const: Streaming } }
             contentFeatures.dlna.org:
               schema: { type: string }
-              description: DLNA features for non-seekable streaming without transcoding.
+              description: DLNA features for non-seekable streaming, including the conversion indicator.
           content:
             audio/mpeg:
               schema: { type: string, format: binary }
@@ -353,6 +364,8 @@ paths:
               schema: { type: string, format: binary }
             audio/wav:
               schema: { type: string, format: binary }
+            audio/webm:
+              schema: { type: string, format: binary }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
@@ -361,22 +374,22 @@ paths:
         "504": { $ref: "#/components/responses/ErrorResponse" }
     head:
       summary: Check the catalog entry and radio relay availability
-      description: Does not open a station stream or start an FFmpeg process.
+      description: Does not open a station stream, verify its bitrate, or start encoding.
       responses:
         "200":
-          description: The catalog has an available candidate for the requested MIME.
+          description: The catalog has a matching candidate and the requested relay mode is available.
           headers:
             Cache-Control: { schema: { type: string, const: no-store } }
             Accept-Ranges: { schema: { type: string, const: none } }
             transferMode.dlna.org: { schema: { type: string, const: Streaming } }
             contentFeatures.dlna.org:
               schema: { type: string }
-              description: DLNA features for non-seekable streaming without transcoding.
-        "400": { description: Invalid station ID or missing or invalid MIME. }
+              description: DLNA features for non-seekable streaming, including the conversion indicator.
+        "400": { description: Invalid station ID, MIME, or transcode parameters. }
         "404": { description: Station not found. }
         "422": { description: No supported candidate for the requested MIME. }
         "502": { description: Catalog unavailable. }
-        "503": { description: The MIME requires HLS relay and FFmpeg is unavailable. }
+        "503": { description: The required HLS relay or lossy encoder is unavailable. }
         "504": { description: Catalog or startup deadline exceeded. }
   /api/v1/radio/preview:
     post:
@@ -1557,7 +1570,7 @@ components:
       required: [id, source, title, artist, album, durationSec, mime, ext, available, inLibrary]
       properties:
         id: { type: string, description: "Opaque provider-prefixed ID (local:..., qobuz:..., or radio:...)" }
-        source: { type: string, description: Live radio tracks have source `radio` and carry the selected relay MIME. }
+        source: { type: string, description: Live radio tracks have source `radio` and carry the selected source MIME, not the encoded output MIME. }
         sourceType: { type: string, enum: [local, remote] }
         provider: { type: string }
         externalId: { type: string }
@@ -1572,6 +1585,10 @@ components:
         year: { type: integer }
         durationSec: { type: integer, description: 0 for live radio (unknown duration) }
         mime: { type: string }
+        radioBitrateKbps:
+          type: integer
+          minimum: 1
+          description: Optional source bitrate observed from the selected direct radio stream's ICY headers. Not the output bitrate.
         ext: { type: string }
         size: { type: integer }
         sampleRate: { type: integer }
@@ -1872,10 +1889,12 @@ components:
           required: [type, stationId]
           description: >
             A live internet radio station from the published catalog. Tacet binds one
-            relay MIME supported by the zone, independent of the zone's quality preset.
-            Returns 422 if no compatible MIME is offered, or 503 if every compatible
-            choice requires HLS relay and FFmpeg is unavailable. Transfers must support
-            the bound MIME. Radio items are not saved across server restarts.
+            source MIME and normally passes it through. A supported lossy zone preset
+            can encode direct audio when an ICY bitrate probe establishes a strictly
+            higher source bitrate. Preset changes do not restart a loaded station.
+            Returns 422 if no compatible output is available, or 503 if every compatible
+            choice requires unavailable HLS relay. Transfers use the target's preset and
+            capabilities with the same bound source MIME. Radio items are not persisted.
           properties:
             type: { const: radio }
             stationId: { type: string, minLength: 1, description: Station ID from GET /api/v1/radio/catalog, not a stream URL. }
@@ -1956,7 +1975,7 @@ components:
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
         activeQuality:
           $ref: "#/components/schemas/AudioQuality"
-          description: Active playback quality. Live radio uses Original and ignores the zone quality preset.
+          description: Effective quality of the loaded media. Live radio uses Original unless a lossy radio transcode was selected.
         shuffle: { type: boolean }
         repeat: { $ref: "#/components/schemas/RepeatMode" }
     RegisterPlayerRequest:
@@ -2074,7 +2093,7 @@ components:
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
         activeQuality:
           $ref: "#/components/schemas/AudioQuality"
-          description: Active playback quality. Live radio uses Original and ignores the zone quality preset.
+          description: Effective quality of the loaded media. Live radio uses Original unless a lossy radio transcode was selected.
         shuffle: { type: boolean }
         repeat: { $ref: "#/components/schemas/RepeatMode" }
     ErrorEnvelope:

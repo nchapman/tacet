@@ -425,7 +425,7 @@ async fn radio_head_validates_without_opening_station_and_get_falls_back_only_wi
     )
     .await;
 
-    let target = "/media/radio/test-fm?mime=audio%2Faac&url=http://127.0.0.1/evil&q=wav&seek=30";
+    let target = "/media/radio/test-fm?mime=audio%2Faac&url=http://127.0.0.1/evil&seek=30";
     let head = media_request(&app, Method::HEAD, target).await;
     assert_live_headers(&head, "audio/aac");
     assert!(to_bytes(head.into_body(), 0).await.unwrap().is_empty());
@@ -637,4 +637,184 @@ async fn missing_ffmpeg_disables_only_hls_candidates() {
     assert_eq!(head.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(to_bytes(head.into_body(), 0).await.unwrap().is_empty());
     ack.abort();
+}
+
+#[tokio::test]
+async fn radio_resolution_probes_only_one_eligible_source_and_ignores_station_bitrate() {
+    let mut fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    fixture["stations"][0]["urls"] = serde_json::json!([
+        "https://radio.example.com/high.mp3",
+        "https://radio.example.com/unknown.aac",
+        "https://radio.example.com/mirror.aac",
+        "https://radio.example.com/live.wav"
+    ]);
+    fixture["stations"][0]["radiobrowser"] = serde_json::json!({"codec":"MP3", "bitrate":320});
+    let fixture = fixture.to_string();
+    let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
+    let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+    drop(app);
+    let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
+    radio.test_transcode_available = Some(true);
+    let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    radio.test_probe = Some(Box::new({
+        let probes = Arc::clone(&probes);
+        move |url, mime| {
+            probes.lock().unwrap().push(mime.to_owned());
+            url.ends_with("/high.mp3").then_some(160)
+        }
+    }));
+    let aac_only = RendererInfo {
+        sink_protocols: vec!["http-get:*:audio/aac:*".into()],
+        ..Default::default()
+    };
+    for quality in [
+        AudioQuality::Original,
+        AudioQuality::Wav,
+        AudioQuality::Opus96,
+    ] {
+        let track = radio
+            .queue_track("test-fm", &aac_only, quality)
+            .await
+            .unwrap();
+        assert_eq!(track.mime, "audio/aac");
+        assert_eq!(track.radio_bitrate_kbps, None);
+    }
+    // Preferred AAC has no evidence: don't try a mirror or switch to higher-rate MP3.
+    assert_eq!(*probes.lock().unwrap(), ["audio/aac"]);
+
+    let opus_only = RendererInfo {
+        kind: "player".into(),
+        sink_protocols: vec!["audio/webm; codecs=opus".into()],
+        ..Default::default()
+    };
+    let track = radio
+        .queue_track("test-fm", &opus_only, AudioQuality::Opus128)
+        .await
+        .unwrap();
+    assert_eq!(track.mime, "audio/mpeg");
+    assert_eq!(track.radio_bitrate_kbps, Some(160));
+    assert_eq!(track.sample_rate, 0);
+    assert_eq!(
+        serde_json::to_value(&track).unwrap()["radioBitrateKbps"],
+        160
+    );
+    let err = radio
+        .queue_track("test-fm", &opus_only, AudioQuality::Opus160)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "CAPABILITY_UNSUPPORTED");
+
+    let wav_and_opus = RendererInfo {
+        sink_protocols: vec!["audio/wav".into(), "audio/webm; codecs=opus".into()],
+        ..opus_only.clone()
+    };
+    let track = radio
+        .queue_track("test-fm", &wav_and_opus, AudioQuality::Opus128)
+        .await
+        .unwrap();
+    assert_eq!(track.mime, "audio/wav");
+    assert_eq!(track.radio_bitrate_kbps, None);
+    radio.test_transcode_available = Some(false);
+    assert!(
+        radio
+            .queue_track("test-fm", &opus_only, AudioQuality::Opus96)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        *probes.lock().unwrap(),
+        ["audio/aac", "audio/mpeg", "audio/mpeg"]
+    );
+}
+
+#[tokio::test]
+async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_audio() {
+    let mut fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    fixture["stations"][0]["urls"] = serde_json::json!([
+        "https://radio.example.com/changed.mp3",
+        "https://radio.example.com/fallback.mp3",
+        "https://radio.example.com/other.aac",
+        "https://radio.example.com/listen.m3u",
+        "https://radio.example.com/live.m3u8"
+    ]);
+    fixture["stations"][0]["radiobrowser"] = serde_json::json!({"codec":"MP3", "bitrate":320});
+    let fixture = fixture.to_string();
+    let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
+    let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+    drop(app);
+    let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
+    radio.test_transcode_available = Some(true);
+    radio.test_probe = Some(Box::new(|_, _| {
+        panic!("relay should verify on the actual GET")
+    }));
+    radio.test_relay = Some(Box::new(|_, _, _| {
+        panic!("must not fall back to passthrough")
+    }));
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    radio.test_transcode = Some(Box::new({
+        let attempts = Arc::clone(&attempts);
+        move |url, mime, quality, container| {
+            assert_eq!(mime, "audio/mpeg");
+            assert_eq!(container, "adts");
+            attempts
+                .lock()
+                .unwrap()
+                .push(url.rsplit('/').next().unwrap().to_owned());
+            if url.ends_with("/fallback.mp3") && quality == AudioQuality::Opus96 {
+                Ok(Body::from("encoded AAC"))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "bitrate no longer above target",
+                ))
+            }
+        }
+    }));
+    let app = build_router(state);
+    let target = "/media/radio/test-fm?mime=audio/mpeg&q=opus_96&c=adts";
+    let head = media_request(&app, Method::HEAD, target).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[header::CONTENT_TYPE], "audio/aac");
+    assert_eq!(
+        head.headers()["contentfeatures.dlna.org"],
+        DLNA_FEATURES_TRANSCODED
+    );
+    assert!(attempts.lock().unwrap().is_empty());
+    assert!(to_bytes(head.into_body(), 0).await.unwrap().is_empty());
+
+    for query in [
+        "mime=audio/mpeg&q=opus_96",
+        "mime=audio/mpeg&c=adts",
+        "mime=audio/mpeg&q=wav&c=adts",
+        "mime=audio/wav&q=opus_96&c=adts",
+        "mime=audio/mpeg&q=opus_96&c=wav",
+    ] {
+        let invalid =
+            media_request(&app, Method::GET, &format!("/media/radio/test-fm?{query}")).await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+    let response = media_request(&app, Method::GET, target).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/aac");
+    assert_eq!(response.headers()[header::ACCEPT_RANGES], "none");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()["contentfeatures.dlna.org"],
+        DLNA_FEATURES_TRANSCODED
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), 20).await.unwrap(),
+        "encoded AAC"
+    );
+    let response = media_request(&app, Method::GET, &target.replace("opus_96", "opus_128")).await;
+    assert_error(
+        response,
+        StatusCode::BAD_GATEWAY,
+        "RADIO_STREAM_UNAVAILABLE",
+    )
+    .await;
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        ["changed.mp3", "fallback.mp3", "changed.mp3", "fallback.mp3"]
+    );
 }

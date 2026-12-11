@@ -33,6 +33,17 @@ impl Format {
         })
     }
 
+    pub(super) fn ffmpeg_demuxer(self) -> &'static str {
+        match self {
+            Self::Mpeg => "mp3",
+            Self::Aac => "aac",
+            Self::Mp4 => "mov",
+            Self::Flac => "flac",
+            Self::Ogg => "ogg",
+            Self::Wav => "wav",
+        }
+    }
+
     // This is a startup guard, not a decoder. Check the declared container before
     // releasing any bytes, even if an upstream incorrectly labels an error page.
     fn matches_prefix(self, bytes: &[u8]) -> Option<bool> {

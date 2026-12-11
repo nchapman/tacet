@@ -100,10 +100,10 @@ describe("buildSignalPath", () => {
     [" Audio/AAC; charset=binary", "AAC"],
     ["application/octet-stream", "Stream format unknown"],
     ["", "Stream format unknown"],
-  ])("uses the radio stream format (%s) without inferring playback quality", (mime, detail) => {
+  ])("relays the radio stream (%s) when lossy quality is configured but not active", (mime, detail) => {
     const { pathStatus, stages } = buildSignalPath({
       track: { ...radioTrack, mime },
-      zone: makeZone({ activeQuality: "opus_160" }),
+      zone: makeZone({ audioQuality: "opus_160", activeQuality: "original" }),
       isBrowserActive: true,
       localOutput: { deviceName: "Built-in Speakers", exclusive: false },
     });
@@ -113,6 +113,32 @@ describe("buildSignalPath", () => {
     expect(stages.slice(1).map(({ title }) => title)).toEqual([
       "Server Relay", "HTTP Audio Stream", "OS Mixer", "Built-in Speakers",
     ]);
+    expect(stages[1].detail).toBe("Tacet serves the live stream");
+    expect(stages[1].meta).toBeUndefined();
+  });
+
+  it.each([
+    ["audio/opus", "Opus"],
+    ["audio/aac", "AAC"],
+  ])("shows a live %s encode when the zone reports active lossy quality", (protocol, codec) => {
+    const { pathStatus, stages } = buildSignalPath({
+      track: radioTrack,
+      zone: makeZone({
+        audioQuality: "opus_256",
+        activeQuality: "opus_128",
+        renderer: { ...makeZone().renderer, sinkProtocols: [protocol] },
+      }),
+      isBrowserActive: false,
+      streamMode: "direct",
+    });
+
+    expect(pathStatus.label).toBe("Transcoded");
+    expect(stages.map(({ title }) => title)).toEqual([
+      "Internet Radio", "Server Relay", "OpenHome Media", "WiiM Pro",
+    ]);
+    expect(stages[0].meta).toBeUndefined();
+    expect(stages[1]).toMatchObject({ detail: `Live ${codec} encode`, meta: "128 kbps", accent: "amber" });
+    expect(stages[2].detail).toBe("Live stream");
   });
 
   it("builds a lossless hi-res path for local FLAC over OpenHome", () => {

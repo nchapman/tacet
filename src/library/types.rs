@@ -106,6 +106,9 @@ pub struct Track {
     pub channels: i32,
     #[serde(default)]
     pub mime: String,
+    /// Transient ICY bitrate evidence for the selected direct radio stream.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub radio_bitrate_kbps: Option<u32>,
     #[serde(default)]
     pub ext: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]

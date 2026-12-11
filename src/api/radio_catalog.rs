@@ -12,9 +12,14 @@ use serde::de::IgnoredAny;
 use tokio::sync::Mutex;
 
 use crate::library::Track;
-use crate::media::{RadioRelayKind, radio_hls_available, relay_radio};
-use crate::queue::{QueueError, check_radio_mime};
-use crate::upnp::{DLNA_FEATURES_STREAMING, RendererInfo};
+use crate::media::{
+    RadioRelayKind, probe_radio_bitrate, radio_hls_available, radio_transcode_available,
+    relay_radio, relay_radio_transcoded,
+};
+use crate::queue::{
+    AudioQuality, QueueError, check_radio_mime, radio_lossy_container, transcoded_mime,
+};
+use crate::upnp::{DLNA_FEATURES_STREAMING, DLNA_FEATURES_TRANSCODED, RendererInfo};
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult};
@@ -26,6 +31,7 @@ const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
 const FAILURE_TTL: Duration = Duration::from_secs(15);
 const RADIO_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+const RADIO_TRANSCODE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const RADIO_HLS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(9);
 const RADIO_START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -40,6 +46,18 @@ type TestRelay = Box<
         + Sync,
 >;
 
+#[cfg(test)]
+type TestProbe = Box<dyn Fn(&str, &str) -> Option<u32> + Send + Sync>;
+#[cfg(test)]
+type TestTranscode =
+    Box<dyn Fn(&str, &str, AudioQuality, &str) -> std::io::Result<Body> + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct RadioTranscode {
+    quality: AudioQuality,
+    container: &'static str,
+}
+
 pub(super) struct RadioCatalog {
     http: reqwest::Client,
     url: String,
@@ -48,6 +66,12 @@ pub(super) struct RadioCatalog {
     test_relay: Option<TestRelay>,
     #[cfg(test)]
     test_hls_available: Option<bool>,
+    #[cfg(test)]
+    test_probe: Option<TestProbe>,
+    #[cfg(test)]
+    test_transcode: Option<TestTranscode>,
+    #[cfg(test)]
+    test_transcode_available: Option<bool>,
 }
 
 struct CachedCatalog {
@@ -113,6 +137,12 @@ impl RadioCatalog {
             test_relay: None,
             #[cfg(test)]
             test_hls_available: None,
+            #[cfg(test)]
+            test_probe: None,
+            #[cfg(test)]
+            test_transcode: None,
+            #[cfg(test)]
+            test_transcode_available: None,
         }
     }
 
@@ -124,25 +154,64 @@ impl RadioCatalog {
         radio_hls_available()
     }
 
+    fn transcode_available(&self, container: &str) -> bool {
+        #[cfg(test)]
+        if let Some(available) = self.test_transcode_available {
+            return available;
+        }
+        radio_transcode_available(container)
+    }
+
+    async fn probe(&self, candidate: &stations::Candidate) -> Option<u32> {
+        #[cfg(test)]
+        if let Some(probe) = &self.test_probe {
+            return probe(candidate.url.as_str(), candidate.mime);
+        }
+        probe_radio_bitrate(candidate.url.as_str(), candidate.mime).await
+    }
+
     pub(super) async fn queue_track(
         &self,
         station_id: &str,
         renderer: &RendererInfo,
+        quality: AudioQuality,
     ) -> ApiResult<Track> {
         let mut station = self.resolve_station(station_id).await?;
         let mut needs_ffmpeg = false;
-        for candidate in &station.candidates {
+        let passthrough = station.candidates.iter().find(|candidate| {
             if check_radio_mime(renderer, candidate.mime).is_err() {
-                continue;
+                return false;
             }
-            if matches!(candidate.kind, RadioRelayKind::Hls) && !self.hls_available() {
+            if candidate.kind == RadioRelayKind::Hls && !self.hls_available() {
                 needs_ffmpeg = true;
-                continue;
+                return false;
             }
-            station.track.mime = candidate.mime.into();
-            return Ok(station.track);
+            true
+        });
+        let can_encode =
+            radio_lossy_container(renderer, quality).is_some_and(|c| self.transcode_available(c));
+        // Probe only the already preferred passthrough, or one direct source when
+        // encoding is the only way to make the station playable on this zone.
+        if can_encode
+            && let Some(candidate) = passthrough
+                .or_else(|| station.candidates.iter().find(|c| c.can_encode()))
+                .filter(|c| c.can_encode())
+        {
+            station.track.radio_bitrate_kbps = self.probe(candidate).await;
+            if quality.lossy_bitrate_kbps().is_some_and(|target| {
+                station
+                    .track
+                    .radio_bitrate_kbps
+                    .is_some_and(|source| source > target)
+            }) {
+                station.track.mime = candidate.mime.into();
+                return Ok(station.track);
+            }
         }
-        if needs_ffmpeg {
+        if let Some(candidate) = passthrough {
+            station.track.mime = candidate.mime.into();
+            Ok(station.track)
+        } else if needs_ffmpeg {
             Err(radio_hls_unavailable())
         } else {
             Err(QueueError::CapabilityUnsupported(format!(
@@ -153,7 +222,31 @@ impl RadioCatalog {
         }
     }
 
-    async fn start_candidate(&self, candidate: &stations::Candidate) -> std::io::Result<Body> {
+    async fn start_candidate(
+        &self,
+        candidate: &stations::Candidate,
+        transcode: Option<RadioTranscode>,
+    ) -> std::io::Result<Body> {
+        if let Some(spec) = transcode {
+            // The relay verifies ICY evidence on the actual connection before
+            // encoding. Failover candidates must also pass that check themselves.
+            #[cfg(test)]
+            if let Some(relay) = &self.test_transcode {
+                return relay(
+                    candidate.url.as_str(),
+                    candidate.mime,
+                    spec.quality,
+                    spec.container,
+                );
+            }
+            return relay_radio_transcoded(
+                candidate.url.as_str(),
+                candidate.mime,
+                spec.quality,
+                spec.container,
+            )
+            .await;
+        }
         #[cfg(test)]
         if let Some(relay) = &self.test_relay {
             return relay(candidate.url.as_str(), candidate.kind, candidate.mime).await;
@@ -166,18 +259,30 @@ impl RadioCatalog {
         station_id: &str,
         method: Method,
         mime: &'static str,
+        transcode: Option<RadioTranscode>,
     ) -> ApiResult<Response> {
         let station = self.resolve_station(station_id).await?;
         let matching: Vec<_> = station
             .candidates
             .iter()
-            .filter(|c| c.mime == mime)
+            .filter(|c| c.mime == mime && (transcode.is_none() || c.can_encode()))
+            .take(stations::MAX_CANDIDATES)
             .collect();
         if matching.is_empty() {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "RADIO_STATION_UNSUPPORTED_STREAM",
                 "radio station has no stream for the requested MIME",
+                false,
+            ));
+        }
+        if let Some(spec) = transcode
+            && !self.transcode_available(spec.container)
+        {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "RADIO_RELAY_UNAVAILABLE",
+                "the requested radio encoder is unavailable",
                 false,
             ));
         }
@@ -190,54 +295,18 @@ impl RadioCatalog {
             // Preserve the unknown length of a live GET without opening the station.
             Body::from_stream(futures_util::stream::empty::<std::io::Result<Bytes>>())
         } else {
-            let mut stream = None;
-            let mut timed_out = false;
-            for candidate in matching.into_iter().take(stations::MAX_CANDIDATES) {
-                let attempt_timeout = if matches!(candidate.kind, RadioRelayKind::Hls) {
-                    if !self.hls_available() {
-                        break;
-                    }
-                    RADIO_HLS_ATTEMPT_TIMEOUT
-                } else {
-                    RADIO_ATTEMPT_TIMEOUT
-                };
-                match tokio::time::timeout(attempt_timeout, self.start_candidate(candidate)).await {
-                    Ok(Ok(body)) => {
-                        stream = Some(Body::from_stream(body.into_data_stream()));
-                        break;
-                    }
-                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Err(ApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "RADIO_RELAY_BUSY",
-                            "radio relay is at capacity; try again shortly",
-                            true,
-                        ));
-                    }
-                    Ok(Err(error)) => {
-                        timed_out |= error.kind() == std::io::ErrorKind::TimedOut;
-                        tracing::debug!(station_id, kind = ?error.kind(), %error, "radio relay candidate failed");
-                    }
-                    Err(_) => timed_out = true,
-                }
-            }
-            stream.ok_or_else(|| {
-                if timed_out {
-                    radio_start_timeout()
-                } else {
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "RADIO_STREAM_UNAVAILABLE",
-                        "could not start a stream for this radio station",
-                        true,
-                    )
-                }
-            })?
+            self.start_matching(station_id, matching, transcode).await?
         };
+        let (output_mime, features) = transcode.map_or((mime, DLNA_FEATURES_STREAMING), |spec| {
+            (
+                transcoded_mime(spec.quality, spec.container),
+                DLNA_FEATURES_TRANSCODED,
+            )
+        });
         // Range and conditional headers are intentionally ignored: this is a fresh live stream.
         Ok((
             [
-                (header::CONTENT_TYPE, mime),
+                (header::CONTENT_TYPE, output_mime),
                 (header::ACCEPT_RANGES, "none"),
                 (
                     header::HeaderName::from_static("transfermode.dlna.org"),
@@ -245,12 +314,61 @@ impl RadioCatalog {
                 ),
                 (
                     header::HeaderName::from_static("contentfeatures.dlna.org"),
-                    DLNA_FEATURES_STREAMING,
+                    features,
                 ),
             ],
             stream,
         )
             .into_response())
+    }
+
+    async fn start_matching(
+        &self,
+        station_id: &str,
+        matching: Vec<&stations::Candidate>,
+        transcode: Option<RadioTranscode>,
+    ) -> ApiResult<Body> {
+        let mut timed_out = false;
+        for candidate in matching {
+            let attempt_timeout = if transcode.is_some() {
+                RADIO_TRANSCODE_ATTEMPT_TIMEOUT
+            } else if candidate.kind == RadioRelayKind::Hls {
+                if !self.hls_available() {
+                    break;
+                }
+                RADIO_HLS_ATTEMPT_TIMEOUT
+            } else {
+                RADIO_ATTEMPT_TIMEOUT
+            };
+            match tokio::time::timeout(attempt_timeout, self.start_candidate(candidate, transcode))
+                .await
+            {
+                Ok(Ok(body)) => return Ok(Body::from_stream(body.into_data_stream())),
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "RADIO_RELAY_BUSY",
+                        "radio relay is at capacity; try again shortly",
+                        true,
+                    ));
+                }
+                Ok(Err(error)) => {
+                    timed_out |= error.kind() == std::io::ErrorKind::TimedOut;
+                    tracing::debug!(station_id, kind = ?error.kind(), %error, "radio relay candidate failed");
+                }
+                Err(_) => timed_out = true,
+            }
+        }
+        Err(if timed_out {
+            radio_start_timeout()
+        } else {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "RADIO_STREAM_UNAVAILABLE",
+                "could not start a stream for this radio station",
+                true,
+            )
+        })
     }
 
     async fn load(&self) -> Result<Bytes, StatusCode> {
@@ -318,6 +436,39 @@ pub(super) async fn get_catalog(State(state): State<Arc<AppState>>) -> ApiResult
 #[derive(Deserialize)]
 pub(super) struct RadioQuery {
     mime: String,
+    q: Option<String>,
+    c: Option<String>,
+}
+
+impl RadioQuery {
+    fn parse(self) -> ApiResult<(&'static str, Option<RadioTranscode>)> {
+        let mime = stations::allowed_mime(&self.mime)
+            .ok_or_else(|| ApiError::bad_request("a supported radio mime is required"))?;
+        let transcode = match (self.q.as_deref(), self.c.as_deref()) {
+            (None, None) => None,
+            (Some(raw), Some(container)) if mime != "audio/wav" => {
+                let quality = AudioQuality::parse(raw)
+                    .filter(|q| q.as_str() == raw && q.is_opus())
+                    .ok_or_else(|| {
+                        ApiError::bad_request("radio q must be a lossy quality preset")
+                    })?;
+                let container = match container {
+                    "ogg" => "ogg",
+                    "webm" => "webm",
+                    "mp4" => "mp4",
+                    "adts" => "adts",
+                    _ => return Err(ApiError::bad_request("invalid radio transcode container")),
+                };
+                Some(RadioTranscode { quality, container })
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    "radio transcodes require both q and c and a non-WAV source mime",
+                ));
+            }
+        };
+        Ok((mime, transcode))
+    }
 }
 
 pub(super) async fn media_radio(
@@ -326,18 +477,19 @@ pub(super) async fn media_radio(
     Path(station_id): Path<String>,
     query: Result<Query<RadioQuery>, QueryRejection>,
 ) -> Response {
-    let mime = query
-        .ok()
-        .and_then(|Query(q)| stations::allowed_mime(&q.mime));
-    let result = if let Some(mime) = mime {
-        tokio::time::timeout(
+    let params = query
+        .map_err(|_| ApiError::bad_request("a supported radio mime is required"))
+        .and_then(|Query(q)| q.parse());
+    let result = match params {
+        Ok((mime, transcode)) => tokio::time::timeout(
             RADIO_START_TIMEOUT,
-            state.radio_catalog.serve_station(&station_id, method, mime),
+            state
+                .radio_catalog
+                .serve_station(&station_id, method, mime, transcode),
         )
         .await
-        .unwrap_or_else(|_| Err(radio_start_timeout()))
-    } else {
-        Err(ApiError::bad_request("a supported radio mime is required"))
+        .unwrap_or_else(|_| Err(radio_start_timeout())),
+        Err(e) => Err(e),
     };
     let mut response = result.unwrap_or_else(IntoResponse::into_response);
     response.headers_mut().insert(

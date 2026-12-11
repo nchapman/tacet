@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::library::{
     Catalog, DeviceSettings, PlayContext, PlayEventRecord, SOURCE_LOCAL, SOURCE_QOBUZ, Track,
 };
-use crate::media::detect_transcoder;
+use crate::media::{detect_transcoder, radio_transcode_available};
 use crate::qobuz::Client as QobuzClient;
 use crate::qobuz::types::quality_label;
 use crate::upnp::{Controller, GenaClient, MediaItem, RendererInfo, TransportStatus};
@@ -25,7 +25,8 @@ use crate::upnp::{Controller, GenaClient, MediaItem, RendererInfo, TransportStat
 use super::types::{
     AudioQuality, Event, Item, ItemsEvent, PlaybackEvent, PlaybackState, QueueError, RepeatMode,
     Result, StreamMode, ZoneErrorEvent, ZoneErrorPayload, ZoneSnapshot, check_endpoint_mime,
-    check_radio_mime, desired_qobuz_format, is_dsd_track, resolve_track_quality, transcoded_mime,
+    desired_qobuz_format, is_dsd_track, resolve_radio_quality, resolve_track_quality,
+    transcoded_mime,
 };
 
 pub(super) struct ZoneInner {
@@ -46,6 +47,10 @@ pub(super) struct ZoneInner {
     pub(super) next_preloaded: bool,
     pub(super) set_next_unsupported: bool,
     pub(super) native_queue_dirty: bool,
+    // Rebuild on the next explicit load, without interrupting or overriding native playback.
+    pub(super) native_quality_changed: bool,
+    // Actual media installed on the native queue, keyed by the server's queue item ID.
+    pub(super) native_media: HashMap<String, (String, AudioQuality)>,
     pub(super) user_stopped: bool,
     pub(super) loaded_at: Instant,
     active_listen: Option<listen::ActiveListen>,
@@ -622,6 +627,8 @@ impl Manager {
                         next_preloaded: false,
                         set_next_unsupported: !info.supports_set_next,
                         native_queue_dirty: false,
+                        native_quality_changed: false,
+                        native_media: HashMap::new(),
                         user_stopped: false,
                         loaded_at: Instant::now() - Duration::from_secs(60),
                         active_listen: None,
@@ -841,12 +848,15 @@ impl Manager {
         out
     }
 
-    pub(crate) fn zone_renderer_info(&self, zone_id: &str) -> Result<RendererInfo> {
+    pub(crate) fn zone_media_preferences(
+        &self,
+        zone_id: &str,
+    ) -> Result<(RendererInfo, AudioQuality)> {
         let z = self
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(zi.ctrl.info())
+        Ok((zi.ctrl.info(), zi.audio_quality))
     }
 
     pub fn zone_snapshot(&self, zone_id: &str) -> Result<ZoneSnapshot> {
@@ -1010,7 +1020,13 @@ impl Manager {
         }
     }
 
-    fn radio_media_url(&self, ctrl: &dyn Controller, track: &Track) -> String {
+    fn radio_media_url(
+        &self,
+        ctrl: &dyn Controller,
+        track: &Track,
+        quality: AudioQuality,
+        container: &str,
+    ) -> String {
         let base = self.media_base_url_for(ctrl);
         const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
             .remove(b'-')
@@ -1018,9 +1034,14 @@ impl Manager {
             .remove(b'.')
             .remove(b'~');
         let id = percent_encoding::utf8_percent_encode(&track.external_id, PATH_SEGMENT);
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("mime", &track.mime)
-            .finish();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("mime", &track.mime);
+        if quality.is_opus() {
+            query
+                .append_pair("q", quality.as_str())
+                .append_pair("c", container);
+        }
+        let query = query.finish();
         format!("{base}/media/radio/{id}?{query}")
     }
 
@@ -1036,20 +1057,31 @@ impl Manager {
                     "radio station has no catalog ID".into(),
                 ));
             }
-            check_radio_mime(&ctrl.info(), &track.mime)?;
+            let (quality, container) = resolve_radio_quality(
+                track,
+                &ctrl.info(),
+                requested_quality,
+                radio_transcode_available,
+            )?;
+            let transcoded = quality.is_opus();
             return Ok((
                 MediaItem {
                     id: track.id.clone(),
-                    url: self.radio_media_url(ctrl.as_ref(), track),
+                    url: self.radio_media_url(ctrl.as_ref(), track, quality, container),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
                     album_art_url: track.artwork_url.clone(),
-                    mime: track.mime.clone(),
+                    mime: if transcoded {
+                        transcoded_mime(quality, container).into()
+                    } else {
+                        track.mime.clone()
+                    },
                     live: true,
+                    transcoded,
                     ..Default::default()
                 },
-                AudioQuality::Original,
+                quality,
             ));
         }
         let info = ctrl.info();

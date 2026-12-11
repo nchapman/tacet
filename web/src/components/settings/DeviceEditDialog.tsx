@@ -246,6 +246,17 @@ export function DeviceEditDialog({
             ) : (
               <span className="block text-[11px] text-muted-foreground">Applies on next track.</span>
             )}
+            {supportsLossy && (
+              <span className="block text-[11px] text-muted-foreground">
+                For live radio, the lossy bitrate is a ceiling. If the station’s stream bitrate is
+                unknown or already at or below the limit, Tacet relays the original stream.
+              </span>
+            )}
+            {transcodeAvailable && (
+              <span className="block text-[11px] text-muted-foreground">
+                WAV conversion is not supported for live radio.
+              </span>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2.5">

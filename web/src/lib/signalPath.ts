@@ -137,8 +137,9 @@ export function buildSignalPath({
   const provider = (track.provider || track.source || "local").toLowerCase();
   const isRadio = isInternetRadio(track);
   const isQobuz = !isRadio && provider === "qobuz";
-  const activeQ: AudioQuality = isRadio ? "original" : zone?.activeQuality || "original";
+  const activeQ: AudioQuality = zone?.activeQuality || "original";
   const isOpus = activeQ.startsWith("opus_");
+  const codec = isOpus ? rendererLossyCodec(zone?.renderer) ?? "opus" : null;
   const isWav = activeQ === "wav";
   const losslessSource = !isRadio && isLosslessTrack(track);
   const hiResOut = isHiResOutput(track, activeQ);
@@ -200,11 +201,11 @@ export function buildSignalPath({
     stages.push({
       icon: "cloud",
       title: "Server Relay",
-      detail: "Tacet serves the live stream",
-      accent: "sky",
+      detail: codec ? `Live ${codec === "aac" ? "AAC" : "Opus"} encode` : "Tacet serves the live stream",
+      meta: codec ? opusBitrate(activeQ) : undefined,
+      accent: codec ? "amber" : "sky",
     });
   } else if (isOpus) {
-    const codec = rendererLossyCodec(zone?.renderer) ?? "opus";
     stages.push({
       icon: "cpu",
       title: codec === "aac" ? "AAC Transcode" : "Opus Transcode",

@@ -8,6 +8,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use crate::library::Track;
+use crate::queue::AudioQuality;
 
 use super::transcode_cache::CacheWriter;
 
@@ -115,31 +116,32 @@ pub fn parse_transcode_spec(
     total_samples: u64,
     info: &TranscoderInfo,
 ) -> Option<TranscodeSpec> {
-    let q = quality.trim().to_ascii_lowercase();
-    if q.is_empty() || q == "original" {
-        return None;
-    }
-
-    if q == "wav" {
+    let quality = AudioQuality::parse(quality)?;
+    if quality == AudioQuality::Wav {
         return Some(build_wav_spec(track, total_samples, info.has_libsoxr));
     }
 
-    let bitrate = match q.as_str() {
-        "opus_96" => "96k",
-        "opus_128" => "128k",
-        "opus_160" => "160k",
-        "opus_256" => "256k",
-        _ => return None,
-    };
+    let bitrate = quality.lossy_bitrate_kbps()?;
+    let container = container.trim().to_ascii_lowercase();
+    Some(build_lossy_spec(
+        quality.as_str(),
+        bitrate,
+        &container,
+        track.channels > 2,
+        info,
+    ))
+}
 
-    let c = container.trim().to_ascii_lowercase();
-    if c == "adts" || c == "aac" {
-        return Some(build_aac_spec(
-            &q,
-            bitrate,
-            info.has_libsoxr,
-            info.has_libfdk_aac,
-        ));
+pub(super) fn build_lossy_spec(
+    quality: &str,
+    bitrate_kbps: u32,
+    container: &str,
+    downmix: bool,
+    info: &TranscoderInfo,
+) -> TranscodeSpec {
+    let bitrate = format!("{bitrate_kbps}k");
+    if matches!(container, "adts" | "aac") {
+        return build_aac_spec(quality, &bitrate, info.has_libsoxr, info.has_libfdk_aac);
     }
 
     let af = if info.has_libsoxr {
@@ -148,12 +150,12 @@ pub fn parse_transcode_spec(
         "aresample=48000:resampler=swr:filter_size=128:phase_shift=10:kaiser_beta=12:cutoff=0.96:tsf=fltp:osf=flt:rematrix_maxval=1.0,aformat=channel_layouts=mono|stereo"
     };
 
-    let (mime, fmt_args) = if c == "webm" {
+    let (mime, fmt_args) = if container == "webm" {
         (
             "audio/webm; codecs=\"opus\"",
             vec!["-f".into(), "webm".into()],
         )
-    } else if c == "mp4" {
+    } else if container == "mp4" {
         (
             "audio/mp4; codecs=\"opus\"",
             vec![
@@ -174,7 +176,7 @@ pub fn parse_transcode_spec(
         "-c:a".into(),
         "libopus".into(),
         "-b:a".into(),
-        bitrate.into(),
+        bitrate,
         "-vbr".into(),
         "on".into(),
         "-compression_level".into(),
@@ -184,13 +186,13 @@ pub fn parse_transcode_spec(
         "-application".into(),
         "audio".into(),
     ];
-    if track.channels > 2 {
+    if downmix {
         codec_args.push("-ac".into());
         codec_args.push("2".into());
     }
 
-    Some(TranscodeSpec {
-        quality: q,
+    TranscodeSpec {
+        quality: quality.into(),
         mime,
         filter_args: vec!["-af".into(), af.into()],
         codec_args,
@@ -200,7 +202,7 @@ pub fn parse_transcode_spec(
         sample_rate: 48000,
         channels: 2,
         bits_per_sample: 16,
-    })
+    }
 }
 
 fn build_aac_spec(quality: &str, bitrate: &str, has_soxr: bool, has_fdk: bool) -> TranscodeSpec {

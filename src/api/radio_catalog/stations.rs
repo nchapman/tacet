@@ -18,6 +18,12 @@ pub(super) struct Candidate {
     pub(super) mime: &'static str,
 }
 
+impl Candidate {
+    pub(super) fn can_encode(&self) -> bool {
+        self.kind == RadioRelayKind::Audio && self.mime != "audio/wav"
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Station {
     pub(super) track: Track,

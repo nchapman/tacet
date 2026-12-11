@@ -250,6 +250,8 @@ describe("DeviceEditDialog audio quality capabilities", () => {
       stopText("wav"),
     ]);
     expect(document.body.textContent).toContain("Applies on next track.");
+    expect(document.body.textContent).toContain("For live radio, the lossy bitrate is a ceiling.");
+    expect(document.body.textContent).toContain("WAV conversion is not supported for live radio.");
   });
 
   it("uses AAC labels for an AAC-only renderer", async () => {

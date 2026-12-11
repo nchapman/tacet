@@ -184,6 +184,96 @@ async fn ffmpeg_remuxes_live_hls_without_changing_aac() {
     }
 }
 
+#[tokio::test]
+async fn radio_transcode_rejects_non_lossy_quality_and_unknown_containers() {
+    for (quality, container) in [
+        (AudioQuality::Original, "ogg"),
+        (AudioQuality::Wav, "ogg"),
+        (AudioQuality::Opus96, "aac"),
+        (AudioQuality::Opus96, "hls"),
+    ] {
+        let error = relay_radio_transcoded("not a URL", "audio/mpeg", quality, container)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[tokio::test]
+async fn ffmpeg_encodes_direct_radio_into_live_output_containers() {
+    let info = detect_transcoder();
+    if !info.available() {
+        eprintln!("skipping radio transcode fixture: FFmpeg/libopus is unavailable");
+        return;
+    }
+    let path = info.ffmpeg_path.as_deref().unwrap();
+    let wav = fixture(
+        path,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000",
+            "-t",
+            "3",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            "pipe:1",
+        ],
+    )
+    .await;
+
+    for (container, magic) in [
+        ("ogg", b"OggS".as_slice()),
+        ("webm", b"\x1a\x45\xdf\xa3".as_slice()),
+        ("mp4", b"ftyp".as_slice()),
+        ("adts", b"\xff\xf1".as_slice()),
+    ] {
+        let spec = build_lossy_spec("opus_96", 96, container, false, info);
+        let (finish, eof) = oneshot::channel::<()>();
+        let input = stream::iter(
+            wav.chunks(4096)
+                .map(Bytes::copy_from_slice)
+                .map(Ok)
+                .collect::<Vec<_>>(),
+        )
+        .chain(stream::once(eof).filter_map(|_| future::ready(None)));
+        let slots = slots();
+        let body = start_relay(
+            Some(radio_transcode_command(path, "wav", container, &spec)),
+            Box::pin(input),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + Duration::from_secs(3),
+            IDLE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let mut stream = body.into_data_stream();
+        let mut prefix = Vec::new();
+        // Require media, not just a muxer header, before simulating upstream EOF.
+        timeout(Duration::from_secs(3), async {
+            while prefix.len() < 4096 {
+                prefix.extend_from_slice(&stream.next().await.unwrap().unwrap());
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no live audio in {container}"));
+        let offset = if container == "mp4" { 4 } else { 0 };
+        assert!(prefix[offset..].starts_with(magic), "{container}");
+        finish.send(()).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while let Some(chunk) = stream.next().await {
+                chunk.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_released(slots).await;
+    }
+}
+
 async fn fixture(path: &Path, args: &[&str]) -> Vec<u8> {
     let mut command = Command::new(path);
     command

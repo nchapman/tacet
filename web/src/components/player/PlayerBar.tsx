@@ -188,10 +188,11 @@ export const PlayerBar = memo(function PlayerBar({
     : localPending
       ? "Connecting…"
       : "No Device";
+  const activeQuality = activeZone?.activeQuality;
   const qualLabel = track
-    ? isRadio
+    ? isRadio && !activeQuality?.startsWith("opus_")
       ? radioStreamFormat(track)
-      : fmtOutputQuality(track, activeZone?.activeQuality, rendererLossyCodec(activeZone?.renderer) ?? "opus")
+      : fmtOutputQuality(track, activeQuality, rendererLossyCodec(activeZone?.renderer) ?? "opus")
     : "";
   const trackProvider = track ? track.provider || track.source : "";
   const progressPct = duration > 0 ? Math.min(100, (shownPos / duration) * 100) : 0;

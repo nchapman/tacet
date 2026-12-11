@@ -6,6 +6,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use reqwest::{Response, StatusCode, dns, header};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use url::{Host, Url};
 
@@ -19,6 +20,9 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
+const BITRATE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+// Short catalog probes must not contend with live relay sessions.
+static BITRATE_PROBES: Semaphore = Semaphore::const_new(8);
 const MAX_REDIRECTS: usize = 4;
 const MAX_DNS_ANSWERS: usize = 32;
 const MAX_URL_BYTES: usize = 8192;
@@ -57,6 +61,67 @@ pub(super) async fn open(
     })
     .await
     .map_err(|_| timed_out("radio input timed out"))?
+}
+
+/// Reads a direct audio response's declared ICY bitrate, without reading audio.
+pub(crate) async fn probe_radio_bitrate(url: &str, mime: &str) -> Option<u32> {
+    probe_bitrate(url, mime, &BITRATE_PROBES, get).await
+}
+
+async fn probe_bitrate(
+    url: &str,
+    mime: &str,
+    slots: &Semaphore,
+    get: impl AsyncFnOnce(Url) -> io::Result<Response>,
+) -> Option<u32> {
+    let expected = audio::Format::from_mime(mime)?;
+    let url = checked_url(None, url).ok()?;
+    let _permit = slots.try_acquire().ok()?;
+    let response = timeout(BITRATE_PROBE_TIMEOUT, get(url)).await.ok()?.ok()?;
+    // Do not read the (potentially infinite) body, even to confirm its prefix.
+    response_bitrate(&response, expected)
+}
+
+pub(super) async fn open_above_bitrate(
+    url: &str,
+    mime: &str,
+    target_kbps: u32,
+) -> io::Result<(RadioInput, &'static str)> {
+    let expected = audio::Format::from_mime(mime)
+        .ok_or_else(|| invalid("unsupported expected radio audio content type"))?;
+    let response = get(checked_url(None, url)?).await?;
+    let input = audio_above_bitrate(response, expected, target_kbps).await?;
+    Ok((input, expected.ffmpeg_demuxer()))
+}
+
+async fn audio_above_bitrate(
+    response: Response,
+    expected: audio::Format,
+    target_kbps: u32,
+) -> io::Result<RadioInput> {
+    // A catalog probe is just a hint: a new session or redirect can differ.
+    if !response_bitrate(&response, expected).is_some_and(|kbps| kbps > target_kbps) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "radio response has no verified bitrate above the target",
+        ));
+    }
+    audio::open(response, expected).await
+}
+
+fn response_bitrate(response: &Response, expected: audio::Format) -> Option<u32> {
+    let mime: mime_guess::Mime = content_type(response).ok()??.parse().ok()?;
+    // For example, application/ogg is valid passthrough with a verified audio
+    // prefix, but its header alone does not declare that the stream is audio.
+    if mime.type_() != "audio" || audio::Format::from_mime(mime.essence_str()) != Some(expected) {
+        return None;
+    }
+    let mut headers = response.headers().get_all("icy-br").iter();
+    let value = headers.next()?.to_str().ok()?;
+    if headers.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|kbps| *kbps > 0)
 }
 
 fn content_type(response: &Response) -> io::Result<Option<&str>> {

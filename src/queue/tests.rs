@@ -1984,6 +1984,150 @@ async fn native_cast_keeps_radio_queue_ownership_with_server_url_and_no_metadata
 }
 
 #[tokio::test]
+async fn native_radio_keeps_loaded_quality_when_paused_or_auto_advancing_after_preset_change() {
+    use std::time::{Duration, Instant};
+
+    if !crate::media::radio_transcode_available("ogg") {
+        return;
+    }
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    mgr.set_public_url("http://192.168.1.8:4320/");
+    let zone_id = "cast:encoded-radio";
+    let ctrl = Arc::new(MockPollNative {
+        info: crate::upnp::RendererInfo {
+            id: zone_id.into(),
+            kind: "cast".into(),
+            ..Default::default()
+        },
+        status: Default::default(),
+    });
+    mgr.register_renderer(ctrl.clone());
+    mgr.set_audio_quality(zone_id, AudioQuality::Opus96)
+        .await
+        .unwrap();
+    let first = Track {
+        radio_bitrate_kbps: Some(160),
+        ..test_station()
+    };
+    let second = Track {
+        id: "radio:next-fm".into(),
+        external_id: "next-fm".into(),
+        ..first.clone()
+    };
+    let loaded = mgr
+        .set_queue(zone_id, vec![first, second], 0, true)
+        .await
+        .unwrap();
+    assert_eq!(loaded.active_quality, Some(AudioQuality::Opus96));
+    let z = mgr.get_zone(zone_id).unwrap();
+    let first_url = z.inner.lock().unwrap().current_uri.clone();
+    assert!(first_url.ends_with("test-fm?mime=audio%2Fmpeg&q=opus_96&c=ogg"));
+
+    mgr.pause(zone_id).await.unwrap();
+    let changed = mgr
+        .set_audio_quality(zone_id, AudioQuality::Original)
+        .await
+        .unwrap();
+    assert_eq!(changed.state, PlaybackState::Paused);
+    assert_eq!(changed.active_quality, Some(AudioQuality::Opus96));
+    assert_eq!(z.inner.lock().unwrap().current_uri, first_url);
+    let resumed = mgr.play(zone_id).await.unwrap();
+    assert_eq!(resumed.active_quality, Some(AudioQuality::Opus96));
+    assert_eq!(z.inner.lock().unwrap().current_uri, first_url);
+
+    let loaded_url =
+        "http://192.168.1.8:4320/media/radio/next-fm?mime=audio%2Fmpeg&q=opus_96&c=ogg";
+    *ctrl.status.lock().unwrap() = crate::upnp::TransportStatus {
+        state: "PLAYING".into(),
+        has_queue_index: true,
+        queue_index: 1,
+        track_uri: loaded_url.into(),
+        ..Default::default()
+    };
+    {
+        let mut zi = z.inner.lock().unwrap();
+        zi.loaded_at = Instant::now() - Duration::from_secs(10);
+        zi.last_command_at = zi.loaded_at;
+    }
+    mgr.test_poll_zone(zone_id).await;
+    let advanced = mgr.zone_snapshot(zone_id).unwrap();
+    assert_eq!(advanced.current_index, 1);
+    assert_eq!(advanced.active_quality, Some(AudioQuality::Opus96));
+    assert_eq!(z.inner.lock().unwrap().current_uri, loaded_url);
+
+    let reloaded = mgr.play_index(zone_id, 1).await.unwrap();
+    assert_eq!(reloaded.active_quality, Some(AudioQuality::Original));
+    assert!(
+        z.inner
+            .lock()
+            .unwrap()
+            .current_uri
+            .ends_with("next-fm?mime=audio%2Fmpeg")
+    );
+    mgr.close();
+}
+
+#[tokio::test]
+async fn paused_radio_transfers_to_transcode_only_target_using_target_preset() {
+    if !crate::media::radio_transcode_available("adts") {
+        return;
+    }
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    let target = "upnp:aac-only";
+    mgr.register_renderer(ProbeCtrl::probe("upnp:original", false));
+    let ctrl = ProbeCtrl::with_info(crate::upnp::RendererInfo {
+        id: target.into(),
+        kind: "upnp".into(),
+        sink_protocols: vec!["http-get:*:audio/aac:*".into()],
+        ..Default::default()
+    });
+    mgr.register_renderer(ctrl.clone());
+    mgr.set_audio_quality(target, AudioQuality::Opus96)
+        .await
+        .unwrap();
+    let station = Track {
+        radio_bitrate_kbps: Some(160),
+        ..test_station()
+    };
+    let renderer: Arc<dyn crate::upnp::Controller> = ctrl.clone();
+    let (media, quality) = mgr
+        .build_media_item(&station, &renderer, AudioQuality::Opus96)
+        .await
+        .unwrap();
+    assert_eq!(quality, AudioQuality::Opus96);
+    assert_eq!(media.mime, "audio/aac");
+    assert_eq!(media.sample_rate, 0);
+    assert!(media.live && media.transcoded && !media.seekable);
+    assert!(
+        media
+            .url
+            .ends_with("test-fm?mime=audio%2Fmpeg&q=opus_96&c=adts")
+    );
+
+    mgr.set_queue("upnp:original", vec![station], 0, true)
+        .await
+        .unwrap();
+    mgr.pause("upnp:original").await.unwrap();
+    let (snapshot, stopped, moved_on) = mgr.transfer("upnp:original", target).await.unwrap();
+    assert!(stopped && !moved_on);
+    assert_eq!(snapshot.state, PlaybackState::Paused);
+    assert_eq!(snapshot.active_quality, Some(AudioQuality::Opus96));
+    assert_eq!(snapshot.current_track.unwrap().mime, "audio/mpeg");
+    assert!(ctrl.seeks.lock().unwrap().is_empty());
+    mgr.close();
+}
+
+#[tokio::test]
 async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = Manager::new(cat, None, 4320, StreamMode::Relay);

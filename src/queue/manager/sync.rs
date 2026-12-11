@@ -9,7 +9,7 @@ use crate::upnp::{Controller, DeviceEvent};
 use super::listen::{
     FlushReason, flush_active_listen, sync_active_listen, tick_active_listen_if_playing,
 };
-use super::{Manager, Zone, ZoneInner, compute_next_index, current_queue_track, is_live_playback};
+use super::{Manager, Zone, ZoneInner, compute_next_index, is_live_playback};
 use crate::queue::types::{AudioQuality, PlaybackState, RepeatMode, VolumeEvent};
 
 struct PreloadTarget {
@@ -49,7 +49,7 @@ impl Manager {
                 zi.status.track_uri.as_str()
             };
             let foreign =
-                is_external_playback(self, &zi, eff_state, eff_uri, ev.track_meta.as_ref(), None);
+                is_external_playback(&zi, eff_state, eff_uri, ev.track_meta.as_ref(), None);
             let (vol_changed, mut pb_changed) =
                 apply_event_fields(&mut zi, &ev.renderer_id, &ev, foreign);
             let new_state = PlaybackState::normalize(&zi.status.state);
@@ -289,7 +289,6 @@ impl Manager {
             let prev_dur = zi.status.duration;
             let device_idx = st.has_queue_index.then_some(st.queue_index);
             let foreign = is_external_playback(
-                self,
                 &zi,
                 &st.state,
                 &st.track_uri,
@@ -541,7 +540,6 @@ fn matches_queued_track_title(
 /// either because another controller (another Tacet server, WiiM app, Qobuz/Spotify Connect)
 /// took over the speaker, or because Tacet just connected to a speaker that was already playing.
 fn is_external_playback(
-    manager: &Manager,
     zi: &ZoneInner,
     state: &str,
     track_uri: &str,
@@ -566,12 +564,12 @@ fn is_external_playback(
         && zi.active_quality.is_some()
         && !zi.user_stopped
         && zi.ctrl.as_queue_controller().is_some()
-        && device_queue_index
-            .and_then(|idx| zi.queue.get(idx as usize).map(|item| &item.track))
-            .or_else(|| current_queue_track(zi))
-            .is_some_and(|track| {
-                track.is_live() && manager.radio_media_url(zi.ctrl.as_ref(), track) == track_uri
-            })
+        && zi
+            .queue
+            .get(device_queue_index.unwrap_or(zi.current_index) as usize)
+            .filter(|item| item.track.is_live())
+            .and_then(|item| zi.native_media.get(&item.item_id))
+            .is_some_and(|(url, _)| url == track_uri)
     {
         return false;
     }
@@ -884,14 +882,20 @@ fn apply_reported_queue_index(zi: &mut ZoneInner, st: &crate::upnp::TransportSta
     }
     let was_live = is_live_playback(zi);
     zi.current_index = st.queue_index;
+    let item = &zi.queue[st.queue_index as usize];
+    let loaded = zi.native_media.get(&item.item_id);
     if !st.track_uri.is_empty() {
         zi.current_uri = st.track_uri.clone();
+    } else if item.track.is_live() || was_live {
+        zi.current_uri = loaded.map(|(uri, _)| uri.clone()).unwrap_or_default();
     }
     zi.next_preloaded = false;
     zi.next_uri.clear();
     zi.next_index = -1;
-    if is_live_playback(zi) {
-        zi.active_quality = Some(AudioQuality::Original);
+    if let Some((_, quality)) = loaded {
+        zi.active_quality = Some(*quality);
+    } else if item.track.is_live() {
+        zi.active_quality = None;
     } else if was_live {
         zi.active_quality = Some(zi.audio_quality);
     }
@@ -1052,6 +1056,8 @@ mod tests {
             next_preloaded: false,
             set_next_unsupported: false,
             native_queue_dirty: false,
+            native_quality_changed: false,
+            native_media: Default::default(),
             user_stopped: false,
             loaded_at: Instant::now(),
             active_listen: None,

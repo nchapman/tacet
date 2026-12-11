@@ -145,6 +145,16 @@ impl AudioQuality {
         }
     }
 
+    pub fn lossy_bitrate_kbps(self) -> Option<u32> {
+        match self {
+            Self::Opus96 => Some(96),
+            Self::Opus128 => Some(128),
+            Self::Opus160 => Some(160),
+            Self::Opus256 => Some(256),
+            Self::Original | Self::Wav => None,
+        }
+    }
+
     pub fn is_opus(&self) -> bool {
         matches!(
             self,
@@ -289,6 +299,36 @@ pub(crate) fn check_radio_mime(info: &RendererInfo, mime: &str) -> Result<()> {
     )))
 }
 
+pub(crate) fn radio_lossy_container(
+    info: &RendererInfo,
+    quality: AudioQuality,
+) -> Option<&'static str> {
+    quality.lossy_bitrate_kbps()?;
+    let container = lossy_container(info)?;
+    check_radio_mime(info, transcoded_mime(quality, container)).ok()?;
+    Some(container)
+}
+
+pub(crate) fn resolve_radio_quality(
+    track: &Track,
+    info: &RendererInfo,
+    requested: AudioQuality,
+    available: impl FnOnce(&str) -> bool,
+) -> Result<(AudioQuality, &'static str)> {
+    if let Some(target) = requested.lossy_bitrate_kbps()
+        && track.mime != "audio/wav"
+        && track
+            .radio_bitrate_kbps
+            .is_some_and(|source| source > target)
+        && let Some(container) = radio_lossy_container(info, requested)
+        && available(container)
+    {
+        return Ok((requested, container));
+    }
+    check_radio_mime(info, &track.mime)?;
+    Ok((AudioQuality::Original, ""))
+}
+
 pub fn check_endpoint_mime(info: &RendererInfo, mime: &str) -> Result<()> {
     if info.kind != "player" || info.sink_protocols.is_empty() {
         return Ok(());
@@ -329,6 +369,11 @@ pub fn negotiate_opus_container(info: &RendererInfo) -> &'static str {
     "ogg"
 }
 
+fn lossy_container(info: &RendererInfo) -> Option<&'static str> {
+    let container = negotiate_opus_container(info);
+    (container != "adts" || renderer_supports_aac(info)).then_some(container)
+}
+
 pub fn is_dsd_track(track: &Track) -> bool {
     let low_mime = track.mime.to_ascii_lowercase();
     (track.bit_depth == 1 && track.sample_rate >= 2_000_000)
@@ -347,11 +392,11 @@ pub fn resolve_track_quality(
     if is_dsd_track(track) && !renderer_supports_dsd(info) && transcoder_available {
         return (AudioQuality::Wav, "wav");
     }
-    if requested.is_opus() && transcoder_available {
-        let container = negotiate_opus_container(info);
-        if container != "adts" || renderer_supports_aac(info) {
-            return (requested, container);
-        }
+    if requested.is_opus()
+        && transcoder_available
+        && let Some(container) = lossy_container(info)
+    {
+        return (requested, container);
     }
     if requested == AudioQuality::Wav && transcoder_available {
         return (AudioQuality::Wav, "wav");
@@ -484,6 +529,74 @@ pub struct Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_quality_requires_strict_bitrate_and_exact_output_mime() {
+        use AudioQuality::{Opus128, Original, Wav};
+
+        let aac_zone = RendererInfo {
+            kind: "upnp".into(),
+            sink_protocols: vec![
+                "http-get:*:audio/mpeg:*".into(),
+                "http-get:*:audio/aac:*".into(),
+            ],
+            ..Default::default()
+        };
+        for (bitrate, requested, available, expected) in [
+            (None, Opus128, true, (Original, "")),
+            (Some(96), Opus128, true, (Original, "")),
+            (Some(128), Opus128, true, (Original, "")),
+            (Some(129), Opus128, true, (Opus128, "adts")),
+            (Some(129), Opus128, false, (Original, "")),
+            (Some(129), Original, true, (Original, "")),
+            (Some(129), Wav, true, (Original, "")),
+        ] {
+            let track = Track {
+                mime: "audio/mpeg".into(),
+                radio_bitrate_kbps: bitrate,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_radio_quality(&track, &aac_zone, requested, |_| available).unwrap(),
+                expected
+            );
+        }
+
+        let source = Track {
+            mime: "audio/mpeg".into(),
+            radio_bitrate_kbps: Some(320),
+            ..Default::default()
+        };
+        let mp4_only = RendererInfo {
+            sink_protocols: vec!["http-get:*:audio/mp4:*".into()],
+            ..aac_zone.clone()
+        };
+        // Song negotiation picks ADTS for this renderer, but MP4 support is not ADTS support.
+        assert_eq!(negotiate_opus_container(&mp4_only), "adts");
+        assert!(resolve_radio_quality(&source, &mp4_only, Opus128, |_| true).is_err());
+        let webm_player = RendererInfo {
+            kind: "player".into(),
+            sink_protocols: vec!["audio/webm; codecs=opus".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_radio_quality(&source, &webm_player, Opus128, |_| true).unwrap(),
+            (Opus128, "webm")
+        );
+        assert_eq!(
+            resolve_radio_quality(
+                &Track {
+                    mime: "audio/wav".into(),
+                    ..source
+                },
+                &RendererInfo::default(),
+                Opus128,
+                |_| true
+            )
+            .unwrap(),
+            (Original, "")
+        );
+    }
 
     #[test]
     fn lossy_transcodes_request_cd_quality_qobuz_format() {

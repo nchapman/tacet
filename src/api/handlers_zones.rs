@@ -645,8 +645,11 @@ async fn resolve_source(
             resolve_playlist_source(st, &playlist_id, default_start).await
         }
         QueueSource::Radio { station_id } => {
-            let renderer = st.manager.zone_renderer_info(zone_id)?;
-            let track = st.radio_catalog.queue_track(&station_id, &renderer).await?;
+            let (renderer, quality) = st.manager.zone_media_preferences(zone_id)?;
+            let track = st
+                .radio_catalog
+                .queue_track(&station_id, &renderer, quality)
+                .await?;
             Ok((vec![track], 0))
         }
         QueueSource::Tracks { track_ids } => {

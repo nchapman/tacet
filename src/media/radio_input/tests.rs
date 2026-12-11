@@ -143,6 +143,134 @@ fn response(url: Url, mime: Option<&str>, chunks: Vec<Bytes>) -> Response {
 
 const ADTS: &[u8] = &[0xff, 0xf1, 0x50, 0x80, 0x01, 0x1f, 0xfc, 0x00];
 
+fn bitrate_response(mime: &[&str], rates: &[&str], body: reqwest::Body) -> Response {
+    let mut response = http::Response::builder();
+    for value in mime {
+        response = response.header(header::CONTENT_TYPE, *value);
+    }
+    for value in rates {
+        response = response.header("icy-br", *value);
+    }
+    response.body(body).unwrap().into()
+}
+
+fn unreadable_probe_body() -> reqwest::Body {
+    reqwest::Body::wrap_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<io::Result<Bytes>>> { panic!("probe read the body") },
+    ))
+}
+
+#[test]
+fn bitrate_requires_a_single_valid_header_and_matching_audio_type() {
+    let expected = audio::Format::Aac;
+    let response = bitrate_response(
+        &["Audio/AAC+; charset=binary"],
+        &["192"],
+        unreadable_probe_body(),
+    );
+    assert_eq!(response_bitrate(&response, expected), Some(192));
+    for rates in [
+        &[][..],
+        &[""],
+        &["0"],
+        &["+192"],
+        &["-192"],
+        &["192k"],
+        &["192.0"],
+        &["192, 256"],
+        &["192", "192"],
+        &["192", "256"],
+        &["4294967296"],
+    ] {
+        let response = bitrate_response(&["audio/aac"], rates, unreadable_probe_body());
+        assert_eq!(response_bitrate(&response, expected), None, "{rates:?}");
+    }
+    for mime in [
+        &[][..],
+        &["application/octet-stream"],
+        &["audio/mpeg"],
+        &["audio/x-mpegurl"],
+        &["audio/aac", "audio/aac"],
+        &["audio/aac, audio/mpeg"],
+        &["audio/aac; charset=binary, audio/mpeg"],
+    ] {
+        let response = bitrate_response(mime, &["192"], unreadable_probe_body());
+        assert_eq!(response_bitrate(&response, expected), None, "{mime:?}");
+    }
+    let response = bitrate_response(&["application/ogg"], &["192"], unreadable_probe_body());
+    assert_eq!(response_bitrate(&response, audio::Format::Ogg), None);
+}
+
+#[tokio::test]
+async fn bitrate_probe_is_header_only_and_skips_requests_when_saturated() {
+    let slots = Semaphore::new(1);
+    let url = "https://radio.example.com/listen";
+    assert_eq!(
+        probe_bitrate(url, "audio/aac", &slots, async |url| {
+            assert_eq!(url.path(), "/listen");
+            Ok(bitrate_response(
+                &["audio/aacp"],
+                &["192"],
+                unreadable_probe_body(),
+            ))
+        })
+        .await,
+        Some(192)
+    );
+    let _permit = slots.try_acquire().unwrap();
+    assert_eq!(
+        probe_bitrate(url, "audio/aac", &slots, async |_| {
+            panic!("saturated probe tried to open a request")
+        })
+        .await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn bitrate_probe_deadline_releases_its_slot() {
+    let slots = Semaphore::new(1);
+    let result = timeout(
+        Duration::from_secs(3),
+        probe_bitrate(
+            "https://radio.example.com/listen",
+            "audio/aac",
+            &slots,
+            async |_| std::future::pending().await,
+        ),
+    )
+    .await
+    .expect("probe did not enforce its own deadline");
+    assert_eq!(result, None);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn relay_rechecks_its_own_rate_strictly_then_validates_audio_bytes() {
+    use futures_util::TryStreamExt;
+
+    let expected = audio::Format::Aac;
+    for rates in [&[][..], &["127"], &["128"], &["129", "129"], &["129kbps"]] {
+        let result = audio_above_bitrate(
+            bitrate_response(&["audio/aac"], rates, unreadable_probe_body()),
+            expected,
+            128,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(err) if err.kind() == io::ErrorKind::Unsupported),
+            "{rates:?}"
+        );
+    }
+    let response = bitrate_response(&["audio/aac"], &["129"], reqwest::Body::from("#EXTM3U\n"));
+    let result = audio_above_bitrate(response, expected, 128).await;
+    assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::InvalidData));
+
+    let response = bitrate_response(&["audio/aac"], &["129"], reqwest::Body::from(ADTS));
+    let input = audio_above_bitrate(response, expected, 128).await.unwrap();
+    assert_eq!(input.try_collect::<Vec<_>>().await.unwrap().concat(), ADTS);
+}
+
 #[tokio::test]
 async fn audio_requires_matching_mime_and_header_and_preserves_original_bytes() {
     use futures_util::TryStreamExt;
