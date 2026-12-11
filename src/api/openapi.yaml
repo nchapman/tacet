@@ -1631,6 +1631,7 @@ components:
       properties:
         configured: { type: boolean }
         authenticated: { type: boolean }
+        authGen: { type: integer, description: "Process-local Qobuz authentication generation" }
         userName: { type: string }
         subscription: { type: string }
         maxFormatId: { type: integer }

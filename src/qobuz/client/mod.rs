@@ -145,6 +145,7 @@ impl Client {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         Status {
             configured: !g.app_id.is_empty() && !g.app_secret.is_empty(),
+            auth_gen: self.auth_gen(),
             authenticated: !g.auth_token.is_empty() && !g.app_id.is_empty(),
             user_name: g.user_name.clone(),
             subscription: g.subscription.clone(),
@@ -186,13 +187,19 @@ impl Client {
             g.user_name.clear();
             g.subscription.clear();
             g.url_cache.clear();
-            g.track_cache.clear();
+            self.clear_account_cache(&mut g);
         }
-        self.auth_gen.fetch_add(1, Ordering::Relaxed);
+        self.status()
+    }
+
+    // Publish the generation and drop cached responses under the credentials lock,
+    // so a request for the new account cannot observe the old account's pages.
+    fn clear_account_cache(&self, g: &mut ClientInner) {
+        g.track_cache.clear();
         if let Some(kv) = &self.kv {
             let _ = kv.clear();
         }
-        self.status()
+        self.auth_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn export_credentials(&self) -> PersistedCredentials {
@@ -231,31 +238,21 @@ impl Client {
     }
 
     pub fn set_credentials(&self, app_id: &str, app_secret: &str, auth_token: &str) {
-        let switched = {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            if !app_id.trim().is_empty() {
-                g.app_id = app_id.trim().to_string();
-            }
-            if !app_secret.trim().is_empty() {
-                g.app_secret = app_secret.trim().to_string();
-            }
-            let new_tok = auth_token.trim();
-            let switched =
-                !new_tok.is_empty() && !g.auth_token.is_empty() && g.auth_token != new_tok;
-            if !new_tok.is_empty() {
-                g.auth_token = new_tok.to_string();
-            }
-            g.url_cache.clear();
-            if switched {
-                g.track_cache.clear();
-            }
-            switched
-        };
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !app_id.trim().is_empty() {
+            g.app_id = app_id.trim().to_string();
+        }
+        if !app_secret.trim().is_empty() {
+            g.app_secret = app_secret.trim().to_string();
+        }
+        let new_tok = auth_token.trim();
+        let switched = !new_tok.is_empty() && !g.auth_token.is_empty() && g.auth_token != new_tok;
+        if !new_tok.is_empty() {
+            g.auth_token = new_tok.to_string();
+        }
+        g.url_cache.clear();
         if switched {
-            self.auth_gen.fetch_add(1, Ordering::Relaxed);
-            if let Some(kv) = &self.kv {
-                let _ = kv.clear();
-            }
+            self.clear_account_cache(&mut g);
         }
     }
 
@@ -298,24 +295,15 @@ impl Client {
     }
 
     pub(crate) fn apply_login(&self, token: String, name: String, sub: String) {
-        let switched = {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let switched = (!g.auth_token.is_empty() && g.auth_token != token)
-                || (!g.user_name.is_empty() && !name.is_empty() && g.user_name != name);
-            g.auth_token = token;
-            g.user_name = name;
-            g.subscription = sub;
-            g.url_cache.clear();
-            if switched {
-                g.track_cache.clear();
-            }
-            switched
-        };
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let switched = (!g.auth_token.is_empty() && g.auth_token != token)
+            || (!g.user_name.is_empty() && !name.is_empty() && g.user_name != name);
+        g.auth_token = token;
+        g.user_name = name;
+        g.subscription = sub;
+        g.url_cache.clear();
         if switched {
-            self.auth_gen.fetch_add(1, Ordering::Relaxed);
-            if let Some(kv) = &self.kv {
-                let _ = kv.clear();
-            }
+            self.clear_account_cache(&mut g);
         }
     }
 
@@ -499,11 +487,13 @@ impl Client {
         })?;
 
         let parsed: T = decode_qobuz_json(&raw)?;
-        if self.auth_gen.load(Ordering::Relaxed) == auth_gen
-            && valid(&parsed)
+        if valid(&parsed)
             && let Some(kv) = &self.kv
         {
-            let _ = kv.set(&key, &raw, Ttl::After(ttl));
+            let _guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if self.auth_gen() == auth_gen {
+                let _ = kv.set(&key, &raw, Ttl::After(ttl));
+            }
         }
         Ok(parsed)
     }
@@ -963,6 +953,49 @@ mod tests {
         let val: serde_json::Value = c.get_json("/flaky", &[], false).await.unwrap();
         assert_eq!(val["ok"], true);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn account_switch_clears_cached_pages_and_rejects_late_cache_writes() {
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        let app = Router::new().route(
+            "/page",
+            get(|headers: HeaderMap| async move {
+                Json(headers["X-User-Auth-Token"].to_str().unwrap().to_owned())
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let ttl = Duration::from_secs(60);
+        let warm = &[("page", "1")];
+        let late = &[("page", "2")];
+        assert_eq!(
+            c.get_cached_json::<String>("/page", warm, ttl)
+                .await
+                .unwrap(),
+            "tok"
+        );
+        assert!(c.has_cached_json("/page", warm));
+
+        // On a miss, validation runs after the HTTP response but before the KV write.
+        let old_page: String = c
+            .get_cached_json_valid("/page", late, ttl, |_| {
+                c.set_credentials("", "", "second");
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(old_page, "tok");
+        for params in [warm, late] {
+            assert!(!c.has_cached_json("/page", params));
+            assert_eq!(
+                c.get_cached_json::<String>("/page", params, ttl)
+                    .await
+                    .unwrap(),
+                "second"
+            );
+        }
         srv.abort();
     }
 

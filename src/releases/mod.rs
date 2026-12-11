@@ -134,9 +134,7 @@ struct CacheKey {
     /// Whether the recommender bundle was loaded; a row built without embeddings
     /// must not persist once the engine is ready.
     engine_ready: bool,
-    /// Whether Qobuz was connected at build time; connecting or disconnecting
-    /// invalidates the entry instead of pinning its emptiness.
-    qobuz_connected: bool,
+    auth_gen: u64,
     limit: usize,
 }
 
@@ -152,9 +150,14 @@ pub struct RecentReleasesService {
     /// Filtered shelves keyed by the state they were built from; entries older
     /// than the TTL are rebuilt on demand.
     cache: Mutex<HashMap<CacheKey, CachedReleases>>,
+    pending: crate::singleflight::SingleFlight<
+        CacheKey,
+        Arc<RecentReleasesResponse>,
+        std::convert::Infallible,
+    >,
     /// When the last rebuild attempt failed or timed out, per feed; backs off
     /// retries so an outage isn't hammered by concurrent home loads.
-    failed_at: Mutex<HashMap<Feed, Instant>>,
+    failed_at: Mutex<HashMap<Feed, (u64, Instant)>>,
 }
 
 impl RecentReleasesService {
@@ -163,6 +166,7 @@ impl RecentReleasesService {
             recommend,
             qobuz,
             cache: Mutex::new(HashMap::new()),
+            pending: Default::default(),
             failed_at: Mutex::new(HashMap::new()),
         }
     }
@@ -179,20 +183,41 @@ impl RecentReleasesService {
     }
 
     /// Filtered releases for `feed`, cached per `(feed, generation, engine_ready,
-    /// qobuz_connected, limit)` and TTL. Returns an empty row (UI hides the shelf)
+    /// auth_gen, limit)` and TTL. Returns an empty row (UI hides the shelf)
     /// when Qobuz is disconnected, the recommender bundle is still loading, or
     /// nothing clears the relevance bar.
     async fn filtered(&self, feed: Feed, limit: usize) -> Arc<RecentReleasesResponse> {
+        let Some(qobuz) = &self.qobuz else {
+            return Arc::new(RecentReleasesResponse::empty());
+        };
+        let auth_gen = qobuz.auth_gen();
+        if !qobuz.is_connected() {
+            return Arc::new(RecentReleasesResponse::empty());
+        }
         let key = CacheKey {
             feed,
             generation: self.recommend.catalog.catalog_generation(),
             engine_ready: self.recommend.engine().is_some(),
-            qobuz_connected: self.qobuz.as_ref().is_some_and(|q| q.is_connected()),
+            auth_gen,
             limit,
         };
 
+        let Ok(row) = self
+            .pending
+            .work_inline(key.clone(), async {
+                Ok(self.filtered_for_session(key).await)
+            })
+            .await;
+        if qobuz.auth_gen() != auth_gen {
+            return Arc::new(RecentReleasesResponse::empty());
+        }
+        row
+    }
+
+    async fn filtered_for_session(&self, key: CacheKey) -> Arc<RecentReleasesResponse> {
+        let feed = key.feed;
         // Serve a fresh entry, or back off after a recent failed attempt.
-        let backoff = self.within_retry_backoff(feed).await;
+        let backoff = self.within_retry_backoff(feed, key.auth_gen).await;
         if let Some(hit) = self.cache.lock().await.get(&key)
             && (hit.built_at.elapsed() < RELEASES_CACHE_TTL || backoff)
         {
@@ -202,14 +227,14 @@ impl RecentReleasesService {
             return Arc::new(RecentReleasesResponse::empty());
         }
 
-        match tokio::time::timeout(BUILDER_TIMEOUT, self.build(feed, limit)).await {
+        match tokio::time::timeout(BUILDER_TIMEOUT, self.build(feed, key.limit)).await {
             Ok((resp, feed_reachable)) => self.record_success(resp, feed_reachable, &key).await,
             Err(_) => {
                 tracing::warn!(
                     ?feed,
                     "release shelf build timed out; serving stale or empty"
                 );
-                self.failed_at.lock().await.insert(feed, Instant::now());
+                self.record_failure(&key).await;
                 self.best_available(&key)
                     .unwrap_or_else(|| Arc::new(RecentReleasesResponse::empty()))
             }
@@ -226,8 +251,8 @@ impl RecentReleasesService {
         feed_reachable: bool,
         key: &CacheKey,
     ) -> Arc<RecentReleasesResponse> {
-        if resp.items.is_empty() && key.qobuz_connected && key.engine_ready && !feed_reachable {
-            self.failed_at.lock().await.insert(key.feed, Instant::now());
+        if resp.items.is_empty() && key.engine_ready && !feed_reachable {
+            self.record_failure(key).await;
             tracing::warn!(feed = ?key.feed, "release shelf build produced no items; backing off");
             return self
                 .best_available(key)
@@ -258,7 +283,10 @@ impl RecentReleasesService {
                 resp: Arc::clone(&resp),
             },
         );
-        self.failed_at.lock().await.remove(&key.feed);
+        self.failed_at
+            .lock()
+            .await
+            .retain(|feed, (generation, _)| *feed != key.feed || *generation != key.auth_gen);
         resp
     }
 
@@ -270,12 +298,23 @@ impl RecentReleasesService {
         guard.get(key).map(|hit| Arc::clone(&hit.resp))
     }
 
-    async fn within_retry_backoff(&self, feed: Feed) -> bool {
+    async fn record_failure(&self, key: &CacheKey) {
+        let mut failures = self.failed_at.lock().await;
+        if self
+            .qobuz
+            .as_ref()
+            .is_some_and(|q| q.auth_gen() == key.auth_gen)
+        {
+            failures.insert(key.feed, (key.auth_gen, Instant::now()));
+        }
+    }
+
+    async fn within_retry_backoff(&self, feed: Feed, auth_gen: u64) -> bool {
         self.failed_at
             .lock()
             .await
             .get(&feed)
-            .is_some_and(|t| t.elapsed() < RETRY_BACKOFF)
+            .is_some_and(|(generation, t)| *generation == auth_gen && t.elapsed() < RETRY_BACKOFF)
     }
 
     async fn build(&self, feed: Feed, limit: usize) -> (RecentReleasesResponse, bool) {
@@ -347,6 +386,60 @@ impl RecentReleasesService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn account_switch_does_not_reuse_a_fresh_release_row() {
+        let qb = QobuzClient::new(crate::qobuz::Config {
+            app_id: "app".into(),
+            auth_token: "first".into(),
+            ..Default::default()
+        });
+        let rec = RecommendService::new(
+            crate::library::Catalog::new_in_memory(vec![]),
+            Some(qb.clone()),
+            Default::default(),
+            Default::default(),
+        );
+        let service = RecentReleasesService::new(rec, Some(qb.clone()));
+        let _ = service.new_releases(6).await;
+        let first = Arc::new(RecentReleasesResponse {
+            items: vec![mk_album("first account only")],
+            updated_at: String::new(),
+        });
+        let key = {
+            let mut cache = service.cache.lock().await;
+            let (key, entry) = cache.iter_mut().next().unwrap();
+            entry.resp = first.clone();
+            key.clone()
+        };
+        service.record_failure(&key).await;
+        assert!(service.within_retry_backoff(key.feed, key.auth_gen).await);
+        assert!(Arc::ptr_eq(&first, &service.new_releases(6).await));
+        // Hold the lookup so that an old-account request is still in flight when
+        // the two new-account requests arrive. Only the latter may share a row.
+        let guard = service.cache.lock().await;
+        let mut old = Box::pin(service.new_releases(6));
+        assert!(futures_util::poll!(&mut old).is_pending());
+        // Hold an old build's failure at the backoff write until the switch completes.
+        let mut failures = service.failed_at.lock().await;
+        failures.remove(&key.feed);
+        let mut late_failure = Box::pin(service.record_failure(&key));
+        assert!(futures_util::poll!(&mut late_failure).is_pending());
+        qb.set_credentials("", "", "second");
+        drop(failures);
+        late_failure.await;
+        assert!(!service.failed_at.lock().await.contains_key(&key.feed));
+        let mut new_a = Box::pin(service.new_releases(6));
+        let mut new_b = Box::pin(service.new_releases(6));
+        assert!(futures_util::poll!(&mut new_a).is_pending());
+        assert!(futures_util::poll!(&mut new_b).is_pending());
+        drop(guard);
+        let (old, new_a, new_b) = tokio::join!(old, new_a, new_b);
+        assert!(old.items.is_empty());
+        assert!(new_a.items.is_empty());
+        assert!(Arc::ptr_eq(&new_a, &new_b));
+        assert!(Arc::ptr_eq(&new_b, &service.new_releases(6).await));
+    }
 
     fn mk_album(id: &str) -> Album {
         Album {

@@ -918,11 +918,61 @@ describe("useTacet (hook)", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.playlists.all });
   });
 
+  it.each(["snapshot", "status"])("refreshes Home once on a first ready %s", async (source) => {
+    await render();
+    const personalized = [
+      queryKeys.dailyPicks(8),
+      queryKeys.dailyPicks(20),
+      queryKeys.recentReleases(12),
+      queryKeys.popularReleases(12),
+      queryKeys.mixes.list(),
+    ];
+    const unrelated = queryKeys.library.history(10);
+    for (const key of [...personalized, unrelated]) queryClient.setQueryData(key, []);
+    const ready = makeRecommendStatus(true);
+    const snapshot = () => handlers.onSnapshot?.(makeSnapshot([], { recommendations: ready }));
+    await emit(source === "snapshot" ? snapshot : () => handlers.onRecommendationsStatus?.(ready));
+    for (const key of personalized) expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(unrelated)?.isInvalidated).toBe(false);
+
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    await emit(snapshot);
+    await emit(() => handlers.onRecommendationsStatus?.({ ...ready, approxSizeMb: 13 }));
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
+  it("does not cache an in-flight cold shelf response after readiness changes", async () => {
+    await render();
+    const key = queryKeys.mixes.list();
+    let complete!: (value: string[]) => void;
+    const pending = queryClient.fetchQuery({
+      queryKey: key, queryFn: () => new Promise<string[]>((resolve) => { complete = resolve; }),
+    }).catch(() => undefined);
+    await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(true)));
+    complete([]);
+    await pending;
+    expect(queryClient.getQueryData(key)).toBeUndefined();
+  });
+
+  it("refreshes Home when a reconnect snapshot reveals a new taste profile", async () => {
+    await render();
+    const ready = makeRecommendStatus(true);
+    await emit(() => handlers.onRecommendationsStatus?.(ready));
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const tasteProfile = { itemCount: 4, clusters: [{ weight: 1, itemCount: 4, topGenres: [] }] };
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([], { recommendations: { ...ready, tasteProfile } })));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["daily-picks"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["releases"] });
+    invalidate.mockClear();
+    await emit(() => handlers.onRecommendationsStatus?.({ ...ready, tasteProfile: { ...tasteProfile, itemCount: 5 } }));
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
   it("invalidates discover and recommendation feeds only when the engine key changes", async () => {
     await render();
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
-    // No engine key known yet (no snapshot): first status must not invalidate.
-    await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(true)));
+    // A cold first status establishes the baseline without refetching.
+    await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(false)));
     expect(invalidate).not.toHaveBeenCalled();
 
     await emit(() => handlers.onSnapshot?.(makeSnapshot([], { recommendations: makeRecommendStatus(false) })));
@@ -932,6 +982,7 @@ describe("useTacet (hook)", () => {
     expect(invalidate).not.toHaveBeenCalled();
     // Engine finished loading: refresh recommendation-driven feeds.
     await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(true)));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["daily-picks"] });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.discover.all });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["playlists", "suggestions"] });
     expect(queryClient.getQueryData(queryKeys.recommendations.status)).toEqual(makeRecommendStatus(true));

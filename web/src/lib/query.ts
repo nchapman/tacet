@@ -11,6 +11,7 @@ import {
   type Query,
 } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import type { QobuzStatus } from "@/api/types";
 import { TacetAPIError } from "@/api/client";
 
 export const QUERY_PERSIST_STORAGE_KEY = "tacet.queryCache";
@@ -109,6 +110,11 @@ export function createQueryClient(): QueryClient {
 
 export const queryClient = createQueryClient();
 
+/** Display names alone need not change when credentials are replaced. */
+export function qobuzSession(status: QobuzStatus | null): string | null {
+  return status?.authenticated ? `${status.authGen ?? 0}:${status.userName ?? ""}` : null;
+}
+
 export const queryKeys = {
   library: {
     all: ["library"] as const,
@@ -139,8 +145,8 @@ export const queryKeys = {
     search: (q: string) => ["qobuz", "search", q.toLowerCase()] as const,
   },
   dailyPicks: (limit: number) => ["daily-picks", { limit }] as const,
-  recentReleases: (limit: number) => ["releases", "for-you", { limit }] as const,
-  popularReleases: (limit: number) => ["releases", "popular", { limit }] as const,
+  recentReleases: (limit: number, session: string | null = null) => ["releases", session, "for-you", { limit }] as const,
+  popularReleases: (limit: number, session: string | null = null) => ["releases", session, "popular", { limit }] as const,
   mixes: {
     all: ["mixes"] as const,
     list: () => ["mixes", "list"] as const,
@@ -191,7 +197,8 @@ export function invalidateLibraryQueries(client: QueryClient = queryClient): voi
 }
 
 /** Clears cached Qobuz remote queries and marks library/album queries stale on Qobuz sign-out. */
-export function invalidateQobuzLogout(client: QueryClient = queryClient): void {
+export function invalidateQobuzLogout(client: QueryClient = queryClient, previousSession?: string): void {
+  client.removeQueries({ queryKey: previousSession === undefined ? ["releases"] : ["releases", previousSession] });
   client.removeQueries({ queryKey: queryKeys.qobuz.all });
   client.removeQueries({ queryKey: queryKeys.discover.all });
   client.removeQueries({ queryKey: queryKeys.playlists.all });

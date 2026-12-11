@@ -551,6 +551,7 @@ export interface PagedResponse<T> {
 }
 
 export interface QobuzStatus {
+  authGen?: number;
   configured: boolean;
   authenticated: boolean;
   userName?: string;

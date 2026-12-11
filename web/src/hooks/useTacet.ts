@@ -12,6 +12,7 @@ import type {
   QueueSource,
   RadioSeedKind,
   RadioStartOptions,
+  RecommendStatus,
   RepeatMode,
   SavedRenderer,
   Settings,
@@ -212,6 +213,33 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         .catch(() => {});
     };
 
+    const applyRecommendationsStatus = (st: RecommendStatus) => {
+      queryClient.setQueryData(queryKeys.recommendations.status, st);
+      const hasProfile = (st.tasteProfile?.clusters.length ?? 0) > 0;
+      const key = `${st.loaded}:${st.modelVersion ?? ""}:${hasProfile}`;
+      const previous = recEngineKeyRef.current;
+      if (previous === key) return;
+      recEngineKeyRef.current = key;
+
+      // Home can fetch a cold shelf before SSE delivers its first ready snapshot.
+      if (previous !== null || st.loaded || hasProfile) {
+        for (const queryKey of [["daily-picks"], ["releases"], queryKeys.mixes.list()]) {
+          // Invalidation alone joins a pending first fetch; don't let a pre-ready
+          // empty result land afterward and stay fresh for hours.
+          void queryClient.cancelQueries({ queryKey, fetchStatus: "fetching" })
+            .then(() => queryClient.invalidateQueries({ queryKey }));
+        }
+      }
+      if (previous !== null) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.recommendations.all,
+          predicate: (q) => q.queryKey[1] !== "status",
+        });
+        void queryClient.invalidateQueries({ queryKey: ["playlists", "suggestions"] });
+      }
+    };
+
     const unsubscribe = tacetClient.subscribeEvents({
       onOpen: () => {
         setConnection("live");
@@ -230,11 +258,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         if (snap.library) setLibraryStatus(snap.library);
         if (snap.groups) setGroups(snap.groups);
         if (snap.enrichment) queryClient.setQueryData(queryKeys.enrichment.status, snap.enrichment);
-        if (snap.recommendations) {
-          queryClient.setQueryData(queryKeys.recommendations.status, snap.recommendations);
-          const hasProfile = (snap.recommendations.tasteProfile?.clusters.length ?? 0) > 0;
-          recEngineKeyRef.current = `${snap.recommendations.loaded}:${snap.recommendations.modelVersion ?? ""}:${hasProfile}`;
-        }
+        if (snap.recommendations) applyRecommendationsStatus(snap.recommendations);
       },
       onZonesUpdated: (ev) => {
         replaceZones(ev.zones ?? []);
@@ -327,20 +351,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         }
       },
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
-      onRecommendationsStatus: (st) => {
-        queryClient.setQueryData(queryKeys.recommendations.status, st);
-        const hasProfile = (st.tasteProfile?.clusters.length ?? 0) > 0;
-        const key = `${st.loaded}:${st.modelVersion ?? ""}:${hasProfile}`;
-        if (recEngineKeyRef.current !== null && recEngineKeyRef.current !== key) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.recommendations.all,
-            predicate: (q) => q.queryKey[1] !== "status",
-          });
-          void queryClient.invalidateQueries({ queryKey: ["playlists", "suggestions"] });
-        }
-        recEngineKeyRef.current = key;
-      },
+      onRecommendationsStatus: applyRecommendationsStatus,
     });
 
     return unsubscribe;

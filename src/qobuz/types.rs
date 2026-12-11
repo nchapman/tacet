@@ -87,6 +87,8 @@ pub fn parse_quality(q: &str) -> Result<i32> {
 pub struct Status {
     pub configured: bool,
     pub authenticated: bool,
+    #[serde(default)]
+    pub auth_gen: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1239,6 +1241,7 @@ mod tests {
         let st = Status {
             configured: true,
             authenticated: true,
+            auth_gen: 1,
             user_name: "u".into(),
             subscription: String::new(),
             max_format_id: FORMAT_MP3_320,
@@ -1247,6 +1250,7 @@ mod tests {
         let json = serde_json::to_string(&st).unwrap();
         let back: Status = serde_json::from_str(&json).unwrap();
         assert_eq!(back.user_name, "u");
+        assert_eq!(back.auth_gen, 1);
         assert_eq!(back.max_format_id, FORMAT_MP3_320);
         assert!(!json.contains("subscription"));
 

@@ -124,54 +124,56 @@ where
             Follower(watch::Receiver<Option<Result<V, E>>>),
         }
 
-        let role = {
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&key) {
-                Role::Follower(existing.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx);
-                Role::Leader(tx)
-            }
-        };
-
-        match role {
-            Role::Leader(tx) => {
-                struct Cleanup<'a, K: Eq + Hash, V, E> {
-                    map: &'a Mutex<InflightMap<K, V, E>>,
-                    key: Option<K>,
+        loop {
+            let role = {
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&key) {
+                    Role::Follower(existing.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(key.clone(), rx);
+                    Role::Leader(tx)
                 }
-                impl<K: Eq + Hash, V, E> Drop for Cleanup<'_, K, V, E> {
-                    fn drop(&mut self) {
-                        if let Some(k) = self.key.take() {
-                            self.map
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&k);
+            };
+
+            match role {
+                Role::Leader(tx) => {
+                    struct Cleanup<'a, K: Eq + Hash, V, E> {
+                        map: &'a Mutex<InflightMap<K, V, E>>,
+                        key: Option<K>,
+                    }
+                    impl<K: Eq + Hash, V, E> Drop for Cleanup<'_, K, V, E> {
+                        fn drop(&mut self) {
+                            if let Some(k) = self.key.take() {
+                                self.map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&k);
+                            }
                         }
                     }
-                }
-                let _guard = Cleanup {
-                    map: &self.inflight,
-                    key: Some(key),
-                };
-                let res = fut.await;
-                drop(_guard);
-                let _ = tx.send(Some(res.clone()));
-                res
-            }
-            Role::Follower(mut rx) => loop {
-                if let Some(res) = rx.borrow().clone() {
+                    let _guard = Cleanup {
+                        map: &self.inflight,
+                        key: Some(key),
+                    };
+                    let res = fut.await;
+                    drop(_guard);
+                    let _ = tx.send(Some(res.clone()));
                     return res;
                 }
-                if rx.changed().await.is_err() {
+                Role::Follower(mut rx) => loop {
                     if let Some(res) = rx.borrow().clone() {
                         return res;
                     }
-                    // Leader was cancelled; fall back to running `fut` directly.
-                    return fut.await;
-                }
-            },
+                    if rx.changed().await.is_err() {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res;
+                        }
+                        // Rejoin so only one waiter takes over the cancelled build.
+                        break;
+                    }
+                },
+            }
         }
     }
 }

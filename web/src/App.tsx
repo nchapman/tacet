@@ -389,7 +389,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               element={
                 <HomeRoute
                   libraryStatus={tacet.libraryStatus}
-                  qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
+                  qobuzStatus={tacet.qobuzStatus}
                   onOpenAlbum={handleOpenAlbum}
                   onNavigate={navigateSection}
                   onPlay={handlePlay}

@@ -1046,6 +1046,9 @@ impl DailyPicksService {
     }
 
     pub async fn picks(&self, limit: usize) -> Arc<DailyPicksResponse> {
+        // Serialize the build of this one cached shelf, including its seen-state write.
+        // Waiters check current state after acquiring the lock; other shelves are independent.
+        let mut cache = self.cache.lock().await;
         // Local calendar: the row rotates at local midnight, matching the day boundary
         // used for repeat suppression so a single calendar defines "today".
         let today = Local::now().date_naive();
@@ -1053,7 +1056,7 @@ impl DailyPicksService {
         let generation = self.recommend.catalog.catalog_generation();
         let engine_ready = self.recommend.engine().is_some();
 
-        if let Some(hit) = self.cache.lock().await.as_ref()
+        if let Some(hit) = cache.as_ref()
             && hit.date == date
             && hit.generation == generation
             && hit.limit == limit
@@ -1063,7 +1066,7 @@ impl DailyPicksService {
         }
 
         let resp = Arc::new(build_daily_picks(&self.recommend, limit, today).await);
-        *self.cache.lock().await = Some(CachedPicks {
+        *cache = Some(CachedPicks {
             date,
             generation,
             limit,
@@ -1077,6 +1080,26 @@ impl DailyPicksService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn simultaneous_cold_requests_share_one_daily_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = DailyPicksService::new(RecommendService::new(
+            Catalog::new_in_memory(vec![]),
+            None,
+            tmp.path().to_path_buf(),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        // Put both requests at the cache lookup before either can publish a row.
+        let guard = svc.cache.lock().await;
+        let mut first = Box::pin(svc.picks(6));
+        let mut second = Box::pin(svc.picks(6));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(guard);
+        let (a, b) = tokio::join!(first, second);
+        assert!(Arc::ptr_eq(&a, &b));
+    }
 
     fn mk_album(id: &str, artist: &str) -> Album {
         Album {

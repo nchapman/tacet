@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { QobuzStatus } from "@/api/types";
 import { setPrefetchQobuzConnected } from "@/lib/prefetch";
-import { invalidateLibraryQueries, invalidateQobuzLogout } from "@/lib/query";
+import { invalidateLibraryQueries, invalidateQobuzLogout, qobuzSession } from "@/lib/query";
 
 /** Persisted client-side UI preferences stored in `localStorage`. */
 export function usePersistedPrefs() {
@@ -65,21 +65,18 @@ export function useServerSyncEffects(libraryEtag: string | undefined, qobuzStatu
     prevEtagRef.current = libraryEtag;
   }, [libraryEtag, queryClient]);
 
-  const prevQobuzRef = useRef<{ authenticated: boolean; userName: string } | null>(null);
+  const prevQobuzRef = useRef<string | null>(null);
   const qobuzAuth = qobuzStatus?.authenticated;
-  const qobuzUser = qobuzStatus?.userName ?? "";
+  const session = qobuzSession(qobuzStatus);
   useEffect(() => {
     if (qobuzAuth === undefined) return;
     const prev = prevQobuzRef.current;
-    if (
-      prev &&
-      ((prev.authenticated && !qobuzAuth) ||
-        (prev.authenticated && qobuzAuth && prev.userName && qobuzUser && prev.userName !== qobuzUser))
-    ) {
-      invalidateQobuzLogout(queryClient);
+    if (prev !== null && prev !== session) {
+      // On switch, Home may already be fetching for the new session.
+      invalidateQobuzLogout(queryClient, session === null ? undefined : prev);
     }
-    prevQobuzRef.current = { authenticated: qobuzAuth, userName: qobuzUser };
-  }, [qobuzAuth, qobuzUser, queryClient]);
+    prevQobuzRef.current = session;
+  }, [qobuzAuth, session, queryClient]);
 
   useEffect(() => {
     setPrefetchQobuzConnected(Boolean(qobuzAuth));

@@ -3,18 +3,18 @@ import { Disc3, History, Radio, Sparkles } from "lucide-react";
 import { shelfIcon } from "@/components/shelfIcon";
 import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
-import type { Album, LibraryStatus, MixSummary, QueueSource } from "@/api/types";
+import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
 import { AlbumGrid } from "@/components/AlbumShelf";
 import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
-import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { qobuzSession, queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
 interface HomeViewProps {
   libraryStatus: LibraryStatus | null;
-  qobuzConnected: boolean;
+  qobuzStatus: QobuzStatus | null;
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
@@ -61,12 +61,14 @@ function albumsFromHistory(
 
 export const HomeView = memo(function HomeView({
   libraryStatus,
-  qobuzConnected,
+  qobuzStatus,
   onOpenAlbum,
   onNavigate,
   onPlay,
   onOpenMix,
 }: HomeViewProps) {
+  const session = qobuzSession(qobuzStatus);
+  const qobuzConnected = session !== null;
   const [activityTab, setActivityTab] = useState<ActivityTab>("played");
 
   const historyQuery = useQuery({
@@ -87,13 +89,13 @@ export const HomeView = memo(function HomeView({
     staleTime: DAILY_PICKS_STALE_MS,
   });
   const releasesQuery = useQuery({
-    queryKey: queryKeys.recentReleases(RELEASES_LIMIT),
+    queryKey: queryKeys.recentReleases(RELEASES_LIMIT, session),
     queryFn: ({ signal }) => tacetClient.getRecentReleases(RELEASES_LIMIT, { signal }),
     enabled: qobuzConnected,
     staleTime: RELEASES_STALE_MS,
   });
   const popularQuery = useQuery({
-    queryKey: queryKeys.popularReleases(POPULAR_LIMIT),
+    queryKey: queryKeys.popularReleases(POPULAR_LIMIT, session),
     queryFn: ({ signal }) => tacetClient.getPopularReleases(POPULAR_LIMIT, { signal }),
     enabled: qobuzConnected,
     staleTime: RELEASES_STALE_MS,
@@ -205,7 +207,7 @@ export const HomeView = memo(function HomeView({
         )}
 
         {/* New releases — Qobuz new releases filtered through the user's taste, newest first */}
-        {(releasesQuery.data?.items.length ?? 0) > 0 && (
+        {qobuzConnected && (releasesQuery.data?.items.length ?? 0) > 0 && (
           <section aria-label="New releases for you" className="space-y-4">
             <div className="flex items-center gap-2">
               {shelfIcon("new-releases")}
@@ -220,7 +222,7 @@ export const HomeView = memo(function HomeView({
         )}
 
         {/* Popular picks — Qobuz's most-streamed chart filtered through the user's taste */}
-        {(popularQuery.data?.items.length ?? 0) > 0 && (
+        {qobuzConnected && (popularQuery.data?.items.length ?? 0) > 0 && (
           <section aria-label="Popular picks for you" className="space-y-4">
             <div className="flex items-center gap-2">
               {shelfIcon("most-streamed")}

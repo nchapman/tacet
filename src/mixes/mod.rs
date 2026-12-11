@@ -19,7 +19,7 @@
 
 pub mod daily;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -117,7 +117,7 @@ pub struct MixDetail {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum MixError {
     #[error("mix not found: {0}")]
     NotFound(String),
@@ -149,16 +149,53 @@ pub struct MixService {
     /// Set once the artist-name scan has been attempted (success or failure), so an
     /// empty/failed scan is never retried per request.
     artist_names_built: Mutex<bool>,
-    details: Mutex<HashMap<String, CachedDetail>>,
+    details: DetailCache,
     /// When the last daily shelf build came back empty with the engine ready;
     /// suppresses the expensive rescan until the backoff elapses.
     empty_build_at: Mutex<Option<std::time::Instant>>,
 }
 
-/// A cached detail plus its build time, for oldest-first eviction.
-struct CachedDetail {
-    built_at: std::time::Instant,
-    resp: Arc<MixDetail>,
+type DetailResult = Result<Arc<MixDetail>, MixError>;
+
+#[derive(Default)]
+struct DetailCache {
+    ready: std::sync::Mutex<VecDeque<Arc<MixDetail>>>,
+    pending: crate::singleflight::SingleFlight<String, Arc<MixDetail>, MixError>,
+}
+
+impl DetailCache {
+    async fn get_or_build(
+        &self,
+        id: &str,
+        build: impl Future<Output = DetailResult>,
+    ) -> DetailResult {
+        let lookup = || {
+            self.ready
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|d| d.id == id)
+                .cloned()
+        };
+        if let Some(hit) = lookup() {
+            return Ok(hit);
+        }
+        self.pending
+            .work_inline(id.to_owned(), async {
+                // Another build may have completed between the lookup and joining the flight.
+                if let Some(hit) = lookup() {
+                    return Ok(hit);
+                }
+                let detail = build.await?;
+                let mut ready = self.ready.lock().unwrap();
+                if ready.len() == MAX_DETAIL_ENTRIES {
+                    ready.pop_front();
+                }
+                ready.push_back(Arc::clone(&detail));
+                Ok(detail)
+            })
+            .await
+    }
 }
 
 struct CachedMixes {
@@ -174,7 +211,7 @@ impl MixService {
             summaries: Mutex::new(HashMap::new()),
             artist_names: Mutex::new(HashMap::new()),
             artist_names_built: Mutex::new(false),
-            details: Mutex::new(HashMap::new()),
+            details: DetailCache::default(),
             empty_build_at: Mutex::new(None),
         }
     }
@@ -185,10 +222,12 @@ impl MixService {
     /// [`EMPTY_BUILD_BACKOFF`]) so a persistently empty artist pool does not
     /// re-trigger the full library scan on every request.
     pub async fn list(&self) -> Arc<MixesResponse> {
+        // Only this daily shelf shares the lock: parallel requests reuse one artist-pool scan.
+        let mut cache = self.daily_cache.lock().await;
         let today = Local::now().date_naive();
         let date = today.format("%Y-%m-%d").to_string();
 
-        if let Some(hit) = self.daily_cache.lock().await.as_ref()
+        if let Some(hit) = cache.as_ref()
             && hit.date == date
         {
             return Arc::new(MixesResponse {
@@ -211,21 +250,24 @@ impl MixService {
             });
         }
 
-        let mixes = match self.recommend.engine().as_deref() {
-            Some(engine) => {
-                daily::generate(&self.recommend.catalog, engine, &self.recommend, today)
-                    .into_iter()
-                    .map(|seed| MixSummary {
-                        id: mix_id_for(&seed.artist_name, daily_variation(today, seed.mix_number)),
-                        source: "daily".to_string(),
-                        mix_number: seed.mix_number,
-                        artist_name: seed.artist_name,
-                        artwork_url: seed.artwork_url,
-                    })
-                    .collect()
-            }
-            None => Vec::new(),
+        let Some(engine) = self.recommend.engine() else {
+            // Nothing was scanned. Let the next request try as soon as the engine loads.
+            return Arc::new(MixesResponse {
+                date,
+                mixes: Vec::new(),
+            });
         };
+        let mixes: Vec<_> =
+            daily::generate(&self.recommend.catalog, &engine, &self.recommend, today)
+                .into_iter()
+                .map(|seed| MixSummary {
+                    id: mix_id_for(&seed.artist_name, daily_variation(today, seed.mix_number)),
+                    source: "daily".to_string(),
+                    mix_number: seed.mix_number,
+                    artist_name: seed.artist_name,
+                    artwork_url: seed.artwork_url,
+                })
+                .collect();
 
         if mixes.is_empty() {
             // Do not freeze a failed/empty build for the day; retry after the backoff.
@@ -234,7 +276,6 @@ impl MixService {
         }
         *self.empty_build_at.lock().await = None;
 
-        let mut cache = self.daily_cache.lock().await;
         let mut summaries = self.summaries.lock().await;
         for m in &mixes {
             summaries.insert(m.id.clone(), m.clone());
@@ -250,10 +291,21 @@ impl MixService {
     /// mix — `(artist, variation)` feeds a seeded radio build — so resolution needs
     /// no shelf state and is stable across restarts. Results are cached per id.
     pub async fn detail(&self, id: &str, radio: &RadioEngine) -> Result<Arc<MixDetail>, MixError> {
-        if let Some(hit) = self.details.lock().await.get(id) {
-            return Ok(Arc::clone(&hit.resp));
-        }
         let (slug, variation) = parse_mix_id(id).ok_or_else(|| MixError::NotFound(id.into()))?;
+        self.details
+            .get_or_build(id, async {
+                Box::pin(self.build_detail(id, slug, variation, radio)).await
+            })
+            .await
+    }
+
+    async fn build_detail(
+        &self,
+        id: &str,
+        slug: &str,
+        variation: u64,
+        radio: &RadioEngine,
+    ) -> DetailResult {
         let mut summary = self.summaries.lock().await.get(id).cloned();
         if summary.is_none() {
             // Best-effort enrichment: a shelf build (cheap when cached) may know this
@@ -279,7 +331,7 @@ impl MixService {
             .build_station(req)
             .await
             .map_err(|e: RadioError| MixError::Unavailable(e.to_string()))?;
-        let detail = Arc::new(MixDetail {
+        Ok(Arc::new(MixDetail {
             id: id.to_string(),
             source: summary
                 .as_ref()
@@ -295,35 +347,7 @@ impl MixService {
                 .map(|s| s.artwork_url.clone())
                 .unwrap_or_default(),
             tracks: station.tracks,
-        });
-        // First resolution wins: concurrent cold requests must all observe the same
-        // tracklist under one id.
-        let mut cache = self.details.lock().await;
-        if let Some(existing) = cache.get(id) {
-            return Ok(Arc::clone(&existing.resp));
-        }
-        // Bound the map: client-supplied ids are enumerable, so evict the
-        // oldest-built entry rather than growing without limit.
-        while cache.len() >= MAX_DETAIL_ENTRIES {
-            match cache
-                .iter()
-                .min_by_key(|(_, v)| v.built_at)
-                .map(|(k, _)| k.clone())
-            {
-                Some(oldest) => {
-                    cache.remove(&oldest);
-                }
-                None => break,
-            }
-        }
-        cache.insert(
-            id.to_string(),
-            CachedDetail {
-                built_at: std::time::Instant::now(),
-                resp: Arc::clone(&detail),
-            },
-        );
-        Ok(detail)
+        }))
     }
 
     /// Display name for a mix id's artist slug. Library artists resolve through the
@@ -365,6 +389,108 @@ impl MixService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_without_engine_does_not_back_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = MixService::new(RecommendService::new(
+            crate::library::Catalog::new_in_memory(vec![]),
+            None,
+            dir.path().into(),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        assert!(service.list().await.mixes.is_empty());
+        assert!(service.empty_build_at.lock().await.is_none());
+    }
+
+    fn detail(id: &str) -> Arc<MixDetail> {
+        Arc::new(MixDetail {
+            id: id.into(),
+            source: "mix".into(),
+            mix_number: 0,
+            artist_name: String::new(),
+            artwork_url: String::new(),
+            tracks: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn overlapping_details_build_once_per_id() {
+        let cache = DetailCache::default();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(cache.get_or_build("a:1", async {
+            gate.await.unwrap();
+            Ok(detail("a:1"))
+        }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut second = Box::pin(cache.get_or_build("a:1", async { panic!("duplicate build") }));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(
+            cache
+                .get_or_build("b:1", async { Ok(detail("b:1")) })
+                .await
+                .unwrap()
+                .id,
+            "b:1"
+        );
+        release.send(()).unwrap();
+        let result = first.await.unwrap();
+        assert!(Arc::ptr_eq(&result, &second.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_detail_builder_allows_waiter_to_retry() {
+        let cache = DetailCache::default();
+        let mut first = Box::pin(cache.get_or_build("a:1", std::future::pending()));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut waiter = Box::pin(cache.get_or_build("a:1", async { Ok(detail("a:1")) }));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        drop(first);
+        assert_eq!(waiter.await.unwrap().id, "a:1");
+    }
+
+    #[tokio::test]
+    async fn failed_details_are_shared_but_not_cached() {
+        let cache = DetailCache::default();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(cache.get_or_build("a:1", async {
+            gate.await.unwrap();
+            Err(MixError::Unavailable("offline".into()))
+        }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut waiter = Box::pin(cache.get_or_build("a:1", async { panic!("duplicate build") }));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        release.send(()).unwrap();
+        assert!(first.await.is_err());
+        assert!(matches!(waiter.await, Err(MixError::Unavailable(msg)) if msg == "offline"));
+        assert!(
+            cache
+                .get_or_build("a:1", async { Ok(detail("a:1")) })
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_cache_evicts_oldest() {
+        let cache = DetailCache::default();
+        let oldest = cache
+            .get_or_build("a:0", async { Ok(detail("a:0")) })
+            .await
+            .unwrap();
+        for n in 1..=MAX_DETAIL_ENTRIES {
+            let id = format!("a:{n}");
+            cache
+                .get_or_build(&id, async { Ok(detail(&id)) })
+                .await
+                .unwrap();
+        }
+        let rebuilt = cache
+            .get_or_build("a:0", async { Ok(detail("a:0")) })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&oldest, &rebuilt));
+    }
 
     #[test]
     fn slugs_and_ids_round_trip() {
