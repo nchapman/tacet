@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Play } from "lucide-react";
+import { Loader2, Play, Radio } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import type { MixSummary, QueueSource } from "@/api/types";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -17,9 +17,9 @@ interface MixCardProps {
 const FEATURING_PREVIEW = 3;
 
 /**
- * Mix shelf card, styled like a playlist card: square artwork with the floating
- * hover Play button, artist name beneath, and a meta line naming the artists
- * actually in the mix (from the materialized tracklist).
+ * Compact mix row: artwork, mix label, artist, and the artists actually in the
+ * mix. Two hover targets, matching album cards: clicking art/text opens the mix
+ * page; a small white Play circle fades in over the art and plays the tracklist.
  */
 export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCardProps) {
   const queryClient = useQueryClient();
@@ -43,12 +43,12 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
   }, [detailQuery.data]);
 
   const moreCount = Math.max(0, featuring.length - FEATURING_PREVIEW);
-  const meta =
+  const featuringLine =
     featuring.length > 0
       ? `Featuring ${featuring.slice(0, FEATURING_PREVIEW).join(", ")}${
           moreCount > 0 ? ` +${moreCount} more` : ""
         }`
-      : mixLabel(mix);
+      : null;
 
   const playMix = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -72,49 +72,49 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
   };
 
   return (
-    <div className="group flex flex-col gap-2.5" {...hoverPrefetch}>
-      <div className="relative aspect-square w-full overflow-hidden rounded-xl ring-1 ring-white/[0.08] bg-zinc-900">
+    <div
+      className="group flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-4 transition-colors hover:bg-white/[0.06]"
+      {...hoverPrefetch}
+    >
+      <div className="relative h-20 w-20 shrink-0">
         <button
           type="button"
           onClick={() => onOpenMix(mix)}
-          className="block h-full w-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
           aria-label={`Open ${mixLabel(mix)} by ${mix.artistName}`}
+          className="block h-full w-full cursor-pointer overflow-hidden rounded-lg ring-1 ring-white/[0.08]"
         >
-          <AlbumArt
-            artworkUrl={mix.artworkUrl}
-            alt={mix.artistName}
-            size="lg"
-            className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
-          />
+          <AlbumArt artworkUrl={mix.artworkUrl} alt={mix.artistName} size="lg" className="h-full w-full" />
         </button>
         {onPlay && (
           <button
             type="button"
             aria-label={`Play ${mixLabel(mix)}`}
             onClick={(e) => void playMix(e)}
-            className="absolute bottom-2.5 right-2.5 flex h-10 w-10 items-center justify-center rounded-full bg-white text-black shadow-lg opacity-0 translate-y-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 active:scale-95 cursor-pointer"
+            className="absolute bottom-1.5 right-1.5 flex h-8 w-8 items-center justify-center rounded-full bg-white text-black shadow-lg opacity-0 translate-y-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 active:scale-95 cursor-pointer"
           >
             {playing ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Play className="h-4 w-4 fill-current ml-0.5" />
+              <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
             )}
           </button>
         )}
       </div>
 
-      <div className="min-w-0 text-left">
-        <button
-          type="button"
-          onClick={() => onOpenMix(mix)}
-          className="block min-w-0 max-w-full cursor-pointer text-left"
-        >
-          <div className="truncate text-sm font-medium text-foreground group-hover:text-white">
-            {mix.artistName}
-          </div>
-          <div className="truncate text-xs text-muted-foreground">{meta}</div>
-        </button>
-      </div>
+      <button
+        type="button"
+        onClick={() => onOpenMix(mix)}
+        className="min-w-0 flex-1 cursor-pointer text-left"
+      >
+        <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+          <Radio className="h-3 w-3" />
+          {mixLabel(mix)}
+        </p>
+        <p className="truncate text-sm font-semibold text-white">{mix.artistName}</p>
+        <p className="truncate text-xs text-muted-foreground">
+          {featuringLine ?? (detailQuery.isPending ? "Building tracklist…" : "")}
+        </p>
+      </button>
     </div>
   );
 });
@@ -123,4 +123,3 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
 export function mixLabel(mix: MixSummary): string {
   return mix.source === "daily" ? `Daily mix ${mix.mixNumber}` : `Mix ${mix.mixNumber}`;
 }
-
