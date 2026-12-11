@@ -174,6 +174,7 @@ export const queryKeys = {
       ["recommendations", "similar-tracks", trackId, limit, mode] as const,
   },
   radio: {
+    catalog: ["radio", "catalog"] as const,
     preview: (kind: string, id: string, limit = 25) => ["radio", "preview", kind, id, limit] as const,
   },
   albums: ["album"] as const,

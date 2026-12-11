@@ -8,6 +8,7 @@ export const SECTION_PATHS: Record<AppSection, string> = {
   songs: "/songs",
   playlists: "/playlists",
   qobuz: "/qobuz",
+  radio: "/radio",
   settings: "/settings",
 };
 
@@ -19,6 +20,7 @@ export const SECTION_LABELS: Record<AppSection, string> = {
   songs: "Songs",
   playlists: "Playlists",
   qobuz: "Qobuz",
+  radio: "Radio",
   settings: "Settings",
 };
 
@@ -29,6 +31,7 @@ export function sectionFromPathname(pathname: string): AppSection {
   if (pathname === "/songs" || pathname.startsWith("/songs/")) return "songs";
   if (pathname === "/playlists" || pathname.startsWith("/playlists/")) return "playlists";
   if (pathname === "/qobuz" || pathname.startsWith("/qobuz/")) return "qobuz";
+  if (pathname === "/radio" || pathname === "/radio/") return "radio";
   if (pathname === "/settings" || pathname.startsWith("/settings/")) return "settings";
   return "home";
 }

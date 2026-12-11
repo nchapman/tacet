@@ -777,6 +777,33 @@ export interface DiscoverShelfPage {
   limit: number;
 }
 
+// The station catalog mirrors the upstream release JSON, including its snake_case fields.
+export interface RadioCatalog {
+  schema_version: 1;
+  generated_at: string;
+  sources: { name: string; repo: string; license: string; commit: string }[];
+  station_count: number;
+  stations: RadioCatalogStation[];
+}
+
+export interface RadioCatalogStation {
+  id: string;
+  name: string;
+  genre: string | null;
+  homepage: string | null;
+  artwork: string | null;
+  urls: string[];
+  radiobrowser: {
+    stationuuid: string;
+    codec: string;
+    bitrate: number;
+    country: string;
+    language: string;
+    lastcheckok: boolean;
+    lastchecktime: string;
+  } | null;
+}
+
 export type RadioSeedKind = "track" | "album" | "artist";
 export type RadioScope = "all" | "local";
 

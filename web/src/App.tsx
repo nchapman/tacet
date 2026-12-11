@@ -14,6 +14,7 @@ import { DesktopQueueDrawer, MobileQueueSheet } from "@/components/player/QueueD
 import { AddToPlaylistProvider } from "@/components/playlists/AddToPlaylistContext";
 import { PlaylistsView } from "@/components/PlaylistsView";
 import { QobuzView } from "@/components/QobuzView";
+import { RadioView } from "@/components/RadioView";
 import { SettingsView } from "@/components/settings/SettingsView";
 import { type AppSection, MobileBottomNav, Sidebar } from "@/components/Sidebar";
 import { SongsView } from "@/components/SongsView";
@@ -528,6 +529,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                 />
               }
             />
+            <Route path={SECTION_PATHS.radio} element={<RadioView />} />
             <Route
               path="/settings"
               element={

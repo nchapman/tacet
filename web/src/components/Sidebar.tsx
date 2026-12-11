@@ -1,4 +1,4 @@
-import { Compass, Disc3, Home, ListMusic, Loader2, Music, Search, Settings, Users } from "lucide-react";
+import { Compass, Disc3, Home, ListMusic, Loader2, Music, Radio, Search, Settings, Users } from "lucide-react";
 import { memo } from "react";
 import { Link } from "react-router";
 import { fmtCount } from "@/api/format";
@@ -7,7 +7,7 @@ import { windowChrome } from "@/lib/windowChrome";
 import { cn } from "@/lib/utils";
 import { SECTION_PATHS } from "@/routes";
 
-export type AppSection = "home" | "search" | "albums" | "artists" | "songs" | "playlists" | "qobuz" | "settings";
+export type AppSection = "home" | "search" | "albums" | "artists" | "songs" | "playlists" | "qobuz" | "radio" | "settings";
 
 interface SidebarProps {
   activeSection: AppSection;
@@ -76,6 +76,13 @@ export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onN
             icon={Compass}
             label="Qobuz"
             onClick={() => onNavigate?.("qobuz")}
+          />
+          <NavItem
+            to={SECTION_PATHS.radio}
+            active={activeSection === "radio"}
+            icon={Radio}
+            label="Radio"
+            onClick={() => onNavigate?.("radio")}
           />
           <NavItem
             to={SECTION_PATHS.search}

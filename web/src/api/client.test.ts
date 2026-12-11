@@ -116,6 +116,16 @@ describe("TacetClient v1", () => {
     expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/library/albums/local%3Aa%2Fb");
   });
 
+  it("rejects an unsupported radio catalog before handing it to the view", async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ schema_version: 2, stations: [] }))
+      .mockResolvedValueOnce(Response.json({ schema_version: 1, stations: [null] }));
+    const client = new TacetClient({ fetchImpl: fetchMock });
+
+    await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
+    await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
+  });
+
   it("queries unified library search and qobuz artist endpoints", async () => {
     const fetchMock = vi
       .fn<typeof fetch>()

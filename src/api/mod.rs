@@ -4,6 +4,7 @@ pub mod handlers_library;
 pub mod handlers_playlists;
 pub mod handlers_radio;
 pub mod handlers_zones;
+mod radio_catalog;
 #[cfg(test)]
 mod tests;
 
@@ -72,6 +73,7 @@ pub struct AppState {
     pub mixes: RwLock<Option<Arc<MixService>>>,
     pub releases: RwLock<Option<Arc<RecentReleasesService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
+    radio_catalog: radio_catalog::RadioCatalog,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
     pub groups: Arc<GroupManager>,
@@ -133,6 +135,7 @@ impl AppState {
             mixes: RwLock::new(None),
             releases: RwLock::new(None),
             radio: RwLock::new(radio),
+            radio_catalog: radio_catalog::RadioCatalog::new(),
             qobuz,
             manager,
             groups,
@@ -356,6 +359,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
+        .route("/api/v1/radio/catalog", get(radio_catalog::get_catalog))
         .merge(zone_and_player_routes(Arc::clone(&state)))
         .merge(library_routes())
         .merge(playlist_routes())

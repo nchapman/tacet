@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Disc3, History, Radio, Sparkles } from "lucide-react";
 import { shelfIcon } from "@/components/shelfIcon";
 import { memo, useMemo, useState } from "react";
+import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
 import { PagedAlbumShelf } from "@/components/PagedAlbumShelf";
@@ -12,6 +13,7 @@ import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
 import { qobuzSession, queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
+import { SECTION_PATHS } from "@/routes";
 
 interface HomeViewProps {
   libraryStatus: LibraryStatus | null;
@@ -121,8 +123,14 @@ export const HomeView = memo(function HomeView({
     <div className="flex h-full min-h-0 flex-col">
       <PageBody>
         <PageHeader variant="scroll">
-          <div className="mx-auto w-full max-w-7xl">
+          <div className="mx-auto flex w-full max-w-7xl items-center justify-between gap-3">
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">Home</h1>
+            <Button asChild variant="secondary" size="sm" className="lg:hidden">
+              <Link to={SECTION_PATHS.radio}>
+                <Radio className="h-3.5 w-3.5" aria-hidden="true" />
+                Radio
+              </Link>
+            </Button>
           </div>
         </PageHeader>
 

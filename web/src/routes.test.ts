@@ -24,6 +24,8 @@ describe("routes", () => {
     expect(sectionFromPathname("/playlists")).toBe("playlists");
     expect(sectionFromPathname("/playlists/local-e1566d6f")).toBe("playlists");
     expect(sectionFromPathname("/qobuz")).toBe("qobuz");
+    expect(sectionFromPathname("/radio")).toBe("radio");
+    expect(sectionFromPathname("/radio/")).toBe("radio");
     expect(sectionFromPathname("/settings")).toBe("settings");
     expect(sectionFromPathname("/unknown")).toBe("home");
   });

@@ -35,6 +35,7 @@ import type {
   QueueEvent,
   QueuePosition,
   QueueSource,
+  RadioCatalog,
   RadioPreviewResponse,
   RecommendBundleVariant,
   RecommendStatus,
@@ -980,6 +981,24 @@ export class TacetClient {
       undefined,
       opts,
     );
+  }
+
+  async getRadioCatalog(opts?: RequestOptions): Promise<RadioCatalog> {
+    const catalog = await this.request<RadioCatalog>("/api/v1/radio/catalog", {}, undefined, opts);
+    if (
+      catalog?.schema_version !== 1 || !Array.isArray(catalog.stations) ||
+      !catalog.stations.every((station) =>
+        typeof station?.id === "string" && typeof station.name === "string" &&
+        (station.genre === null || typeof station.genre === "string") &&
+        (station.homepage === null || typeof station.homepage === "string") &&
+        (station.radiobrowser === null || (
+          typeof station.radiobrowser?.country === "string" && typeof station.radiobrowser.language === "string"
+        )),
+      )
+    ) {
+      throw new Error("Unsupported radio catalog format");
+    }
+    return catalog;
   }
 
   previewRadio(req: StartRadioRequest, opts?: RequestOptions): Promise<RadioPreviewResponse> {

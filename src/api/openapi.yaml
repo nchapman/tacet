@@ -272,6 +272,29 @@ paths:
                         additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/catalog:
+    get:
+      summary: Get the published internet radio station catalog
+      responses:
+        "200":
+          description: Tacet Radio release catalog, returned without modification
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, generated_at, sources, station_count, stations]
+                properties:
+                  schema_version: { type: integer, const: 1 }
+                  generated_at: { type: string, format: date-time }
+                  sources:
+                    type: array
+                    items: { type: object }
+                  station_count: { type: integer, minimum: 0 }
+                  stations:
+                    type: array
+                    items: { type: object }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
+        "504": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/radio/preview:
     post:
       summary: Preview a Track, Album, or Artist Radio station without modifying any zone queue
