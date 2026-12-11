@@ -1,18 +1,21 @@
-//! "Recent releases for you" — Qobuz's new-releases feed filtered through the user's taste.
+//! Taste-filtered Qobuz release shelves: the new-releases and most-streamed feeds
+//! narrowed through the user's taste.
 //!
-//! The feed itself is editorial and broad; this module turns it into a personal row by
-//! scoring every candidate against the cached [`TasteProfile`] (album embedding first,
-//! artist embedding as fallback, z-scored against the catalog background — the same
-//! machinery as Discover reranking) and keeping only the releases whose affinity is
-//! clearly above the user's baseline, presented newest-first by release date.
-//! Nothing weak is shown: an empty shelf hides the home row rather than diluting it
-//! with generic new releases.
+//! Both feeds are editorial or chart-driven and broad; this module turns them into
+//! personal rows by scoring every candidate against the cached [`TasteProfile`]
+//! (album embedding first, artist embedding as fallback, z-scored against the catalog
+//! background — the same machinery as Discover reranking) and keeping only the
+//! releases whose affinity is clearly above the user's baseline. New releases are
+//! presented newest-first; popular picks stay in Qobuz's chart order — the ranking is
+//! theirs, the relevance filter is ours. Nothing weak is shown: an
+//! empty shelf hides the home row rather than diluting it with generic lists.
 //!
-//! Results are cached in memory per library generation / engine / Qobuz state and
-//! rebuilt at most every [`RELEASES_CACHE_TTL`]; failed or timed-out rebuilds back
-//! off for [`RETRY_BACKOFF`] before the next attempt. The underlying feed pages
+//! Results are cached in memory per feed / library generation / engine / Qobuz state
+//! and rebuilt at most every [`RELEASES_CACHE_TTL`]; failed or timed-out rebuilds
+//! back off for [`RETRY_BACKOFF`] before the next attempt. The underlying feed pages
 //! ride Qobuz's own request cache, so repeat calls are cheap.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +37,29 @@ const FEED_PAGE_SIZE: i32 = 100;
 /// affinity" and the observed top-of-feed scores run 3-6, so a bar of 3 keeps only
 /// releases that are strong matches for the user's taste clusters.
 const MIN_PERSONAL_Z: f32 = 3.0;
+/// Which Qobuz feed a filtered shelf is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Feed {
+    /// Qobuz "new releases" — this week's arrivals, ordered newest-first.
+    NewReleases,
+    /// Qobuz "most streamed" — what listeners are spinning now; survivors keep the
+    /// chart's own order.
+    Popular,
+}
+
+impl Feed {
+    /// The Qobuz discover shelf slug backing this feed.
+    fn slug(self) -> &'static str {
+        match self {
+            Feed::NewReleases => "new-releases",
+            Feed::Popular => "most-streamed",
+        }
+    }
+}
+
+/// Hard cap on cached shelves so client-supplied limits and old library generations
+/// cannot grow the map without bound.
+const MAX_CACHE_ENTRIES: usize = 16;
 /// Per-request bound on the whole fetch+score pipeline (several Qobuz calls).
 const BUILDER_TIMEOUT: Duration = Duration::from_secs(12);
 /// After a failed or timed-out rebuild, wait this long before retrying so repeated
@@ -61,22 +87,33 @@ impl RecentReleasesResponse {
     }
 }
 
-/// Pure selection step: keep the releases scoring at or above `min_z`, best first,
-/// capped at `limit`. Ties break on original feed order for determinism; sorting
-/// happens before the cap so the limit always keeps the highest scores.
-fn select_for_you(albums: &[Album], scores: &[f32], min_z: f32, limit: usize) -> Vec<Album> {
+/// Pure selection step: keep the releases scoring at or above `min_z`, capped at
+/// `limit`. With `by_date`, newest first (ISO "YYYY-MM-DD" strings sort
+/// lexicographically, undated sinks to the end) with affinity breaking date ties;
+/// otherwise the feed's own chart order is preserved. Either way the limit keeps
+/// the earliest-ranked survivors.
+fn select_for_you(
+    albums: &[Album],
+    scores: &[f32],
+    min_z: f32,
+    limit: usize,
+    by_date: bool,
+) -> Vec<Album> {
     let mut kept: Vec<(usize, f32)> = scores
         .iter()
         .copied()
         .enumerate()
         .filter(|(_, s)| s.is_finite() && *s >= min_z)
         .collect();
-    // Best score first, so releases sharing a date order by affinity.
-    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    // Then release order, newest first. ISO "YYYY-MM-DD" strings sort lexicographically;
-    // empty dates sink to the end, and the stable sort keeps score order for ties.
-    // Newest first: b.date.cmp(a.date) places the later date before the earlier one.
-    kept.sort_by(|a, b| albums[b.0].release_date.cmp(&albums[a.0].release_date));
+    if by_date {
+        // Best score first so the stable date sort keeps affinity order within a date.
+        kept.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Newest first: b.date.cmp(a.date) places the later date before the earlier one.
+        kept.sort_by(|a, b| albums[b.0].release_date.cmp(&albums[a.0].release_date));
+    } else {
+        // Chart order: the feed already ranks by popularity; keep that sequence.
+        kept.sort_by_key(|(i, _)| *i);
+    }
     kept.truncate(limit);
     kept.into_iter().map(|(i, _)| albums[i].clone()).collect()
 }
@@ -89,9 +126,10 @@ fn score_snapshot(scores: &[f32], top: usize) -> Vec<f32> {
     finite
 }
 
-/// What the cache entry was built from; a mismatch forces a rebuild.
-#[derive(PartialEq)]
+/// What a cache entry was built from; a mismatch forces a rebuild.
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 struct CacheKey {
+    feed: Feed,
     generation: u64,
     /// Whether the recommender bundle was loaded; a row built without embeddings
     /// must not persist once the engine is ready.
@@ -104,30 +142,19 @@ struct CacheKey {
 
 struct CachedReleases {
     built_at: Instant,
-    generation: u64,
-    engine_ready: bool,
-    qobuz_connected: bool,
-    limit: usize,
     resp: Arc<RecentReleasesResponse>,
 }
 
-impl CachedReleases {
-    fn matches(&self, key: &CacheKey) -> bool {
-        self.generation == key.generation
-            && self.engine_ready == key.engine_ready
-            && self.qobuz_connected == key.qobuz_connected
-            && self.limit == key.limit
-    }
-}
-
-/// Fetches and filters Qobuz's new-releases feed for the signed-in user.
+/// Fetches and filters Qobuz release feeds for the signed-in user.
 pub struct RecentReleasesService {
     recommend: Arc<RecommendService>,
     qobuz: Option<Arc<QobuzClient>>,
-    cache: Mutex<Option<CachedReleases>>,
-    /// When the last rebuild attempt failed or timed out; backs off retries so an
-    /// outage isn't hammered by concurrent home loads.
-    failed_at: Mutex<Option<Instant>>,
+    /// Filtered shelves keyed by the state they were built from; entries older
+    /// than the TTL are rebuilt on demand.
+    cache: Mutex<HashMap<CacheKey, CachedReleases>>,
+    /// When the last rebuild attempt failed or timed out, per feed; backs off
+    /// retries so an outage isn't hammered by concurrent home loads.
+    failed_at: Mutex<HashMap<Feed, Instant>>,
 }
 
 impl RecentReleasesService {
@@ -135,17 +162,29 @@ impl RecentReleasesService {
         Self {
             recommend,
             qobuz,
-            cache: Mutex::new(None),
-            failed_at: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
+            failed_at: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Filtered releases, cached per `(generation, engine_ready, qobuz_connected,
-    /// limit)` and TTL. Returns an empty row (UI hides the shelf) when Qobuz is
-    /// disconnected, the recommender bundle is still loading, or nothing clears
-    /// the relevance bar.
-    pub async fn for_you(&self, limit: usize) -> Arc<RecentReleasesResponse> {
+    /// New-releases shelf, newest first (see the module docs for the pipeline).
+    pub async fn new_releases(&self, limit: usize) -> Arc<RecentReleasesResponse> {
+        self.filtered(Feed::NewReleases, limit).await
+    }
+
+    /// Popular picks shelf: the most-streamed chart filtered to strong taste
+    /// matches, keeping the chart's own order.
+    pub async fn popular(&self, limit: usize) -> Arc<RecentReleasesResponse> {
+        self.filtered(Feed::Popular, limit).await
+    }
+
+    /// Filtered releases for `feed`, cached per `(feed, generation, engine_ready,
+    /// qobuz_connected, limit)` and TTL. Returns an empty row (UI hides the shelf)
+    /// when Qobuz is disconnected, the recommender bundle is still loading, or
+    /// nothing clears the relevance bar.
+    async fn filtered(&self, feed: Feed, limit: usize) -> Arc<RecentReleasesResponse> {
         let key = CacheKey {
+            feed,
             generation: self.recommend.catalog.catalog_generation(),
             engine_ready: self.recommend.engine().is_some(),
             qobuz_connected: self.qobuz.as_ref().is_some_and(|q| q.is_connected()),
@@ -153,21 +192,24 @@ impl RecentReleasesService {
         };
 
         // Serve a fresh entry, or back off after a recent failed attempt.
-        if let Some(hit) = self.cache.lock().await.as_ref()
-            && hit.matches(&key)
-            && (hit.built_at.elapsed() < RELEASES_CACHE_TTL || self.within_retry_backoff().await)
+        let backoff = self.within_retry_backoff(feed).await;
+        if let Some(hit) = self.cache.lock().await.get(&key)
+            && (hit.built_at.elapsed() < RELEASES_CACHE_TTL || backoff)
         {
             return Arc::clone(&hit.resp);
         }
-        if self.cache.lock().await.is_none() && self.within_retry_backoff().await {
+        if !self.cache.lock().await.contains_key(&key) && backoff {
             return Arc::new(RecentReleasesResponse::empty());
         }
 
-        match tokio::time::timeout(BUILDER_TIMEOUT, self.build(limit)).await {
+        match tokio::time::timeout(BUILDER_TIMEOUT, self.build(feed, limit)).await {
             Ok((resp, feed_reachable)) => self.record_success(resp, feed_reachable, &key).await,
             Err(_) => {
-                tracing::warn!("recent releases build timed out; serving stale or empty");
-                *self.failed_at.lock().await = Some(Instant::now());
+                tracing::warn!(
+                    ?feed,
+                    "release shelf build timed out; serving stale or empty"
+                );
+                self.failed_at.lock().await.insert(feed, Instant::now());
                 self.best_available(&key)
                     .unwrap_or_else(|| Arc::new(RecentReleasesResponse::empty()))
             }
@@ -185,46 +227,58 @@ impl RecentReleasesService {
         key: &CacheKey,
     ) -> Arc<RecentReleasesResponse> {
         if resp.items.is_empty() && key.qobuz_connected && key.engine_ready && !feed_reachable {
-            *self.failed_at.lock().await = Some(Instant::now());
-            tracing::warn!("recent releases build produced no items; backing off");
+            self.failed_at.lock().await.insert(key.feed, Instant::now());
+            tracing::warn!(feed = ?key.feed, "release shelf build produced no items; backing off");
             return self
                 .best_available(key)
                 .unwrap_or_else(|| Arc::new(RecentReleasesResponse::empty()));
         }
         let resp = Arc::new(resp);
-        *self.cache.lock().await = Some(CachedReleases {
-            built_at: Instant::now(),
-            generation: key.generation,
-            engine_ready: key.engine_ready,
-            qobuz_connected: key.qobuz_connected,
-            limit: key.limit,
-            resp: Arc::clone(&resp),
-        });
-        *self.failed_at.lock().await = None;
+        let mut cache = self.cache.lock().await;
+        // Entries keyed to an older library generation can never match a future
+        // lookup again; drop them, then keep the map bounded by evicting the
+        // least-recently-built entries when limits churn the key space.
+        cache.retain(|k, _| k.generation == key.generation);
+        while cache.len() >= MAX_CACHE_ENTRIES {
+            match cache
+                .iter()
+                .min_by_key(|(_, v)| v.built_at)
+                .map(|(k, _)| k.clone())
+            {
+                Some(oldest) => {
+                    cache.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        cache.insert(
+            key.clone(),
+            CachedReleases {
+                built_at: Instant::now(),
+                resp: Arc::clone(&resp),
+            },
+        );
+        self.failed_at.lock().await.remove(&key.feed);
         resp
     }
 
-    /// The most recent cached row matching `key`, if any.
+    /// The cached row for `key`, if any.
     fn best_available(&self, key: &CacheKey) -> Option<Arc<RecentReleasesResponse>> {
         // Sync-safe because the only caller holds no other locks; uses try_lock to
         // stay callable from both success and failure paths without re-entrancy.
         let guard = self.cache.try_lock().ok()?;
-        let hit = guard.as_ref()?;
-        if hit.matches(key) {
-            Some(Arc::clone(&hit.resp))
-        } else {
-            None
-        }
+        guard.get(key).map(|hit| Arc::clone(&hit.resp))
     }
 
-    async fn within_retry_backoff(&self) -> bool {
+    async fn within_retry_backoff(&self, feed: Feed) -> bool {
         self.failed_at
             .lock()
             .await
+            .get(&feed)
             .is_some_and(|t| t.elapsed() < RETRY_BACKOFF)
     }
 
-    async fn build(&self, limit: usize) -> (RecentReleasesResponse, bool) {
+    async fn build(&self, feed: Feed, limit: usize) -> (RecentReleasesResponse, bool) {
         let Some(qobuz) = self.qobuz.as_ref().filter(|q| q.is_connected()) else {
             return (RecentReleasesResponse::empty(), true);
         };
@@ -241,7 +295,7 @@ impl RecentReleasesService {
         let mut pages = Vec::with_capacity(FEED_PAGES);
         for page in 0..FEED_PAGES {
             pages.push(qobuz.discover_shelf(
-                "new-releases",
+                feed.slug(),
                 &[],
                 FEED_PAGE_SIZE,
                 (page as i32) * FEED_PAGE_SIZE,
@@ -263,14 +317,21 @@ impl RecentReleasesService {
         let feed_reachable = !albums.is_empty();
 
         let scores = score_albums_by_profile(&albums, &engine, &profile);
-        let items = select_for_you(&albums, &scores, MIN_PERSONAL_Z, limit);
+        let items = select_for_you(
+            &albums,
+            &scores,
+            MIN_PERSONAL_Z,
+            limit,
+            feed == Feed::NewReleases,
+        );
         tracing::debug!(
+            ?feed,
             candidates = albums.len(),
             mapped = scores.iter().filter(|s| s.is_finite()).count(),
             kept = items.len(),
             threshold = MIN_PERSONAL_Z,
             top_scores = ?score_snapshot(&scores, 16),
-            "scored recent releases feed"
+            "scored release feed"
         );
 
         (
@@ -312,7 +373,7 @@ mod tests {
             mk_dated("e", "2026-09-15"), // z 1.5
         ];
         let scores = [0.4, 2.1, f32::NEG_INFINITY, 2.0, 1.5];
-        let picked = select_for_you(&albums, &scores, 2.0, 10);
+        let picked = select_for_you(&albums, &scores, 2.0, 10, true);
         // Both survivors clear the bar; release order puts d (Dec) before b (Oct).
         assert_eq!(
             picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
@@ -328,7 +389,7 @@ mod tests {
             mk_dated("c", "2026-11-01"), // z 3.5 -> first of the pair
         ];
         let scores = [2.2, 2.9, 3.5];
-        let picked = select_for_you(&albums, &scores, 2.0, 10);
+        let picked = select_for_you(&albums, &scores, 2.0, 10, true);
         assert_eq!(
             picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["c", "a", "b"]
@@ -339,7 +400,7 @@ mod tests {
     fn select_for_you_caps_at_limit_and_orders_ties_by_feed_position() {
         let albums: Vec<Album> = (0..6).map(|i| mk_album(&i.to_string())).collect();
         let scores = [1.2, 3.0, 2.0, 3.0, f32::NEG_INFINITY, 1.0];
-        let picked = select_for_you(&albums, &scores, 1.0, 3);
+        let picked = select_for_you(&albums, &scores, 1.0, 3, true);
         // Undated albums: score order decides the cut and the sequence ->
         // b(3.0), d(3.0) tie broken by feed position, then c(2.0).
         assert_eq!(
@@ -349,10 +410,39 @@ mod tests {
     }
 
     #[test]
+    fn select_for_you_without_dates_keeps_chart_order() {
+        let albums = vec![
+            mk_dated("a", "2026-11-01"), // chart rank 1, z 1.5
+            mk_dated("b", "2026-10-01"), // chart rank 2, z 3.0
+            mk_dated("c", "2026-12-01"), // chart rank 3, below the bar
+            mk_dated("d", "2026-09-15"), // chart rank 4, z 2.2
+        ];
+        let scores = [1.5, 3.0, 0.5, 2.2];
+        let picked = select_for_you(&albums, &scores, 1.0, 10, false);
+        // c is filtered out; a, b, d keep their chart positions.
+        assert_eq!(
+            picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "d"]
+        );
+    }
+
+    #[test]
+    fn select_for_you_chart_order_truncates_to_highest_chart_ranks() {
+        let albums: Vec<Album> = (0..5).map(|i| mk_album(&i.to_string())).collect();
+        let scores = [0.5, 3.0, 2.0, 3.0, 2.5];
+        let picked = select_for_you(&albums, &scores, 1.0, 2, false);
+        // Survivors ranked 1, 2, 3, 4 -> the limit keeps the top two chart ranks.
+        assert_eq!(
+            picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
+    }
+
+    #[test]
     fn select_for_you_returns_empty_when_nothing_is_relevant() {
         let albums = vec![mk_album("a"), mk_album("b")];
         let scores = [0.1, f32::NEG_INFINITY];
-        assert!(select_for_you(&albums, &scores, 2.0, 10).is_empty());
+        assert!(select_for_you(&albums, &scores, 2.0, 10, true).is_empty());
     }
 
     #[test]

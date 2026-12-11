@@ -352,7 +352,8 @@ pub async fn list_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde
     })?))
 }
 
-/// GET /api/v1/releases/for-you — Qobuz new releases filtered through the user's taste.
+/// GET /api/v1/releases/for-you — Qobuz new releases filtered through the user's taste,
+/// newest first.
 ///
 /// Returns `{ items, updatedAt }`; empty items when Qobuz is disconnected, the
 /// recommender is not ready, or nothing clears the relevance bar (the home shelf hides
@@ -361,8 +362,39 @@ pub async fn recent_releases(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (limit, _) = parse_page(
+    releases_response(st, &qv, |svc, limit| async move {
+        svc.new_releases(limit).await
+    })
+    .await
+}
+
+/// GET /api/v1/releases/popular — Qobuz's most-streamed chart filtered through the
+/// user's taste, keeping the chart's order. Same response shape as
+/// `/releases/for-you`.
+pub async fn popular_releases(
+    State(st): State<Arc<AppState>>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    releases_response(
+        st,
         &qv,
+        |svc, limit| async move { svc.popular(limit).await },
+    )
+    .await
+}
+
+/// Shared plumbing for the taste-filtered release shelves: parse the limit, fall back
+/// to an empty row when the service is unavailable, and serialize the response.
+async fn releases_response<F>(
+    st: Arc<AppState>,
+    qv: &HashMap<String, String>,
+    pick: impl FnOnce(Arc<crate::releases::RecentReleasesService>, usize) -> F,
+) -> ApiResult<Json<serde_json::Value>>
+where
+    F: std::future::Future<Output = Arc<crate::releases::RecentReleasesResponse>>,
+{
+    let (limit, _) = parse_page(
+        qv,
         crate::releases::RELEASES_DEFAULT_LIMIT,
         crate::releases::RELEASES_MAX_LIMIT,
     );
@@ -372,7 +404,7 @@ pub async fn recent_releases(
                 .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?,
         ));
     };
-    let resp = svc.for_you(limit as usize).await;
+    let resp = pick(svc, limit as usize).await;
     Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
         ApiError::internal("serialize_error", e.to_string())
     })?))

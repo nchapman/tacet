@@ -26,6 +26,7 @@ type ActivityTab = "played" | "added";
 const ACTIVITY_ROW_LIMIT = 6;
 const DAILY_PICKS_LIMIT = 6;
 const RELEASES_LIMIT = 6;
+const POPULAR_LIMIT = 6;
 /** The server caches the filtered feed for 3h; matching client staleness avoids refetch churn. */
 const RELEASES_STALE_MS = 3 * 60 * 60_000;
 /** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
@@ -88,6 +89,12 @@ export const HomeView = memo(function HomeView({
   const releasesQuery = useQuery({
     queryKey: queryKeys.recentReleases(RELEASES_LIMIT),
     queryFn: ({ signal }) => tacetClient.getRecentReleases(RELEASES_LIMIT, { signal }),
+    enabled: qobuzConnected,
+    staleTime: RELEASES_STALE_MS,
+  });
+  const popularQuery = useQuery({
+    queryKey: queryKeys.popularReleases(POPULAR_LIMIT),
+    queryFn: ({ signal }) => tacetClient.getPopularReleases(POPULAR_LIMIT, { signal }),
     enabled: qobuzConnected,
     staleTime: RELEASES_STALE_MS,
   });
@@ -206,6 +213,21 @@ export const HomeView = memo(function HomeView({
             </div>
             <AlbumGrid
               albums={releasesQuery.data?.items ?? []}
+              onOpenAlbum={onOpenAlbum}
+              onPlay={onPlay}
+            />
+          </section>
+        )}
+
+        {/* Popular picks — Qobuz's most-streamed chart filtered through the user's taste */}
+        {(popularQuery.data?.items.length ?? 0) > 0 && (
+          <section aria-label="Popular picks for you" className="space-y-4">
+            <div className="flex items-center gap-2">
+              {shelfIcon("most-streamed")}
+              <h2 className="text-lg font-semibold tracking-tight text-white">Popular picks for you</h2>
+            </div>
+            <AlbumGrid
+              albums={popularQuery.data?.items ?? []}
               onOpenAlbum={onOpenAlbum}
               onPlay={onPlay}
             />

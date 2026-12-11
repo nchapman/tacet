@@ -773,6 +773,10 @@ export class TacetClient {
     return this.request("/api/v1/releases/for-you", {}, { limit }, opts);
   }
 
+  getPopularReleases(limit = 6, opts?: RequestOptions): Promise<RecentReleasesResponse> {
+    return this.request("/api/v1/releases/popular", {}, { limit }, opts);
+  }
+
   getMix(mixId: string, opts?: RequestOptions): Promise<MixDetail> {
     return this.request(`/api/v1/mixes/${encodeURIComponent(mixId)}`, {}, {}, opts);
   }

@@ -213,7 +213,8 @@ export interface MixesResponse {
   mixes: MixSummary[];
 }
 
-/** GET /api/v1/releases/for-you — Qobuz new releases filtered through the user's taste. */
+/** GET /api/v1/releases/for-you and /api/v1/releases/popular — Qobuz release feeds
+ *  filtered through the user's taste. */
 export interface RecentReleasesResponse {
   items: Album[];
   /** RFC 3339 timestamp of the last rebuild; empty until the first build. */

@@ -574,6 +574,10 @@ fn library_routes() -> Router<Arc<AppState>> {
             get(handlers_library::recent_releases),
         )
         .route(
+            "/api/v1/releases/popular",
+            get(handlers_library::popular_releases),
+        )
+        .route(
             "/api/v1/library/history",
             get(handlers_library::library_history),
         )
