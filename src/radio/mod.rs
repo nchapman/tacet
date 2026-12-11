@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use rand::SeedableRng;
 
 use crate::library::{Catalog, RecentCooldowns};
 use crate::qobuz::Client as QobuzClient;
@@ -156,7 +157,10 @@ impl RadioEngine {
             }
         };
 
-        let mut rng = rand::rng();
+        let mut rng: rand::rngs::StdRng = match req.variation_seed {
+            Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+            None => rand::rngs::StdRng::from_rng(&mut rand::rng()),
+        };
         let ranked = rank_candidates_with_signals(
             all_candidates,
             &RankContext {
@@ -322,6 +326,8 @@ mod tests {
                 scope: RadioScope::All,
                 candidate_album_ids: Vec::new(),
                 candidate_artist_ids: Vec::new(),
+
+                variation_seed: None,
             })
             .await
             .unwrap();
@@ -348,6 +354,8 @@ mod tests {
                 scope: RadioScope::Local,
                 candidate_album_ids: Vec::new(),
                 candidate_artist_ids: Vec::new(),
+
+                variation_seed: None,
             })
             .await
             .unwrap();
@@ -365,6 +373,8 @@ mod tests {
                 scope: RadioScope::Local,
                 candidate_album_ids: Vec::new(),
                 candidate_artist_ids: Vec::new(),
+
+                variation_seed: None,
             })
             .await
             .unwrap();
@@ -382,6 +392,8 @@ mod tests {
                 scope: RadioScope::Local,
                 candidate_album_ids: Vec::new(),
                 candidate_artist_ids: Vec::new(),
+
+                variation_seed: None,
             })
             .await
             .unwrap_err();
@@ -403,6 +415,8 @@ mod tests {
                 scope: RadioScope::Local,
                 candidate_album_ids: vec!["local:a2".into(), "local:a3".into()],
                 candidate_artist_ids: Vec::new(),
+
+                variation_seed: None,
             })
             .await
             .unwrap();
@@ -431,6 +445,8 @@ mod tests {
                 scope: RadioScope::Local,
                 candidate_album_ids: Vec::new(),
                 candidate_artist_ids: vec!["Bill Evans".into(), "John Coltrane".into()],
+
+                variation_seed: None,
             })
             .await
             .unwrap();
@@ -465,6 +481,8 @@ mod tests {
                 scope: RadioScope::Local,
                 candidate_album_ids: Vec::new(),
                 candidate_artist_ids: vec!["qobuz:777".into()],
+
+                variation_seed: None,
             })
             .await
             .unwrap();
@@ -475,5 +493,26 @@ mod tests {
                 .iter()
                 .all(|t| t.artist == "Bill Evans")
         );
+    }
+
+    #[tokio::test]
+    async fn seeded_variation_makes_stations_deterministic() {
+        let cat = seed_local_library();
+        let engine = RadioEngine::new(cat, None, None);
+        let req = |variation: Option<u64>| RadioRequest {
+            seed: RadioSeed::Artist {
+                id: "Miles Davis".into(),
+            },
+            limit: 4,
+            scope: RadioScope::Local,
+            candidate_album_ids: Vec::new(),
+            candidate_artist_ids: Vec::new(),
+            variation_seed: variation,
+        };
+        let ids =
+            |s: &RadioStation| -> Vec<String> { s.tracks.iter().map(|t| t.id.clone()).collect() };
+        let a = ids(&engine.build_station(req(Some(7))).await.unwrap());
+        let b = ids(&engine.build_station(req(Some(7))).await.unwrap());
+        assert_eq!(a, b, "same variation seed must yield the same tracklist");
     }
 }

@@ -89,6 +89,7 @@ fn parse_radio_request(body: Bytes) -> ApiResult<RadioRequest> {
         scope: req.scope,
         candidate_album_ids,
         candidate_artist_ids,
+        variation_seed: None,
     })
 }
 

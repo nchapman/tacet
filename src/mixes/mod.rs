@@ -1,36 +1,91 @@
-//! Mixes — playlist-shaped artifacts built from a seed and materialized into a stable
-//! tracklist through the radio engine.
+//! Mixes — playlist-shaped artifacts defined by a seed artist and an optional
+//! variation seed.
 //!
-//! A mix is produced by a generator (today: the daily auto-selection in [`daily`], which
-//! picks seed artists from taste data) and resolved once into a fixed track list so it can
-//! be previewed, played, and saved like any playlist. Mix ids are
-//! `<generator>:<date>:<n>`; resolution caches the materialized detail per id for the
-//! process lifetime, so a mix's tracklist never changes under the listener mid-day.
+//! A mix is a pure function of `(artist, variation)`: the radio engine builds a
+//! station around the artist, and `variation` seeds its shuffle, so the same pair
+//! resolves to the same tracklist across restarts as long as playback history and
+//! sources are unchanged (cooldowns and skip feedback still apply — they keep
+//! recently played tracks from reappearing). Generators are just producers of
+//! `(artist, variation)` pairs; today's is [`daily`], which picks seed artists
+//! from taste data and derives the variation from the local date and shelf
+//! position.
 //!
-//! Additional generators (manual picks, genre mixes) can plug in beside [`daily`] and
-//! surface through the same list/detail endpoints without touching the resolution path.
+//! Mix ids are `<artist-slug>:<variation>`, so a mix resolves from its id alone
+//! (no shelf state required): deep links survive day rotation and server
+//! restarts. Ids issued by a shelf always resolve to the shelf's exact artist
+//! name; bare ids fall back to slug resolution, which collapses punctuation and
+//! accents ("AC/DC" vs "AC DC" share a slug) — fine for single-user deep links,
+//! not a global identifier.
 
 pub mod daily;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::library::Track;
+use crate::library::{FacetFilter, Track};
 use crate::radio::{RadioEngine, RadioError, RadioRequest, RadioScope, RadioSeed};
 use crate::recommend::RecommendService;
 
 /// Tracks materialized per mix (radio station length).
 const MIX_TRACK_LIMIT: usize = 30;
 
+/// URL-safe slug for an artist name (ids and routes share this shape).
+/// Lossy by design: punctuation and accents collapse to `-`, so distinct names
+/// can collide. Shelf-issued ids carry exact artist names in the summary index;
+/// only bare-id fallback relies on slug uniqueness.
+pub fn artist_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut last_dash = true;
+    for ch in name.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "artist".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Canonical mix id: `<artist-slug>:<variation>`.
+pub fn mix_id_for(artist_name: &str, variation: u64) -> String {
+    format!("{}:{}", artist_slug(artist_name), variation)
+}
+
+/// Parse a mix id into its `(artist-slug, variation)` parts.
+pub fn parse_mix_id(id: &str) -> Option<(&str, u64)> {
+    let (slug, rest) = id.split_once(':')?;
+    if slug.is_empty() || rest.is_empty() || rest.contains(':') {
+        return None;
+    }
+    Some((slug, rest.parse().ok()?))
+}
+
+/// Daily mixes derive their variation from the local date and shelf position:
+/// deterministic and unique per (day, position).
+pub fn daily_variation(date: NaiveDate, position: usize) -> u64 {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch");
+    let days = (date - epoch).num_days().max(0) as u64;
+    (days << 8) | (position as u64 & 0xFF)
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MixSummary {
-    /// Stable per-day id: `<generator>:<date>:<n>`.
+    /// Stable mix id: `<artist-slug>:<variation>`.
     pub id: String,
     /// Generator that produced the mix ("daily").
     pub source: String,
@@ -51,7 +106,9 @@ pub struct MixesResponse {
 #[serde(rename_all = "camelCase")]
 pub struct MixDetail {
     pub id: String,
+    /// Generator label; falls back to "mix" for deep-linked ids the shelf no longer covers.
     pub source: String,
+    /// 1-based shelf position when known (0 when resolved from a bare id).
     pub mix_number: usize,
     pub artist_name: String,
     pub artwork_url: String,
@@ -67,15 +124,22 @@ pub enum MixError {
     Unavailable(String),
 }
 
-/// Lists the day's mixes and resolves each into its materialized tracklist.
+/// Lists generator shelves and resolves mixes by id.
 pub struct MixService {
     recommend: Arc<RecommendService>,
     /// Today's shelf, frozen once built. Rebuilds happen only on date rotation, so a
     /// mid-day engine readiness flip cannot reshuffle the day's mixes.
     daily_cache: Mutex<Option<CachedMixes>>,
-    /// Yesterday's shelf, kept only so ids stay resolvable for a short grace period
-    /// after rotation (clients cache the list for an hour).
-    previous_shelf: Mutex<Option<CachedMixes>>,
+    /// Summary index (id -> summary) fed by every shelf build; used to enrich
+    /// details with source/position/artwork when the shelf still knows the id.
+    summaries: Mutex<HashMap<String, MixSummary>>,
+    /// Lazily built artist-slug -> display-name map for id resolution. A non-empty
+    /// map means the catalog scan already ran (successfully or not); unknown slugs
+    /// then never re-trigger the scan.
+    artist_names: Mutex<HashMap<String, String>>,
+    /// Set once the artist-name scan has been attempted (success or failure), so an
+    /// empty/failed scan is never retried per request.
+    artist_names_built: Mutex<bool>,
     details: Mutex<HashMap<String, Arc<MixDetail>>>,
 }
 
@@ -89,7 +153,9 @@ impl MixService {
         Self {
             recommend,
             daily_cache: Mutex::new(None),
-            previous_shelf: Mutex::new(None),
+            summaries: Mutex::new(HashMap::new()),
+            artist_names: Mutex::new(HashMap::new()),
+            artist_names_built: Mutex::new(false),
             details: Mutex::new(HashMap::new()),
         }
     }
@@ -116,7 +182,7 @@ impl MixService {
                 daily::generate(&self.recommend.catalog, engine, &self.recommend, today)
                     .into_iter()
                     .map(|seed| MixSummary {
-                        id: format!("daily:{}:{}", date, seed.mix_number),
+                        id: mix_id_for(&seed.artist_name, daily_variation(today, seed.mix_number)),
                         source: "daily".to_string(),
                         mix_number: seed.mix_number,
                         artist_name: seed.artist_name,
@@ -133,9 +199,9 @@ impl MixService {
         }
 
         let mut cache = self.daily_cache.lock().await;
-        // Rotate: yesterday's shelf stays resolvable for a short grace period.
-        if let Some(old) = cache.take() {
-            *self.previous_shelf.lock().await = Some(old);
+        let mut summaries = self.summaries.lock().await;
+        for m in &mixes {
+            summaries.insert(m.id.clone(), m.clone());
         }
         *cache = Some(CachedMixes {
             date: date.clone(),
@@ -144,39 +210,58 @@ impl MixService {
         Arc::new(MixesResponse { date, mixes })
     }
 
-    /// Resolve a mix into its materialized tracklist via the radio engine. Results are
-    /// cached per id, so a mix keeps the same tracks for the process lifetime.
+    /// Resolve a mix into its materialized tracklist. The id fully determines the
+    /// mix — `(artist, variation)` feeds a seeded radio build — so resolution needs
+    /// no shelf state and is stable across restarts. Results are cached per id.
     pub async fn detail(&self, id: &str, radio: &RadioEngine) -> Result<Arc<MixDetail>, MixError> {
         if let Some(hit) = self.details.lock().await.get(id) {
             return Ok(Arc::clone(hit));
         }
-        let summary = self
-            .summary_for(id)
-            .await
-            .ok_or_else(|| MixError::NotFound(id.into()))?;
+        let (slug, variation) = parse_mix_id(id).ok_or_else(|| MixError::NotFound(id.into()))?;
+        let mut summary = self.summaries.lock().await.get(id).cloned();
+        if summary.is_none() {
+            // Best-effort enrichment: a shelf build (cheap when cached) may know this
+            // id, which gives the detail its generator label, position, and artwork.
+            let _ = self.list().await;
+            summary = self.summaries.lock().await.get(id).cloned();
+        }
+        let artist_name = match &summary {
+            Some(s) => s.artist_name.clone(),
+            None => self.artist_name_for_slug(slug).await,
+        };
         let req = RadioRequest {
             seed: RadioSeed::Artist {
-                id: summary.artist_name.clone(),
+                id: artist_name.clone(),
             },
             limit: MIX_TRACK_LIMIT,
             scope: RadioScope::All,
             candidate_album_ids: Vec::new(),
             candidate_artist_ids: Vec::new(),
+            variation_seed: Some(variation),
         };
         let station = radio
             .build_station(req)
             .await
             .map_err(|e: RadioError| MixError::Unavailable(e.to_string()))?;
         let detail = Arc::new(MixDetail {
-            id: summary.id.clone(),
-            source: summary.source,
-            mix_number: summary.mix_number,
-            artist_name: summary.artist_name,
-            artwork_url: summary.artwork_url,
+            id: id.to_string(),
+            source: summary
+                .as_ref()
+                .map(|s| s.source.clone())
+                .unwrap_or_else(|| "mix".to_string()),
+            mix_number: summary.as_ref().map_or(0, |s| s.mix_number),
+            artist_name: summary
+                .as_ref()
+                .map(|s| s.artist_name.clone())
+                .unwrap_or_else(|| artist_name.clone()),
+            artwork_url: summary
+                .as_ref()
+                .map(|s| s.artwork_url.clone())
+                .unwrap_or_default(),
             tracks: station.tracks,
         });
         // First resolution wins: concurrent cold requests must all observe the same
-        // tracklist under one id, even though station building is randomized.
+        // tracklist under one id.
         let mut cache = self.details.lock().await;
         if let Some(existing) = cache.get(id) {
             return Ok(Arc::clone(existing));
@@ -185,13 +270,70 @@ impl MixService {
         Ok(detail)
     }
 
-    /// Look a mix up in today's shelf (or yesterday's cached shelf if it rotated over).
-    async fn summary_for(&self, id: &str) -> Option<MixSummary> {
-        let resp = self.list().await;
-        if let Some(m) = resp.mixes.iter().find(|m| m.id == id) {
-            return Some(m.clone());
+    /// Display name for a mix id's artist slug. Library artists resolve through the
+    /// catalog; unknown slugs fall back to the slug spelled with spaces, which lets
+    /// Qobuz-side resolution try the name as-is.
+    async fn artist_name_for_slug(&self, slug: &str) -> String {
+        if let Some(name) = self.artist_names.lock().await.get(slug) {
+            return name.clone();
         }
-        let prev = self.previous_shelf.lock().await;
-        prev.as_ref()?.mixes.iter().find(|m| m.id == id).cloned()
+        let filter = FacetFilter {
+            query: String::new(),
+            source_type: String::new(),
+            provider: String::new(),
+            genre: String::new(),
+            include_unavailable: true,
+            limit: 200_000,
+            offset: 0,
+        };
+        if !*self.artist_names_built.lock().await {
+            let mut names = self.artist_names.lock().await;
+            if let Ok((artists, _)) = self.recommend.catalog.list_artists(&filter) {
+                for a in &artists {
+                    names
+                        .entry(artist_slug(&a.name))
+                        .or_insert_with(|| a.name.clone());
+                }
+            }
+            *self.artist_names_built.lock().await = true;
+        }
+        self.artist_names
+            .lock()
+            .await
+            .get(slug)
+            .cloned()
+            .unwrap_or_else(|| slug.replace('-', " "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_and_ids_round_trip() {
+        assert_eq!(artist_slug("A Tribe Called Quest"), "a-tribe-called-quest");
+        assert_eq!(artist_slug(" AC/DC "), "ac-dc");
+        assert_eq!(artist_slug("!!!"), "artist");
+        let id = mix_id_for("Fiona Apple", 42);
+        assert_eq!(id, "fiona-apple:42");
+        assert_eq!(parse_mix_id(&id), Some(("fiona-apple", 42)));
+    }
+
+    #[test]
+    fn malformed_ids_are_rejected() {
+        assert_eq!(parse_mix_id("no-colon"), None);
+        assert_eq!(parse_mix_id(":42"), None);
+        assert_eq!(parse_mix_id("a:1:2"), None);
+        assert_eq!(parse_mix_id("a:xyz"), None);
+    }
+
+    #[test]
+    fn daily_variations_are_unique_per_day_and_position() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        assert_eq!(daily_variation(d1, 1), daily_variation(d1, 1));
+        assert_ne!(daily_variation(d1, 1), daily_variation(d1, 2));
+        assert_ne!(daily_variation(d1, 1), daily_variation(d2, 1));
     }
 }

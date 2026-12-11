@@ -73,25 +73,21 @@ export function decodeAlbumKey(rawParam: string): string {
 }
 
 /**
- * Mix ids are `<generator>:<date>:<n>`. URLs mirror that shape as
- * `/mixes/<generator>/<date>/<n>` so links never carry encoded colons and stay
- * stable identifiers for a mix. Malformed ids fall back to the mixes index.
+ * Mix ids are `<artist-slug>:<variation>` — a mix is fully described by its seed
+ * artist and its randomness seed. URLs mirror that shape as
+ * `/mixes/<artist-slug>/<variation>` so links stay readable and stable.
+ * Malformed ids fall back to the mixes index.
  */
 export function mixPath(mixId: string): string {
-  const [source, date, n] = mixId.split(":");
-  if (!source || !date || !n) return "/mixes";
-  return `/mixes/${encodeURIComponent(source)}/${encodeURIComponent(date)}/${encodeURIComponent(n)}`;
+  const parts = mixId.split(":");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return "/mixes";
+  const [slug, variation] = parts;
+  return `/mixes/${encodeURIComponent(slug)}/${encodeURIComponent(variation)}`;
 }
 
-/** Restores the API mix id from the `/mixes/:source/:date/:mixNumber` route params. */
-export function mixIdFromRoute(
-  sourceParam: string,
-  dateParam: string,
-  numberParam: string,
-): string {
-  return [sourceParam, dateParam, numberParam]
-    .map(decodeURIComponent)
-    .join(":");
+/** Restores the API mix id from the `/mixes/:artistSlug/:variation` route params. */
+export function mixIdFromRoute(artistSlug: string, variation: string): string {
+  return `${decodeURIComponent(artistSlug)}:${decodeURIComponent(variation)}`;
 }
 
 export function playlistPath(playlistId: string): string {

@@ -194,7 +194,10 @@ fn deduplicate_candidates(
     // Exclude alternate editions of the Track Radio seed (same normalized artist+title), not
     // just its exact id, so a remaster/reissue of the seed can't reappear in the tail.
     let seed_key = seed_track.map(track_dedupe_key);
-    let mut by_key: HashMap<String, Candidate> = HashMap::new();
+    // Keep first-seen order (HashMap iteration order varies per process, which would
+    // make seeded station order non-deterministic across restarts).
+    let mut kept: Vec<Candidate> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut seen_isrcs: HashMap<String, String> = HashMap::new();
 
@@ -228,8 +231,9 @@ fn deduplicate_candidates(
             fallback_key
         };
 
-        match by_key.get_mut(&key) {
-            Some(existing) => {
+        match by_key.get(&key).copied() {
+            Some(i) => {
+                let existing = &mut kept[i];
                 // Always prefer local track editions; keep the best relevance score across sources.
                 let new_is_local = cand.track.source_type == SOURCE_TYPE_LOCAL;
                 let old_is_local = existing.track.source_type == SOURCE_TYPE_LOCAL;
@@ -247,12 +251,13 @@ fn deduplicate_candidates(
                 }
             }
             None => {
-                by_key.insert(key, cand);
+                by_key.insert(key, kept.len());
+                kept.push(cand);
             }
         }
     }
 
-    by_key.into_values().collect()
+    kept
 }
 
 fn apply_history_signals(

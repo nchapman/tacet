@@ -54,7 +54,7 @@ export interface AppProps {
   onPlaybackActiveChange?: (active: boolean) => void;
 }
 
-/** Reads the mix route params (`/mixes/:source/:date/:mixNumber`) inside the router context. */
+/** Reads the mix route params (`/mixes/:artistSlug/:variation`) inside the router context. */
 function MixRouteElement({
   currentTrackId,
   onPlay,
@@ -76,10 +76,10 @@ function MixRouteElement({
   radioLoadingKey?: string | null;
   onBack: () => void;
 }) {
-  const { source, date, mixNumber } = useParams();
+  const { artistSlug, variation } = useParams();
   return (
     <MixView
-      mixId={mixIdFromRoute(source ?? "", date ?? "", mixNumber ?? "")}
+      mixId={mixIdFromRoute(artistSlug ?? "", variation ?? "")}
       currentTrackId={currentTrackId}
       onPlay={onPlay}
       onAdd={onAdd}
@@ -407,7 +407,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               }
             />
             <Route
-              path="/mixes/:source/:date/:mixNumber"
+              path="/mixes/:artistSlug/:variation"
               element={
                 <MixRouteElement
                   currentTrackId={tacet.activeZone?.currentTrack?.id}

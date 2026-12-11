@@ -43,6 +43,11 @@ pub struct RadioRequest {
     /// Optional explicit candidate artist identifiers (numeric Qobuz ID, `qobuz:<id>`, or name;
     /// e.g. from the Suggested Artists shelf): gather top/local tracks and rerank against `seed`.
     pub candidate_artist_ids: Vec<String>,
+    /// Optional seed for the ranking shuffle/jitter. `Some` makes ranking a
+    /// deterministic function of the seed given identical inputs (candidate set,
+    /// playback history, sources), which is what lets a mix keep a stable tracklist
+    /// across restarts. `None` keeps the historic per-call randomness (plain radio).
+    pub variation_seed: Option<u64>,
 }
 
 impl RadioRequest {

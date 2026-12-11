@@ -60,11 +60,12 @@ describe("routes", () => {
     expect(artistPath("Al Green", 4201)).toBe("/artists/Al%20Green?qobuzId=4201");
   });
 
-  it("round-trips mix routes through readable generator/date/number paths", () => {
-    expect(mixPath("daily:2026-12-10:1")).toBe("/mixes/daily/2026-12-10/1");
-    expect(mixIdFromRoute("daily", "2026-12-10", "1")).toBe("daily:2026-12-10:1");
+  it("round-trips mix routes through readable artist/variation paths", () => {
+    expect(mixPath("fiona-apple:53218")).toBe("/mixes/fiona-apple/53218");
+    expect(mixIdFromRoute("fiona-apple", "53218")).toBe("fiona-apple:53218");
     // Malformed ids fall back to the routable mixes index, never a dead URL.
     expect(mixPath("garbage")).toBe("/mixes");
+    expect(mixPath("a:1:2")).toBe("/mixes");
   });
 
   it("encodes and decodes playlist routes for local and Qobuz playlists", () => {

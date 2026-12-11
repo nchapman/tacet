@@ -120,6 +120,7 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
 });
 
 /** Display label for a mix: generators name their shelf; ids stay machine-shaped. */
-export function mixLabel(mix: MixSummary): string {
-  return mix.source === "daily" ? `Daily mix ${mix.mixNumber}` : `Mix ${mix.mixNumber}`;
+export function mixLabel(mix: Pick<MixSummary, "source" | "mixNumber">): string {
+  if (mix.source === "daily") return `Daily mix ${mix.mixNumber}`;
+  return mix.mixNumber > 0 ? `Mix ${mix.mixNumber}` : "Mix";
 }
