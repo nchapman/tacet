@@ -135,12 +135,12 @@ export const HomeView = memo(function HomeView({
 
         {/* Recent activity — played / added tabs, newest first */}
         {hasActivity && (
-          <section aria-label="Recent activity" className="space-y-4">
+          <section aria-label="Recently" className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="flex items-center gap-2">
                   <History className="h-4 w-4 text-sky-400" />
-                  <h2 className="text-lg font-semibold tracking-tight text-white">Recent activity</h2>
+                  <h2 className="text-lg font-semibold tracking-tight text-white">Recently</h2>
                 </div>
                 <div className="flex items-center gap-1" role="tablist" aria-label="Recent activity filter">
                   {(["played", "added"] as const).map((tab) => (
@@ -191,10 +191,10 @@ export const HomeView = memo(function HomeView({
 
         {/* Mixes — playlist-shaped mixes that rotate every day */}
         {(mixesQuery.data?.mixes.length ?? 0) > 0 && (
-          <section aria-label="Mixes" className="space-y-4">
+          <section aria-label="Today's mixes" className="space-y-4">
             <div className="flex items-center gap-2">
               <Radio className="h-4 w-4 text-emerald-400" />
-              <h2 className="text-lg font-semibold tracking-tight text-white">Mixes</h2>
+              <h2 className="text-lg font-semibold tracking-tight text-white">Today's mixes</h2>
             </div>
             <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-5">
               {(mixesQuery.data?.mixes ?? []).map((mix) => (
