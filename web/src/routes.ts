@@ -85,9 +85,14 @@ export function mixPath(mixId: string): string {
   return `/mixes/${encodeURIComponent(slug)}/${encodeURIComponent(variation)}`;
 }
 
-/** Restores the API mix id from the `/mixes/:artistSlug/:variation` route params. */
+/**
+ * Restores the API mix id from the `/mixes/:artistSlug/:variation` route params.
+ * React Router already URI-decodes params (falling back to the raw token on
+ * malformed escapes), so decoding again here would throw URIError on input
+ * like `%zz` and blank the app; use the params as given.
+ */
 export function mixIdFromRoute(artistSlug: string, variation: string): string {
-  return `${decodeURIComponent(artistSlug)}:${decodeURIComponent(variation)}`;
+  return `${artistSlug}:${variation}`;
 }
 
 export function playlistPath(playlistId: string): string {

@@ -68,6 +68,13 @@ describe("routes", () => {
     expect(mixPath("a:1:2")).toBe("/mixes");
   });
 
+  it("passes malformed route params through without throwing", () => {
+    // React Router hands us the raw token when an escape is invalid; the
+    // helper must not double-decode and throw URIError during render.
+    expect(() => mixIdFromRoute("%zz", "1")).not.toThrow();
+    expect(mixIdFromRoute("%zz", "1")).toBe("%zz:1");
+  });
+
   it("encodes and decodes playlist routes for local and Qobuz playlists", () => {
     expect(playlistPath("local:e1566d6f")).toBe("/playlists/local-e1566d6f");
     expect(playlistPath("qobuz:3346384")).toBe("/playlists/qobuz-3346384");

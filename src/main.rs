@@ -134,7 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // EXPERIMENT (uncommitted): TACET_CANON_PROBE=1 interrogates the recommender's own
     // "greatest albums" knowledge instead of starting the server. Remove once done.
-    if std::env::var("TACET_CANON_PROBE").is_ok() {
+    if std::env::var("TACET_CANON_PROBE").as_deref() == Ok("1") {
         return canon_probe::run();
     }
 
