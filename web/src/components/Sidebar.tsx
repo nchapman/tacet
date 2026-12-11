@@ -71,19 +71,19 @@ export const Sidebar = memo(function Sidebar({ activeSection, libraryStatus, onN
             onClick={() => onNavigate?.("home")}
           />
           <NavItem
+            to={SECTION_PATHS.qobuz}
+            active={activeSection === "qobuz"}
+            icon={Compass}
+            label="Qobuz"
+            onClick={() => onNavigate?.("qobuz")}
+          />
+          <NavItem
             to={SECTION_PATHS.search}
             active={activeSection === "search"}
             icon={Search}
             label="Search"
             shortcut="⌘K"
             onClick={() => onNavigate?.("search")}
-          />
-          <NavItem
-            to={SECTION_PATHS.qobuz}
-            active={activeSection === "qobuz"}
-            icon={Compass}
-            label="Qobuz"
-            onClick={() => onNavigate?.("qobuz")}
           />
         </div>
 
