@@ -76,7 +76,7 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
       className="group flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-4 transition-colors hover:bg-white/[0.06]"
       {...hoverPrefetch}
     >
-      <div className="relative h-20 w-20 shrink-0">
+      <div className="relative aspect-square w-[32%] max-w-32 shrink-0">
         <button
           type="button"
           onClick={() => onOpenMix(mix)}
@@ -90,7 +90,7 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
             type="button"
             aria-label={`Play ${mixLabel(mix)}`}
             onClick={(e) => void playMix(e)}
-            className="absolute bottom-1.5 right-1.5 flex h-8 w-8 items-center justify-center rounded-full bg-white text-black shadow-lg opacity-0 translate-y-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 active:scale-95 cursor-pointer"
+            className="absolute bottom-1.5 right-1.5 flex h-8 w-8 items-center justify-center rounded-full bg-white text-black shadow-lg opacity-0 translate-y-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-y-0 focus-visible:opacity-100 focus-visible:translate-y-0 hover:scale-105 active:scale-95 cursor-pointer"
           >
             {playing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -110,8 +110,8 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
           <Radio className="h-3 w-3" />
           {mixLabel(mix)}
         </p>
-        <p className="truncate text-sm font-semibold text-white">{mix.artistName}</p>
-        <p className="truncate text-xs text-muted-foreground">
+        <p className="mt-1 truncate text-lg font-semibold leading-tight text-white">{mix.artistName}</p>
+        <p className="mt-1 line-clamp-2 text-sm leading-snug text-muted-foreground">
           {featuringLine ?? (detailQuery.isPending ? "Building tracklist…" : "")}
         </p>
       </button>

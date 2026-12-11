@@ -196,7 +196,7 @@ export const HomeView = memo(function HomeView({
               <Radio className="h-4 w-4 text-emerald-400" />
               <h2 className="text-lg font-semibold tracking-tight text-white">Mixes</h2>
             </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-5">
               {(mixesQuery.data?.mixes ?? []).map((mix) => (
                 <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />
               ))}
