@@ -38,7 +38,7 @@ import { windowChrome } from "@/lib/windowChrome";
 import {
   albumPath,
   artistPath,
-  decodeMixKey,
+  mixIdFromRoute,
   mixPath,
   playlistPath,
   SECTION_LABELS,
@@ -54,7 +54,7 @@ export interface AppProps {
   onPlaybackActiveChange?: (active: boolean) => void;
 }
 
-/** Reads the :mixId route param inside the router context. */
+/** Reads the mix route params (`/mixes/:source/:date/:mixNumber`) inside the router context. */
 function MixRouteElement({
   currentTrackId,
   onPlay,
@@ -64,6 +64,7 @@ function MixRouteElement({
   onOpenPlaylist,
   onStartRadio,
   radioLoadingKey,
+  onBack,
 }: {
   currentTrackId?: string;
   onPlay: (source: QueueSource, startIndex?: number) => void;
@@ -73,11 +74,12 @@ function MixRouteElement({
   onOpenPlaylist: (playlistId: string) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
   radioLoadingKey?: string | null;
+  onBack: () => void;
 }) {
-  const { mixId } = useParams();
+  const { source, date, mixNumber } = useParams();
   return (
     <MixView
-      mixId={decodeMixKey(mixId ?? "")}
+      mixId={mixIdFromRoute(source ?? "", date ?? "", mixNumber ?? "")}
       currentTrackId={currentTrackId}
       onPlay={onPlay}
       onAdd={onAdd}
@@ -86,6 +88,7 @@ function MixRouteElement({
       onOpenPlaylist={onOpenPlaylist}
       onStartRadio={onStartRadio}
       radioLoadingKey={radioLoadingKey}
+      onBack={onBack}
     />
   );
 }
@@ -404,7 +407,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               }
             />
             <Route
-              path="/mixes/:mixId"
+              path="/mixes/:source/:date/:mixNumber"
               element={
                 <MixRouteElement
                   currentTrackId={tacet.activeZone?.currentTrack?.id}
@@ -415,6 +418,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                   onOpenPlaylist={(id) => void routerNavigate(playlistPath(id))}
                   onStartRadio={handleStartRadio}
                   radioLoadingKey={tacet.radioLoadingKey}
+                  onBack={() => routerNavigate("/")}
                 />
               }
             />

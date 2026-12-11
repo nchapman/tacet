@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, BookmarkPlus, Cloud, Loader2, Play, SkipForward } from "lucide-react";
 import { useMemo, useState } from "react";
-import { Link } from "react-router";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtDuration, fmtTotalDuration } from "@/api/format";
 import type {
@@ -15,6 +14,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
+import { mixDetailQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +28,8 @@ interface MixViewProps {
   onOpenPlaylist: (playlistId: string) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
   radioLoadingKey?: string | null;
+  /** Leave the mix page (back to Home — the mixes index has no inbound links). */
+  onBack: () => void;
 }
 
 /** One mix presented like a playlist: hero, action row, then the tracklist. */
@@ -41,15 +43,12 @@ export function MixView({
   onOpenPlaylist,
   onStartRadio,
   radioLoadingKey,
+  onBack,
 }: MixViewProps) {
   const queryClient = useQueryClient();
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const mixQuery = useQuery({
-    queryKey: queryKeys.mixes.detail(mixId),
-    queryFn: ({ signal }) => tacetClient.getMix(mixId, { signal }),
-    staleTime: 60 * 60_000,
-  });
+  const mixQuery = useQuery(mixDetailQueryOptions(mixId));
   const mix = mixQuery.data;
 
   // The mix's description: the artists that actually appear in the tracklist.
@@ -110,11 +109,9 @@ export function MixView({
     return (
       <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
         <p className="text-sm text-red-300">{errMsg ?? "Mix not found"}</p>
-        <Button type="button" variant="outline" size="sm" asChild>
-          <Link to="/mixes">
-            <ArrowLeft className="h-4 w-4" />
-            Back
-          </Link>
+        <Button type="button" variant="outline" size="sm" onClick={onBack}>
+          <ArrowLeft className="h-4 w-4" />
+          Back
         </Button>
       </div>
     );
@@ -123,13 +120,14 @@ export function MixView({
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto max-w-[1400px] px-4 sm:px-8 py-6 sm:py-8 space-y-8">
-        <Link
-          to="/mixes"
+        <button
+          type="button"
+          onClick={onBack}
           className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           Back
-        </Link>
+        </button>
 
         {/* Hero */}
         <div className="flex flex-col sm:flex-row items-center sm:items-end gap-6 sm:gap-8">

@@ -219,3 +219,32 @@ export function useArtistHoverPrefetch(name?: string | null, qobuzArtistId?: num
 
   return handlers;
 }
+
+/** Shared options for mix detail loading so cards, pages, and hover prefetches
+ * all hit the same cache key and fetch path. */
+export function mixDetailQueryOptions(mixId: string) {
+  return {
+    queryKey: queryKeys.mixes.detail(mixId),
+    queryFn: ({ signal }: { signal: AbortSignal }) => tacetClient.getMix(mixId, { signal }),
+    staleTime: 60 * 60_000,
+  };
+}
+
+export function prefetchMix(mixId: string): void {
+  if (isSaveDataEnabled()) return;
+  const trimmed = mixId.trim();
+  if (!trimmed) return;
+  void queryClient.prefetchQuery(mixDetailQueryOptions(trimmed));
+}
+
+export function useMixHoverPrefetch(mixId?: string | null): HoverIntentHandlers {
+  const trimmed = mixId?.trim() ?? "";
+  const handlers = useMemo(() => {
+    if (!trimmed) return NOOP_HANDLERS;
+    return createHoverIntent(() => prefetchMix(trimmed));
+  }, [trimmed]);
+
+  useEffect(() => () => handlers.onMouseLeave(), [handlers]);
+
+  return handlers;
+}

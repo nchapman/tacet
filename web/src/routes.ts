@@ -72,12 +72,26 @@ export function decodeAlbumKey(rawParam: string): string {
   return rawParam;
 }
 
+/**
+ * Mix ids are `<generator>:<date>:<n>`. URLs mirror that shape as
+ * `/mixes/<generator>/<date>/<n>` so links never carry encoded colons and stay
+ * stable identifiers for a mix. Malformed ids fall back to the mixes index.
+ */
 export function mixPath(mixId: string): string {
-  return `/mixes/${encodeURIComponent(mixId)}`;
+  const [source, date, n] = mixId.split(":");
+  if (!source || !date || !n) return "/mixes";
+  return `/mixes/${encodeURIComponent(source)}/${encodeURIComponent(date)}/${encodeURIComponent(n)}`;
 }
 
-export function decodeMixKey(rawParam: string): string {
-  return decodeURIComponent(rawParam);
+/** Restores the API mix id from the `/mixes/:source/:date/:mixNumber` route params. */
+export function mixIdFromRoute(
+  sourceParam: string,
+  dateParam: string,
+  numberParam: string,
+): string {
+  return [sourceParam, dateParam, numberParam]
+    .map(decodeURIComponent)
+    .join(":");
 }
 
 export function playlistPath(playlistId: string): string {
