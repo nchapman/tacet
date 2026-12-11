@@ -4,8 +4,9 @@
 //! scoring every candidate against the cached [`TasteProfile`] (album embedding first,
 //! artist embedding as fallback, z-scored against the catalog background — the same
 //! machinery as Discover reranking) and keeping only the releases whose affinity is
-//! clearly above the user's baseline. Nothing weak is shown: an empty shelf hides the
-//! home row rather than diluting it with generic new releases.
+//! clearly above the user's baseline, presented newest-first by release date.
+//! Nothing weak is shown: an empty shelf hides the home row rather than diluting it
+//! with generic new releases.
 //!
 //! Results are cached in memory per library generation / engine / Qobuz state and
 //! rebuilt at most every [`RELEASES_CACHE_TTL`]; failed or timed-out rebuilds back
@@ -64,15 +65,20 @@ impl RecentReleasesResponse {
 /// capped at `limit`. Ties break on original feed order for determinism; sorting
 /// happens before the cap so the limit always keeps the highest scores.
 fn select_for_you(albums: &[Album], scores: &[f32], min_z: f32, limit: usize) -> Vec<Album> {
-    let mut ranked: Vec<(usize, f32)> = scores
+    let mut kept: Vec<(usize, f32)> = scores
         .iter()
         .copied()
         .enumerate()
         .filter(|(_, s)| s.is_finite() && *s >= min_z)
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.truncate(limit);
-    ranked.into_iter().map(|(i, _)| albums[i].clone()).collect()
+    // Best score first, so releases sharing a date order by affinity.
+    kept.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Then release order, newest first. ISO "YYYY-MM-DD" strings sort lexicographically;
+    // empty dates sink to the end, and the stable sort keeps score order for ties.
+    // Newest first: b.date.cmp(a.date) places the later date before the earlier one.
+    kept.sort_by(|a, b| albums[b.0].release_date.cmp(&albums[a.0].release_date));
+    kept.truncate(limit);
+    kept.into_iter().map(|(i, _)| albums[i].clone()).collect()
 }
 
 /// Highest z-scores first, for logging and calibration.
@@ -288,20 +294,44 @@ mod tests {
         }
     }
 
+    fn mk_dated(id: &str, date: &str) -> Album {
+        Album {
+            id: id.to_string(),
+            release_date: date.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn select_for_you_keeps_only_relevant_releases_best_first() {
+    fn select_for_you_keeps_only_relevant_releases_newest_first() {
         let albums = vec![
-            mk_album("a"), // z 0.4 -> below bar
-            mk_album("b"), // z 2.1
-            mk_album("c"), // unmapped
-            mk_album("d"), // z 2.0 -> exactly at bar
-            mk_album("e"), // z 1.5
+            mk_dated("a", "2026-11-01"), // z 0.4 -> below bar
+            mk_dated("b", "2026-10-01"), // z 2.1
+            mk_dated("c", "2026-12-31"), // unmapped
+            mk_dated("d", "2026-12-01"), // z 2.0 -> exactly at bar
+            mk_dated("e", "2026-09-15"), // z 1.5
         ];
         let scores = [0.4, 2.1, f32::NEG_INFINITY, 2.0, 1.5];
         let picked = select_for_you(&albums, &scores, 2.0, 10);
+        // Both survivors clear the bar; release order puts d (Dec) before b (Oct).
         assert_eq!(
             picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            vec!["b", "d"]
+            vec!["d", "b"]
+        );
+    }
+
+    #[test]
+    fn select_for_you_orders_same_date_by_score_and_sinks_undated() {
+        let albums = vec![
+            mk_dated("a", "2026-11-01"), // z 2.2
+            mk_dated("b", ""),           // z 2.9, no date -> last
+            mk_dated("c", "2026-11-01"), // z 3.5 -> first of the pair
+        ];
+        let scores = [2.2, 2.9, 3.5];
+        let picked = select_for_you(&albums, &scores, 2.0, 10);
+        assert_eq!(
+            picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "a", "b"]
         );
     }
 
@@ -310,7 +340,8 @@ mod tests {
         let albums: Vec<Album> = (0..6).map(|i| mk_album(&i.to_string())).collect();
         let scores = [1.2, 3.0, 2.0, 3.0, f32::NEG_INFINITY, 1.0];
         let picked = select_for_you(&albums, &scores, 1.0, 3);
-        // b(3.0) and d(3.0) tie: lower feed index wins; c(2.0) rounds out the three.
+        // Undated albums: score order decides the cut and the sequence ->
+        // b(3.0), d(3.0) tie broken by feed position, then c(2.0).
         assert_eq!(
             picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["1", "3", "2"]
