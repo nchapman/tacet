@@ -143,6 +143,26 @@ fn france_info_start_and_program_time_do_not_move_the_live_edge() {
 }
 
 #[test]
+fn bbc_radio_1_playlist_accepts_rounded_duration_and_ignores_usp_comment() {
+    let Playlist::Media(playlist) = parse(concat!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n## Created with Unified Streaming Platform\n",
+        "#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-TARGETDURATION:6\n",
+        "#USP-X-TIMESTAMP-MAP:MPEGTS=474385824,LOCAL=2026-12-11T20:06:17.600000Z\n",
+        "#EXT-X-PROGRAM-DATE-TIME:2026-12-11T20:06:17.600000Z\n",
+        "#EXTINF:6.4, no desc\na.ts\n#EXTINF:6.4, no desc\nb.ts\n#EXTINF:6.4, no desc\nc.ts\n",
+    ))
+    .unwrap() else {
+        panic!("expected media playlist");
+    };
+    assert_eq!(playlist.target, Duration::from_secs(6));
+    assert_eq!(playlist.live_edge(), 101);
+    assert_eq!(
+        playlist.segment(101).unwrap().as_str(),
+        "https://cdn.example.com/live/b.ts"
+    );
+}
+
+#[test]
 fn validate_ignored_timing_tags() {
     for tags in [
         "#EXT-X-START:PRECISE=YES\n",

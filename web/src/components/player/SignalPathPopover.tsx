@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { QobuzQuality, StreamMode, Track, ZoneSnapshot } from "@/api/types";
 import { SignalBadge } from "@/components/ui/SignalBadge";
+import { isInternetRadio } from "@/lib/internetRadio";
 import { buildSignalPath, type SignalStageIcon } from "@/lib/signalPath";
 import { cn } from "@/lib/utils";
 
@@ -148,7 +149,7 @@ export function SignalPathPopover({
           <span className={cn("h-2 w-2 rounded-full", pathStatus.dot)} />
         ) : (
           <SignalBadge
-            provider={track.provider || track.source}
+            provider={isInternetRadio(track) ? "radio" : track.provider || track.source}
             format={qualLabel}
             size="sm"
             showTitle={false}

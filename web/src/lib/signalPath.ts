@@ -6,6 +6,7 @@ import type {
   Track,
   ZoneSnapshot,
 } from "@/api/types";
+import { INTERNET_RADIO_LABEL, isInternetRadio, radioStreamFormat } from "@/lib/internetRadio";
 import { desktop, localPlayerLabel } from "@/lib/platform";
 
 export type SignalStageIcon =
@@ -134,11 +135,12 @@ export function buildSignalPath({
   qobuzMaxQuality,
 }: SignalPathInput): { pathStatus: SignalPathStatus; stages: SignalPathStage[] } {
   const provider = (track.provider || track.source || "local").toLowerCase();
-  const isQobuz = provider === "qobuz";
-  const activeQ: AudioQuality = zone?.activeQuality || "original";
+  const isRadio = isInternetRadio(track);
+  const isQobuz = !isRadio && provider === "qobuz";
+  const activeQ: AudioQuality = isRadio ? "original" : zone?.activeQuality || "original";
   const isOpus = activeQ.startsWith("opus_");
   const isWav = activeQ === "wav";
-  const losslessSource = isLosslessTrack(track);
+  const losslessSource = !isRadio && isLosslessTrack(track);
   const hiResOut = isHiResOutput(track, activeQ);
 
   const pathStatus: SignalPathStatus = isOpus
@@ -156,7 +158,7 @@ export function buildSignalPath({
           spine: "from-emerald-400/35 via-emerald-400/20 to-white/[0.08]",
         }
       : {
-          label: "Direct",
+          label: isRadio ? "Live" : "Direct",
           dot: "bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]",
           pill: "border-sky-400/20 bg-sky-400/[0.08] text-sky-300/95",
           spine: "from-sky-400/35 via-sky-400/20 to-white/[0.08]",
@@ -174,20 +176,34 @@ export function buildSignalPath({
     ? clampQobuzFormat(transcodePreferred, qobuzMaxQuality)
     : null;
   const stages: SignalPathStage[] = [
-    {
-      icon: isQobuz ? "cloud" : "hardDrive",
-      title: isQobuz ? "Qobuz Stream" : "Local File",
-      detail: transcodeSource
-        ? QOBUZ_FORMAT_LABELS[transcodeSource]
-        : sourceQuality || (isQobuz ? "Qobuz catalog" : "Local storage"),
-      meta: transcodeSource
-        ? fmtChannels(track.channels) || undefined
-        : sourceMeta || undefined,
-      accent: isQobuz ? "sky" : "emerald",
-    },
+    isRadio
+      ? {
+          icon: "radio",
+          title: INTERNET_RADIO_LABEL,
+          detail: radioStreamFormat(track) || "Stream format unknown",
+          accent: "sky",
+        }
+      : {
+          icon: isQobuz ? "cloud" : "hardDrive",
+          title: isQobuz ? "Qobuz Stream" : "Local File",
+          detail: transcodeSource
+            ? QOBUZ_FORMAT_LABELS[transcodeSource]
+            : sourceQuality || (isQobuz ? "Qobuz catalog" : "Local storage"),
+          meta: transcodeSource
+            ? fmtChannels(track.channels) || undefined
+            : sourceMeta || undefined,
+          accent: isQobuz ? "sky" : "emerald",
+        },
   ];
 
-  if (isOpus) {
+  if (isRadio) {
+    stages.push({
+      icon: "cloud",
+      title: "Server Relay",
+      detail: "Tacet serves the live stream",
+      accent: "sky",
+    });
+  } else if (isOpus) {
     const codec = rendererLossyCodec(zone?.renderer) ?? "opus";
     stages.push({
       icon: "cpu",
@@ -227,34 +243,36 @@ export function buildSignalPath({
       stages.push({
         icon: "radio",
         title: "HTTP Audio Stream",
-        detail: isOpus ? "Transcoded stream" : "Direct lossless stream",
-        meta: isQobuz ? "Relay" : "LAN HTTP",
+        detail: isRadio ? "Live stream" : isOpus ? "Transcoded stream" : "Direct lossless stream",
+        meta: isRadio ? undefined : isQobuz ? "Relay" : "LAN HTTP",
         accent: "neutral",
       });
     } else {
       const isCastKind = zone.renderer.kind === "cast";
       const isOpenHomeKind = zone.renderer.kind === "openhome";
-      const deliveryTag = isQobuz
-        ? isOpenHomeKind
-          ? "Relay"
-          : streamMode === "direct" && !isOpus && !isWav
+      const deliveryTag = isRadio
+        ? undefined
+        : isQobuz
+          ? !isOpenHomeKind && streamMode === "direct" && !isOpus && !isWav
             ? "Handoff"
             : "Relay"
-        : "LAN HTTP";
+          : "LAN HTTP";
       const transportTitle = isCastKind
         ? "Google Cast"
         : isOpenHomeKind
           ? "OpenHome Media"
           : "UPnP / DLNA AVTransport";
-      const transportDetail = isCastKind
-        ? "Cast media session"
-        : isOpenHomeKind
-          ? "On-device Playlist · Gapless"
-          : zone.gaplessArmed
-            ? "Gapless armed"
-            : zone.renderer.supportsSetNext
-              ? "Gapless ready"
-              : "Standard transport";
+      const transportDetail = isRadio
+        ? "Live stream"
+        : isCastKind
+          ? "Cast media session"
+          : isOpenHomeKind
+            ? "On-device Playlist · Gapless"
+            : zone.gaplessArmed
+              ? "Gapless armed"
+              : zone.renderer.supportsSetNext
+                ? "Gapless ready"
+                : "Standard transport";
       stages.push({
         icon: "radio",
         title: transportTitle,

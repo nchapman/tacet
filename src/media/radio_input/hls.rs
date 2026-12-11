@@ -587,13 +587,16 @@ mod segment {
 
     fn audio_descriptors(mut bytes: &[u8]) -> bool {
         while let [tag, len, rest @ ..] = bytes {
-            // Only ISO 639 language and stream identifier metadata are used here.
-            if !matches!((tag, len), (0x0a, 4) | (0x52, 1)) {
-                return false;
-            }
-            let Some(next) = rest.get(usize::from(*len)..) else {
+            let Some((data, next)) = rest.split_at_checked(usize::from(*len)) else {
                 return false;
             };
+            match (tag, data) {
+                (0x0a, [_, _, _, _]) | (0x52, [_]) => {} // language or stream identifier
+                // BBC Radio 1 signals its maximum bitrate on the AAC stream.
+                // Check the reserved bits; the bitrate is informational only.
+                (0x0e, [first, _, _]) if first & 0xc0 == 0xc0 => {}
+                _ => return false,
+            }
             bytes = next;
         }
         bytes.is_empty()

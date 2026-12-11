@@ -216,7 +216,7 @@ impl RadioCatalog {
                     }
                     Ok(Err(error)) => {
                         timed_out |= error.kind() == std::io::ErrorKind::TimedOut;
-                        tracing::debug!(station_id, kind = ?error.kind(), "radio relay candidate failed");
+                        tracing::debug!(station_id, kind = ?error.kind(), %error, "radio relay candidate failed");
                     }
                     Err(_) => timed_out = true,
                 }

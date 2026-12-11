@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { PlayingBars } from "@/components/ui/PlayingBars";
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
+import { getNowPlayingMetadata } from "@/lib/nowPlaying";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 import { windowChrome } from "@/lib/windowChrome";
@@ -111,8 +112,9 @@ export function NowPlayingOverlay({
 }: NowPlayingOverlayProps) {
   const [showQueue, setShowQueue] = useState(false);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
+  const { isRadio, artist, album, subtitle } = getNowPlayingMetadata(track);
   const albumPrefetch = useAlbumHoverPrefetch(track?.albumId);
-  const artistPrefetch = useArtistHoverPrefetch(track?.artist);
+  const artistPrefetch = useArtistHoverPrefetch(artist);
 
   useEffect(() => {
     if (!open) return;
@@ -292,7 +294,7 @@ export function NowPlayingOverlay({
               >
                 <AlbumArt
                   artworkUrl={track?.artworkUrl}
-                  alt={track?.album || track?.title || "Album cover"}
+                  alt={album || track?.title || "Album cover"}
                   size="lg"
                   className="h-full w-full"
                   priority
@@ -307,18 +309,18 @@ export function NowPlayingOverlay({
               <div className="mt-0.5 lg:mt-1 flex items-center gap-1.5 text-sm text-muted-foreground truncate">
                 {track ? (
                   <>
-                    {track.artist && (
+                    {artist && (
                       <button
                         type="button"
                         {...artistPrefetch}
-                        onClick={() => onOpenArtist?.(track.artist)}
+                        onClick={() => onOpenArtist?.(artist)}
                         className="truncate hover:text-white hover:underline cursor-pointer"
                       >
-                        {track.artist}
+                        {artist}
                       </button>
                     )}
-                    {track.artist && track.album && <span className="text-muted-foreground/50">·</span>}
-                    {track.album && (
+                    {artist && album && <span className="text-muted-foreground/50">·</span>}
+                    {album && (!isRadio || track.albumId) ? (
                       <button
                         type="button"
                         disabled={!track.albumId}
@@ -328,9 +330,11 @@ export function NowPlayingOverlay({
                         }}
                         className="truncate hover:text-white hover:underline cursor-pointer disabled:cursor-default disabled:no-underline"
                       >
-                        {track.album}
+                        {album}
                       </button>
-                    )}
+                    ) : isRadio && (album || !artist) ? (
+                      <span className="truncate">{album || subtitle}</span>
+                    ) : null}
                   </>
                 ) : (
                   <span>Select an album to begin</span>

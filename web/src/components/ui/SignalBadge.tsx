@@ -1,3 +1,4 @@
+import { INTERNET_RADIO_LABEL } from "@/lib/internetRadio";
 import { cn } from "@/lib/utils";
 
 interface SignalBadgeProps {
@@ -13,7 +14,7 @@ function normalizeProvider(provider?: string): { label: string; isLocal: boolean
   if (p === "local") return { label: "Local", isLocal: true, isQobuz: false };
   if (p === "qobuz") return { label: "Qobuz", isLocal: false, isQobuz: true };
   return {
-    label: p ? p.charAt(0).toUpperCase() + p.slice(1) : "",
+    label: p === "radio" ? INTERNET_RADIO_LABEL : p ? p.charAt(0).toUpperCase() + p.slice(1) : "",
     isLocal: false,
     isQobuz: false,
   };

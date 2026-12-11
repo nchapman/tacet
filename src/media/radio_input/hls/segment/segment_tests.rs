@@ -32,12 +32,12 @@ fn table(pid: u16, mut section: Vec<u8>) -> [u8; TS_PACKET] {
     packet(pid, &payload)
 }
 
-fn pes_packet(pid: u16, pes: &[u8]) -> [u8; TS_PACKET] {
+fn adapted_packet(pid: u16, payload: &[u8]) -> [u8; TS_PACKET] {
     let mut packet = packet(pid, &[]);
     packet[3] = 0x30;
-    packet[4] = u8::try_from(183 - pes.len()).unwrap();
+    packet[4] = u8::try_from(183 - payload.len()).unwrap();
     packet[5] = 0;
-    packet[TS_PACKET - pes.len()..].copy_from_slice(pes);
+    packet[TS_PACKET - payload.len()..].copy_from_slice(payload);
     packet
 }
 
@@ -53,7 +53,7 @@ fn transport_stream(audio_type: u8, extra_stream: &[u8], frame: &[u8]) -> Vec<u8
     let size = u16::try_from(3 + frame.len()).unwrap().to_be_bytes();
     let mut pes = [0, 0, 1, 0xc0, size[0], size[1], 0x80, 0, 0].to_vec();
     pes.extend_from_slice(frame);
-    [pat, table(0x1000, pmt), pes_packet(0x100, &pes)].concat()
+    [pat, table(0x1000, pmt), adapted_packet(0x100, &pes)].concat()
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn france_info_transport_stream_accepts_early_aac_and_declared_timed_id3() {
     let audio = transport_stream(0x0f, &[], ADTS)[2 * TS_PACKET..]
         .try_into()
         .unwrap();
-    let metadata = pes_packet(
+    let metadata = adapted_packet(
         0x101,
         b"\x00\x00\x01\xbd\x00\x0d\x84\x00\x00ID3\x03\x00\x00\x00\x00\x00\x00",
     );
@@ -101,6 +101,43 @@ fn france_info_transport_stream_accepts_early_aac_and_declared_timed_id3() {
     let mut fixture = fixture;
     fixture[TS_PACKET - ADTS.len()] = 0;
     assert!(validate(fixture.into()).is_err());
+}
+
+#[test]
+fn bbc_radio_1_transport_stream_accepts_aac_maximum_bitrate_descriptor() {
+    // Captured PAT/PMT (including CRC): program 0x4157, PMT PID 0x20,
+    // AAC/PCR PID 0x22. The PMT's only descriptor is the AAC ES's
+    // maximum_bitrate_descriptor (0x0e, length 3, 96 kbps).
+    let pat = adapted_packet(
+        0,
+        b"\x00\x00\xb0\x0d\x41\x57\xc1\x00\x00\x41\x57\xe0\x20\x9d\xe6\x30\x91",
+    );
+    let pmt = adapted_packet(
+        0x20,
+        b"\x00\x02\xb0\x17\x41\x57\xc1\x00\x00\xe0\x22\xf0\x00\x0f\xe0\x22\xf0\x05\
+          \x0e\x03\xc0\x00\xf0\x6a\xf0\x2a\x8f",
+    );
+    // A synthetic bounded audio PES with PTS and data_alignment_indicator,
+    // as in the capture. No broadcast audio is included.
+    let mut pes = b"\x00\x00\x01\xc0\x00\x10\x84\x80\x05\x21\x00\x01\x00\x01".to_vec();
+    pes.extend_from_slice(ADTS);
+    let fixture = [pat, pmt, adapted_packet(0x22, &pes)].concat();
+    let (format, bytes) = validate(fixture.clone().into()).unwrap();
+    assert!(format == Format::TransportStream);
+    assert_eq!(bytes.as_ref(), fixture);
+}
+
+#[test]
+fn aac_descriptors_reject_malformed_bitrate_and_unrelated_descriptors() {
+    for descriptor in [
+        &[0x0e, 0x03, 0xc0, 0x00][..],   // truncated
+        &[0x0e, 0x02, 0xc0, 0x00],       // wrong length
+        &[0x0e, 0x03, 0x80, 0x00, 0xf0], // wrong reserved bits
+        &[0x09, 0x04, 0, 0, 0xe1, 1],    // conditional access
+        &[0xff, 0x03, 0xc0, 0x00, 0xf0], // unknown descriptor
+    ] {
+        assert!(!audio_descriptors(descriptor), "accepted {descriptor:02x?}");
+    }
 }
 
 #[test]

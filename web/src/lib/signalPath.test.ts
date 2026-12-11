@@ -61,7 +61,60 @@ function makeZone(overrides: Partial<ZoneSnapshot> = {}): ZoneSnapshot {
   };
 }
 
+const radioTrack: Track = {
+  id: "radio:jazz-fm",
+  source: "radio",
+  title: "Jazz FM",
+  artist: "",
+  album: "Internet Radio",
+  durationSec: 0,
+  mime: "audio/mpeg",
+  ext: "",
+};
+
 describe("buildSignalPath", () => {
+  it.each([
+    ["upnp", "UPnP / DLNA AVTransport"],
+    ["openhome", "OpenHome Media"],
+    ["cast", "Google Cast"],
+    ["player", "HTTP Audio Stream"],
+  ] as const)("shows a live relay path for a %s radio renderer", (kind, transportTitle) => {
+    const { pathStatus, stages } = buildSignalPath({
+      track: radioTrack,
+      zone: makeZone({ renderer: { ...makeZone().renderer, kind }, gaplessArmed: true }),
+      isBrowserActive: false,
+      streamMode: "direct",
+    });
+
+    expect(pathStatus.label).toBe("Live");
+    expect(stages.map(({ title }) => title)).toEqual([
+      "Internet Radio", "Server Relay", transportTitle, "WiiM Pro",
+    ]);
+    expect(stages[0].detail).toBe("MPEG audio");
+    expect(stages[2].detail).toBe("Live stream");
+  });
+
+  it.each([
+    ["audio/flac", "FLAC"],
+    ["audio/ogg", "Ogg"],
+    [" Audio/AAC; charset=binary", "AAC"],
+    ["application/octet-stream", "Stream format unknown"],
+    ["", "Stream format unknown"],
+  ])("uses the radio stream format (%s) without inferring playback quality", (mime, detail) => {
+    const { pathStatus, stages } = buildSignalPath({
+      track: { ...radioTrack, mime },
+      zone: makeZone({ activeQuality: "opus_160" }),
+      isBrowserActive: true,
+      localOutput: { deviceName: "Built-in Speakers", exclusive: false },
+    });
+
+    expect(pathStatus.label).toBe("Live");
+    expect(stages[0]).toMatchObject({ title: "Internet Radio", detail });
+    expect(stages.slice(1).map(({ title }) => title)).toEqual([
+      "Server Relay", "HTTP Audio Stream", "OS Mixer", "Built-in Speakers",
+    ]);
+  });
+
   it("builds a lossless hi-res path for local FLAC over OpenHome", () => {
     const { pathStatus, stages } = buildSignalPath({
       track: flacHiResTrack,

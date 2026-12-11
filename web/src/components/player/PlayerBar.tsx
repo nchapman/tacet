@@ -17,6 +17,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
 import { usePlaybackClock } from "@/hooks/usePlaybackClock";
+import { radioStreamFormat } from "@/lib/internetRadio";
+import { getNowPlayingMetadata } from "@/lib/nowPlaying";
 import { localPlayerLabel } from "@/lib/platform";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
@@ -137,8 +139,9 @@ export const PlayerBar = memo(function PlayerBar({
 
   const positionSec = usePlaybackClock(activeZone, getClockOffsetMs);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
+  const { isRadio, artist, album, subtitle } = getNowPlayingMetadata(track);
   const trackAlbumPrefetch = useAlbumHoverPrefetch(track?.albumId);
-  const trackArtistPrefetch = useArtistHoverPrefetch(track?.artist);
+  const trackArtistPrefetch = useArtistHoverPrefetch(artist);
 
   const duration = Math.max(0, activeZone?.durationSec || track?.durationSec || 0);
   const shownPos = scrubPos ?? Math.min(positionSec, duration || positionSec);
@@ -186,7 +189,9 @@ export const PlayerBar = memo(function PlayerBar({
       ? "Connecting…"
       : "No Device";
   const qualLabel = track
-    ? fmtOutputQuality(track, activeZone?.activeQuality, rendererLossyCodec(activeZone?.renderer) ?? "opus")
+    ? isRadio
+      ? radioStreamFormat(track)
+      : fmtOutputQuality(track, activeZone?.activeQuality, rendererLossyCodec(activeZone?.renderer) ?? "opus")
     : "";
   const trackProvider = track ? track.provider || track.source : "";
   const progressPct = duration > 0 ? Math.min(100, (shownPos / duration) * 100) : 0;
@@ -205,11 +210,11 @@ export const PlayerBar = memo(function PlayerBar({
             {...trackAlbumPrefetch}
             disabled={!track?.albumId}
             onClick={() => track?.albumId && onOpenAlbum?.(track.albumId)}
-            aria-label={track?.album ? `Open album ${track.album}` : "Open album"}
+            aria-label={album ? `Open album ${album}` : "Open album"}
             className="relative h-13 w-13 shrink-0 rounded-lg overflow-hidden shadow-lg ring-1 ring-white/10 cursor-pointer disabled:cursor-default"
-            title={track?.album ? `Go to ${track.album}` : undefined}
+            title={album ? `Go to ${album}` : undefined}
           >
-            <AlbumArt artworkUrl={track?.artworkUrl} alt={track?.album || track?.title || "No track"} priority className="h-full w-full" />
+            <AlbumArt artworkUrl={track?.artworkUrl} alt={album || track?.title || "No track"} priority className="h-full w-full" />
           </button>
           <div className="min-w-0 flex-1">
             {track ? (
@@ -225,14 +230,18 @@ export const PlayerBar = memo(function PlayerBar({
                   </button>
                 </div>
                 <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-                  <button
-                    type="button"
-                    {...trackArtistPrefetch}
-                    onClick={() => track.artist && onOpenArtist?.(track.artist)}
-                    className="truncate text-xs text-muted-foreground hover:text-foreground hover:underline cursor-pointer text-left"
-                  >
-                    {track.artist}
-                  </button>
+                  {isRadio && !artist ? (
+                    <span className="truncate text-xs text-muted-foreground">{subtitle}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      {...trackArtistPrefetch}
+                      onClick={() => artist && onOpenArtist?.(artist)}
+                      className="truncate text-xs text-muted-foreground hover:text-foreground hover:underline cursor-pointer text-left"
+                    >
+                      {artist}
+                    </button>
+                  )}
                   {(trackProvider || qualLabel) && (
                     <SignalPathPopover
                       track={track}
@@ -428,7 +437,7 @@ export const PlayerBar = memo(function PlayerBar({
                   {track ? track.title : "Not Playing"}
                 </div>
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground truncate">
-                  <span className="truncate">{track ? track.artist : activeDeviceName}</span>
+                  <span className="truncate">{track ? subtitle : activeDeviceName}</span>
                   {track && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
                       · {activeDeviceName}

@@ -116,6 +116,41 @@ function setGenre(value: string) {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+describe("Radio Now Playing", () => {
+  it.each([
+    ["station placeholder", "", "Internet Radio", "Internet Radio"],
+    ["no metadata", "  ", "", "Internet Radio"],
+    ["stream metadata", "", "Late Night Jazz", "Late Night Jazz"],
+    ["artist metadata", "Miles Davis", "Internet Radio", "Miles Davis"],
+  ])("shows the right second line with %s on desktop, mobile, and the overlay", async (_, artist, album, subtitle) => {
+    const track: Track = {
+      id: "radio:jazz-fm", source: "radio", provider: "radio", title: "Jazz FM", artist, album,
+      durationSec: 0, mime: "audio/mpeg", ext: "",
+    };
+    const zone = { ...makeZone("uuid:den", "Den"), state: "playing", currentTrack: track } satisfies ZoneSnapshot;
+    saveZoneId(zone.zoneId);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(catalog)));
+    await render("/radio?player=1");
+    await act(() => events.onZonesUpdated?.({ zones: [zone] }));
+
+    const desktop = container.querySelector('footer[aria-label="Player controls"]')!;
+    const mobile = [...container.querySelectorAll("button")].find((el) => el.textContent?.includes("· Den"))!;
+    const overlay = container.querySelector('[role="dialog"][aria-label="Now Playing"]')!;
+    const overlaySubtitle = overlay.querySelector("h1")!.nextElementSibling!;
+    for (const surface of [desktop, mobile, overlaySubtitle]) {
+      expect(surface.textContent).toContain(subtitle);
+    }
+    // The mini-player itself is a button; only the desktop and overlay offer artist navigation.
+    for (const surface of [desktop, overlaySubtitle]) {
+      const subtitleElement = [...surface.querySelectorAll("button, span")].find((el) => el.textContent === subtitle);
+      expect(subtitleElement?.tagName).toBe(artist.trim() ? "BUTTON" : "SPAN");
+    }
+    const signalTrigger = 'button[aria-label="Show audio signal path (Live)"]';
+    expect(desktop.querySelector(signalTrigger)).not.toBeNull();
+    expect(overlay.querySelector(signalTrigger)?.textContent).toBe("Internet RadioMPEG audio");
+  });
+});
+
 describe("Radio route", () => {
   it.each([catalog, catalogV2])("opens a direct link and filters schema v$schema_version without fetching streams", async (responseCatalog) => {
     let respond!: (res: Response) => void;
@@ -188,6 +223,13 @@ describe("Radio route", () => {
     expect(stationButton("Play Jazz FM").closest("li")?.textContent).toContain("Playing");
     expect(stationButton("Play Public FM").disabled).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Show audio signal path (Live)"]')!;
+    await act(() => trigger.click());
+    const signalPath = document.body.querySelector('[role="dialog"][aria-label="Signal path"]')!;
+    expect(signalPath.textContent).toContain("Server Relay");
+    expect(signalPath.textContent).toContain("Live stream");
+    expect(signalPath.textContent).not.toMatch(/bit-perfect|lossless|gapless|direct/i);
   });
 
   it("lets the backend decide HLS playability and re-enables Play after a queue error", async () => {
