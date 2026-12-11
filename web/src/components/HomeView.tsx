@@ -1,10 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { Disc3, History, Newspaper, Radio, Sparkles } from "lucide-react";
+import { Disc3, History, Radio, Sparkles } from "lucide-react";
+import { shelfIcon } from "@/components/shelfIcon";
 import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, MixSummary, QueueSource } from "@/api/types";
 import { AlbumGrid } from "@/components/AlbumShelf";
-import { AlbumCard } from "@/components/AlbumCard";
 import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
@@ -25,7 +25,7 @@ type ActivityTab = "played" | "added";
 
 const ACTIVITY_ROW_LIMIT = 6;
 const DAILY_PICKS_LIMIT = 6;
-const RELEASES_LIMIT = 10;
+const RELEASES_LIMIT = 6;
 /** The server caches the filtered feed for 3h; matching client staleness avoids refetch churn. */
 const RELEASES_STALE_MS = 3 * 60 * 60_000;
 /** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
@@ -201,15 +201,14 @@ export const HomeView = memo(function HomeView({
         {(releasesQuery.data?.items.length ?? 0) > 0 && (
           <section aria-label="New releases for you" className="space-y-4">
             <div className="flex items-center gap-2">
-              <Newspaper className="h-4 w-4 text-amber-300" />
+              {shelfIcon("new-releases")}
               <h2 className="text-lg font-semibold tracking-tight text-white">New releases for you</h2>
             </div>
-            {/* One line: cards keep their size and the row scrolls sideways when crowded. */}
-            <div className="grid grid-flow-col auto-cols-[minmax(200px,1fr)] gap-5 overflow-x-auto pb-1">
-              {(releasesQuery.data?.items ?? []).map((alb) => (
-                <AlbumCard key={alb.id} album={alb} onOpen={onOpenAlbum} onPlay={onPlay} />
-              ))}
-            </div>
+            <AlbumGrid
+              albums={releasesQuery.data?.items ?? []}
+              onOpenAlbum={onOpenAlbum}
+              onPlay={onPlay}
+            />
           </section>
         )}
 
