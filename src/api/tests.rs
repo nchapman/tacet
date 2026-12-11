@@ -56,7 +56,13 @@ async fn json_body(resp: Response) -> serde_json::Value {
 /// Send from a non-loopback peer that presents a zone's player token, i.e. the
 /// zone's OWNER. This mirrors what the web client does (`x-player-token`) and lets a
 /// browser tab drive its own private zone from a remote address.
-async fn send_owner(app: &Router, method: Method, uri: &str, body: &str, token: &str) -> Response {
+pub(super) async fn send_owner(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: &str,
+    token: &str,
+) -> Response {
     let mut req = Request::builder().method(method).uri(uri);
     if !body.is_empty() {
         req = req.header(header::CONTENT_TYPE, "application/json");
@@ -1082,7 +1088,7 @@ fn seed_two_track_album(cat: &Catalog) {
     cat.store().upsert_album_with_tracks(&alb, &tracks).unwrap();
 }
 
-async fn register_ack_player(
+pub(super) async fn register_ack_player(
     app: &Router,
     players: &Arc<PlayerRegistry>,
     name: &str,

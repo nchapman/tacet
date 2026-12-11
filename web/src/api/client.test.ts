@@ -77,6 +77,18 @@ describe("TacetClient v1", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[4][1]?.body))).toEqual({ positionSec: 0 });
   });
 
+  it("plays radio by station ID through the zone queue replacement route", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ zoneId: "uuid:wiim" }));
+    const client = new TacetClient({ fetchImpl: fetchMock });
+
+    await client.zone("uuid:wiim").play({ type: "radio", stationId: "jazz-fm" });
+
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/v1/zones/uuid%3Awiim/queue", expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify({ source: { type: "radio", stationId: "jazz-fm" }, startIndex: 0 }),
+    }));
+  });
+
   it("surfaces structured API error envelopes as TacetAPIError", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(

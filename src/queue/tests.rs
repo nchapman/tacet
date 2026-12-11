@@ -1750,6 +1750,172 @@ impl crate::upnp::QueueController for ProbeCtrl {
     }
 }
 
+fn test_station() -> Track {
+    Track {
+        id: "radio:test-fm".into(),
+        source: crate::library::SOURCE_RADIO.into(),
+        title: "Test FM".into(),
+        mime: "audio/mpeg".into(),
+        radio_stream_url: "https://radio.example.org/live.mp3".into(),
+        available: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn failed_station_load_is_not_reported_as_playing() {
+    use std::sync::atomic::Ordering;
+
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    let ctrl = ProbeCtrl::probe("upnp:output", false);
+    mgr.register_renderer(ctrl.clone());
+    mgr.set_queue("upnp:output", vec![test_track(1)], 0, true)
+        .await
+        .unwrap();
+    ctrl.fails_load.store(true, Ordering::SeqCst);
+    assert!(
+        mgr.set_queue("upnp:output", vec![test_station()], 0, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        mgr.zone_snapshot("upnp:output").unwrap().state,
+        PlaybackState::Stopped
+    );
+    ctrl.fails_load.store(false, Ordering::SeqCst);
+    assert!(
+        mgr.set_queue("upnp:output", vec![test_station()], 0, true)
+            .await
+            .is_ok()
+    );
+    mgr.close();
+}
+
+#[tokio::test]
+async fn live_station_transfer_never_seeks_and_persistence_keeps_song_index() {
+    use std::time::Duration;
+
+    let catalog = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(Arc::clone(&catalog), None, 4320, StreamMode::Relay);
+    let src = ProbeCtrl::probe("upnp:source", true);
+    let dst = ProbeCtrl::probe("upnp:target", true);
+    mgr.register_renderer(src.clone());
+    mgr.register_renderer(dst.clone());
+
+    mgr.set_queue(
+        "upnp:source",
+        vec![test_track(1), test_station(), test_track(2)],
+        1,
+        true,
+    )
+    .await
+    .unwrap();
+    mgr.apply_device_event(crate::upnp::DeviceEvent {
+        renderer_id: "upnp:source".into(),
+        has_position: true,
+        position: Duration::from_secs(45),
+        has_duration: true,
+        duration: Duration::from_secs(600),
+        ..Default::default()
+    });
+    let snap = mgr.zone_snapshot("upnp:source").unwrap();
+    assert_eq!(snap.position_sec, 45);
+    assert_eq!(snap.duration_sec, 0);
+    assert!(!snap.renderer.supports_seek);
+    assert!(matches!(
+        mgr.seek("upnp:source", 10).await,
+        Err(QueueError::CapabilityUnsupported(_))
+    ));
+    assert!(src.seeks.lock().unwrap().is_empty());
+
+    let (snap, stopped, moved_on) = mgr.transfer("upnp:source", "upnp:target").await.unwrap();
+    assert!(stopped && !moved_on);
+    assert_eq!(snap.position_sec, 0);
+    assert_eq!(snap.duration_sec, 0);
+    assert_eq!(snap.current_track.unwrap().id, "radio:test-fm");
+    assert!(dst.seeks.lock().unwrap().is_empty());
+    assert_eq!(*dst.replaced.lock().unwrap(), vec![(3, 1)]);
+    mgr.close();
+
+    let raw = catalog
+        .get_pref(crate::library::PREF_ZONE_QUEUES)
+        .unwrap()
+        .unwrap();
+    assert!(!raw.contains("radio:test-fm"));
+    assert!(!raw.contains("live.mp3"));
+    let restored = Manager::new(catalog, None, 4320, StreamMode::Relay);
+    restored.load_persisted_zones();
+    restored.register_renderer(ProbeCtrl::probe("upnp:target", true));
+    let snap = restored.zone_snapshot("upnp:target").unwrap();
+    assert_eq!(snap.queue.len(), 2);
+    assert_eq!(snap.current_index, 1);
+    assert_eq!(snap.current_track.unwrap().id, "local:2");
+    restored.close();
+}
+
+#[tokio::test]
+async fn live_station_loads_into_player_without_relay_or_transcode() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(cat, None, 4320, StreamMode::Relay);
+    let mgr_reg = Arc::clone(&mgr);
+    let reg = Registry::new(
+        Some(Arc::new(move |ctrl| mgr_reg.register_renderer(ctrl))),
+        None,
+        None,
+    );
+    let r = reg
+        .register(
+            RegisterRequest {
+                player_id: "radio".into(),
+                name: "Test Player".into(),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    let player = reg.get(&r.zone_id, &r.token).unwrap();
+    let mut stream = player.attach_stream();
+    let ack = tokio::spawn(async move {
+        let mut saw_media = false;
+        while let Some(cmd) = stream.commands.recv().await {
+            if let Some(media) = cmd.media {
+                saw_media = true;
+                assert_eq!(media.url, "https://radio.example.org/live.mp3");
+                assert_eq!(media.title, "Test FM");
+                assert_eq!(media.mime, "audio/mpeg");
+                assert_eq!(media.duration_sec, 0);
+                assert!(!media.seekable);
+                assert!(!media.transcoded);
+            }
+            player.report_state(StateReport {
+                cmd_id: cmd.id,
+                ok: Some(true),
+                state: "PLAYING".into(),
+                ..Default::default()
+            });
+            if cmd.cmd_type == "play" {
+                break;
+            }
+        }
+        assert!(saw_media, "player did not receive a media load");
+    });
+    mgr.set_audio_quality(&r.zone_id, AudioQuality::Opus96)
+        .await
+        .unwrap();
+    let snap = mgr
+        .set_queue(&r.zone_id, vec![test_station()], 0, true)
+        .await
+        .unwrap();
+    ack.await.unwrap();
+    assert_eq!(snap.active_quality, Some(AudioQuality::Original));
+    mgr.close();
+}
+
 #[tokio::test]
 async fn transfer_moving_playback_copies_queue_and_position_then_stops_source() {
     let cat = Catalog::new_in_memory(vec![]);

@@ -26,6 +26,7 @@ pub struct MediaItem {
     pub bit_depth: i32,
     pub channels: i32,
     pub seekable: bool,
+    pub live: bool,
     pub transcoded: bool,
 }
 
@@ -112,7 +113,11 @@ pub fn build_didl(m: &MediaItem, sink_protocols: &[String]) -> String {
     b.push_str("<dc:title>");
     b.push_str(&escape_xml_text(title));
     b.push_str("</dc:title>");
-    b.push_str("<upnp:class>object.item.audioItem.musicTrack</upnp:class>");
+    b.push_str(if m.live {
+        "<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>"
+    } else {
+        "<upnp:class>object.item.audioItem.musicTrack</upnp:class>"
+    });
 
     if !m.artist.is_empty() {
         let esc = escape_xml_text(&m.artist);

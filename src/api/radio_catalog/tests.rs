@@ -28,6 +28,14 @@ async fn mock_app(
     listener: tokio::net::TcpListener,
     timeout: Duration,
 ) -> Router {
+    mock_app_with_state(upstream, listener, timeout).await.0
+}
+
+async fn mock_app_with_state(
+    upstream: Router,
+    listener: tokio::net::TcpListener,
+    timeout: Duration,
+) -> (Router, Arc<AppState>) {
     let url = format!("http://{}/catalog.json", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
 
@@ -42,7 +50,7 @@ async fn mock_app(
             .unwrap(),
         url,
     );
-    build_router(state)
+    (build_router(Arc::clone(&state)), state)
 }
 
 async fn listener() -> tokio::net::TcpListener {
@@ -184,4 +192,74 @@ async fn times_out_reading_the_upstream_body() {
         "RADIO_CATALOG_TIMEOUT",
     )
     .await;
+}
+
+#[tokio::test]
+async fn queue_source_accepts_only_catalog_station_ids() {
+    use axum::http::Method;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fixture = FIXTURE.replace("UPSTREAM/stream", "https://radio.example.com/live.mp3");
+    let upstream = Router::new().route(
+        "/catalog.json",
+        get({
+            let hits = Arc::clone(&hits);
+            move || async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                fixture
+            }
+        }),
+    );
+    let (app, state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+    let (zone, token, ack) = super::super::tests::register_ack_player(
+        &app,
+        &state.players,
+        "Station player",
+        "station_test",
+    )
+    .await;
+    let queue = format!("/api/v1/zones/{zone}/queue");
+    for (source, status) in [
+        (
+            r#"{"type":"radio","stationId":"test-fm","url":"https://evil.example.com/stream"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"type":"radio","stationId":"https://evil.example.com/stream"}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            r#"{"type":"radio","stationId":"missing"}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (r#"{"type":"radio","stationId":"test-fm"}"#, StatusCode::OK),
+    ] {
+        let response = super::super::tests::send_owner(
+            &app,
+            Method::PUT,
+            &queue,
+            &format!(r#"{{"source":{source}}}"#),
+            &token,
+        )
+        .await;
+        assert_eq!(response.status(), status, "{source}");
+    }
+    let response = super::super::tests::send_owner(
+        &app,
+        Method::POST,
+        &format!("{queue}/items"),
+        r#"{"source":{"type":"radio","stationId":"test-fm"},"autoplay":false}"#,
+        &token,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(json["currentTrack"]["id"], "radio:test-fm");
+    assert_eq!(json["durationSec"], 0);
+    assert_eq!(json["renderer"]["supportsSeek"], false);
+    assert!(!String::from_utf8_lossy(&body).contains("live.mp3"));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    ack.abort();
 }

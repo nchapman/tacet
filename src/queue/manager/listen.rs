@@ -163,7 +163,8 @@ pub(super) fn sync_active_listen(
         } else {
             None
         };
-        let Some(item) = cur_item else {
+        // Station listening is not a song completion or skip.
+        let Some(item) = cur_item.filter(|item| !item.track.is_live()) else {
             return flush_active_listen(zi, zone_id, FlushReason::Interrupted);
         };
         (

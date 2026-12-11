@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { ExternalLink, Loader2, Radio } from "lucide-react";
+import { ExternalLink, Loader2, Play, Radio } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount } from "@/api/format";
-import type { RadioCatalogStation } from "@/api/types";
+import type { QueueSource, RadioCatalogStation, ZoneSnapshot } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
@@ -21,7 +21,13 @@ function homepageHref(homepage: string | null): string | undefined {
   }
 }
 
-function StationRow({ station }: { station: RadioCatalogStation }) {
+function StationRow({ station, playback, pending, disabled, onPlay }: {
+  station: RadioCatalogStation;
+  playback: "Playing" | "Buffering…" | undefined;
+  pending: boolean;
+  disabled: boolean;
+  onPlay: () => void;
+}) {
   const homepage = homepageHref(station.homepage);
   const metadata = [station.genre, station.radiobrowser?.country].filter(Boolean).join(" · ");
   return (
@@ -32,7 +38,20 @@ function StationRow({ station }: { station: RadioCatalogStation }) {
       <div className="min-w-0 flex-1">
         <div className="break-words text-sm font-medium text-foreground">{station.name}</div>
         {metadata && <div className="break-words text-xs text-muted-foreground">{metadata}</div>}
+        {playback && <div className="text-xs text-primary">{playback}</div>}
       </div>
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        className="shrink-0"
+        disabled={disabled || Boolean(playback)}
+        aria-label={pending ? `Starting ${station.name}…` : `Play ${station.name}`}
+        onClick={onPlay}
+      >
+        {pending ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Play className="size-3.5 fill-current" aria-hidden="true" />}
+        {pending ? "Starting…" : "Play"}
+      </Button>
       {homepage && (
         <Button asChild variant="ghost" size="icon-sm" className="shrink-0">
           <a href={homepage} target="_blank" rel="noopener noreferrer" aria-label={`${station.name} website`} title="Station website">
@@ -44,13 +63,17 @@ function StationRow({ station }: { station: RadioCatalogStation }) {
   );
 }
 
-export function RadioView() {
+export function RadioView({ activeZone, onPlay }: {
+  activeZone: ZoneSnapshot | null;
+  onPlay: (source: QueueSource) => Promise<unknown>;
+}) {
   const catalogQuery = useQuery({
     queryKey: queryKeys.radio.catalog,
     queryFn: ({ signal }) => tacetClient.getRadioCatalog({ signal }),
   });
   const [filter, setFilter] = useState("");
   const [genre, setGenre] = useState("");
+  const [pendingStationId, setPendingStationId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const catalog = catalogQuery.data;
   const genres = useMemo(() => {
@@ -70,6 +93,16 @@ export function RadioView() {
     }) ?? [];
   }, [catalog, filter, genre]);
   const total = catalog?.stations.length ?? 0;
+  const playback = activeZone?.state === "playing" ? "Playing" : activeZone?.state === "buffering" ? "Buffering…" : undefined;
+
+  async function playStation(stationId: string) {
+    setPendingStationId(stationId);
+    try {
+      await onPlay({ type: "radio", stationId });
+    } finally {
+      setPendingStationId(null);
+    }
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -120,6 +153,9 @@ export function RadioView() {
               ? `${fmtCount(total)} ${total === 1 ? "station" : "stations"}`
               : `${fmtCount(stations.length)} of ${fmtCount(total)} stations`}
           </p>
+          {!activeZone && (
+            <p className="text-xs text-muted-foreground">Choose a playback device in the player bar to play a station.</p>
+          )}
         </div>
       )}
 
@@ -143,7 +179,16 @@ export function RadioView() {
           )}
           {catalog && (stations.length > 0 ? (
             <ul role="list" aria-label="Radio stations" className="grid gap-2 xl:grid-cols-2">
-              {stations.map((station) => <StationRow key={station.id} station={station} />)}
+              {stations.map((station) => (
+                <StationRow
+                  key={station.id}
+                  station={station}
+                  playback={activeZone?.currentTrack?.id === `radio:${station.id}` ? playback : undefined}
+                  pending={pendingStationId === station.id}
+                  disabled={!activeZone || pendingStationId !== null}
+                  onPlay={() => void playStation(station.id)}
+                />
+              ))}
             </ul>
           ) : (
             <div className="rounded-xl border border-dashed border-white/10 px-4 py-10 text-center text-sm text-muted-foreground">

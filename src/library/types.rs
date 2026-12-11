@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub const SOURCE_LOCAL: &str = "local";
 pub const SOURCE_QOBUZ: &str = "qobuz";
+pub const SOURCE_RADIO: &str = "radio";
 
 pub const SOURCE_TYPE_LOCAL: &str = "local";
 pub const SOURCE_TYPE_REMOTE: &str = "remote";
@@ -138,6 +139,8 @@ pub struct Track {
 
     // Internal fields (never exposed over JSON)
     #[serde(skip)]
+    pub radio_stream_url: String,
+    #[serde(skip)]
     pub file_path: String,
     #[serde(skip)]
     pub file_mtime_ns: i64,
@@ -173,6 +176,10 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn is_live(&self) -> bool {
+        self.source == SOURCE_RADIO
+    }
+
     pub fn quality_label(&self) -> String {
         let mut codec = self.ext.trim_start_matches('.').to_uppercase();
         if codec.is_empty() {

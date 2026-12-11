@@ -200,9 +200,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
   const handleOpenAlbum = useCallback((alb: Album) => openAlbumById(alb.id, alb), [openAlbumById]);
   const handleOpenAlbumId = useCallback((id: string) => openAlbumById(id), [openAlbumById]);
   const handlePlay = useCallback(
-    (src: QueueSource, startIdx?: number) => {
-      void tacet.playSource(src, startIdx);
-    },
+    (src: QueueSource, startIdx?: number) => tacet.playSource(src, startIdx),
     [tacet.playSource],
   );
   const { toasts, pushToast, dismissToast } = useToast();
@@ -529,7 +527,10 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
                 />
               }
             />
-            <Route path={SECTION_PATHS.radio} element={<RadioView />} />
+            <Route
+              path={SECTION_PATHS.radio}
+              element={<RadioView activeZone={tacet.activeZone} onPlay={handlePlay} />}
+            />
             <Route
               path="/settings"
               element={

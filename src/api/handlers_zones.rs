@@ -501,16 +501,26 @@ fn forget_manual_renderer(st: &AppState, loc: &str) -> ApiResult<bool> {
 // --- Queue Management ---
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct QueueSource {
-    #[serde(rename = "type")]
-    source_type: String,
-    #[serde(default)]
-    album_id: String,
-    #[serde(default)]
-    playlist_id: String,
-    #[serde(default)]
-    track_ids: Vec<String>,
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum QueueSource {
+    Album { album_id: String },
+    Playlist { playlist_id: String },
+    Tracks { track_ids: Vec<String> },
+    Radio { station_id: String },
+}
+
+impl QueueSource {
+    fn playlist_id(&self) -> Option<String> {
+        match self {
+            Self::Playlist { playlist_id } => Some(playlist_id.trim().to_owned()),
+            _ => None,
+        }
+    }
 }
 
 async fn resolve_playlist_source(
@@ -601,9 +611,9 @@ async fn resolve_source(
     start_index: Option<i32>,
 ) -> ApiResult<(Vec<Track>, i32)> {
     let default_start = start_index.unwrap_or(0);
-    match src.source_type.as_str() {
-        "album" => {
-            let id = src.album_id.trim();
+    match src {
+        QueueSource::Album { album_id } => {
+            let id = album_id.trim();
             if id.is_empty() {
                 return Err(ApiError::bad_request("source.albumId is required"));
             }
@@ -630,18 +640,24 @@ async fn resolve_source(
             })?;
             Ok((alb.tracks, default_start))
         }
-        "playlist" => resolve_playlist_source(st, &src.playlist_id, default_start).await,
-        "tracks" => {
-            if src.track_ids.is_empty() {
+        QueueSource::Playlist { playlist_id } => {
+            resolve_playlist_source(st, &playlist_id, default_start).await
+        }
+        QueueSource::Radio { station_id } => {
+            let track = st.radio_catalog.resolve_station(&station_id).await?;
+            Ok((vec![track], 0))
+        }
+        QueueSource::Tracks { track_ids } => {
+            if track_ids.is_empty() {
                 return Err(ApiError::bad_request("source.trackIds must not be empty"));
             }
-            if src.track_ids.len() > 500 {
+            if track_ids.len() > 500 {
                 return Err(ApiError::bad_request(
                     "source.trackIds exceeds maximum of 500 tracks",
                 ));
             }
-            let mut out = Vec::with_capacity(src.track_ids.len());
-            for raw in src.track_ids {
+            let mut out = Vec::with_capacity(track_ids.len());
+            for raw in track_ids {
                 let id = raw.trim();
                 if let Some(tr) = st.catalog.track(id) {
                     out.push(tr);
@@ -670,9 +686,6 @@ async fn resolve_source(
             }
             Ok((out, default_start))
         }
-        _ => Err(ApiError::bad_request(
-            "source.type must be 'album', 'playlist', or 'tracks'",
-        )),
     }
 }
 
@@ -690,11 +703,7 @@ pub async fn replace_queue(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: ReplaceQueueReq = parse_strict_json(&body)?;
-    let playlist_id = if req.source.source_type == "playlist" {
-        Some(req.source.playlist_id.trim().to_string())
-    } else {
-        None
-    };
+    let playlist_id = req.source.playlist_id();
     let (tracks, start_index) = resolve_source(&st, req.source, Some(req.start_index)).await?;
     let snap = if playlist_id.is_some() {
         st.manager
@@ -747,11 +756,7 @@ pub async fn add_queue_items(
             "position must be \"end\" or \"next\"",
         ));
     }
-    let playlist_id = if req.source.source_type == "playlist" {
-        Some(req.source.playlist_id.trim().to_string())
-    } else {
-        None
-    };
+    let playlist_id = req.source.playlist_id();
     let (tracks, _) = resolve_source(&st, req.source, None).await?;
     let autoplay = req.autoplay.unwrap_or(true);
     let snap = if pos.eq_ignore_ascii_case("next") {

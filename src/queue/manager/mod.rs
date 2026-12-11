@@ -354,18 +354,22 @@ impl Manager {
             let zones = self.zones.read().unwrap_or_else(|e| e.into_inner());
             for (zid, z) in zones.iter() {
                 let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if zi.queue.is_empty() && zi.repeat == RepeatMode::Off && !zi.shuffle {
+                // Station URLs are catalog-derived session state. Do not restore
+                // unresolved station entries or persist their resolved URLs.
+                let tracks: Vec<Track> = zi
+                    .queue
+                    .iter()
+                    .filter(|it| !it.track.is_live())
+                    .take(500)
+                    .map(|it| it.track.clone())
+                    .collect();
+                if tracks.is_empty() && zi.repeat == RepeatMode::Off && !zi.shuffle {
                     out.remove(zid);
                 } else {
-                    let tracks: Vec<Track> = zi
-                        .queue
-                        .iter()
-                        .take(500)
-                        .map(|it| it.track.clone())
-                        .collect();
-                    let orig_tracks: Vec<Track> = if zi.shuffle {
+                    let orig_tracks = if zi.shuffle {
                         zi.original_queue
                             .iter()
+                            .filter(|it| !it.track.is_live())
                             .take(500)
                             .map(|it| it.track.clone())
                             .collect()
@@ -375,7 +379,14 @@ impl Manager {
                     let idx = if tracks.is_empty() {
                         -1
                     } else {
-                        zi.current_index.clamp(0, tracks.len() as i32 - 1)
+                        // Keep the current song, or select the first saved song after a station.
+                        let before = zi
+                            .queue
+                            .iter()
+                            .take(zi.current_index.max(0) as usize)
+                            .filter(|it| !it.track.is_live())
+                            .count();
+                        before.min(tracks.len() - 1) as i32
                     };
                     out.insert(
                         zid.clone(),
@@ -873,11 +884,10 @@ impl Manager {
             .unwrap_or_else(|| default_icon(&info).to_string());
         let private = settings.as_ref().is_some_and(|s| s.private);
         let (cur_item_id, cur_track) = current_item_pair(&zi);
-        let dur = if !zi.status.duration.is_zero() {
-            zi.status.duration.as_secs_f64().round() as i32
-        } else {
-            cur_track.as_ref().map(|t| t.duration_sec).unwrap_or(0)
-        };
+        if is_live_playback(&zi) {
+            info.supports_seek = false;
+        }
+        let dur = playback_duration_sec(&zi, cur_track.as_ref());
         ZoneSnapshot {
             zone_id: zone_id.into(),
             renderer: info,
@@ -908,11 +918,7 @@ impl Manager {
 
     pub(super) fn make_playback_event(&self, zone_id: &str, zi: &ZoneInner) -> PlaybackEvent {
         let (cur_item_id, cur_track) = current_item_pair(zi);
-        let dur = if !zi.status.duration.is_zero() {
-            zi.status.duration.as_secs_f64().round() as i32
-        } else {
-            cur_track.as_ref().map(|t| t.duration_sec).unwrap_or(0)
-        };
+        let dur = playback_duration_sec(zi, cur_track.as_ref());
         PlaybackEvent {
             zone_id: zone_id.into(),
             revision: zi.revision,
@@ -994,6 +1000,28 @@ impl Manager {
         ctrl: &Arc<dyn Controller>,
         requested_quality: AudioQuality,
     ) -> Result<(MediaItem, AudioQuality)> {
+        if track.is_live() {
+            if track.radio_stream_url.is_empty() {
+                return Err(QueueError::CapabilityUnsupported(
+                    "radio station has no resolved stream URL".into(),
+                ));
+            }
+            check_endpoint_mime(&ctrl.info(), &track.mime)?;
+            return Ok((
+                MediaItem {
+                    id: track.id.clone(),
+                    url: track.radio_stream_url.clone(),
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    album_art_url: track.artwork_url.clone(),
+                    mime: track.mime.clone(),
+                    live: true,
+                    ..Default::default()
+                },
+                AudioQuality::Original,
+            ));
+        }
         let info = ctrl.info();
         let tc = detect_transcoder();
         let (eff_q, container) =
@@ -1033,6 +1061,7 @@ impl Manager {
                     2
                 },
                 seekable: resolved.seekable,
+                live: false,
                 transcoded: resolved.transcoded,
             },
             eff_q,
@@ -1183,6 +1212,26 @@ fn qobuz_track_id(track: &Track) -> i64 {
             })
             .unwrap_or(0)
     }
+}
+
+fn playback_duration_sec(zi: &ZoneInner, track: Option<&Track>) -> i32 {
+    if track.is_some_and(Track::is_live) {
+        0
+    } else if !zi.status.duration.is_zero() {
+        zi.status.duration.as_secs_f64().round() as i32
+    } else {
+        track.map_or(0, |t| t.duration_sec)
+    }
+}
+
+pub(super) fn current_queue_track(zi: &ZoneInner) -> Option<&Track> {
+    zi.queue
+        .get(zi.current_index as usize)
+        .map(|item| &item.track)
+}
+
+pub(super) fn is_live_playback(zi: &ZoneInner) -> bool {
+    zi.external_track.is_none() && current_queue_track(zi).is_some_and(Track::is_live)
 }
 
 pub(super) fn current_item_pair(zi: &ZoneInner) -> (String, Option<Track>) {

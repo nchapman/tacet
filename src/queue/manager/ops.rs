@@ -10,7 +10,7 @@ use crate::upnp::Controller;
 
 use super::listen::{FlushReason, flush_active_listen, sync_active_listen};
 use super::shuffle::{FRESH_SHUFFLE_WINDOW_SECS, fresh_shuffle};
-use super::{Manager, Zone, current_item_pair};
+use super::{Manager, Zone, current_item_pair, is_live_playback};
 use crate::queue::types::{
     AudioQuality, Item, PlaybackState, QueueError, RepeatMode, Result, VolumeEvent, ZoneSnapshot,
     is_dsd_track,
@@ -66,6 +66,7 @@ impl Manager {
         } else {
             start_index.clamp(0, items.len() as i32 - 1)
         };
+        let starts_live = start >= 0 && items[start as usize].track.is_live();
 
         let (ctrl, q_ev, flushed) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,7 +88,12 @@ impl Manager {
         self.persist_zone_queues();
 
         if start >= 0 && autoplay {
-            self.start_current_locked(zone_id, z, &ctrl, true).await?;
+            let result = self.start_current_locked(zone_id, z, &ctrl, true).await;
+            if starts_live && result.is_err() {
+                // A rejected live URL must not inherit the previous queue's playing state.
+                let _ = self.stop_locked(zone_id, z).await;
+            }
+            result?;
         } else if start < 0 {
             let _ = ctrl.stop().await;
             let pb = {
@@ -714,13 +720,20 @@ impl Manager {
                         .as_ref()
                         .map(|t| Duration::from_secs(t.duration_sec.max(0) as u64))
                         .unwrap_or(Duration::ZERO);
-                    zi.current_uri.clear();
+                    let live_track = tr.as_ref().filter(|t| t.is_live());
+                    zi.current_uri = live_track
+                        .map(|t| t.radio_stream_url.clone())
+                        .unwrap_or_default();
                     zi.external_track = None;
                     zi.external_artwork_url = None;
                     zi.next_preloaded = false;
                     zi.next_uri.clear();
                     zi.next_index = -1;
-                    zi.active_quality = Some(zi.audio_quality);
+                    zi.active_quality = Some(if live_track.is_some() {
+                        AudioQuality::Original
+                    } else {
+                        zi.audio_quality
+                    });
                     zi.loaded_at = now;
                     zi.position_updated_at = Utc::now();
                     zi.last_command_at = now;
@@ -1118,17 +1131,21 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
-        let (ctrl, non_seekable_transcode) = {
+        let (ctrl, stream_seekable) = {
             let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let live_transcode = zi.ctrl.info().supports_seek && !is_stream_seekable(&zi);
-            (Arc::clone(&zi.ctrl), live_transcode)
+            if is_live_playback(&zi) {
+                return Err(QueueError::CapabilityUnsupported(
+                    "seeking is not supported on live radio stations".into(),
+                ));
+            }
+            (Arc::clone(&zi.ctrl), is_stream_seekable(&zi))
         };
         if !ctrl.info().supports_seek {
             return Err(QueueError::CapabilityUnsupported(
                 "renderer does not support seek".into(),
             ));
         }
-        if non_seekable_transcode {
+        if !stream_seekable {
             return Err(QueueError::CapabilityUnsupported(
                 "seeking is not supported on live-transcoded streams".into(),
             ));
@@ -1746,7 +1763,7 @@ impl Manager {
             zi.revision += 1;
             let has_native_q = zi.ctrl.as_queue_controller().is_some()
                 && zi.external_track.is_none()
-                && !zi.queue.is_empty()
+                && zi.queue.iter().any(|it| !it.track.is_live())
                 && zi.current_index >= 0;
             (
                 Arc::clone(&zi.ctrl),
@@ -1909,7 +1926,7 @@ struct PrevTargetState {
 
 fn is_stream_seekable(zi: &super::ZoneInner) -> bool {
     let info = zi.ctrl.info();
-    if !info.supports_seek {
+    if !info.supports_seek || is_live_playback(zi) {
         return false;
     }
     if info.kind == "player" || zi.external_track.is_some() {

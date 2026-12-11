@@ -1,3 +1,5 @@
+mod stations;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -145,15 +147,17 @@ impl RadioCatalog {
 }
 
 pub(super) async fn get_catalog(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    let body = state.radio_catalog.load().await.map_err(|status| {
-        let (code, message) = if status == StatusCode::GATEWAY_TIMEOUT {
-            ("RADIO_CATALOG_TIMEOUT", "radio catalog request timed out")
-        } else {
-            ("RADIO_CATALOG_UNAVAILABLE", "radio catalog is unavailable")
-        };
-        ApiError::new(status, code, message, true)
-    })?;
+    let body = state.radio_catalog.load().await.map_err(catalog_error)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+fn catalog_error(status: StatusCode) -> ApiError {
+    let (code, message) = if status == StatusCode::GATEWAY_TIMEOUT {
+        ("RADIO_CATALOG_TIMEOUT", "radio catalog request timed out")
+    } else {
+        ("RADIO_CATALOG_UNAVAILABLE", "radio catalog is unavailable")
+    };
+    ApiError::new(status, code, message, true)
 }
 
 #[cfg(test)]

@@ -5,17 +5,18 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
-import type { RadioCatalog } from "@/api/types";
+import { tacetClient, type EventHandlers } from "@/api/client";
+import type { RadioCatalog, Track, ZoneSnapshot } from "@/api/types";
+import { saveZoneId, useTacet } from "@/hooks/useTacet";
 
-// Keep the real router, view, query, and client; isolate playback and SSE.
-vi.mock("@/hooks/useLocalPlayer", () => {
-  const player = {
+// Skip local audio setup, but exercise real zone selection and playback actions.
+vi.mock("@/hooks/useLocalPlayer", () => ({
+  useLocalPlayer: () => ({
     browserPlayer: { enabled: false, needsUnlock: false },
     nativePlayer: {},
-    tacet: { settings: {}, zones: [], groups: [], activeZone: null, libraryStatus: null, qobuzStatus: null },
-  };
-  return { useLocalPlayer: () => player };
-});
+    tacet: useTacet(),
+  }),
+}));
 
 const stream = "https://example.com/live.mp3";
 const catalog: RadioCatalog = {
@@ -35,14 +36,40 @@ const catalog: RadioCatalog = {
   ],
 };
 
+function makeZone(zoneId: string, name: string): ZoneSnapshot {
+  return {
+    zoneId,
+    revision: 1,
+    renderer: {
+      id: zoneId, kind: "upnp", name, location: "", host: "", hasVolume: false,
+      supportsSetNext: false, supportsSeek: false, supportsEvents: false, sinkProtocols: [],
+    },
+    state: "stopped",
+    positionSec: 0,
+    positionUpdatedAt: "",
+    durationSec: 0,
+    volume: 50,
+    muted: false,
+    currentIndex: -1,
+    queue: [],
+    gaplessArmed: false,
+    eventsActive: false,
+  };
+}
+
 let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient;
+let events: EventHandlers;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.spyOn(tacetClient, "subscribeEvents").mockImplementation((handlers) => {
+    events = handlers;
+    return () => {};
+  });
   container = document.body.appendChild(document.createElement("div"));
   root = createRoot(container);
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0, staleTime: Infinity } } });
@@ -52,6 +79,8 @@ afterEach(async () => {
   await act(() => root.unmount());
   client.clear();
   container.remove();
+  saveZoneId("");
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -64,6 +93,7 @@ const stage = () => container.querySelector("main")!;
 const sidebar = () => container.querySelector<HTMLAnchorElement>('aside a[href="/radio"]')!;
 const button = (name: string) => [...stage().querySelectorAll("button")].find((el) => el.textContent === name)!;
 const waitForText = (text: string) => vi.waitFor(() => expect(stage().textContent).toContain(text));
+const stationButton = (label: string) => stage().querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
 
 function setFilter(value: string) {
   const input = stage().querySelector<HTMLInputElement>('input[type="search"]')!;
@@ -95,6 +125,9 @@ describe("Radio route", () => {
     expect(links.map((link) => link.href)).toEqual(["https://github.com/nchapman/tacet-radio", "https://example.com/jazz"]);
     expect(links[1].rel).toBe("noopener noreferrer");
     expect(stage().innerHTML).not.toContain(stream);
+    expect(stage().textContent).toContain("Choose a playback device in the player bar");
+    expect(stationButton("Play Jazz FM").disabled).toBe(true);
+    await act(() => stationButton("Play Jazz FM").click());
 
     await act(() => setFilter("  JAZZ france  "));
     expect(stage().textContent).toContain("1 of 2 stations");
@@ -106,6 +139,61 @@ describe("Radio route", () => {
     await act(() => setGenre("Jazz"));
     expect(stage().textContent).not.toContain("Public FM");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces the selected zone's queue with a station only when Play is pressed", async () => {
+    const track: Track = {
+      id: "radio:jazz-fm", source: "radio", title: "Jazz FM", artist: "", album: "", durationSec: 0,
+      mime: "audio/mpeg", ext: ".mp3",
+    };
+    const kitchen: ZoneSnapshot = { ...makeZone("uuid:kitchen", "Kitchen"), state: "playing", currentTrack: track };
+    const den = makeZone("uuid:den", "Den");
+    saveZoneId(den.zoneId);
+    let respond!: (response: Response) => void;
+    const queuePath = "/api/v1/zones/uuid%3Aden/queue";
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((url) => {
+      if (url === "/api/v1/radio/catalog") return Promise.resolve(Response.json(catalog));
+      if (url === queuePath) return new Promise((resolve) => { respond = resolve; });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await render("/radio");
+    await act(() => events.onZonesUpdated?.({ zones: [kitchen, den] }));
+    await waitForText("Jazz FM");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(stationButton("Play Jazz FM").closest("li")?.textContent).not.toContain("Playing");
+
+    await act(() => stationButton("Play Jazz FM").click());
+    expect(fetchMock).toHaveBeenLastCalledWith(queuePath, expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify({ source: { type: "radio", stationId: "jazz-fm" }, startIndex: 0 }),
+    }));
+    expect(stationButton("Starting Jazz FM…").disabled).toBe(true);
+    expect(stationButton("Play Public FM").disabled).toBe(true);
+
+    await act(() => respond(Response.json({
+      ...den, revision: 2, state: "playing", currentIndex: 0, currentItemId: "qi_1", currentTrack: track,
+      queue: [{ itemId: "qi_1", track }],
+    } satisfies ZoneSnapshot)));
+    expect(stationButton("Play Jazz FM").closest("li")?.textContent).toContain("Playing");
+    expect(stationButton("Play Public FM").disabled).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows queue load errors in the app toaster and re-enables Play", async () => {
+    const zone = makeZone("uuid:den", "Den");
+    saveZoneId(zone.zoneId);
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(catalog))
+      .mockResolvedValueOnce(Response.json({ error: { message: "Station unavailable" } }, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await render("/radio");
+    await act(() => events.onZonesUpdated?.({ zones: [zone] }));
+    await waitForText("Public FM");
+    await act(() => stationButton("Play Public FM").click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Station unavailable");
+    expect(stationButton("Play Public FM").disabled).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("shows an API error and can retry to an empty catalog", async () => {

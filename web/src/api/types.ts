@@ -439,7 +439,8 @@ export interface UpdateDeviceRequest {
 export type QueueSource =
   | { type: "album"; albumId: string }
   | { type: "playlist"; playlistId: string }
-  | { type: "tracks"; trackIds: string[] };
+  | { type: "tracks"; trackIds: string[] }
+  | { type: "radio"; stationId: string };
 
 export interface PlaylistTrackInput {
   trackId: string;

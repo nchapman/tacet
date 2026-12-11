@@ -392,6 +392,8 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
+        "504": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/zones/{zoneId}/queue/jump:
     post:
       summary: Jump playback to a specific queue item by itemId
@@ -1469,7 +1471,7 @@ components:
       type: object
       required: [id, source, title, artist, album, durationSec, mime, ext, available, inLibrary]
       properties:
-        id: { type: string, description: "Opaque provider-prefixed ID (local:... or qobuz:...)" }
+        id: { type: string, description: "Opaque provider-prefixed ID (local:..., qobuz:..., or radio:...)" }
         source: { type: string }
         sourceType: { type: string, enum: [local, remote] }
         provider: { type: string }
@@ -1483,7 +1485,7 @@ components:
         trackNumber: { type: integer }
         discNumber: { type: integer }
         year: { type: integer }
-        durationSec: { type: integer }
+        durationSec: { type: integer, description: 0 for live radio (unknown duration) }
         mime: { type: string }
         ext: { type: string }
         size: { type: integer }
@@ -1760,11 +1762,19 @@ components:
     QueueSource:
       oneOf:
         - type: object
+          additionalProperties: false
           required: [type, albumId]
           properties:
             type: { const: album }
             albumId: { type: string }
         - type: object
+          additionalProperties: false
+          required: [type, playlistId]
+          properties:
+            type: { const: playlist }
+            playlistId: { type: string }
+        - type: object
+          additionalProperties: false
           required: [type, trackIds]
           properties:
             type: { const: tracks }
@@ -1772,6 +1782,13 @@ components:
               type: array
               maxItems: 500
               items: { type: string }
+        - type: object
+          additionalProperties: false
+          required: [type, stationId]
+          description: A live internet radio station from the published catalog. Stations play directly on the renderer and are not saved in queues across server restarts.
+          properties:
+            type: { const: radio }
+            stationId: { type: string, minLength: 1, description: Station ID from GET /api/v1/radio/catalog, not a stream URL. }
     QueueItem:
       type: object
       required: [itemId, track]

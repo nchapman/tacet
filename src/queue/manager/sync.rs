@@ -9,7 +9,7 @@ use crate::upnp::{Controller, DeviceEvent};
 use super::listen::{
     FlushReason, flush_active_listen, sync_active_listen, tick_active_listen_if_playing,
 };
-use super::{Manager, Zone, ZoneInner, compute_next_index};
+use super::{Manager, Zone, ZoneInner, compute_next_index, current_queue_track, is_live_playback};
 use crate::queue::types::{AudioQuality, PlaybackState, RepeatMode, VolumeEvent};
 
 struct PreloadTarget {
@@ -455,10 +455,6 @@ fn apply_event_fields(
             }
         }
     }
-    if ev.has_duration && !ev.duration.is_zero() && zi.status.duration != ev.duration {
-        zi.status.duration = ev.duration;
-        pb_changed = true;
-    }
     if ev.has_track_uri && !ev.track_uri.is_empty() {
         zi.status.track_uri = ev.track_uri.clone();
     }
@@ -489,6 +485,9 @@ fn apply_event_fields(
             zi.external_artwork_url = None;
             pb_changed = true;
         }
+    }
+    if update_reported_duration(zi, ev.has_duration.then_some(ev.duration), foreign) {
+        pb_changed = true;
     }
     (vol_changed, pb_changed)
 }
@@ -557,6 +556,18 @@ fn is_external_playback(
     }
     if !track_uri.is_empty()
         && (track_uri == zi.current_uri || (!zi.next_uri.is_empty() && track_uri == zi.next_uri))
+    {
+        return false;
+    }
+    // A native queue may auto-advance before updating the title metadata.
+    if !track_uri.is_empty()
+        && zi.active_quality.is_some()
+        && !zi.user_stopped
+        && zi.ctrl.as_queue_controller().is_some()
+        && device_queue_index
+            .and_then(|idx| zi.queue.get(idx as usize).map(|item| &item.track))
+            .or_else(|| current_queue_track(zi))
+            .is_some_and(|track| track.is_live() && track.radio_stream_url == track_uri)
     {
         return false;
     }
@@ -757,7 +768,6 @@ fn device_advanced_index(zi: &ZoneInner, st: &crate::upnp::TransportStatus) -> b
         && zi.last_command_at.elapsed() > Duration::from_secs(3)
 }
 
-#[expect(clippy::too_many_lines)]
 fn apply_poll_status(
     zi: &mut ZoneInner,
     zone_id: &str,
@@ -849,29 +859,52 @@ fn apply_poll_status(
     } else if prev_norm != PlaybackState::Playing && new_norm == PlaybackState::Playing {
         zi.position_updated_at = Utc::now();
     }
-    if !st.duration.is_zero() && zi.status.duration != st.duration {
-        zi.status.duration = st.duration;
+    if accept_queue_index && !foreign && apply_reported_queue_index(zi, st) {
         pb_changed = true;
     }
-    if accept_queue_index
-        && !foreign
-        && zi.external_track.is_none()
-        && st.has_queue_index
-        && st.queue_index >= 0
-        && (st.queue_index as usize) < zi.queue.len()
-        && st.queue_index != zi.current_index
-        && zi.last_command_at.elapsed() > Duration::from_secs(3)
-    {
-        zi.current_index = st.queue_index;
-        if !st.track_uri.is_empty() {
-            zi.current_uri = st.track_uri.clone();
-        }
-        zi.next_preloaded = false;
-        zi.next_uri.clear();
-        zi.next_index = -1;
+    if update_reported_duration(zi, Some(st.duration), foreign) {
         pb_changed = true;
     }
     (vol_changed, pb_changed)
+}
+
+fn apply_reported_queue_index(zi: &mut ZoneInner, st: &crate::upnp::TransportStatus) -> bool {
+    if zi.external_track.is_some()
+        || !st.has_queue_index
+        || st.queue_index < 0
+        || (st.queue_index as usize) >= zi.queue.len()
+        || st.queue_index == zi.current_index
+        || zi.last_command_at.elapsed() <= Duration::from_secs(3)
+    {
+        return false;
+    }
+    let was_live = is_live_playback(zi);
+    zi.current_index = st.queue_index;
+    if !st.track_uri.is_empty() {
+        zi.current_uri = st.track_uri.clone();
+    }
+    zi.next_preloaded = false;
+    zi.next_uri.clear();
+    zi.next_index = -1;
+    if is_live_playback(zi) {
+        zi.active_quality = Some(AudioQuality::Original);
+    } else if was_live {
+        zi.active_quality = Some(zi.audio_quality);
+    }
+    true
+}
+
+fn update_reported_duration(zi: &mut ZoneInner, reported: Option<Duration>, foreign: bool) -> bool {
+    let duration = if !foreign && is_live_playback(zi) {
+        Duration::ZERO
+    } else if let Some(duration) = reported.filter(|d| !d.is_zero()) {
+        duration
+    } else {
+        return false;
+    };
+    let changed = zi.status.duration != duration;
+    zi.status.duration = duration;
+    changed
 }
 
 fn detect_gapless_transition(
@@ -917,6 +950,7 @@ fn arm_gapless_preload(
         && zi.status.duration.saturating_sub(zi.status.position) <= Duration::from_secs(25)
         && let Some(n) = compute_next_index(zi)
         && n != zi.current_index
+        && !zi.queue[n as usize].track.is_live()
     {
         zi.next_preloaded = true;
         zi.next_index = n;

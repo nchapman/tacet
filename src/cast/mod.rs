@@ -428,9 +428,13 @@ fn to_cast_media_info(item: &MediaItem) -> MediaInfo {
         images,
     };
     let mut mi = MediaInfo::new(item.url.clone(), mime)
-        .stream_type(StreamType::Buffered)
+        .stream_type(if item.live {
+            StreamType::Live
+        } else {
+            StreamType::Buffered
+        })
         .metadata(meta);
-    if !item.duration.is_zero() {
+    if !item.live && !item.duration.is_zero() {
         mi = mi.duration(item.duration.as_secs_f64());
     }
     mi
@@ -1066,6 +1070,21 @@ mod tests {
             RepeatMode::RepeatAllAndShuffle
         );
         assert_eq!(map_repeat_mode("off", false), RepeatMode::RepeatOff);
+    }
+
+    #[test]
+    fn cast_station_is_live_without_duration() {
+        let item = MediaItem {
+            url: "https://radio.example.org/live.mp3".into(),
+            mime: "audio/mpeg".into(),
+            title: "Test FM".into(),
+            live: true,
+            ..Default::default()
+        };
+        let media = to_cast_queue_item(&item).media;
+        assert_eq!(media.stream_type, StreamType::Live);
+        assert_eq!(media.duration, None);
+        assert_eq!(media.content_id, item.url);
     }
 
     #[tokio::test]
