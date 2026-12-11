@@ -352,6 +352,32 @@ pub async fn list_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde
     })?))
 }
 
+/// GET /api/v1/releases/for-you — Qobuz new releases filtered through the user's taste.
+///
+/// Returns `{ items, updatedAt }`; empty items when Qobuz is disconnected, the
+/// recommender is not ready, or nothing clears the relevance bar (the home shelf hides
+/// itself in that case).
+pub async fn recent_releases(
+    State(st): State<Arc<AppState>>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (limit, _) = parse_page(
+        &qv,
+        crate::releases::RELEASES_DEFAULT_LIMIT,
+        crate::releases::RELEASES_MAX_LIMIT,
+    );
+    let Some(svc) = st.releases() else {
+        return Ok(Json(
+            serde_json::to_value(crate::releases::RecentReleasesResponse::empty())
+                .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?,
+        ));
+    };
+    let resp = svc.for_you(limit as usize).await;
+    Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
+        ApiError::internal("serialize_error", e.to_string())
+    })?))
+}
+
 /// GET /api/v1/mixes/:id — one mix materialized into its tracklist via the radio engine.
 ///
 /// The tracklist is cached per mix id, so preview, playback, and save all see the same

@@ -47,6 +47,7 @@ import type {
   PlaylistSuggestionsResponse,
   PlaylistsUpdatedEvent,
   PlaylistTrackInput,
+  RecentReleasesResponse,
   RemotePlaylistDetail,
   Settings,
   DeviceSettings,
@@ -766,6 +767,10 @@ export class TacetClient {
 
   getMixes(opts?: RequestOptions): Promise<MixesResponse> {
     return this.request("/api/v1/mixes", {}, {}, opts);
+  }
+
+  getRecentReleases(limit = 10, opts?: RequestOptions): Promise<RecentReleasesResponse> {
+    return this.request("/api/v1/releases/for-you", {}, { limit }, opts);
   }
 
   getMix(mixId: string, opts?: RequestOptions): Promise<MixDetail> {

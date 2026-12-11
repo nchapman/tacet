@@ -15,6 +15,7 @@ pub mod qobuz;
 pub mod queue;
 pub mod radio;
 pub mod recommend;
+pub mod releases;
 pub mod resolver;
 pub mod singleflight;
 pub mod upnp;

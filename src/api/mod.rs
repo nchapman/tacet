@@ -38,6 +38,7 @@ use crate::qobuz::{Client as QobuzClient, FORMAT_FLAC_192, quality_label};
 use crate::queue::{Manager as QueueManager, StreamMode};
 use crate::radio::RadioEngine;
 use crate::recommend::RecommendService;
+use crate::releases::RecentReleasesService;
 use crate::resolver::EnrichmentWorker;
 use crate::upnp::GenaClient;
 
@@ -69,6 +70,7 @@ pub struct AppState {
     pub recommend: RwLock<Option<Arc<RecommendService>>>,
     pub daily_picks: RwLock<Option<Arc<DailyPicksService>>>,
     pub mixes: RwLock<Option<Arc<MixService>>>,
+    pub releases: RwLock<Option<Arc<RecentReleasesService>>>,
     pub radio: RwLock<Arc<RadioEngine>>,
     pub qobuz: Option<Arc<QobuzClient>>,
     pub manager: Arc<QueueManager>,
@@ -129,6 +131,7 @@ impl AppState {
             recommend: RwLock::new(None),
             daily_picks: RwLock::new(None),
             mixes: RwLock::new(None),
+            releases: RwLock::new(None),
             radio: RwLock::new(radio),
             qobuz,
             manager,
@@ -193,6 +196,9 @@ impl AppState {
             Some(Arc::new(DailyPicksService::new(Arc::clone(&svc))));
         *self.mixes.write().unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(MixService::new(Arc::clone(&svc))));
+        *self.releases.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
+            RecentReleasesService::new(Arc::clone(&svc), self.qobuz.clone()),
+        ));
         *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
         self.rebuild_radio_engine();
     }
@@ -206,6 +212,13 @@ impl AppState {
 
     pub fn mixes(&self) -> Option<Arc<MixService>> {
         self.mixes.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn releases(&self) -> Option<Arc<RecentReleasesService>> {
+        self.releases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn recommend(&self) -> Option<Arc<RecommendService>> {
@@ -556,6 +569,10 @@ fn library_routes() -> Router<Arc<AppState>> {
         .route("/api/v1/daily-picks", get(handlers_library::daily_picks))
         .route("/api/v1/mixes", get(handlers_library::list_mixes))
         .route("/api/v1/mixes/{id}", get(handlers_library::mix_detail))
+        .route(
+            "/api/v1/releases/for-you",
+            get(handlers_library::recent_releases),
+        )
         .route(
             "/api/v1/library/history",
             get(handlers_library::library_history),

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Disc3, History, Radio, Sparkles } from "lucide-react";
+import { Disc3, History, Newspaper, Radio, Sparkles } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, MixSummary, QueueSource } from "@/api/types";
@@ -24,6 +24,9 @@ type ActivityTab = "played" | "added";
 
 const ACTIVITY_ROW_LIMIT = 6;
 const DAILY_PICKS_LIMIT = 6;
+const RELEASES_LIMIT = 10;
+/** The server caches the filtered feed for 3h; matching client staleness avoids refetch churn. */
+const RELEASES_STALE_MS = 3 * 60 * 60_000;
 /** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
 const DAILY_PICKS_STALE_MS = 60 * 60_000;
 /** Play events fetched for the Played tab; dedupe by album leaves room to fill the row. */
@@ -80,6 +83,12 @@ export const HomeView = memo(function HomeView({
     queryKey: queryKeys.dailyPicks(DAILY_PICKS_LIMIT),
     queryFn: ({ signal }) => tacetClient.getDailyPicks(DAILY_PICKS_LIMIT, { signal }),
     staleTime: DAILY_PICKS_STALE_MS,
+  });
+  const releasesQuery = useQuery({
+    queryKey: queryKeys.recentReleases(RELEASES_LIMIT),
+    queryFn: ({ signal }) => tacetClient.getRecentReleases(RELEASES_LIMIT, { signal }),
+    enabled: qobuzConnected,
+    staleTime: RELEASES_STALE_MS,
   });
   const mixesQuery = useQuery({
     queryKey: queryKeys.mixes.list(),
@@ -166,6 +175,21 @@ export const HomeView = memo(function HomeView({
             </div>
             <AlbumGrid
               albums={dailyPicksQuery.data?.items ?? []}
+              onOpenAlbum={onOpenAlbum}
+              onPlay={onPlay}
+            />
+          </section>
+        )}
+
+        {/* Recent releases — Qobuz new releases filtered through the user's taste */}
+        {(releasesQuery.data?.items.length ?? 0) > 0 && (
+          <section aria-label="Recent releases for you" className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Newspaper className="h-4 w-4 text-amber-300" />
+              <h2 className="text-lg font-semibold tracking-tight text-white">Recent releases for you</h2>
+            </div>
+            <AlbumGrid
+              albums={releasesQuery.data?.items ?? []}
               onOpenAlbum={onOpenAlbum}
               onPlay={onPlay}
             />

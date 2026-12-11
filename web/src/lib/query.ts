@@ -139,6 +139,7 @@ export const queryKeys = {
     search: (q: string) => ["qobuz", "search", q.toLowerCase()] as const,
   },
   dailyPicks: (limit: number) => ["daily-picks", { limit }] as const,
+  recentReleases: (limit: number) => ["releases", "for-you", { limit }] as const,
   mixes: {
     all: ["mixes"] as const,
     list: () => ["mixes", "list"] as const,

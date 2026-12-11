@@ -158,16 +158,17 @@ pub fn build_library_taste_profile(
 /// Exact `ReleaseGroup` matches score directly; albums not yet in the `ReleaseGroup` table
 /// (e.g. brand-new releases) fall back to their `Artist` row with a `0.82x` discount.
 /// Completely unmapped items keep their original order below matched items.
-pub fn rerank_albums_by_profile(
-    albums: &mut [Album],
+/// Personalized z-scores for candidate albums against the cached `TasteProfile`
+/// (album embedding first, artist embedding as fallback). Entries whose artist
+/// and album cannot both resolve to the index stay `NEG_INFINITY`.
+pub fn score_albums_by_profile(
+    albums: &[Album],
     engine: &RecommenderEngine,
     profile: &TasteProfile,
-) {
-    if albums.len() <= 1 {
-        return;
-    }
+) -> Vec<f32> {
+    let mut scores = vec![f32::NEG_INFINITY; albums.len()];
     let Ok(Some(rq)) = engine.resolve_profile_query(profile, &[]) else {
-        return;
+        return scores;
     };
 
     let mut alb_pos = Vec::new();
@@ -185,11 +186,10 @@ pub fn rerank_albums_by_profile(
         }
     }
     if alb_rows.is_empty() && art_rows.is_empty() {
-        return;
+        return scores;
     }
 
     let opts = RerankOptions::default();
-    let mut scores = vec![f32::NEG_INFINITY; albums.len()];
     score_local_index(
         engine,
         EntityTable::ReleaseGroup,
@@ -201,6 +201,21 @@ pub fn rerank_albums_by_profile(
         &opts,
         &mut scores,
     );
+    scores
+}
+
+pub fn rerank_albums_by_profile(
+    albums: &mut [Album],
+    engine: &RecommenderEngine,
+    profile: &TasteProfile,
+) {
+    if albums.len() <= 1 {
+        return;
+    }
+    let scores = score_albums_by_profile(albums, engine, profile);
+    if scores.iter().all(|s| !s.is_finite()) {
+        return;
+    }
 
     let mut order: Vec<(usize, f32)> = scores
         .into_iter()
