@@ -4,6 +4,7 @@ import { memo, useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, MixSummary, QueueSource } from "@/api/types";
 import { AlbumGrid } from "@/components/AlbumShelf";
+import { AlbumCard } from "@/components/AlbumCard";
 import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
@@ -181,21 +182,6 @@ export const HomeView = memo(function HomeView({
           </section>
         )}
 
-        {/* Recent releases — Qobuz new releases filtered through the user's taste */}
-        {(releasesQuery.data?.items.length ?? 0) > 0 && (
-          <section aria-label="Recent releases for you" className="space-y-4">
-            <div className="flex items-center gap-2">
-              <Newspaper className="h-4 w-4 text-amber-300" />
-              <h2 className="text-lg font-semibold tracking-tight text-white">Recent releases for you</h2>
-            </div>
-            <AlbumGrid
-              albums={releasesQuery.data?.items ?? []}
-              onOpenAlbum={onOpenAlbum}
-              onPlay={onPlay}
-            />
-          </section>
-        )}
-
         {/* Mixes — playlist-shaped mixes that rotate every day */}
         {(mixesQuery.data?.mixes.length ?? 0) > 0 && (
           <section aria-label="Mixes" className="space-y-4">
@@ -206,6 +192,22 @@ export const HomeView = memo(function HomeView({
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               {(mixesQuery.data?.mixes ?? []).map((mix) => (
                 <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* New releases — Qobuz new releases filtered through the user's taste, newest first */}
+        {(releasesQuery.data?.items.length ?? 0) > 0 && (
+          <section aria-label="New releases for you" className="space-y-4">
+            <div className="flex items-center gap-2">
+              <Newspaper className="h-4 w-4 text-amber-300" />
+              <h2 className="text-lg font-semibold tracking-tight text-white">New releases for you</h2>
+            </div>
+            {/* One line: cards keep their size and the row scrolls sideways when crowded. */}
+            <div className="grid grid-flow-col auto-cols-[minmax(200px,1fr)] gap-5 overflow-x-auto pb-1">
+              {(releasesQuery.data?.items ?? []).map((alb) => (
+                <AlbumCard key={alb.id} album={alb} onOpen={onOpenAlbum} onPlay={onPlay} />
               ))}
             </div>
           </section>
