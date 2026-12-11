@@ -35,7 +35,11 @@ struct ArtistEmbedding {
     name: String,
     /// Lowercased normalized key used for grouping and dedupe.
     key: String,
+    /// Running sum of this artist's embedded album vectors; normalized to the
+    /// per-album average before the pool is used for ranking.
     embedding: Vec<f32>,
+    /// How many embedded albums contributed to `embedding`.
+    count: usize,
     artwork_url: String,
 }
 
@@ -162,13 +166,31 @@ fn artist_pool(engine: &RecommenderEngine, catalog: &Catalog) -> Vec<ArtistEmbed
             continue;
         };
         match by_key.iter_mut().find(|a| a.key == key) {
-            Some(a) => add_into(&mut a.embedding, &emb),
+            Some(a) => {
+                add_into(&mut a.embedding, &emb);
+                a.count += 1;
+            }
             None => by_key.push(ArtistEmbedding {
                 name: alb.artist.trim().to_string(),
                 key,
                 embedding: emb,
+                count: 1,
                 artwork_url: alb.artwork_url,
             }),
+        }
+    }
+    // Average over each artist's albums and L2-normalize, so ranking reflects
+    // direction (taste), not how many albums the artist has embedded.
+    for a in by_key.iter_mut() {
+        let n = a.count.max(1) as f32;
+        for v in a.embedding.iter_mut() {
+            *v /= n;
+        }
+        let norm: f32 = a.embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for v in a.embedding.iter_mut() {
+                *v /= norm;
+            }
         }
     }
     by_key
@@ -213,6 +235,7 @@ fn draw_nearest_artist<R: rand::Rng>(
         name: artist.name.clone(),
         key: artist.key.clone(),
         embedding: Vec::new(),
+        count: 1,
         artwork_url: artist.artwork_url.clone(),
     })
 }

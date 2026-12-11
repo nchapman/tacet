@@ -984,23 +984,29 @@ fn library_rediscovery_fallback(
         Err(_) => HashSet::new(),
     };
     let mut rng = rand::rngs::StdRng::seed_from_u64(daily_rng_seed(date));
-    let mut scored: Vec<(Album, f32)> = albums
+    // Exclude soft-seen albums from the primary draw, exactly like the main path;
+    // they are only used to top up when the fresh pool starves the row.
+    let (fresh_albums, soft_seen): (Vec<Album>, Vec<Album>) = albums
         .into_iter()
         .filter(|a| a.available && !suppressed.contains(&a.id))
+        .partition(|a| !soft.contains(&a.id));
+    let mut scored: Vec<(Album, f32)> = fresh_albums
+        .into_iter()
         .map(|a| (a, rng.random::<f32>()))
         .collect();
     let mut items = select_daily_picks(&mut scored, limit, &mut rng);
-    // Relax the repeat window if it starved the row (small libraries).
+    // Relax the repeat window if it starved the row (small libraries), drawing the
+    // recently-seen albums in a seeded order so the row stays stable within the day.
     if items.len() < limit {
-        let mut fresh: HashSet<String> = items.iter().map(|a| a.id.clone()).collect();
-        for (a, _s) in &scored {
+        let mut soft_pool = soft_seen;
+        soft_pool.sort_by(|a, b| a.id.cmp(&b.id));
+        use rand::seq::SliceRandom;
+        soft_pool.shuffle(&mut rng);
+        for a in soft_pool {
             if items.len() >= limit {
                 break;
             }
-            if !fresh.contains(&a.id) && soft.contains(&a.id) {
-                items.push(a.clone());
-                fresh.insert(a.id.clone());
-            }
+            items.push(a);
         }
     }
     let pick_ids: Vec<String> = items.iter().map(|a| a.id.clone()).collect();

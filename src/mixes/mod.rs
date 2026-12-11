@@ -21,6 +21,7 @@ pub mod daily;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use serde::Serialize;
@@ -125,6 +126,14 @@ pub enum MixError {
 }
 
 /// Lists generator shelves and resolves mixes by id.
+/// Hard cap on cached mix details so client-supplied ids cannot grow the map
+/// without bound; the oldest-built entry is evicted on overflow.
+const MAX_DETAIL_ENTRIES: usize = 16;
+/// After a daily shelf build yields nothing (engine ready but the artist pool is
+/// empty), wait this long before re-running the full library scan, so a persistently
+/// empty pool is not re-scanned per request.
+const EMPTY_BUILD_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
 pub struct MixService {
     recommend: Arc<RecommendService>,
     /// Today's shelf, frozen once built. Rebuilds happen only on date rotation, so a
@@ -140,7 +149,16 @@ pub struct MixService {
     /// Set once the artist-name scan has been attempted (success or failure), so an
     /// empty/failed scan is never retried per request.
     artist_names_built: Mutex<bool>,
-    details: Mutex<HashMap<String, Arc<MixDetail>>>,
+    details: Mutex<HashMap<String, CachedDetail>>,
+    /// When the last daily shelf build came back empty with the engine ready;
+    /// suppresses the expensive rescan until the backoff elapses.
+    empty_build_at: Mutex<Option<std::time::Instant>>,
+}
+
+/// A cached detail plus its build time, for oldest-first eviction.
+struct CachedDetail {
+    built_at: std::time::Instant,
+    resp: Arc<MixDetail>,
 }
 
 struct CachedMixes {
@@ -157,13 +175,15 @@ impl MixService {
             artist_names: Mutex::new(HashMap::new()),
             artist_names_built: Mutex::new(false),
             details: Mutex::new(HashMap::new()),
+            empty_build_at: Mutex::new(None),
         }
     }
 
     /// Today's mixes. Once built, the shelf is frozen for the local day: rescans,
     /// enrichment, and engine readiness flips must not reshuffle it. Empty results
-    /// (engine not ready, pool query failure) are never cached, so the shelf is
-    /// retried on the next request.
+    /// are never frozen, but a repeatedly empty build backs off (see
+    /// [`EMPTY_BUILD_BACKOFF`]) so a persistently empty artist pool does not
+    /// re-trigger the full library scan on every request.
     pub async fn list(&self) -> Arc<MixesResponse> {
         let today = Local::now().date_naive();
         let date = today.format("%Y-%m-%d").to_string();
@@ -174,6 +194,20 @@ impl MixService {
             return Arc::new(MixesResponse {
                 date: date.clone(),
                 mixes: hit.mixes.clone(),
+            });
+        }
+
+        // A persistently empty pool (engine loaded, no album embeddings yet) makes
+        // every rebuild re-scan the whole library; serve empties during the backoff.
+        if self
+            .empty_build_at
+            .lock()
+            .await
+            .is_some_and(|t| t.elapsed() < EMPTY_BUILD_BACKOFF)
+        {
+            return Arc::new(MixesResponse {
+                date,
+                mixes: Vec::new(),
             });
         }
 
@@ -194,9 +228,11 @@ impl MixService {
         };
 
         if mixes.is_empty() {
-            // Do not freeze a failed/empty build for the day; retry next request.
+            // Do not freeze a failed/empty build for the day; retry after the backoff.
+            *self.empty_build_at.lock().await = Some(std::time::Instant::now());
             return Arc::new(MixesResponse { date, mixes });
         }
+        *self.empty_build_at.lock().await = None;
 
         let mut cache = self.daily_cache.lock().await;
         let mut summaries = self.summaries.lock().await;
@@ -215,7 +251,7 @@ impl MixService {
     /// no shelf state and is stable across restarts. Results are cached per id.
     pub async fn detail(&self, id: &str, radio: &RadioEngine) -> Result<Arc<MixDetail>, MixError> {
         if let Some(hit) = self.details.lock().await.get(id) {
-            return Ok(Arc::clone(hit));
+            return Ok(Arc::clone(&hit.resp));
         }
         let (slug, variation) = parse_mix_id(id).ok_or_else(|| MixError::NotFound(id.into()))?;
         let mut summary = self.summaries.lock().await.get(id).cloned();
@@ -264,9 +300,29 @@ impl MixService {
         // tracklist under one id.
         let mut cache = self.details.lock().await;
         if let Some(existing) = cache.get(id) {
-            return Ok(Arc::clone(existing));
+            return Ok(Arc::clone(&existing.resp));
         }
-        cache.insert(id.to_string(), Arc::clone(&detail));
+        // Bound the map: client-supplied ids are enumerable, so evict the
+        // oldest-built entry rather than growing without limit.
+        while cache.len() >= MAX_DETAIL_ENTRIES {
+            match cache
+                .iter()
+                .min_by_key(|(_, v)| v.built_at)
+                .map(|(k, _)| k.clone())
+            {
+                Some(oldest) => {
+                    cache.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        cache.insert(
+            id.to_string(),
+            CachedDetail {
+                built_at: std::time::Instant::now(),
+                resp: Arc::clone(&detail),
+            },
+        );
         Ok(detail)
     }
 
