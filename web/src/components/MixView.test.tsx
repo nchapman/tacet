@@ -1,0 +1,178 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tacetClient } from "@/api/client";
+import type { MixDetail, PlaylistDetail, Track } from "@/api/types";
+import { MixView } from "@/components/MixView";
+import { TooltipProvider } from "@/components/ui/tooltip";
+
+let root: Root;
+let container: HTMLDivElement;
+
+function mkTrack(overrides: Partial<Track> = {}): Track {
+  return {
+    id: "qobuz:200",
+    source: "qobuz",
+    sourceType: "remote",
+    provider: "qobuz",
+    externalId: "200",
+    title: "English Harbour",
+    artist: "The Barr Brothers",
+    album: "Sleepers",
+    albumId: "qobuz:900",
+    durationSec: 300,
+    mime: "audio/flac",
+    ext: ".flac",
+    artworkUrl: "https://example.com/art.jpg",
+    isrc: "",
+    ...overrides,
+  };
+}
+
+function mkMix(overrides: Partial<MixDetail> = {}): MixDetail {
+  return {
+    id: "the-barr-brothers:5324033",
+    source: "daily",
+    mixNumber: 1,
+    artistName: "The Barr Brothers",
+    artworkUrl: "",
+    tracks: [mkTrack(), mkTrack({ id: "local:t1", source: "local", sourceType: "local", provider: "local", title: "Neon Skyline" })],
+    ...overrides,
+  };
+}
+
+function mkCreatedPlaylist(id = "local:p1"): PlaylistDetail {
+  return {
+    id,
+    name: "Daily mix 1 · The Barr Brothers",
+    description: "",
+    source: "local",
+    isReadOnly: false,
+    trackCount: 2,
+    durationSec: 510,
+    mosaicArtworkUrls: [],
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    items: [],
+  };
+}
+
+function makeQueryClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+}
+
+async function flush() {
+  for (let i = 0; i < 2; i++) {
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+}
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function renderView(qc: QueryClient) {
+  const node: ReactNode = (
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <MixView
+          mixId="the-barr-brothers:5324033"
+          onPlay={vi.fn()}
+          onAdd={vi.fn()}
+          onOpenAlbumId={vi.fn()}
+          onOpenArtist={vi.fn()}
+          onOpenPlaylist={vi.fn()}
+          onBack={vi.fn()}
+        />
+      </TooltipProvider>
+    </QueryClientProvider>
+  );
+  await act(async () => {
+    root.render(node);
+  });
+  await flush();
+  await flush();
+}
+
+const saveButton = () =>
+  Array.from(container.querySelectorAll("button")).find((b) =>
+    b.textContent?.includes("Save as playlist"),
+  );
+
+describe("MixView save as playlist", () => {
+  it("saves full track snapshots so Qobuz tracks keep title and artist", async () => {
+    const mix = mkMix();
+    vi.spyOn(tacetClient, "getMix").mockResolvedValue(mix);
+    const create = vi
+      .spyOn(tacetClient, "createPlaylist")
+      .mockResolvedValue(mkCreatedPlaylist());
+    const qc = makeQueryClient();
+
+    await renderView(qc);
+    await act(async () => {
+      saveButton()?.click();
+    });
+    await flush();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    const req = create.mock.calls[0]![0];
+    // Ids alone are not enough: Qobuz tracks are absent from the local catalog,
+    // so the saved playlist must carry the track snapshot itself.
+    expect(req.trackIds).toBeUndefined();
+    expect(req.tracks?.length).toBe(mix.tracks.length);
+    expect(req.tracks?.[0]).toMatchObject({
+      trackId: "qobuz:200",
+      title: "English Harbour",
+      artist: "The Barr Brothers",
+      album: "Sleepers",
+    });
+  });
+
+  it("opens the saved playlist after saving", async () => {
+    vi.spyOn(tacetClient, "getMix").mockResolvedValue(mkMix());
+    vi.spyOn(tacetClient, "createPlaylist").mockResolvedValue(mkCreatedPlaylist("local:p9"));
+    const qc = makeQueryClient();
+    const onOpenPlaylist = vi.fn();
+    const node: ReactNode = (
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <MixView
+            mixId="the-barr-brothers:5324033"
+            onPlay={vi.fn()}
+            onAdd={vi.fn()}
+            onOpenAlbumId={vi.fn()}
+            onOpenArtist={vi.fn()}
+            onOpenPlaylist={onOpenPlaylist}
+            onBack={vi.fn()}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      root.render(node);
+    });
+    await flush();
+    await flush();
+    await act(async () => {
+      saveButton()?.click();
+    });
+    await flush();
+
+    expect(onOpenPlaylist).toHaveBeenCalledWith("local:p9");
+  });
+});

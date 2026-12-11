@@ -10,6 +10,7 @@ import type {
   Track,
 } from "@/api/types";
 import { mixLabel } from "@/components/MixCard";
+import { trackToPlaylistInput } from "@/components/playlists/AddToPlaylistContext";
 import { Tip } from "@/components/ui/tooltip";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -82,7 +83,9 @@ export function MixView({
       const detail = await tacetClient.createPlaylist({
         name: `${mixLabel(mix)} · ${mix.artistName}`,
         description: `Featuring ${featuring.join(", ")}`,
-        trackIds,
+        // Full snapshots: Qobuz tracks are absent from the local catalog, so ids
+        // alone would save them as bare "qobuz:123" rows with no title or art.
+        tracks: mix.tracks.map(trackToPlaylistInput),
       });
       queryClient.invalidateQueries({ queryKey: queryKeys.playlists.all });
       onOpenPlaylist(detail.id);
