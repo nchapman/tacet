@@ -1,18 +1,16 @@
-//! "Recent releases for you" — Qobuz's new-releases feed narrowed to artists
-//! the user already has in their library.
+//! "Recent releases for you" — Qobuz's new-releases feed filtered through the user's taste.
 //!
-//! The filter is deliberately simple and predictable: a release survives when its
-//! primary artist matches an artist among the user's available albums (local
-//! library plus synced Qobuz favorites, the same source the taste profile uses),
-//! matched case-insensitively. No embeddings, no scoring thresholds — a row is
-//! either "your artist released something new" or it isn't. Weeks with no such
-//! releases yield an empty shelf, which hides the home row rather than padding
-//! it with generic releases.
+//! The feed itself is editorial and broad; this module turns it into a personal row by
+//! scoring every candidate against the cached [`TasteProfile`] (album embedding first,
+//! artist embedding as fallback, z-scored against the catalog background — the same
+//! machinery as Discover reranking) and keeping only the releases whose affinity is
+//! clearly above the user's baseline. Nothing weak is shown: an empty shelf hides the
+//! home row rather than diluting it with generic new releases.
 //!
-//! Results are cached in memory per library generation / Qobuz state and rebuilt
-//! at most every [`RELEASES_CACHE_TTL`]; failed or timed-out rebuilds back off
-//! for [`RETRY_BACKOFF`] before the next attempt. The underlying feed pages ride
-//! Qobuz's own request cache, so repeat calls are cheap.
+//! Results are cached in memory per library generation / engine / Qobuz state and
+//! rebuilt at most every [`RELEASES_CACHE_TTL`]; failed or timed-out rebuilds back
+//! off for [`RETRY_BACKOFF`] before the next attempt. The underlying feed pages
+//! ride Qobuz's own request cache, so repeat calls are cheap.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,15 +18,21 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::library::{Album, AlbumFilter, Catalog};
+use crate::library::Album;
 use crate::qobuz::Client as QobuzClient;
 use crate::recommend::RecommendService;
+use crate::recommend::profile::score_albums_by_profile;
 
 /// How long a filtered feed stays fresh before the next request rebuilds it.
 const RELEASES_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
 /// Feed pages fetched per rebuild (Qobuz caps a page at 100).
 const FEED_PAGES: usize = 3;
 const FEED_PAGE_SIZE: i32 = 100;
+/// Minimum personalized z-score for a release to survive the filter. Z-scores are
+/// standardized against the library background; ~1 is "clearly above average
+/// affinity" and the observed top-of-feed scores run 3-6, so a bar of 3 keeps only
+/// releases that are strong matches for the user's taste clusters.
+const MIN_PERSONAL_Z: f32 = 3.0;
 /// Per-request bound on the whole fetch+score pipeline (several Qobuz calls).
 const BUILDER_TIMEOUT: Duration = Duration::from_secs(12);
 /// After a failed or timed-out rebuild, wait this long before retrying so repeated
@@ -56,35 +60,36 @@ impl RecentReleasesResponse {
     }
 }
 
-/// Pure selection step: keep the releases whose primary artist is among the
-/// user's library artists, in feed order (editorial, newest-ish first), capped
-/// at `limit`. Matching is case-insensitive on trimmed names.
-fn select_by_known_artists(
-    albums: &[Album],
-    known_artists: &std::collections::HashSet<String>,
-    limit: usize,
-) -> Vec<Album> {
-    albums
+/// Pure selection step: keep the releases scoring at or above `min_z`, best first,
+/// capped at `limit`. Ties break on original feed order for determinism; sorting
+/// happens before the cap so the limit always keeps the highest scores.
+fn select_for_you(albums: &[Album], scores: &[f32], min_z: f32, limit: usize) -> Vec<Album> {
+    let mut ranked: Vec<(usize, f32)> = scores
         .iter()
-        .filter(|a| {
-            let key = normalize_artist(&a.artist);
-            !key.is_empty() && known_artists.contains(&key)
-        })
-        .take(limit)
-        .cloned()
-        .collect()
+        .copied()
+        .enumerate()
+        .filter(|(_, s)| s.is_finite() && *s >= min_z)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(i, _)| albums[i].clone()).collect()
 }
 
-/// Normalizes an artist name for matching: trimmed and lowercased.
-fn normalize_artist(name: &str) -> String {
-    name.trim().to_lowercase()
+/// Highest z-scores first, for logging and calibration.
+fn score_snapshot(scores: &[f32], top: usize) -> Vec<f32> {
+    let mut finite: Vec<f32> = scores.iter().copied().filter(|s| s.is_finite()).collect();
+    finite.sort_by(|a, b| b.total_cmp(a));
+    finite.truncate(top);
+    finite
 }
 
 /// What the cache entry was built from; a mismatch forces a rebuild.
 #[derive(PartialEq)]
 struct CacheKey {
-    /// Library generation: adding/removing albums changes the known-artist set.
     generation: u64,
+    /// Whether the recommender bundle was loaded; a row built without embeddings
+    /// must not persist once the engine is ready.
+    engine_ready: bool,
     /// Whether Qobuz was connected at build time; connecting or disconnecting
     /// invalidates the entry instead of pinning its emptiness.
     qobuz_connected: bool,
@@ -94,6 +99,7 @@ struct CacheKey {
 struct CachedReleases {
     built_at: Instant,
     generation: u64,
+    engine_ready: bool,
     qobuz_connected: bool,
     limit: usize,
     resp: Arc<RecentReleasesResponse>,
@@ -102,6 +108,7 @@ struct CachedReleases {
 impl CachedReleases {
     fn matches(&self, key: &CacheKey) -> bool {
         self.generation == key.generation
+            && self.engine_ready == key.engine_ready
             && self.qobuz_connected == key.qobuz_connected
             && self.limit == key.limit
     }
@@ -127,12 +134,14 @@ impl RecentReleasesService {
         }
     }
 
-    /// Filtered releases, cached per `(generation, qobuz_connected, limit)` and
-    /// TTL. Returns an empty row (UI hides the shelf) when Qobuz is disconnected
-    /// or none of the user's artists released anything in the feed window.
+    /// Filtered releases, cached per `(generation, engine_ready, qobuz_connected,
+    /// limit)` and TTL. Returns an empty row (UI hides the shelf) when Qobuz is
+    /// disconnected, the recommender bundle is still loading, or nothing clears
+    /// the relevance bar.
     pub async fn for_you(&self, limit: usize) -> Arc<RecentReleasesResponse> {
         let key = CacheKey {
             generation: self.recommend.catalog.catalog_generation(),
+            engine_ready: self.recommend.engine().is_some(),
             qobuz_connected: self.qobuz.as_ref().is_some_and(|q| q.is_connected()),
             limit,
         };
@@ -159,9 +168,9 @@ impl RecentReleasesService {
         }
     }
 
-    /// Cache a successful rebuild. `feed_reachable == false` means the raw fetch
-    /// yielded nothing while Qobuz was connected — a broken feed rather than a
-    /// genuinely quiet week: back off instead of caching that emptiness, and
+    /// Cache a successful rebuild. A genuine feed (Qobuz up, engine ready) that
+    /// yields nothing may mean a broken fetch or simply a week with nothing
+    /// above the bar: don't cache the emptiness for the full TTL — back off and
     /// prefer any prior row.
     async fn record_success(
         &self,
@@ -169,7 +178,7 @@ impl RecentReleasesService {
         feed_reachable: bool,
         key: &CacheKey,
     ) -> Arc<RecentReleasesResponse> {
-        if resp.items.is_empty() && key.qobuz_connected && !feed_reachable {
+        if resp.items.is_empty() && key.qobuz_connected && key.engine_ready && !feed_reachable {
             *self.failed_at.lock().await = Some(Instant::now());
             tracing::warn!("recent releases build produced no items; backing off");
             return self
@@ -180,6 +189,7 @@ impl RecentReleasesService {
         *self.cache.lock().await = Some(CachedReleases {
             built_at: Instant::now(),
             generation: key.generation,
+            engine_ready: key.engine_ready,
             qobuz_connected: key.qobuz_connected,
             limit: key.limit,
             resp: Arc::clone(&resp),
@@ -212,13 +222,13 @@ impl RecentReleasesService {
         let Some(qobuz) = self.qobuz.as_ref().filter(|q| q.is_connected()) else {
             return (RecentReleasesResponse::empty(), true);
         };
-
-        // The user's artists: primary artist names across all available albums
-        // (local library + synced Qobuz favorites).
-        let known = known_artist_names(&self.recommend.catalog);
-        if known.is_empty() {
+        let (Some(engine), Some(profile)) =
+            (self.recommend.engine(), self.recommend.taste_profile())
+        else {
+            // No embeddings yet (bundle loading or empty library): no honest
+            // personalization is possible, so show nothing rather than generic releases.
             return (RecentReleasesResponse::empty(), true);
-        }
+        };
 
         // Gather the feed: several pages of Qobuz's new-releases shelf. Pages are
         // fetched concurrently; a failed page just narrows the candidate pool.
@@ -246,12 +256,15 @@ impl RecentReleasesService {
         }
         let feed_reachable = !albums.is_empty();
 
-        let items = select_by_known_artists(&albums, &known, limit);
+        let scores = score_albums_by_profile(&albums, &engine, &profile);
+        let items = select_for_you(&albums, &scores, MIN_PERSONAL_Z, limit);
         tracing::debug!(
             candidates = albums.len(),
-            matched = items.len(),
-            known_artists = known.len(),
-            "filtered recent releases by library artists"
+            mapped = scores.iter().filter(|s| s.is_finite()).count(),
+            kept = items.len(),
+            threshold = MIN_PERSONAL_Z,
+            top_scores = ?score_snapshot(&scores, 16),
+            "scored recent releases feed"
         );
 
         (
@@ -264,92 +277,57 @@ impl RecentReleasesService {
     }
 }
 
-/// Normalized primary-artist names across the user's available albums.
-fn known_artist_names(catalog: &Catalog) -> std::collections::HashSet<String> {
-    let albums = catalog
-        .query_albums(&AlbumFilter {
-            group_versions: true,
-            limit: 100_000,
-            ..Default::default()
-        })
-        .map(|(v, _)| v)
-        .unwrap_or_default();
-    albums
-        .iter()
-        .filter(|a| a.available)
-        .filter_map(|a| {
-            let key = normalize_artist(&a.artist);
-            if key.is_empty() { None } else { Some(key) }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn mk_album(id: &str, artist: &str) -> Album {
+    fn mk_album(id: &str) -> Album {
         Album {
             id: id.to_string(),
-            artist: artist.to_string(),
             ..Default::default()
         }
     }
 
-    fn known(names: &[&str]) -> std::collections::HashSet<String> {
-        names.iter().map(|n| normalize_artist(n)).collect()
-    }
-
     #[test]
-    fn keeps_only_releases_by_known_library_artists() {
+    fn select_for_you_keeps_only_relevant_releases_best_first() {
         let albums = vec![
-            mk_album("a", "Fiona Apple"),
-            mk_album("b", "Unknown Artist"),
-            mk_album("c", "Björk"),
+            mk_album("a"), // z 0.4 -> below bar
+            mk_album("b"), // z 2.1
+            mk_album("c"), // unmapped
+            mk_album("d"), // z 2.0 -> exactly at bar
+            mk_album("e"), // z 1.5
         ];
-        let set = known(&["fiona apple", "björk"]);
-        let picked = select_by_known_artists(&albums, &set, 10);
+        let scores = [0.4, 2.1, f32::NEG_INFINITY, 2.0, 1.5];
+        let picked = select_for_you(&albums, &scores, 2.0, 10);
         assert_eq!(
             picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            vec!["a", "c"]
+            vec!["b", "d"]
         );
     }
 
     #[test]
-    fn matching_is_case_insensitive_and_trimmed() {
-        let albums = vec![mk_album("a", "  The National ")];
-        assert_eq!(
-            select_by_known_artists(&albums, &known(&["the national"]), 10).len(),
-            1
-        );
-        assert!(select_by_known_artists(&albums, &known(&["national"]), 10).is_empty());
-    }
-
-    #[test]
-    fn respects_limit_and_feed_order() {
-        let albums = vec![
-            mk_album("a", "A"),
-            mk_album("b", "B"),
-            mk_album("c", "C"),
-            mk_album("d", "D"),
-        ];
-        let set = known(&["a", "b", "c", "d"]);
-        let picked = select_by_known_artists(&albums, &set, 2);
+    fn select_for_you_caps_at_limit_and_orders_ties_by_feed_position() {
+        let albums: Vec<Album> = (0..6).map(|i| mk_album(&i.to_string())).collect();
+        let scores = [1.2, 3.0, 2.0, 3.0, f32::NEG_INFINITY, 1.0];
+        let picked = select_for_you(&albums, &scores, 1.0, 3);
+        // b(3.0) and d(3.0) tie: lower feed index wins; c(2.0) rounds out the three.
         assert_eq!(
             picked.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            vec!["a", "b"]
+            vec!["1", "3", "2"]
         );
     }
 
     #[test]
-    fn quiet_weeks_yield_empty_without_padding() {
-        let albums = vec![mk_album("a", "Somebody Else")];
-        assert!(select_by_known_artists(&albums, &known(&["Fiona Apple"]), 10).is_empty());
+    fn select_for_you_returns_empty_when_nothing_is_relevant() {
+        let albums = vec![mk_album("a"), mk_album("b")];
+        let scores = [0.1, f32::NEG_INFINITY];
+        assert!(select_for_you(&albums, &scores, 2.0, 10).is_empty());
     }
 
     #[test]
-    fn empty_library_matches_nothing() {
-        let albums = vec![mk_album("a", "Fiona Apple")];
-        assert!(select_by_known_artists(&albums, &known(&[]), 10).is_empty());
+    fn score_snapshot_lists_highest_finite_scores_desc() {
+        let scores = [0.5, f32::NEG_INFINITY, 2.5, 1.5, f32::NAN];
+        assert_eq!(score_snapshot(&scores, 3), vec![2.5, 1.5, 0.5]);
+        assert_eq!(score_snapshot(&scores, 0).len(), 0);
     }
 }
