@@ -1,6 +1,7 @@
 import { useId } from "react";
-import type { Station } from "@/lib/radio/discovery";
-import type { Motif } from "@/lib/radio/editorial";
+import { stationFamily } from "@/lib/radio/discovery";
+import { features, type Motif } from "@/lib/radio/editorial";
+import "./radio.css";
 
 const stripes = ["#ea4726", "#ff9351", "#ffd382", "#fde1b0", "#ee4d41", "#ca1b53", "#651c40"];
 const repeat = (n: number, draw: (i: number) => React.ReactNode) => Array.from({ length: n }, (_, i) => draw(i));
@@ -84,23 +85,63 @@ const palettes = [
   ["#225f43", "#e2ff99"], ["#ffc12f", "#14314f"], ["#075659", "#b8f9e0"], ["#e36376", "#391231"],
   ["#b13530", "#fff5dd"], ["#142e53", "#ffe0cd"], ["#fbabb9", "#461836"], ["#48337b", "#ffccb9"],
 ];
-const identities = new Map<string, [string, number]>([
-  ["kexp", ["KEXP", 0]], ["nts", ["NTS", 1]], ["jazz24", ["Jazz24", 2]], ["kcrw-eclectic24", ["KCRW", 3]],
+// A network can share a wordmark without giving every channel the same color.
+const identities = new Map<string, [string, number?]>([
+  ["kexp", ["KEXP", 0]], ["nts", ["NTS"]], ["nts-1-london", ["NTS", 1]], ["jazz24", ["Jazz24", 2]], ["kcrw-eclectic24", ["KCRW", 3]],
   ["somafm-groove-salad", ["groove", 4]], ["kalx", ["KALX", 5]], ["kusf", ["KUSF", 6]], ["kfjc-89-7", ["KFJC", 1]],
-  ["fip", ["fip", 7]], ["kzsu-stanford-90-1", ["KZSU", 8]], ["kcsm-jazz-91-1", ["JAZZ", 9]], ["bff-fm", ["BFF.fm", 10]],
-  ["radio-paradise", ["R·P", 9]], ["bbc", ["BBC", 1]], ["wfmu", ["WFMU", 5]], ["somafm", ["Soma", 11]],
+  ["fip", ["fip"]], ["kzsu-stanford-90-1", ["KZSU", 8]], ["kcsm-jazz-91-1", ["JAZZ", 9]], ["bff-fm", ["BFF.fm", 10]],
+  ["radio-paradise", ["R·P", 9]], ["bbc", ["BBC"]], ["wfmu", ["WFMU"]], ["somafm", ["Soma"]],
 ]);
 
-export function StationMark({ station, wide }: { station: Station; wide?: boolean }) {
-  const { id, family, name } = station;
+function stationColor(id: string, mark: string) {
+  if (mark === "CBC") return 8;
+  if (id === "fip") return 7;
+  return [...id].reduce((h, c) => (31 * h + c.charCodeAt(0)) % palettes.length, 0);
+}
+
+function monogram(name: string) {
+  const tokens = name.normalize().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu) ?? [];
+  const words = tokens.filter(word => !/^(?:radio|the|fm)$/i.test(word));
+  if (!words.length) return tokens[0]?.toUpperCase() ?? "FM";
+  // Keep call signs intact. Prefer initials to an arbitrary cut through a long word.
+  const first = words[0];
+  const length = Array.from(first).length;
+  if (length <= 5 && (length > 1 || words.length === 1)) return first.toUpperCase();
+  if (words.length === 1 && length <= 7) return first;
+  const parts = words.length > 1 ? words : tokens.flatMap(word => word.split(/(?<=\p{Ll})(?=\p{Lu})/u));
+  return parts.slice(0, 3).map(word => Array.from(word)[0]).join("").toUpperCase();
+}
+
+// SVG reports the unscaled text bounds in viewBox units, even after a font
+// swap. Transforming the label does not resize the observed box.
+let markObserver: ResizeObserver | undefined;
+function fitMark(text: SVGTextElement | null) {
+  if (!text || typeof ResizeObserver === "undefined") return;
+  markObserver ??= new ResizeObserver(entries => {
+    for (const { target, contentRect } of entries) {
+      const svg = (target as SVGTextElement).ownerSVGElement;
+      if (!svg || !contentRect.width) continue;
+      const scale = Math.min(1, svg.viewBox.baseVal.width * 0.8 / contentRect.width);
+      target.setAttribute("transform", `scale(${scale})`);
+    }
+  });
+  markObserver.observe(text);
+  return () => markObserver?.unobserve(text);
+}
+
+export function StationMark({ id, name, wide = false }: { id: string; name: string; wide?: boolean }) {
+  const family = stationFamily(id);
   const identity = identities.get(id) ?? identities.get(family);
-  const words = name.replace(/\b(radio|the|fm)\b/gi, "").match(/[\p{L}\p{N}]+/gu) ?? [name];
-  const initials = words.slice(0, 3).map(w => w[0]).join("");
-  const mark = identity?.[0] ?? (words[0].length <= 5 || words.length === 1 ? words[0].slice(0, 5) : initials).toUpperCase();
-  const tone = identity?.[1] ?? [...id].reduce((h, c) => (31 * h + c.charCodeAt(0)) % palettes.length, 0);
+  const mark = identity?.[0] ?? monogram(features.get(id)?.title ?? name);
+  const tone = identity?.[1] ?? stationColor(id, mark);
   const [background, color] = palettes[tone];
-  return <span className={`radio-mark ${wide ? "radio-mark-wide" : ""}`} aria-hidden="true"
-    style={{ color, background: family === "radio-paradise" ? "linear-gradient(150deg,#07172e,#305780 52%,#fba25f 53%,#6c2543)" : background }}>
-    <span style={{ fontSize: `${Math.min(wide ? 18 : 36, 148 / mark.length)}cqw` }}>{mark}</span>
-  </span>;
+  const sleeve = family === "radio-paradise"
+    ? "linear-gradient(155deg,#07172e,#305780 64%,#ffb271 64.5%,#842844)" : background;
+  return (
+    <span className="radio-mark" aria-hidden="true" style={{ color, background: sleeve }}>
+      <svg viewBox={wide ? "-100 -50 200 100" : "-50 -50 100 100"} className="relative size-full" fill="currentColor">
+        <text ref={fitMark} textAnchor="middle" x="-.025em" y=".35em" fontSize="40" fontWeight="850" letterSpacing="-.05em">{mark}</text>
+      </svg>
+    </span>
+  );
 }

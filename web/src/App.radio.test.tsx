@@ -125,6 +125,34 @@ function setGenre(value: string) {
 }
 
 describe("Radio Now Playing", () => {
+  it("uses the station cover in both players and Now Playing when artwork is missing or fails", async () => {
+    const track: Track = {
+      id: "radio:rb-cbc", source: "radio", title: "CBC Radio 1 Toronto", artist: "", album: "Internet Radio",
+      durationSec: 0, mime: "audio/mpeg", ext: "",
+    };
+    const zone = { ...makeZone("uuid:den", "Den"), state: "playing", currentTrack: track } satisfies ZoneSnapshot;
+    saveZoneId(zone.zoneId);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(catalog)));
+    await render("/radio?player=1");
+    const update = (currentTrack: Track) => act(() => events.onZonesUpdated?.({ zones: [{ ...zone, currentTrack }] }));
+    await update(track);
+    const surfaces = [container.querySelector("footer")!,
+      [...container.querySelectorAll("button")].find(el => el.textContent?.includes("· Den"))!,
+      container.querySelector('[role="dialog"][aria-label="Now Playing"]')!];
+    const marks = () => surfaces.map(el => el.querySelector(".radio-mark")?.textContent);
+    expect(marks()).toEqual(["CBC", "CBC", "CBC"]);
+    await update({ ...track, artworkUrl: "/cbc.png" });
+    expect(marks()).toEqual([undefined, undefined, undefined]);
+    await act(() => {
+      for (const el of surfaces) el.querySelector('img[src$="/cbc.png"]')!.dispatchEvent(new Event("error"));
+    });
+    expect(marks()).toEqual(["CBC", "CBC", "CBC"]);
+    await update({ ...track, id: "radio:wncw-88-7", title: "WNCW 88.7" });
+    expect(marks()).toEqual(["WNCW", "WNCW", "WNCW"]);
+    await update({ ...track, id: "song", source: "local" });
+    expect(marks()).toEqual([undefined, undefined, undefined]);
+  });
+
   it.each([
     ["station placeholder", "", "Internet Radio", "Internet Radio"],
     ["no metadata", "  ", "", "Internet Radio"],
@@ -163,6 +191,16 @@ describe("Radio Now Playing", () => {
 });
 
 describe("Radio route", () => {
+  it("keeps wide call signs, complete short names and international initials on station covers", async () => {
+    const names = ["WNCW 88.7", "Dublab", "Birdsong FM", "東京放送", "𐐀𐐁𐐂𐐃𐐄𐐅 Music", "🎧"];
+    const stations = names.map((name, i) => ({ ...catalog.stations[0], id: `station-${i}`, name }));
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...catalog, stations })));
+    await render("/radio?browse=all");
+    await waitForText("WNCW 88.7");
+    const marks = names.map(name => stationButton(`Play ${name}`).querySelector(".radio-mark")?.textContent);
+    expect(marks).toEqual(["WNCW", "Dublab", "BF", "東京放送", "𐐀M", "FM"]);
+  });
+
   it.each([1, 2, 4])("rejects schema v%i instead of displaying stations", async (schema_version) => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...catalog, schema_version })));
     await render("/radio");

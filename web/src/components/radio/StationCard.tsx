@@ -62,8 +62,8 @@ export function StationCard({ station, controls, variant }: {
   return (
     <li className={preset ? "relative min-w-0" : "flex min-w-0 items-center gap-1"}>
       <button type="button" {...play} className={`group min-w-0 text-left ${preset ? "block w-full" : "flex flex-1 items-center gap-3"}`}>
-        <span className={`relative block shrink-0 ${preset ? "mb-2" : ""}`}>
-          <StationMark station={station} wide={preset} />
+        <span className={`relative block shrink-0 ${preset ? "radio-preset-art mb-2" : "size-12 rounded-lg overflow-hidden"}`}>
+          <StationMark id={id} name={name} wide={preset} />
           <span className={`absolute inset-0 grid place-items-center rounded-lg bg-black/60 text-white transition-opacity ${status ? "" : "opacity-0 group-focus-visible:opacity-100 group-enabled:group-hover:opacity-100"}`}>{icon}</span>
         </span>
         <span className={`block min-w-0 ${preset ? "pr-9" : ""}`}>

@@ -13,7 +13,6 @@ import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { useRadioLibrary } from "@/hooks/useRadioLibrary";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { buildDirectory } from "@/lib/radio/discovery";
-import "@/components/radio/radio.css";
 
 export function RadioView({ activeZone, onPlay }: {
   activeZone: ZoneSnapshot | null;

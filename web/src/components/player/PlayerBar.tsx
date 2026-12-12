@@ -11,7 +11,7 @@ import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
 import { RadioHeart } from "@/components/player/RadioHeart";
 import { RadioIconButton } from "@/components/RadioButton";
-import { AlbumArt } from "@/components/ui/artwork";
+import { TrackArt } from "@/components/player/TrackArt";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -219,7 +219,7 @@ export const PlayerBar = memo(function PlayerBar({
             className="relative h-13 w-13 shrink-0 rounded-lg overflow-hidden shadow-lg ring-1 ring-white/10 cursor-pointer disabled:cursor-default"
             title={album ? `Go to ${album}` : undefined}
           >
-            <AlbumArt artworkUrl={track?.artworkUrl} alt={album || track?.title || "No track"} priority className="h-full w-full" />
+            <TrackArt track={track} alt={album || track?.title || "No track"} priority className="h-full w-full" />
           </button>
           <div className="min-w-0 flex-1">
             {track ? (
@@ -431,8 +431,8 @@ export const PlayerBar = memo(function PlayerBar({
               onClick={() => openOverlay("player")}
               className="flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
             >
-              <AlbumArt
-                artworkUrl={track?.artworkUrl}
+              <TrackArt
+                track={track}
                 alt={track?.title || "Now Playing"}
                 priority
                 className="h-11 w-11 shrink-0 rounded-lg ring-1 ring-white/10"

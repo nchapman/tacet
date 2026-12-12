@@ -45,6 +45,7 @@ interface AlbumArtProps {
   size?: ArtworkSize;
   className?: string;
   iconClassName?: string;
+  fallback?: React.ReactNode;
   priority?: boolean;
 }
 
@@ -61,6 +62,7 @@ export const AlbumArt = memo(function AlbumArt({
   size = "sm",
   className,
   iconClassName,
+  fallback,
   priority,
 }: AlbumArtProps) {
   const src = resolveArtworkSrc(artworkUrl, size);
@@ -127,7 +129,7 @@ export const AlbumArt = memo(function AlbumArt({
             )}
           />
         </>
-      ) : (
+      ) : fallback ?? (
         <Disc3 className={cn("h-1/3 w-1/3 text-white/20", iconClassName)} />
       )}
     </div>

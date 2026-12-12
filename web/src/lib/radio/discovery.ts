@@ -65,6 +65,10 @@ function website(value?: string | null) {
   } catch { /* Invalid catalog link. */ }
 }
 
+export function stationFamily(id: string) {
+  return id.match(/^(somafm|fip|nts|bbc|wfmu|frisky|hirschmilch|intergalacticfm|radio-paradise|kexp|kalx|kspc|the-jazz-groove|france-musique|subsonic-radio|echoes-of-bluemars)(?:-|$)/)?.[1] ?? id;
+}
+
 export function stationInfo(station: RadioCatalogStation): Station {
   const { id, radiobrowser, genre } = station;
   const feature = features.get(id);
@@ -72,7 +76,7 @@ export function stationInfo(station: RadioCatalogStation): Station {
   const rawCountry = radiobrowser?.country?.trim() ?? "";
   const country = place ? countryName(place.country) : countryAliases.get(rawCountry) ?? rawCountry;
   const languages = (radiobrowser?.language ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-  const family = id.match(/^(somafm|fip|nts|bbc|wfmu|frisky|hirschmilch|intergalacticfm|radio-paradise|kexp|kalx|kspc|the-jazz-groove|france-musique|subsonic-radio|echoes-of-bluemars)(?:-|$)/)?.[1] ?? id;
+  const family = stationFamily(id);
   const custom = Object.keys(tags).filter(key => tags[key].includes(id));
   if (["frisky", "hirschmilch", "intergalacticfm"].includes(family)) custom.push("Electronic");
   const sounds = feature?.sounds ?? (custom.length ? custom : genre ? [genreNames.get(genre) ?? genre] : []);

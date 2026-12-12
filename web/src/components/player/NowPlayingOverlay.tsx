@@ -5,7 +5,8 @@ import type { Group, QobuzQuality, RepeatMode, SavedRenderer, StreamMode, Transp
 import { DeviceList } from "@/components/player/DevicePicker";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
-import { AlbumArt, AmbientBackdrop } from "@/components/ui/artwork";
+import { TrackArt } from "@/components/player/TrackArt";
+import { AmbientBackdrop } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 import { PlayingBars } from "@/components/ui/PlayingBars";
 import { Slider } from "@/components/ui/slider";
@@ -294,8 +295,8 @@ export function NowPlayingOverlay({
                   playing || buffering ? "scale-100" : "scale-[0.96]",
                 )}
               >
-                <AlbumArt
-                  artworkUrl={track?.artworkUrl}
+                <TrackArt
+                  track={track}
                   alt={album || track?.title || "Album cover"}
                   size="lg"
                   className="h-full w-full"
@@ -446,8 +447,8 @@ export function NowPlayingOverlay({
                           isCurrent ? "bg-white/[0.1]" : "hover:bg-white/[0.06]",
                         )}
                       >
-                        <AlbumArt
-                          artworkUrl={item.track.artworkUrl}
+                        <TrackArt
+                          track={item.track}
                           alt={item.track.album || item.track.title}
                           className="h-9 w-9 shrink-0 rounded-lg ring-1 ring-white/10"
                         />

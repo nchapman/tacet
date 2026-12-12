@@ -4,7 +4,7 @@ import { fmtCount, fmtDuration } from "@/api/format";
 import type { QueueItem, QueuePosition, QueueSource } from "@/api/types";
 import { QueueRelatedTab } from "@/components/player/QueueRelatedTab";
 import { trackToPlaylistInput, useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
-import { AlbumArt } from "@/components/ui/artwork";
+import { TrackArt } from "@/components/player/TrackArt";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tip } from "@/components/ui/tooltip";
@@ -208,7 +208,7 @@ function QueueRow({
         aria-label={`Play ${item.track.title}`}
         className="relative h-10 w-10 shrink-0 rounded-md overflow-hidden cursor-pointer"
       >
-        <AlbumArt artworkUrl={item.track.artworkUrl} alt={item.track.album || item.track.title} className="h-full w-full" />
+        <TrackArt track={item.track} alt={item.track.album || item.track.title} className="h-full w-full" />
         <div className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity">
           <Play className="h-3.5 w-3.5 fill-white text-white" />
         </div>
