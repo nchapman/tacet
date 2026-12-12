@@ -1,6 +1,8 @@
 import { countryName, fold, type Station } from "./discovery";
+import { radioPlaces } from "./places";
 
 export interface Area {
+  countryCode?: string;
   country: string;
   expires?: number;
   region?: string;
@@ -19,13 +21,13 @@ export function readGeoIp(record: Record<string, unknown>): Area {
   if (typeof country_code !== "string" || !/^[A-Z]{2}$/.test(country_code)) {
     throw new Error("Couldn’t identify a country. Choose a place below instead.");
   }
-  const area: Area = { country: countryName(country_code), expires: Date.now() + 12 * 3600_000 };
+  const area: Area = { countryCode: country_code, country: countryName(country_code), expires: Date.now() + 12 * 3600_000 };
   if (validName(region)) area.region = region;
   if (validName(city)) area.city = city;
   if (coordinate(latitude, 90) && coordinate(longitude, 180)) {
     area.center = {
       lat: latitude, lon: longitude,
-      // Unknown accuracy can rank country results but cannot support a city-level claim.
+      // Unknown accuracy cannot support a city-level claim.
       radius: typeof accuracy_radius === "number" && Number.isFinite(accuracy_radius) && accuracy_radius >= 0 ? accuracy_radius : 20000,
     };
   }
@@ -40,7 +42,8 @@ export async function locateByIp(signal: AbortSignal) {
   return readGeoIp(await response.json());
 }
 
-const key = "tacet.radio.area.v1";
+// v1 was chosen under a local-only disclosure. Require a new opt-in.
+const key = "tacet.radio.area.v2";
 export function saveArea(area: Area | null) {
   try {
     localStorage.removeItem(key);
@@ -63,6 +66,7 @@ function storedArea(store: "localStorage" | "sessionStorage"): Area | null {
       ? typeof area?.expires === "number" && area.expires > Date.now()
       : area?.expires === undefined;
     if (area && validExpiry && validName(area.country)
+      && (area.countryCode === undefined || (typeof area.countryCode === "string" && /^[A-Z]{2}$/.test(area.countryCode)))
       && [area.city, area.region].every(v => v == null || validName(v))
       && (!center || (coordinate(center.lat, 90) && coordinate(center.lon, 180) && Number.isFinite(center.radius) && center.radius >= 0))) {
       return area;
@@ -77,15 +81,27 @@ export function loadArea(): Area | null {
   return storedArea("localStorage") ?? estimate;
 }
 
+// Resolve catalog country names even for stations without a known studio town.
+const codes = new Map<string, string>();
+for (const a of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+  for (const b of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+    const code = a + b;
+    const name = countryName(code);
+    if (name !== code) codes.set(name, code);
+  }
+}
+
 export function areaOptions(stations: Station[]) {
   const areas = new Map<string, Area>();
-  for (const { country, place } of stations) {
-    if (!country) continue;
-    areas.set(country, { country });
-    if (!place) continue;
-    const { region, city, lat, lon } = place;
-    if (region) areas.set(areaName({ country, region }), { country, region });
-    const area = { country, region, city, center: { lat, lon, radius: 0 } };
+  for (const { country } of stations) {
+    if (country) areas.set(country, { country, countryCode: codes.get(country) });
+  }
+  // Manual browsing remains available even when the catalog can't be downloaded.
+  for (const { country: countryCode, region, city, lat, lon } of radioPlaces) {
+    const base = { country: countryName(countryCode), countryCode };
+    areas.set(base.country, base);
+    if (region) areas.set(areaName({ ...base, region }), { ...base, region });
+    const area = { ...base, region, city, center: { lat, lon, radius: 0 } };
     areas.set(areaName(area), area);
   }
   return [...areas].sort(([a], [b]) => a.localeCompare(b));
@@ -98,14 +114,18 @@ function km(a: { lat: number; lon: number }, b: { lat: number; lon: number }) {
   return 12742 * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-/** Prefer studio towns, not IPs of stream hosts. Don't pad a local shelf with
- * distant stations, or count ten feeds from one studio as ten local options. */
+export const nearbyKm = 80;
+
+/** Studio towns take precedence over sometimes imprecise directory coordinates. */
 export function regionalStations(stations: Station[], area: Area) {
-  const ranked = stations.filter(s => s.country === area.country).map(station => ({
-    station,
-    distance: station.place && area.center ? km(area.center, station.place) : Infinity,
-  })).sort((a, b) => a.distance - b.distance || Number(!!b.station.feature) - Number(!!a.station.feature));
-  if (!ranked.length) return null;
+  const ranked = stations.map(station => {
+    const { lat, lon } = station.place ?? station.directoryStation ?? {};
+    const distance = area.center && coordinate(lat, 90) && coordinate(lon, 180) ? km(area.center, { lat, lon }) : Infinity;
+    return { station, distance };
+  }).sort((a, b) => a.distance - b.distance
+    || (b.station.directoryStation?.votes ?? 0) - (a.station.directoryStation?.votes ?? 0)
+    || (b.station.directoryStation?.clicks ?? 0) - (a.station.directoryStation?.clicks ?? 0)
+    || Number(!!b.station.feature) - Number(!!a.station.feature));
   const distinct = (items: typeof ranked) => {
     const families = new Set<string>();
     return items.map(item => item.station).filter(s => {
@@ -114,16 +134,22 @@ export function regionalStations(stations: Station[], area: Area) {
       return true;
     });
   };
-  if (area.city && area.center) {
-    const radius = area.center.radius;
-    const close = distinct(ranked.filter(r => r.distance + radius <= 80));
-    if (close.length >= 3) return { title: `Around ${area.city}`, items: close };
+  if (area.center) {
+    const close = ranked.filter(r => r.distance <= nearbyKm);
+    if (close.length) {
+      // Accuracy affects what we can claim, not which stations are within 80 km of the estimate.
+      const confident = close[close.length - 1].distance + area.center.radius <= nearbyKm;
+      const title = confident && area.city ? `Around ${area.city}` : "Near the estimated location";
+      return { level: "nearby", title, items: distinct(close) };
+    }
   }
+  const national = ranked.filter(r => r.station.country === area.country);
+  if (!national.length) return null;
   if (area.region) {
     const region = fold(area.region);
-    const matches = distinct(ranked.filter(r => fold(r.station.place?.region ?? "") === region));
-    if (matches.length) return { title: `From ${area.region}`, items: matches };
+    const matches = distinct(national.filter(({ station }) => fold(station.place?.region ?? station.directoryStation?.region ?? "") === region));
+    if (matches.length) return { level: "region", title: `From ${area.region}`, items: matches };
   }
   const article = ["United Kingdom", "United States", "Netherlands"].includes(area.country) ? "the " : "";
-  return { title: `From ${article}${area.country}`, items: distinct(ranked) };
+  return { level: "country", title: `From ${article}${area.country}`, items: distinct(national) };
 }

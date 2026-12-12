@@ -15,24 +15,27 @@ afterEach(() => {
 });
 
 describe("station geography", () => {
-  it("only claims a city for a cluster of distinct stations within the accuracy budget", () => {
+  it("keeps sparse results without repeating a broadcaster or claiming a city for imprecise estimates", () => {
     const area = readGeoIp(record);
     const result = regionalStations(stations, area)!;
     expect(result.title).toBe("Around San Francisco");
     expect(result.items.map(s => s.family).sort()).toEqual(["bff-fm", "kalx", "somafm"]);
-    expect(regionalStations(stations.filter(s => s.family !== "kalx"), area)?.title).toBe("From California");
+    expect(regionalStations(stations.filter(s => s.family !== "kalx"), area)?.title).toBe("Around San Francisco");
     for (const accuracy_radius of [100, null]) {
-      expect(regionalStations(stations, readGeoIp({ ...record, accuracy_radius }))?.title).toBe("From California");
+      expect(regionalStations(stations, readGeoIp({ ...record, accuracy_radius }))?.title).toBe("Near the estimated location");
     }
   });
 
   it("widens rural suggestions honestly and never pads a region with distant picks", () => {
     const options = new Map(areaOptions(stations));
     const ouray = options.get("Ouray, Colorado, United States")!;
-    const region = regionalStations(stations, ouray)!;
+    const nearby = regionalStations(stations, ouray)!;
+    expect(nearby.title).toBe("Around Ouray");
+    expect(nearby.items.map(s => s.id)).toEqual(["mountain-chill"]);
+    const region = regionalStations(stations, { ...ouray, center: undefined })!;
     expect(region.title).toBe("From Colorado");
     expect(region.items.map(s => s.id)).toEqual(["mountain-chill", "octave-radio"]);
-    expect(regionalStations(stations, { ...ouray, region: "Utah" })?.title).toBe("From the United States");
+    expect(regionalStations(stations, { ...ouray, center: undefined, region: "Utah" })?.title).toBe("From the United States");
     expect(regionalStations(stations, { country: "Peru" })).toBeNull();
   });
 
@@ -58,13 +61,20 @@ describe("station geography", () => {
     expect(loadArea()).toBeNull();
   });
 
+  it("does not reuse a location saved before directory sharing was disclosed", () => {
+    sessionStorage.setItem("tacet.radio.area.v1", JSON.stringify(readGeoIp(record)));
+    expect(loadArea()).toBeNull();
+  });
+
   it("ignores and removes corrupt entries without masking the other store", () => {
-    const key = "tacet.radio.area.v1";
+    const key = "tacet.radio.area.v2";
     const area = readGeoIp(record);
     saveArea(area);
-    localStorage.setItem(key, "{");
-    expect(loadArea()).toEqual(area);
-    expect(localStorage.getItem(key)).toBeNull();
+    for (const invalid of ["{", JSON.stringify({ country: "France", countryCode: "fra" })]) {
+      localStorage.setItem(key, invalid);
+      expect(loadArea()).toEqual(area);
+      expect(localStorage.getItem(key)).toBeNull();
+    }
     saveArea({ country: "France" });
     sessionStorage.setItem(key, JSON.stringify({ country: 7 }));
     expect(loadArea()).toEqual({ country: "France" });

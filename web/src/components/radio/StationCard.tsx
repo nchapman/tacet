@@ -20,7 +20,7 @@ export function StationCard({ station, controls, variant }: {
   station: Station; controls: StationControls; variant: Variant;
 }) {
   const { id, name, place, country, feature, homepage, sounds } = station;
-  const current = id === controls.playingId;
+  const current = id === controls.playingId || (!!station.directoryId && station.directoryId === controls.playingId);
   const starting = controls.pendingId === id;
   const status = starting ? "Starting…" : current ? (controls.buffering ? "Buffering…" : "Playing") : "";
   const play = {
@@ -31,9 +31,10 @@ export function StationCard({ station, controls, variant }: {
   };
   const icon = status === "Playing" ? <PlayingBars /> : status ? <Loader2 className="size-4 animate-spin" />
     : <Play className="size-4 fill-current" aria-hidden="true" />;
-  const heart = <RadioHeart library={controls.library} stationId={id} name={name}
+  const heart = <RadioHeart library={controls.library} stationId={id} directoryId={station.directoryId} station={station.directoryStation} name={name}
     className={variant === "poster" ? "absolute right-3 top-3 bg-black/40 text-white backdrop-blur-sm hover:bg-black/65 aria-pressed:text-rose-300" : "-mr-1"} />;
-  const location = [place?.city, country].filter(Boolean).join(" · ");
+  const locality = place?.city || station.directoryStation?.region;
+  const location = [locality, country].filter(Boolean).join(" · ");
   if (variant === "poster" && feature) {
     return (
       <li className="min-w-0">
@@ -55,9 +56,9 @@ export function StationCard({ station, controls, variant }: {
 
   const preset = variant === "preset";
   const detailed = variant === "directory";
-  const meta = preset ? place?.city || country || sounds[0] : detailed
+  const meta = preset ? locality || country || sounds[0] : detailed
     ? [sounds.join(", "), location].filter(Boolean).join(" · ")
-    : [place?.city || country, sounds[0]].filter(Boolean).join(" · ");
+    : [locality || country, sounds[0]].filter(Boolean).join(" · ");
   return (
     <li className={preset ? "relative min-w-0" : "flex min-w-0 items-center gap-1"}>
       <button type="button" {...play} className={`group min-w-0 text-left ${preset ? "block w-full" : "flex flex-1 items-center gap-3"}`}>

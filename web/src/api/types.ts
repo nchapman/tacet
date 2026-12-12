@@ -791,7 +791,27 @@ export interface RadioStreamFacts {
 }
 
 // The station catalog mirrors the upstream release JSON, including its snake_case fields.
+export interface DirectoryStation {
+  id: string;
+  name: string;
+  countryCode: string;
+  region: string;
+  language: string;
+  tags: string[];
+  lat?: number;
+  lon?: number;
+  homepage?: string;
+  votes: number;
+  clicks: number;
+}
+
+export type RadioDirectoryRequest =
+  | { query: string }
+  | { lat: number; lon: number; radiusKm: number }
+  | { country: string; region?: string };
+
 export interface RadioLibrary {
+  stations?: DirectoryStation[];
   favorites: string[];
   recent: string[];
 }

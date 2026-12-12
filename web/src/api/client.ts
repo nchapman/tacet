@@ -35,7 +35,9 @@ import type {
   QueueEvent,
   QueuePosition,
   QueueSource,
+  DirectoryStation,
   RadioCatalog,
+  RadioDirectoryRequest,
   RadioLibrary,
   RadioStreamFacts,
   RadioPreviewResponse,
@@ -989,6 +991,12 @@ export class TacetClient {
 
   getRadioStreamFacts(trace: string, opts?: RequestOptions): Promise<RadioStreamFacts> {
     return this.request(`/api/v1/radio/streams/${encodeURIComponent(trace)}`, {}, undefined, opts);
+  }
+
+  async getRadioDirectory(params: RadioDirectoryRequest, opts?: RequestOptions): Promise<{ stations: DirectoryStation[] }> {
+    const data = await this.request<{ stations: DirectoryStation[] }>("/api/v1/radio/directory", { cache: "no-store" }, params, opts);
+    if (!Array.isArray(data?.stations)) throw new Error("Unsupported radio directory format");
+    return data;
   }
 
   getRadioLibrary(opts?: RequestOptions): Promise<RadioLibrary> {

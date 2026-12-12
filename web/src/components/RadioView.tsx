@@ -25,7 +25,7 @@ export function RadioView({ activeZone, onPlay }: {
   });
   const directory = useMemo(() => buildDirectory(catalog.data?.stations ?? []), [catalog.data]);
   const total = directory.all.length;
-  const library = useRadioLibrary(total > 0);
+  const library = useRadioLibrary();
   const [params, setParams] = useSearchParams();
   const [filter, setFilter] = useState("");
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -60,18 +60,16 @@ export function RadioView({ activeZone, onPlay }: {
       <PageHeader variant="scroll" className="py-3">
         <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center gap-3">
           <h1 className="mr-auto text-xl font-bold tracking-tight text-white sm:text-2xl">Radio</h1>
-          {total > 0 && <>
-            <div className="relative order-last w-full sm:order-none sm:w-72">
-              <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
-              <Input type="search" aria-label="Filter stations" placeholder={group ? `Search ${group.name}` : "Search stations"}
-                value={filter} className="pl-9" onChange={e => {
-                  setFilter(e.target.value);
-                  if (scrollRef.current) scrollRef.current.scrollTop = 0;
-                }} />
-            </div>
-            {browsing ? <Button variant="secondary" onClick={() => navigate("")}><ArrowLeft className="size-4" />Radio home</Button>
-              : <Button variant="secondary" onClick={() => navigate("all")}><LayoutGrid className="size-4" />All stations</Button>}
-          </>}
+          <div className="relative order-last w-full sm:order-none sm:w-72">
+            <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+            <Input type="search" aria-label="Filter stations" placeholder={group ? `Search ${group.name}` : "Search stations"}
+              value={filter} className="pl-9" onChange={e => {
+                setFilter(e.target.value);
+                if (scrollRef.current) scrollRef.current.scrollTop = 0;
+              }} />
+          </div>
+          {browsing ? <Button variant="secondary" onClick={() => navigate("")}><ArrowLeft className="size-4" />Radio home</Button>
+            : <Button variant="secondary" onClick={() => navigate("all")}><LayoutGrid className="size-4" />All stations</Button>}
         </div>
       </PageHeader>
       <PageBody scrollRef={scrollRef}>
@@ -87,19 +85,17 @@ export function RadioView({ activeZone, onPlay }: {
             <Button variant="outline" size="sm" disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>Retry</Button>
           </div>}
           {catalog.data && !total && <p className="py-10 text-center text-sm text-muted-foreground">No stations are available in the catalog.</p>}
-          {total > 0 && <>
-            {!activeZone && <p className="text-xs text-muted-foreground">Choose a playback device in the player bar to play a station.</p>}
-            {library.error && <div role="alert" className="flex items-center justify-between gap-3 text-sm text-rose-300">
-              {library.errorStationId ? "Could not update radio favorites. Please try again." : "Could not load your stations."}
-              {!library.errorStationId && <Button variant="outline" size="sm" onClick={() => void library.refetch()}>Retry</Button>}
-            </div>}
-            {browsing ? <StationDirectory key={scope || "all"} directory={directory} controls={controls} scope={scope} filter={filter} genre={genre}
-              setGenre={value => navigate(scope || "all", value, true)} clear={() => { setFilter(""); navigate(scope || "all", "", true); }} />
-              : <RadioHome directory={directory} controls={controls} browse={navigate} />}
-          </>}
+          {!activeZone && <p className="text-xs text-muted-foreground">Choose a playback device in the player bar to play a station.</p>}
+          {library.error && <div role="alert" className="flex items-center justify-between gap-3 text-sm text-rose-300">
+            {library.errorStationId ? "Could not update radio favorites. Please try again." : "Could not load your stations."}
+            {!library.errorStationId && <Button variant="outline" size="sm" onClick={() => void library.refetch()}>Retry</Button>}
+          </div>}
+          {browsing ? <StationDirectory key={scope || "all"} directory={directory} controls={controls} scope={scope} filter={filter} genre={genre}
+            setGenre={value => navigate(scope || "all", value, true)} clear={() => { setFilter(""); navigate(scope || "all", "", true); }} />
+            : <RadioHome directory={directory} controls={controls} browse={navigate} />}
           <div className="mt-10 flex items-center justify-between border-t border-white/[.07] pt-5 text-xs text-muted-foreground">
             <a href="https://github.com/nchapman/tacet-radio" target="_blank" rel="noopener noreferrer" className="hover:text-white">Catalog by tacet-radio</a>
-            {!browsing && total > 0 && <button className="cursor-pointer hover:text-white" onClick={() => navigate("all")}>Browse all {total} stations</button>}
+            {!browsing && total > 0 && <button className="cursor-pointer hover:text-white" onClick={() => navigate("all")}>Browse {total} curated stations</button>}
           </div>
         </div>
       </PageBody>

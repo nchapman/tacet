@@ -6,7 +6,8 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { tacetClient, type EventHandlers } from "@/api/client";
-import type { RadioCatalog, Track, ZoneSnapshot } from "@/api/types";
+import { readGeoIp, saveArea } from "@/lib/radio/location";
+import type { DirectoryStation, RadioCatalog, Track, ZoneSnapshot } from "@/api/types";
 import { saveZoneId, useTacet } from "@/hooks/useTacet";
 
 // Skip local audio setup, but exercise real zone selection and playback actions.
@@ -94,6 +95,8 @@ afterEach(async () => {
   client.clear();
   container.remove();
   saveZoneId("");
+  vi.useRealTimers();
+  saveArea(null);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -329,5 +332,206 @@ describe("Radio route", () => {
     await act(() => (entry === "sidebar" ? sidebar() : shortcut).click());
     await waitForText("Jazz FM");
     expect(sidebar().getAttribute("aria-current")).toBe("page");
+  });
+});
+
+function directoryStation(n: number, name: string): DirectoryStation {
+  return {
+    id: `rb-00000000-0000-4000-8000-${String(n).padStart(12, "0")}`, name, countryCode: "", region: "", language: "",
+    tags: [], votes: 0, clicks: 0,
+  };
+}
+
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+describe("Radio Browser", () => {
+  it("debounces only eligible queries, aborts stale work, and puts instant catalog matches first by UUID", async () => {
+    const alias = directoryStation(1, "Jazz duplicate");
+    const jazz = catalog.stations[0];
+    const remote = { ...directoryStation(2, "A Jazz station"), tags: ["jazz"], countryCode: "CA", homepage: "javascript:alert(1)" };
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ...catalog, stations: [
+        { ...jazz, radiobrowser: { ...jazz.radiobrowser, stationuuid: alias.id.slice(3) } }, catalog.stations[1],
+      ] }))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(Response.json({ stations: [remote, alias, remote] }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", request);
+    await render("/radio?browse=all");
+    await waitForText("Jazz FM");
+    vi.useFakeTimers();
+    for (const value of ["", " j ", "x".repeat(121)]) {
+      await act(() => setFilter(value));
+      await advance(500);
+    }
+    await act(() => setFilter("ja"));
+    await advance(200);
+    await act(() => setFilter("jaz"));
+    await advance(200);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(stage().textContent).toContain("Jazz FM");
+    expect(stage().textContent).toContain("Searching Radio Browser");
+    await advance(100);
+    const signal = request.mock.calls[1][1]!.signal!;
+    expect(signal.aborted).toBe(false);
+    await act(() => setFilter(" Jazz  "));
+    expect(signal.aborted).toBe(true);
+    await advance(300);
+    expect(request.mock.calls[2][0]).toBe("/api/v1/radio/directory?query=Jazz");
+    const plays = () => [...stage().querySelectorAll('li button[aria-label^="Play "]')].map(b => b.getAttribute("aria-label"));
+    expect(plays()).toEqual(["Play Jazz FM", "Play A Jazz station"]);
+    expect(stage().querySelector('[aria-label="A Jazz station website"]')).toBeNull();
+    await act(() => setGenre("Jazz"));
+    expect(plays()).toHaveLength(2);
+    await act(() => setFilter("france"));
+    expect(plays()).toEqual(["Play Jazz FM"]);
+    await advance(300);
+    expect(stage().textContent).toContain("Radio Browser is unavailable");
+    expect(plays()).toEqual(["Play Jazz FM"]);
+  });
+
+  it("preserves directory relevance until the listener chooses alphabetical order", async () => {
+    const stations = [directoryStation(1, "Jazz"), directoryStation(2, "A Jazz station")];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(catalog))
+      .mockResolvedValueOnce(Response.json({ stations })));
+    await render("/radio");
+    await waitForText("Jazz FM");
+    await act(() => setFilter("Jazz"));
+    await waitForText("A Jazz station");
+    const names = () => [...stage().querySelectorAll('li button[aria-label^="Play "]')].map(b => b.getAttribute("aria-label"));
+    expect(names()).toEqual(["Play Jazz FM", "Play Jazz", "Play A Jazz station"]);
+    await act(() => button("Relevance").click());
+    expect(names()).toEqual(["Play Jazz FM", "Play A Jazz station", "Play Jazz"]);
+  });
+
+  it("keeps collection searches local", async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...catalog,
+      stations: [{ ...catalog.stations[0], id: "tsf-jazz" }],
+    }));
+    vi.stubGlobal("fetch", request);
+    await render("/radio?browse=after-hours");
+    await waitForText("After Hours");
+    vi.useFakeTimers();
+    await act(() => setFilter("jazz"));
+    await advance(500);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads saved and recent directory metadata without the catalog and keeps a pending save visible on home", async () => {
+    const saved = directoryStation(1, "Saved station");
+    const recent = directoryStation(2, "Recent station");
+    const next = directoryStation(3, "Next station");
+    vi.mocked(tacetClient.getRadioLibrary).mockResolvedValue({ favorites: [saved.id], recent: [recent.id], stations: [saved, recent] });
+    let respond!: (res: Response) => void;
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ stations: [next] }))
+      .mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+    vi.stubGlobal("fetch", request);
+    await render("/radio");
+    await waitForText("Could not load the radio catalog");
+    await waitForText("Saved station");
+    await act(() => button("Recent").click());
+    expect(stage().textContent).toContain("Recent station");
+    await act(() => setFilter("Next"));
+    await waitForText("Next station");
+    await act(() => stationButton("Add Next station to favorites").click());
+    expect(request).toHaveBeenLastCalledWith(`/api/v1/radio/favorites/${next.id}`, expect.objectContaining({ method: "PUT" }));
+    await act(() => button("Radio home").click());
+    await waitForText("Next station");
+    expect(stationButton("Remove Next station from favorites").getAttribute("aria-busy")).toBe("true");
+    await act(() => respond(Response.json({ favorites: [next.id, saved.id], recent: [recent.id] })));
+    await vi.waitFor(() => expect(stationButton("Remove Next station from favorites").getAttribute("aria-busy")).toBe("false"));
+  });
+
+  it("resolves a saved directory ID to one curated preset and shares its favorite state with the player", async () => {
+    const alias = directoryStation(8, "Alternate name");
+    const jazz = catalog.stations[0];
+    const track: Track = {
+      id: "radio:jazz-fm", source: "radio", title: "Jazz FM", artist: "", album: "", durationSec: 0, mime: "audio/mpeg", ext: "",
+    };
+    const zone: ZoneSnapshot = { ...makeZone("uuid:den", "Den"), state: "playing", currentTrack: track };
+    saveZoneId(zone.zoneId);
+    vi.mocked(tacetClient.getRadioLibrary).mockResolvedValue({ favorites: [alias.id], recent: [], stations: [alias] });
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...catalog, stations: [
+      { ...jazz, radiobrowser: { ...jazz.radiobrowser, stationuuid: alias.id.slice(3) } },
+    ] })).mockResolvedValueOnce(Response.json({ favorites: [], recent: [] }));
+    vi.stubGlobal("fetch", request);
+    await render("/radio");
+    await act(() => events.onZonesUpdated?.({ zones: [zone] }));
+    await waitForText("Jazz FM");
+    expect(stage().querySelector('[aria-label="Your stations"]')?.textContent).toContain("Jazz FM");
+    expect(stage().textContent).not.toContain(alias.name);
+    const player = container.querySelector<HTMLButtonElement>('footer [aria-label="Remove Jazz FM from favorites"]')!;
+    await act(() => player.click());
+    expect(request).toHaveBeenLastCalledWith(`/api/v1/radio/favorites/${alias.id}`, expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("plays a cold-loaded directory station by ID and removes it using the existing favorite API", async () => {
+    const station = directoryStation(4, "Cloud radio");
+    const zone = makeZone("uuid:den", "Den");
+    saveZoneId(zone.zoneId);
+    vi.mocked(tacetClient.getRadioLibrary).mockResolvedValue({ favorites: [station.id], recent: [], stations: [station] });
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(catalog))
+      .mockResolvedValueOnce(Response.json(zone)).mockResolvedValueOnce(Response.json({ favorites: [], recent: [] }));
+    vi.stubGlobal("fetch", request);
+    await render("/radio");
+    await act(() => events.onZonesUpdated?.({ zones: [zone] }));
+    await waitForText("Cloud radio");
+    await act(() => stationButton("Play Cloud radio").click());
+    expect(request).toHaveBeenLastCalledWith("/api/v1/zones/uuid%3Aden/queue", expect.objectContaining({
+      method: "PUT", body: JSON.stringify({ source: { type: "radio", stationId: station.id }, startIndex: 0 }),
+    }));
+    await act(() => stationButton("Remove Cloud radio from favorites").click());
+    expect(request).toHaveBeenLastCalledWith(`/api/v1/radio/favorites/${station.id}`, expect.objectContaining({ method: "DELETE" }));
+    await vi.waitFor(() => expect(stage().textContent).not.toContain("Cloud radio"));
+  });
+
+  it("queries only the chosen country when there is no region or coordinate estimate", async () => {
+    saveArea(readGeoIp({ country_code: "CA" }));
+    const request = vi.fn<typeof fetch>().mockImplementation(async url => Response.json(
+      url === "/api/v1/radio/catalog" ? catalog : { stations: [{ ...directoryStation(1, "Northern radio"), countryCode: "CA" }] },
+    ));
+    vi.stubGlobal("fetch", request);
+    await render("/radio");
+    await waitForText("Northern radio");
+    expect(request.mock.calls.map(([url]) => url)).toEqual(["/api/v1/radio/catalog", "/api/v1/radio/directory?country=CA"]);
+    expect(stage().textContent).toContain("From Canada");
+  });
+
+  it("uses exact opted-in coordinates through Tacet, ranks by distance then popularity and excludes distant rows", async () => {
+    const latitude = 37.77491234, longitude = -122.41945678;
+    saveArea(readGeoIp({ country_code: "US", city: "San Francisco", region: "California", latitude, longitude, accuracy_radius: 1 }));
+    const rows = Array.from({ length: 8 }, (_, i) => ({ ...directoryStation(i, `Station ${i}`),
+      lat: latitude + (i === 7 ? 2 : i === 6 ? 0 : 0.1), lon: longitude, votes: i % 2, clicks: i,
+    }));
+    const request = vi.fn<typeof fetch>().mockImplementation(async url => Response.json(
+      url === "/api/v1/radio/catalog" ? catalog : { stations: rows },
+    ));
+    vi.stubGlobal("fetch", request);
+    await render("/radio");
+    await waitForText("Station 6");
+    expect(request).toHaveBeenCalledWith(`/api/v1/radio/directory?lat=${latitude}&lon=${longitude}&radiusKm=80`, expect.anything());
+    expect(request).toHaveBeenCalledTimes(2);
+    const local = () => [...stage().querySelectorAll('.radio-local [aria-label^="Play "]')].map(el => el.getAttribute("aria-label"));
+    expect(local()).toEqual([6, 5, 3, 1, 4, 2].map(i => `Play Station ${i}`));
+    await act(() => button("See more").click());
+    expect(local()).toHaveLength(7);
+    expect(stage().textContent).not.toContain("Station 7");
+  });
+
+  it("falls back to an honestly labeled region only after an empty nearby search", async () => {
+    saveArea(readGeoIp({ country_code: "US", region: "California", city: "Oakland", latitude: 37.8, longitude: -122.2, accuracy_radius: 5 }));
+    const request = vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (url === "/api/v1/radio/catalog") return Response.json(catalog);
+      const station = { ...directoryStation(1, "California station"), countryCode: "US", region: "California", lat: 34, lon: -118 };
+      return Response.json({ stations: String(url).includes("region=") ? [station] : [] });
+    });
+    vi.stubGlobal("fetch", request);
+    await render("/radio");
+    await waitForText("California station");
+    expect(request.mock.calls[2][0]).toBe("/api/v1/radio/directory?country=US&region=California");
+    expect(stage().textContent).toContain("From California");
+    expect(stage().textContent).not.toContain("Around Oakland");
+    expect(stage().querySelectorAll(".radio-local li")).toHaveLength(1);
   });
 });

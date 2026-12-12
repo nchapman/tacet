@@ -1,6 +1,11 @@
-import type { Track } from "@/api/types";
+import type { RadioCatalogStation, Track } from "@/api/types";
 
 export const INTERNET_RADIO_LABEL = "Internet Radio";
+
+export function directoryIdFor(station: RadioCatalogStation) {
+  const uuid = station.radiobrowser?.stationuuid;
+  return typeof uuid === "string" && uuid ? `rb-${uuid.toLowerCase()}` : undefined;
+}
 
 export function isInternetRadio(track?: Track | null): boolean {
   return track?.source?.toLowerCase() === "radio" || track?.provider?.toLowerCase() === "radio";

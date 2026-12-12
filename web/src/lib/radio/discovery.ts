@@ -1,4 +1,5 @@
-import type { RadioCatalogStation } from "@/api/types";
+import type { DirectoryStation, RadioCatalogStation } from "@/api/types";
+import { directoryIdFor } from "@/lib/internetRadio";
 import { collections, editions, features, type Pick } from "./editorial";
 import { radioPlaces, type RadioPlace } from "./places";
 
@@ -43,6 +44,8 @@ export interface Station {
   family: string;
   country: string;
   place?: RadioPlace;
+  directoryId?: string;
+  directoryStation?: DirectoryStation;
   languages: string[];
   sounds: string[];
   feature?: Pick;
@@ -54,7 +57,7 @@ export function fold(value: string) {
   return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
-function website(value: string | null) {
+function website(value?: string | null) {
   if (!value || !/^https?:\/\//i.test(value.trim())) return;
   try {
     const url = new URL(value);
@@ -68,7 +71,7 @@ export function stationInfo(station: RadioCatalogStation): Station {
   const place = placeById.get(id);
   const rawCountry = radiobrowser?.country?.trim() ?? "";
   const country = place ? countryName(place.country) : countryAliases.get(rawCountry) ?? rawCountry;
-  const languages = (radiobrowser?.language ?? "").split(",").map(s => s.trim()).filter(Boolean);
+  const languages = (radiobrowser?.language ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
   const family = id.match(/^(somafm|fip|nts|bbc|wfmu|frisky|hirschmilch|intergalacticfm|radio-paradise|kexp|kalx|kspc|the-jazz-groove|france-musique|subsonic-radio|echoes-of-bluemars)(?:-|$)/)?.[1] ?? id;
   const custom = Object.keys(tags).filter(key => tags[key].includes(id));
   if (["frisky", "hirschmilch", "intergalacticfm"].includes(family)) custom.push("Electronic");
@@ -76,11 +79,12 @@ export function stationInfo(station: RadioCatalogStation): Station {
   const name = feature?.title ?? station.name;
   const search = fold([station.name, name, genre, country, rawCountry, place?.city, place?.region, place?.country,
     ...languages, ...sounds, feature?.note].join(" "));
-  return { id, name, family, feature, sounds, country, place, languages, search, homepage: website(station.homepage) };
+  const directoryId = directoryIdFor(station);
+  return { id, directoryId, name, family, feature, sounds, country, place, languages, search, homepage: website(station.homepage) };
 }
 
 export function selectStations(index: Map<string, Station>, ids: readonly string[]) {
-  return ids.flatMap(id => index.get(id) ?? []);
+  return [...new Set(ids.flatMap(id => index.get(id) ?? []))];
 }
 
 export function dailyPicks(index: Map<string, Station>, day: number) {
@@ -119,9 +123,37 @@ export function buildDirectory(stations: RadioCatalogStation[]) {
   const all = stations.map(stationInfo);
   const index = new Map(all.map(s => [s.id, s]));
   const groups = collections.map(c => ({ ...c, items: selectStations(index, c.ids) })).filter(c => c.items.length);
+  const aliases = new Map(all.flatMap(s => s.directoryId ? [[s.directoryId, s] as const] : []));
+  return { all, index, aliases, groups, ...stationFilters(all) };
+}
+
+export function stationFilters(all: Station[]) {
   const options = (values: string[]) => [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b));
-  return { all, index, groups, genres: options(all.flatMap(s => s.sounds)), countries: options(all.map(s => s.country)),
+  return { genres: options(all.flatMap(s => s.sounds)), countries: options(all.map(s => s.country)),
     languages: options(all.flatMap(s => s.languages)) };
 }
 
 export type Directory = ReturnType<typeof buildDirectory>;
+
+// UUIDs, unlike names or homepages, distinguish different channels of the same broadcaster.
+export function mergeStations(directory: Directory, stations: DirectoryStation[]) {
+  if (!stations.length) return directory.all;
+  const merged = new Map(directory.index);
+  const genres = new Map(directory.genres.map(g => [fold(g), g]));
+  for (const row of stations) {
+    const curated = directory.aliases.get(row.id);
+    const country = /^[a-z]{2}$/i.test(row.countryCode) ? countryName(row.countryCode.toUpperCase()) : "";
+    const languages = (row.language ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+    const sounds = (row.tags ?? []).map(tag => tag.trim()).filter(Boolean).map(tag =>
+      genres.get(fold(tag)) ?? tag[0].toUpperCase() + tag.slice(1));
+    const search = fold([row.name, country, row.countryCode, row.region, ...languages, ...sounds].join(" "));
+    const station = curated ? {
+      ...curated, country: curated.country || country, search: `${curated.search} ${search}`,
+      sounds: [...new Set([...curated.sounds, ...sounds])], languages: [...new Set([...curated.languages, ...languages])],
+    } : {
+      id: row.id, name: row.name, family: row.id, country, languages, sounds, search, homepage: website(row.homepage),
+    };
+    merged.set(station.id, { ...station, directoryStation: row });
+  }
+  return [...merged.values()];
+}

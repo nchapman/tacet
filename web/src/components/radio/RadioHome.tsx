@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, Disc3, Heart, MapPin, Radio, Sparkles } from "lucide-react";
+import { useRadioDirectory } from "@/hooks/useRadioDirectory";
 import { Button } from "@/components/ui/button";
-import { dailyPicks, selectStations, worldStations, type Directory } from "@/lib/radio/discovery";
-import { areaName, loadArea, regionalStations } from "@/lib/radio/location";
+import { dailyPicks, mergeStations, selectStations, worldStations, type Directory, type Station } from "@/lib/radio/discovery";
+import { areaName, loadArea, nearbyKm, regionalStations, type Area } from "@/lib/radio/location";
 import { LocationPicker } from "./LocationPicker";
 import { RadioArt } from "./RadioArt";
 import { StationCard, type StationControls } from "./StationCard";
@@ -56,8 +57,13 @@ function Rail({ title, icon, tools, variant, children }: {
 
 function Personal({ controls, directory }: Pick<HomeProps, "controls" | "directory">) {
   const { recent, favorites } = controls.library;
-  const saved = selectStations(directory.index, favorites);
-  const history = selectStations(directory.index, recent);
+  const index = new Map<string, Station>();
+  for (const station of mergeStations(directory, controls.library.stations)) {
+    index.set(station.id, station);
+    if (station.directoryId) index.set(station.directoryId, station);
+  }
+  const saved = selectStations(index, favorites);
+  const history = selectStations(index, recent);
   const [showRecent, setShowRecent] = useState(false);
   const isRecent = history.length > 0 && (showRecent || saved.length === 0);
   if (!saved.length && !history.length) return null;
@@ -101,6 +107,34 @@ function useEditionDay() {
   return day;
 }
 
+function useRegionalStations(directory: Directory, area: Area | null) {
+  const coordinates = useMemo(() => area?.center ? {
+    lat: area.center.lat, lon: area.center.lon, radiusKm: nearbyKm,
+  } : null, [area]);
+  const near = useRadioDirectory(coordinates);
+  const local = useMemo(() => area && regionalStations(mergeStations(directory, near.stations), area),
+    [directory, area, near.stations]);
+
+  // Only widen an empty shelf. Even one station is enough to stop here.
+  const tryRegion = !near.loading && !near.failed && local?.level !== "nearby";
+  const regionRequest = useMemo(() => tryRegion && area?.countryCode && area.region
+    ? { country: area.countryCode, region: area.region } : null, [tryRegion, area]);
+  const region = useRadioDirectory(regionRequest);
+  const regional = useMemo(() => area && region.stations.length
+    ? regionalStations(mergeStations(directory, region.stations), area) : local, [directory, area, region.stations, local]);
+
+  const tryCountry = tryRegion && !region.loading && !region.failed && (!regional || regional.level === "country");
+  const countryRequest = useMemo(() => tryCountry && area?.countryCode ? { country: area.countryCode } : null, [tryCountry, area]);
+  const country = useRadioDirectory(countryRequest);
+  const result = useMemo(() => area && country.stations.length
+    ? regionalStations(mergeStations(directory, country.stations), area) : regional, [directory, area, country.stations, regional]);
+  return {
+    result,
+    loading: near.loading || region.loading || country.loading,
+    failed: near.failed || region.failed || country.failed,
+  };
+}
+
 export function RadioHome({ directory, controls, browse }: HomeProps) {
   const [area, setArea] = useState(loadArea);
   useEffect(() => {
@@ -111,8 +145,9 @@ export function RadioHome({ directory, controls, browse }: HomeProps) {
   const day = useEditionDay();
   const { index, groups, genres, all } = directory;
   const picks = useMemo(() => dailyPicks(index, day), [index, day]);
-  const regional = useMemo(() => area && regionalStations(all, area), [area, all]);
-  const nearby = regional?.items.slice(0, 6) ?? worldStations(index, day, picks);
+  const { result: regional, loading, failed } = useRegionalStations(directory, area);
+  const [expanded, setExpanded] = useState(false);
+  const nearby = regional?.items ?? (area ? [] : worldStations(index, day, picks));
   const start = groups.length ? day * 3 % groups.length : 0;
   const collections = [...groups.slice(start), ...groups.slice(0, start)];
 
@@ -125,13 +160,17 @@ export function RadioHome({ directory, controls, browse }: HomeProps) {
       </Rail>}
       <section>
         <div className="radio-heading flex-wrap">
-          <MapPin className="text-emerald-400" /><h2>{regional?.title ?? "Around the world"}</h2>
-          <LocationPicker stations={all} area={area} onChange={setArea} />
+          <MapPin className="text-emerald-400" /><h2>{regional?.title ?? (area ? areaName(area) : all.length ? "Around the world" : "Explore by location")}</h2>
+          <LocationPicker stations={all} area={area} onChange={value => { setExpanded(false); setArea(value); }} />
         </div>
-        {area && !regional && <p className="mb-4 text-sm text-muted-foreground">No stations listed for {areaName(area)} yet. Try these from further afield.</p>}
+        {loading && <p role="status" className="mb-4 text-sm text-muted-foreground">Finding stations on Radio Browser…</p>}
+        {failed && <p role="status" className="mb-4 text-sm text-muted-foreground">Radio Browser is unavailable. Try again later.</p>}
+        {area && !regional && !loading && !failed && <p className="text-sm text-muted-foreground">No stations listed for {areaName(area)} yet.</p>}
         <ul className="radio-local">
-          {nearby.map(s => <StationCard key={s.id} station={s} controls={controls} variant="local" />)}
+          {nearby.slice(0, expanded ? undefined : 6).map(s => <StationCard key={s.id} station={s} controls={controls} variant="local" />)}
         </ul>
+        {nearby.length > 6 && <Button variant="secondary" className="mx-auto mt-4 flex" aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer" : "See more"}</Button>}
       </section>
       <Sounds genres={genres} browse={browse} />
       {collections.length > 0 && <Rail title="Collections" icon={<Disc3 className="text-amber-300" />} variant="features">

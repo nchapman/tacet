@@ -61,7 +61,7 @@ export function LocationPicker({ stations, area, onChange }: {
       <DialogContent className="flex max-h-[85dvh] flex-col gap-4 overflow-y-auto">
         <div className="space-y-1 pr-6">
           <DialogTitle>Explore by location</DialogTitle>
-          <DialogDescription>Choose a station’s home town, region or country. Where local coverage is thin, we’ll show a wider area.</DialogDescription>
+          <DialogDescription>Choose a station’s home town, region or country. If there are no nearby stations, we’ll look farther afield.</DialogDescription>
         </div>
         {area && <div className="flex items-center justify-between gap-2 text-sm"><span>{areaName(area)}</span>
           <Button variant="secondary" size="sm" onClick={() => choose(null)}>Clear location</Button></div>}
@@ -69,7 +69,7 @@ export function LocationPicker({ stations, area, onChange }: {
           <Button variant="secondary" className="w-full" disabled={busy} onClick={locate}>
             <LocateFixed />{busy ? "Finding your area…" : "Use approximate location"}
           </Button>
-          <p className="text-xs leading-relaxed text-muted-foreground">Only when you click, this browser contacts icanhazgeoip.com to estimate your location from your IP. The estimate stays in this tab for up to 12 hours. Manual choices stay on this device.</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">Only when you click, this browser contacts icanhazgeoip.com to estimate your location from your IP. This tab remembers the estimate for up to 12 hours. Manual choices are saved on this device. To find stations, Tacet sends your selected area (including approximate coordinates when available) to Radio Browser. Clear your location to stop these lookups.</p>
           {error && <p role="alert" className="text-sm text-rose-300">Couldn’t find your area. Choose a place below or try again later.</p>}
         </div>
         <Input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Search places" aria-label="Search places" type="search" />
