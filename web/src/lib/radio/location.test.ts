@@ -36,7 +36,7 @@ describe("station geography", () => {
     expect(regionalStations(stations, { country: "Peru" })).toBeNull();
   });
 
-  it("keeps only the coarse estimate for 12 hours and lets manual selections replace it", async () => {
+  it("preserves the GeoIP coordinates and accuracy for 12 hours without retaining IP or postal code", async () => {
     vi.useFakeTimers();
     const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...record, ip: "192.0.2.6", postal_code: "94103" }));
     vi.stubGlobal("fetch", request);
@@ -45,8 +45,8 @@ describe("station geography", () => {
     const area = await locateByIp(new AbortController().signal);
     expect(request).toHaveBeenCalledWith("https://icanhazgeoip.com/json", expect.objectContaining({ credentials: "omit", referrerPolicy: "no-referrer" }));
     saveArea(area);
-    expect(loadArea()).toMatchObject({ center: { lat: 37.8, lon: -122.4 } });
-    expect(JSON.stringify(sessionStorage)).not.toMatch(/192\.0\.2\.6|94103|37\.7749/);
+    expect(loadArea()?.center).toEqual({ lat: record.latitude, lon: record.longitude, radius: record.accuracy_radius });
+    expect(JSON.stringify(sessionStorage)).not.toMatch(/192\.0\.2\.6|94103/);
     expect(localStorage.length).toBe(0);
     vi.advanceTimersByTime(12 * 3600_000);
     expect(loadArea()).toBeNull();

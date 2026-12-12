@@ -12,7 +12,7 @@ export const areaName = (area: Area) => [area.city, area.region, area.country].f
 const validName = (s: unknown): s is string => typeof s === "string" && s.trim().length > 0 && s.length < 100;
 const coordinate = (n: unknown, max: number): n is number => typeof n === "number" && Math.abs(n) <= max;
 
-// Only keep a coarse estimate. The full record (including IP and postal code)
+// Keep the GeoIP estimate as supplied. The full record (including IP and postal code)
 // must never enter the server, the query cache, or browser storage.
 export function readGeoIp(record: Record<string, unknown>): Area {
   const { country_code, city, region, latitude, longitude, accuracy_radius } = record;
@@ -24,10 +24,9 @@ export function readGeoIp(record: Record<string, unknown>): Area {
   if (validName(city)) area.city = city;
   if (coordinate(latitude, 90) && coordinate(longitude, 180)) {
     area.center = {
-      lat: Math.round(latitude * 10) / 10, lon: Math.round(longitude * 10) / 10,
-      // Allow for rounding to a tenth of a degree. Unknown accuracy can rank
-      // country results but must not authorize a city-level claim.
-      radius: typeof accuracy_radius === "number" && accuracy_radius >= 0 ? accuracy_radius + 8 : 20000,
+      lat: latitude, lon: longitude,
+      // Unknown accuracy can rank country results but cannot support a city-level claim.
+      radius: typeof accuracy_radius === "number" && Number.isFinite(accuracy_radius) && accuracy_radius >= 0 ? accuracy_radius : 20000,
     };
   }
   return area;
