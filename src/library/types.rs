@@ -106,6 +106,9 @@ pub struct Track {
     pub channels: i32,
     #[serde(default)]
     pub mime: String,
+    /// Private UUID seed for this enqueue; never stored or accepted from clients.
+    #[serde(skip)]
+    pub(crate) radio_play_id: Option<[u8; 16]>,
     /// Transient ICY bitrate evidence for the selected direct radio stream.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub radio_bitrate_kbps: Option<u32>,

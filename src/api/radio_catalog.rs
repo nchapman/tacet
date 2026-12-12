@@ -1,4 +1,7 @@
 mod stations;
+mod streams;
+
+use streams::{OpenStreams, Trace};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,6 +65,7 @@ pub(super) struct RadioCatalog {
     http: reqwest::Client,
     url: String,
     cache: Mutex<Option<CachedCatalog>>,
+    streams: Arc<OpenStreams>,
     #[cfg(test)]
     test_relay: Option<TestRelay>,
     #[cfg(test)]
@@ -133,6 +137,7 @@ impl RadioCatalog {
             http,
             url,
             cache: Mutex::new(None),
+            streams: Arc::default(),
             #[cfg(test)]
             test_relay: None,
             #[cfg(test)]
@@ -260,6 +265,7 @@ impl RadioCatalog {
         method: Method,
         mime: &'static str,
         transcode: Option<RadioTranscode>,
+        trace: Option<Trace>,
     ) -> ApiResult<Response> {
         let station = self.resolve_station(station_id).await?;
         let mut matching = station
@@ -298,7 +304,8 @@ impl RadioCatalog {
             // Preserve the unknown length of a live GET without opening the station.
             Body::from_stream(futures_util::stream::empty::<std::io::Result<Bytes>>())
         } else {
-            self.start_matching(station_id, matching, transcode).await?
+            self.start_matching(station_id, matching, transcode, trace)
+                .await?
         };
         let (output_mime, features) = transcode.map_or((mime, DLNA_FEATURES_STREAMING), |spec| {
             (
@@ -330,6 +337,7 @@ impl RadioCatalog {
         station_id: &str,
         matching: impl Iterator<Item = stations::Candidate>,
         transcode: Option<RadioTranscode>,
+        trace: Option<Trace>,
     ) -> ApiResult<Body> {
         let mut timed_out = false;
         for candidate in matching {
@@ -343,7 +351,12 @@ impl RadioCatalog {
             match tokio::time::timeout(attempt_timeout, self.start_candidate(&candidate, transcode))
                 .await
             {
-                Ok(Ok(body)) => return Ok(Body::from_stream(body.into_data_stream())),
+                Ok(Ok(body)) => {
+                    return Ok(match trace {
+                        Some(trace) => self.streams.register(trace, candidate.facts, body),
+                        None => Body::from_stream(body.into_data_stream()),
+                    });
+                }
                 Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     return Err(ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -433,15 +446,29 @@ pub(super) async fn get_catalog(State(state): State<Arc<AppState>>) -> ApiResult
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
+pub(super) async fn get_stream(
+    State(state): State<Arc<AppState>>,
+    Path(trace): Path<String>,
+) -> Response {
+    let response = match Trace::parse(&trace).and_then(|key| state.radio_catalog.streams.facts(key))
+    {
+        Some(facts) => axum::Json(facts).into_response(),
+        None => ApiError::not_found("RADIO_STREAM_NOT_FOUND", "radio stream is not active")
+            .into_response(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
 #[derive(Deserialize)]
 pub(super) struct RadioQuery {
     mime: String,
     q: Option<String>,
     c: Option<String>,
+    trace: Option<String>,
 }
 
 impl RadioQuery {
-    fn parse(self) -> ApiResult<(&'static str, Option<RadioTranscode>)> {
+    fn parse(self) -> ApiResult<(&'static str, Option<RadioTranscode>, Option<Trace>)> {
         let mime = stations::allowed_mime(&self.mime)
             .ok_or_else(|| ApiError::bad_request("a supported radio mime is required"))?;
         let transcode = match (self.q.as_deref(), self.c.as_deref()) {
@@ -467,7 +494,14 @@ impl RadioQuery {
                 ));
             }
         };
-        Ok((mime, transcode))
+        let trace = self
+            .trace
+            .as_deref()
+            .map(|raw| {
+                Trace::parse(raw).ok_or_else(|| ApiError::bad_request("trace must be a UUID"))
+            })
+            .transpose()?;
+        Ok((mime, transcode, trace))
     }
 }
 
@@ -481,11 +515,11 @@ pub(super) async fn media_radio(
         .map_err(|_| ApiError::bad_request("a supported radio mime is required"))
         .and_then(|Query(q)| q.parse());
     let result = match params {
-        Ok((mime, transcode)) => tokio::time::timeout(
+        Ok((mime, transcode, trace)) => tokio::time::timeout(
             RADIO_START_TIMEOUT,
             state
                 .radio_catalog
-                .serve_station(&station_id, method, mime, transcode),
+                .serve_station(&station_id, method, mime, transcode, trace),
         )
         .await
         .unwrap_or_else(|_| Err(radio_start_timeout())),

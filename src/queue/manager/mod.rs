@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
@@ -919,6 +920,7 @@ impl Manager {
             queue: zi.queue.clone(),
             current_index: zi.current_index,
             current_item_id: cur_item_id,
+            radio_stream_trace: cur_track.as_ref().and_then(|t| radio_trace(t, zone_id)),
             current_track: cur_track,
             audio_quality: zi.audio_quality,
             active_quality: zi.active_quality,
@@ -947,6 +949,7 @@ impl Manager {
             duration_sec: dur,
             current_index: zi.current_index,
             current_item_id: cur_item_id,
+            radio_stream_trace: cur_track.as_ref().and_then(|t| radio_trace(t, zone_id)),
             current_track: cur_track,
             audio_quality: zi.audio_quality,
             active_quality: zi.active_quality,
@@ -1004,10 +1007,13 @@ impl Manager {
     ) -> Vec<Item> {
         tracks
             .into_iter()
-            .map(|track| Item {
-                item_id: format!("qi-{}", self.item_seq.fetch_add(1, Ordering::Relaxed) + 1),
-                track,
-                source_context,
+            .map(|mut track| {
+                track.radio_play_id = track.is_live().then(|| uuid_bytes(rand::random(), 4));
+                Item {
+                    item_id: format!("qi-{}", self.item_seq.fetch_add(1, Ordering::Relaxed) + 1),
+                    track,
+                    source_context,
+                }
             })
             .collect()
     }
@@ -1040,6 +1046,9 @@ impl Manager {
             query
                 .append_pair("q", quality.as_str())
                 .append_pair("c", container);
+        }
+        if let Some(trace) = radio_trace(track, &ctrl.info().id) {
+            query.append_pair("trace", &trace);
         }
         let query = query.finish();
         format!("{base}/media/radio/{id}?{query}")
@@ -1270,6 +1279,31 @@ fn qobuz_track_id(track: &Track) -> i64 {
             })
             .unwrap_or(0)
     }
+}
+
+fn uuid_bytes(mut bytes: [u8; 16], version: u8) -> [u8; 16] {
+    bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+/// A transferred item keeps its seed, but observations belong to a single renderer.
+fn radio_trace(track: &Track, zone_id: &str) -> Option<String> {
+    let digest = Sha256::new()
+        .chain_update(track.radio_play_id?)
+        .chain_update(zone_id)
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let hex = hex::encode(uuid_bytes(bytes, 8));
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
 }
 
 fn playback_duration_sec(zi: &ZoneInner, track: Option<&Track>) -> i32 {

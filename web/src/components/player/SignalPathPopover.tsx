@@ -1,3 +1,6 @@
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { tacetClient } from "@/api/client";
+import { queryKeys } from "@/lib/query";
 import { Cloud, Cpu, HardDrive, Radio, SlidersHorizontal, Speaker, Waves } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -111,6 +114,17 @@ export function SignalPathPopover({
 
   useEffect(() => () => clearTimer(), []);
 
+  const isRadio = isInternetRadio(track);
+  const live = zone?.state === "playing" || zone?.state === "buffering";
+  const trace = open && live && isRadio ? zone.radioStreamTrace : undefined;
+  const facts = useQuery({
+    queryKey: queryKeys.radio.stream(trace),
+    queryFn: trace ? ({ signal }) => tacetClient.getRadioStreamFacts(trace, { signal }) : skipToken,
+    refetchInterval: trace ? 2000 : false,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  });
   const { pathStatus, stages } = buildSignalPath({
     track,
     zone,
@@ -118,6 +132,7 @@ export function SignalPathPopover({
     localOutput,
     streamMode,
     qobuzMaxQuality,
+    radioFacts: trace && facts.isSuccess && facts.isFetchedAfterMount ? facts.data : undefined,
   });
 
   return (
@@ -149,7 +164,7 @@ export function SignalPathPopover({
           <span className={cn("h-2 w-2 rounded-full", pathStatus.dot)} />
         ) : (
           <SignalBadge
-            provider={isInternetRadio(track) ? "radio" : track.provider || track.source}
+            provider={isRadio ? "radio" : track.provider || track.source}
             format={qualLabel}
             size="sm"
             showTitle={false}
@@ -198,6 +213,7 @@ export function SignalPathPopover({
               )}
               {stages.map((stage) => {
                 const Icon = STAGE_ICONS[stage.icon];
+                const sourceRate = isRadio && stage === stages[0];
                 const iconColor =
                   stage.accent === "emerald"
                     ? "text-emerald-300 border-emerald-400/30 bg-[#111a17]"
@@ -222,15 +238,18 @@ export function SignalPathPopover({
                         <span className="truncate text-[12.5px] font-medium text-foreground leading-tight">
                           {stage.title}
                         </span>
-                        {stage.meta && (
+                        {stage.meta && !sourceRate && (
                           <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/80 whitespace-nowrap">
                             {stage.meta}
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-muted-foreground leading-snug truncate">
+                      <div className={cn("mt-0.5 font-mono text-[11px] text-muted-foreground leading-snug", isRadio ? "[overflow-wrap:anywhere]" : "truncate")}>
                         {stage.detail}
                       </div>
+                      {sourceRate && stage.meta && (
+                        <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground/80 break-words">{stage.meta}</div>
+                      )}
                     </div>
                   </li>
                 );

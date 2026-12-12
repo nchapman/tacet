@@ -36,6 +36,7 @@ import type {
   QueuePosition,
   QueueSource,
   RadioCatalog,
+  RadioStreamFacts,
   RadioPreviewResponse,
   RecommendBundleVariant,
   RecommendStatus,
@@ -981,6 +982,10 @@ export class TacetClient {
       undefined,
       opts,
     );
+  }
+
+  getRadioStreamFacts(trace: string, opts?: RequestOptions): Promise<RadioStreamFacts> {
+    return this.request(`/api/v1/radio/streams/${encodeURIComponent(trace)}`, {}, undefined, opts);
   }
 
   async getRadioCatalog(opts?: RequestOptions): Promise<RadioCatalog> {

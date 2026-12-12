@@ -2,6 +2,7 @@ import { fmtQuality, isHiResOutput, rendererLossyCodec } from "@/api/format";
 import type {
   AudioQuality,
   QobuzQuality,
+  RadioStreamFacts,
   StreamMode,
   Track,
   ZoneSnapshot,
@@ -39,6 +40,7 @@ export interface SignalPathInput {
   isBrowserActive: boolean;
   localOutput?: { deviceName?: string; exclusive?: boolean };
   streamMode?: StreamMode;
+  radioFacts?: RadioStreamFacts;
   /** Configured Qobuz max quality; transcodes clamp their source fetch to it. */
   qobuzMaxQuality?: QobuzQuality;
 }
@@ -89,6 +91,14 @@ function fmtChannels(channels?: number): string {
   return `${channels}ch`;
 }
 
+function radioBitrate(facts?: RadioStreamFacts): string | undefined {
+  if (!facts?.bitrateKbps) return undefined;
+  const rate = `${facts.bitrateKbps} kbps`;
+  if (facts.bitrateSource === "measured") return `≈${rate} (catalog sample)`;
+  if (facts.bitrateSource === "icy-br") return `${rate} (station-advertised)`;
+  return rate;
+}
+
 function isLosslessTrack(track: Track): boolean {
   const mime = (track.mime || "").toLowerCase();
   const ext = (track.ext || "").toLowerCase();
@@ -132,6 +142,7 @@ export function buildSignalPath({
   isBrowserActive,
   localOutput,
   streamMode,
+  radioFacts,
   qobuzMaxQuality,
 }: SignalPathInput): { pathStatus: SignalPathStatus; stages: SignalPathStage[] } {
   const provider = (track.provider || track.source || "local").toLowerCase();
@@ -176,12 +187,18 @@ export function buildSignalPath({
   const transcodeSource = transcodePreferred
     ? clampQobuzFormat(transcodePreferred, qobuzMaxQuality)
     : null;
+  const radioFormat = radioFacts && [
+    radioFacts.profile || radioFacts.codec?.toUpperCase(),
+    radioFacts.sampleRate ? `${radioFacts.sampleRate / 1000} kHz` : "",
+    fmtChannels(radioFacts.channels),
+  ].filter(Boolean).join(" · ");
   const stages: SignalPathStage[] = [
     isRadio
       ? {
           icon: "radio",
           title: INTERNET_RADIO_LABEL,
-          detail: radioStreamFormat(track) || "Stream format unknown",
+          detail: radioFacts ? radioFormat || "Live stream" : radioStreamFormat(track) || "Stream format unknown",
+          meta: radioBitrate(radioFacts),
           accent: "sky",
         }
       : {
@@ -197,7 +214,25 @@ export function buildSignalPath({
         },
   ];
 
-  if (isRadio) {
+  if (isRadio && radioFacts) {
+    stages.push({
+      icon: "cloud",
+      title: "Server Relay",
+      detail: {
+        direct: "Direct stream · unchanged",
+        playlist: "Playlist resolved · unchanged audio",
+        hls: "HLS → continuous AAC · remux without re-encoding",
+      }[radioFacts.delivery],
+      accent: "sky",
+    });
+    if (codec) stages.push({
+      icon: "cpu",
+      title: "Transcoded Output",
+      detail: `Live ${codec === "aac" ? "AAC" : "Opus"} encode`,
+      meta: opusBitrate(activeQ),
+      accent: "amber",
+    });
+  } else if (isRadio) {
     stages.push({
       icon: "cloud",
       title: "Server Relay",

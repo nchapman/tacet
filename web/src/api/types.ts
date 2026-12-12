@@ -328,6 +328,7 @@ export interface ZoneSnapshot {
   currentTrack?: Track;
   audioQuality?: AudioQuality;
   activeQuality?: AudioQuality;
+  radioStreamTrace?: string;
   shuffle?: boolean;
   repeat?: RepeatMode;
   gaplessArmed: boolean;
@@ -710,6 +711,7 @@ export interface PlaybackEvent {
   currentTrack?: Track;
   audioQuality?: AudioQuality;
   activeQuality?: AudioQuality;
+  radioStreamTrace?: string;
   shuffle?: boolean;
   repeat?: RepeatMode;
   gaplessArmed: boolean;
@@ -776,6 +778,16 @@ export interface DiscoverShelfPage {
   offset: number;
   nextOffset?: number;
   limit: number;
+}
+
+export interface RadioStreamFacts {
+  delivery: "direct" | "playlist" | "hls";
+  codec?: string;
+  profile?: string;
+  bitrateKbps?: number;
+  bitrateSource?: "icy-br" | "measured";
+  sampleRate?: number;
+  channels?: number;
 }
 
 // The station catalog mirrors the upstream release JSON, including its snake_case fields.

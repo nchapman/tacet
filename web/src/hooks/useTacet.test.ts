@@ -485,18 +485,23 @@ describe("useTacet (hook)", () => {
 
   it("updates playback state from events and ignores stale or unknown-zone revisions", async () => {
     await renderWithZones({ defaultZoneId: LOCAL_ID });
-    await emit(() => handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 2)));
+    await emit(() => handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 2, { radioStreamTrace: "trace-2" })));
     expect(zoneById(LOCAL_ID)).toMatchObject({
       revision: 2,
       state: "playing",
       positionSec: 42,
       currentIndex: 0,
       currentItemId: "qi-1",
+      radioStreamTrace: "trace-2",
     });
     expect(zoneById(LOCAL_ID).currentTrack?.title).toBe("Nardis");
 
     await emit(() => handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 1, { state: "paused" })));
     expect(zoneById(LOCAL_ID).state).toBe("playing");
+
+    expect(zoneById(LOCAL_ID).radioStreamTrace).toBe("trace-2");
+    await emit(() => handlers.onPlayback?.(makePlaybackEvent(LOCAL_ID, 3)));
+    expect(zoneById(LOCAL_ID).radioStreamTrace).toBeUndefined();
 
     await emit(() => handlers.onPlayback?.(makePlaybackEvent("uuid:ghost", 9)));
     expect(state!.zones.map((z) => z.zoneId)).toEqual([WIIM_ID, LOCAL_ID]);

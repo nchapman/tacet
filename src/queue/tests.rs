@@ -1788,6 +1788,65 @@ fn test_station() -> Track {
 }
 
 #[tokio::test]
+async fn radio_stream_trace_follows_the_queue_entry_and_zone() {
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    let src = "upnp:first";
+    let dst = "upnp:second";
+    for id in [src, dst] {
+        mgr.register_renderer(ProbeCtrl::probe(id, false));
+    }
+    let mut events = mgr.subscribe();
+    let tune = mgr
+        .set_queue(src, vec![test_station()], 0, true)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(&tune).unwrap();
+    let trace = json["radioStreamTrace"].as_str().expect("trace for radio");
+    let uri = |zone: &str| {
+        mgr.get_zone(zone)
+            .unwrap()
+            .inner
+            .lock()
+            .unwrap()
+            .current_uri
+            .clone()
+    };
+    assert!(uri(src).ends_with(&format!("&trace={trace}")));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|ev| ev.event_type == "zone.playback" && ev.data["radioStreamTrace"] == trace)
+    );
+
+    let (transferred, _, _) = mgr.transfer(src, dst).await.unwrap();
+    let json = serde_json::to_value(transferred).unwrap();
+    let destination = json["radioStreamTrace"].as_str().unwrap();
+    assert_ne!(destination, trace);
+    assert!(uri(dst).ends_with(&format!("&trace={destination}")));
+    let tuned_again = mgr
+        .set_queue(src, vec![test_station()], 0, true)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(tuned_again).unwrap();
+    assert_ne!(json["radioStreamTrace"].as_str().unwrap(), trace);
+    let song = mgr
+        .set_queue(src, vec![test_track(1)], 0, true)
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_value(song)
+            .unwrap()
+            .get("radioStreamTrace")
+            .is_none()
+    );
+    mgr.close();
+}
+
+#[tokio::test]
 async fn failed_station_load_is_not_reported_as_playing() {
     use std::sync::atomic::Ordering;
 
@@ -1940,7 +1999,6 @@ async fn native_cast_keeps_radio_queue_ownership_with_server_url_and_no_metadata
     );
     mgr.set_public_url("http://192.168.1.8:4320/");
     let zone_id = "cast:radio";
-    let url = "http://192.168.1.8:4320/media/radio/test-fm?mime=audio%2Fmpeg";
     let ctrl = Arc::new(MockPollNative {
         info: crate::upnp::RendererInfo {
             id: zone_id.into(),
@@ -1950,20 +2008,24 @@ async fn native_cast_keeps_radio_queue_ownership_with_server_url_and_no_metadata
         },
         status: std::sync::Mutex::new(crate::upnp::TransportStatus {
             state: "PLAYING".into(),
-            track_uri: url.into(),
             has_queue_index: true,
             queue_index: 1,
             ..Default::default()
         }),
     });
-    mgr.register_renderer(ctrl);
+    mgr.register_renderer(ctrl.clone());
     mgr.set_audio_quality(zone_id, AudioQuality::Opus96)
         .await
         .unwrap();
-    mgr.set_queue(zone_id, vec![test_track(1), test_station()], 0, true)
+    let loaded = mgr
+        .set_queue(zone_id, vec![test_track(1), test_station()], 0, true)
         .await
         .unwrap();
     let z = mgr.get_zone(zone_id).unwrap();
+    let url = z.inner.lock().unwrap().native_media[&loaded.queue[1].item_id]
+        .0
+        .clone();
+    ctrl.status.lock().unwrap().track_uri.clone_from(&url);
     {
         let mut zi = z.inner.lock().unwrap();
         zi.loaded_at = Instant::now() - Duration::from_secs(10);
@@ -1973,6 +2035,13 @@ async fn native_cast_keeps_radio_queue_ownership_with_server_url_and_no_metadata
     mgr.test_poll_zone(zone_id).await;
     let snap = mgr.zone_snapshot(zone_id).unwrap();
     assert_eq!(snap.current_index, 1);
+    assert_eq!(
+        url,
+        format!(
+            "http://192.168.1.8:4320/media/radio/test-fm?mime=audio%2Fmpeg&trace={}",
+            snap.radio_stream_trace.unwrap()
+        )
+    );
     assert_eq!(snap.current_track.unwrap().id, "radio:test-fm");
     assert_eq!(snap.active_quality, Some(AudioQuality::Original));
     assert!(!snap.renderer.supports_seek);
@@ -2026,7 +2095,10 @@ async fn native_radio_keeps_loaded_quality_when_paused_or_auto_advancing_after_p
     assert_eq!(loaded.active_quality, Some(AudioQuality::Opus96));
     let z = mgr.get_zone(zone_id).unwrap();
     let first_url = z.inner.lock().unwrap().current_uri.clone();
-    assert!(first_url.ends_with("test-fm?mime=audio%2Fmpeg&q=opus_96&c=ogg"));
+    assert!(first_url.ends_with(&format!(
+        "test-fm?mime=audio%2Fmpeg&q=opus_96&c=ogg&trace={}",
+        loaded.radio_stream_trace.unwrap()
+    )));
 
     mgr.pause(zone_id).await.unwrap();
     let changed = mgr
@@ -2040,13 +2112,14 @@ async fn native_radio_keeps_loaded_quality_when_paused_or_auto_advancing_after_p
     assert_eq!(resumed.active_quality, Some(AudioQuality::Opus96));
     assert_eq!(z.inner.lock().unwrap().current_uri, first_url);
 
-    let loaded_url =
-        "http://192.168.1.8:4320/media/radio/next-fm?mime=audio%2Fmpeg&q=opus_96&c=ogg";
+    let loaded_url = z.inner.lock().unwrap().native_media[&loaded.queue[1].item_id]
+        .0
+        .clone();
     *ctrl.status.lock().unwrap() = crate::upnp::TransportStatus {
         state: "PLAYING".into(),
         has_queue_index: true,
         queue_index: 1,
-        track_uri: loaded_url.into(),
+        track_uri: loaded_url.clone(),
         ..Default::default()
     };
     {
@@ -2057,6 +2130,13 @@ async fn native_radio_keeps_loaded_quality_when_paused_or_auto_advancing_after_p
     mgr.test_poll_zone(zone_id).await;
     let advanced = mgr.zone_snapshot(zone_id).unwrap();
     assert_eq!(advanced.current_index, 1);
+    let trace = advanced.radio_stream_trace.unwrap();
+    assert_eq!(
+        loaded_url,
+        format!(
+            "http://192.168.1.8:4320/media/radio/next-fm?mime=audio%2Fmpeg&q=opus_96&c=ogg&trace={trace}"
+        )
+    );
     assert_eq!(advanced.active_quality, Some(AudioQuality::Opus96));
     assert_eq!(z.inner.lock().unwrap().current_uri, loaded_url);
 
@@ -2067,7 +2147,7 @@ async fn native_radio_keeps_loaded_quality_when_paused_or_auto_advancing_after_p
             .lock()
             .unwrap()
             .current_uri
-            .ends_with("next-fm?mime=audio%2Fmpeg")
+            .ends_with(&format!("next-fm?mime=audio%2Fmpeg&trace={trace}"))
     );
     mgr.close();
 }
@@ -2150,11 +2230,10 @@ async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
     let player = reg.get(&r.zone_id, &r.token).unwrap();
     let mut stream = player.attach_stream();
     let ack = tokio::spawn(async move {
-        let mut saw_media = false;
+        let mut media_url = None;
         while let Some(cmd) = stream.commands.recv().await {
             if let Some(media) = cmd.media {
-                saw_media = true;
-                assert_eq!(media.url, "/media/radio/test-fm?mime=audio%2Fmpeg");
+                media_url = Some(media.url);
                 assert_eq!(media.title, "Test FM");
                 assert_eq!(media.mime, "audio/mpeg");
                 assert_eq!(media.duration_sec, 0);
@@ -2173,7 +2252,7 @@ async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
                 break;
             }
         }
-        assert!(saw_media, "player did not receive a media load");
+        media_url.expect("player did not receive a media load")
     });
     mgr.set_audio_quality(&r.zone_id, AudioQuality::Opus96)
         .await
@@ -2182,7 +2261,13 @@ async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
         .set_queue(&r.zone_id, vec![test_station()], 0, true)
         .await
         .unwrap();
-    ack.await.unwrap();
+    assert_eq!(
+        ack.await.unwrap(),
+        format!(
+            "/media/radio/test-fm?mime=audio%2Fmpeg&trace={}",
+            snap.radio_stream_trace.unwrap()
+        )
+    );
     assert_eq!(snap.active_quality, Some(AudioQuality::Original));
     mgr.close();
 }

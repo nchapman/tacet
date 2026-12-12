@@ -141,6 +141,26 @@ describe("buildSignalPath", () => {
     expect(stages[2].detail).toBe("Live stream");
   });
 
+  it("separates sampled upstream audio and HLS remux from the output encode", () => {
+    const { stages } = buildSignalPath({
+      track: radioTrack, zone: makeZone({ activeQuality: "opus_128" }), isBrowserActive: false,
+      radioFacts: { delivery: "hls", codec: "aac", profile: "AAC-LC", sampleRate: 48000,
+        channels: 2, bitrateKbps: 323, bitrateSource: "measured" },
+    });
+    expect(stages[0]).toMatchObject({ detail: "AAC-LC · 48 kHz · Stereo", meta: "≈323 kbps (catalog sample)" });
+    expect(stages[1].detail).toBe("HLS → continuous AAC · remux without re-encoding");
+    expect(stages[2]).toMatchObject({ title: "Transcoded Output", meta: "128 kbps" });
+  });
+
+  it("labels the station-advertised rate without inventing probe facts", () => {
+    const { stages } = buildSignalPath({
+      track: radioTrack, zone: makeZone(), isBrowserActive: false,
+      radioFacts: { delivery: "direct", bitrateKbps: 128, bitrateSource: "icy-br" },
+    });
+    expect(stages[0]).toMatchObject({ detail: "Live stream", meta: "128 kbps (station-advertised)" });
+    expect(stages[1].detail).toBe("Direct stream · unchanged");
+  });
+
   it("builds a lossless hi-res path for local FLAC over OpenHome", () => {
     const { pathStatus, stages } = buildSignalPath({
       track: flacHiResTrack,

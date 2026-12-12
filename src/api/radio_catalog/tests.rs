@@ -461,6 +461,7 @@ async fn radio_head_validates_without_opening_station_and_get_falls_back_only_wi
     for (query, status) in [
         ("", StatusCode::BAD_REQUEST),
         ("?mime=audio/aacp", StatusCode::BAD_REQUEST),
+        ("?mime=audio/aac&trace=not-a-uuid", StatusCode::BAD_REQUEST),
         ("?mime=audio/aac&mime=audio/ogg", StatusCode::BAD_REQUEST),
         ("?mime=audio/mpeg", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
@@ -790,7 +791,8 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
         }
     }));
     let app = build_router(state);
-    let target = "/media/radio/test-fm?mime=audio/mpeg&q=opus_96&c=adts";
+    let target = "/media/radio/test-fm?mime=audio/mpeg&q=opus_96&c=adts&trace=55667788-1111-2222-3333-aabbccddeeff";
+    let lookup = "/api/v1/radio/streams/55667788-1111-2222-3333-aabbccddeeff";
     let head = media_request(&app, Method::HEAD, target).await;
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers()[header::CONTENT_TYPE], "audio/aac");
@@ -821,6 +823,13 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
         response.headers()["contentfeatures.dlna.org"],
         DLNA_FEATURES_TRANSCODED
     );
+    let metadata = media_request(&app, Method::GET, lookup).await;
+    let facts: serde_json::Value =
+        serde_json::from_slice(&to_bytes(metadata.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        facts,
+        serde_json::json!({"delivery":"direct","codec":"mp3"})
+    );
     assert_eq!(
         to_bytes(response.into_body(), 20).await.unwrap(),
         "encoded AAC"
@@ -832,6 +841,10 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
         "RADIO_STREAM_UNAVAILABLE",
     )
     .await;
+    assert_eq!(
+        media_request(&app, Method::GET, lookup).await.status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         *attempts.lock().unwrap(),
         ["changed.mp3", "fallback.mp3", "changed.mp3", "fallback.mp3"]
@@ -935,3 +948,5 @@ async fn v3_catalog_measurement_does_not_authorize_encoding() {
         }
     }
 }
+
+mod opened;

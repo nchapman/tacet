@@ -6,6 +6,7 @@ use crate::library::{SOURCE_RADIO, SOURCE_TYPE_REMOTE, Track};
 use crate::media::RadioRelayKind;
 use crate::queue::normalize_mime;
 
+use super::streams::OpenedFacts;
 use super::{ApiError, ApiResult, RadioCatalog, catalog_error};
 
 pub(super) const MAX_CANDIDATES: usize = 3;
@@ -14,7 +15,7 @@ pub(super) const MAX_CANDIDATES: usize = 3;
 pub(super) struct Candidate {
     pub(super) url: Url,
     pub(super) kind: RadioRelayKind,
-    pub(super) bitrate_kbps: Option<u32>,
+    pub(super) facts: OpenedFacts,
     pub(super) mime: &'static str,
 }
 
@@ -155,24 +156,15 @@ fn direct_codec_matches(mime: &str, codec: Option<&str>) -> bool {
 }
 
 fn ranked_candidate(url: Url, kind: RadioRelayKind, mime: &'static str, facts: &Value) -> Ranked {
-    let codec = facts["codec"].as_str();
-    let credible_source = match facts["bitrate_source"].as_str() {
-        Some("measured") => true,
-        Some("icy-br") => kind == RadioRelayKind::Audio,
-        _ => false,
-    };
-    // Match the producer's bounded audio bitrate, never HLS delivery bandwidth.
-    let bitrate_kbps = facts["bitrate"]
-        .as_u64()
-        .filter(|b| codec.is_some() && credible_source && (1..=2000).contains(b))
-        .map(|b| b as u32);
+    let facts = opened_facts(kind, facts);
+    let codec = facts.codec.as_deref();
     // Coarse, codec-neutral tiers avoid guessing an exact perceptual equivalence.
     // Fixed boundaries (rather than pairwise tolerances) keep ordering transitive.
     let quality =
         if matches!(codec, Some("flac" | "alac")) || (mime == "audio/wav" && codec.is_some()) {
             u32::MAX
         } else {
-            bitrate_kbps.map_or(0, |b| 1 + (b + 16) / 32)
+            facts.bitrate_kbps.map_or(0, |b| 1 + (b + 16) / 32)
         };
     let delivery = match kind {
         RadioRelayKind::Audio => 0,
@@ -191,9 +183,60 @@ fn ranked_candidate(url: Url, kind: RadioRelayKind, mime: &'static str, facts: &
             url,
             kind,
             mime,
-            bitrate_kbps,
+            facts,
         },
     )
+}
+
+// Callers pass only the validated direct source or sampled HLS rendition; a
+// playlist or refreshed master has no evidence about the audio behind it.
+fn opened_facts(kind: RadioRelayKind, facts: &Value) -> OpenedFacts {
+    let codec = facts["codec"].as_str();
+    let credible_source = match facts["bitrate_source"].as_str() {
+        Some("measured") => Some("measured"),
+        Some("icy-br") if kind == RadioRelayKind::Audio => Some("icy-br"),
+        _ => None,
+    };
+    // Match the producer's bounded audio bitrate, never HLS delivery bandwidth.
+    let bitrate_kbps = facts["bitrate"]
+        .as_u64()
+        .filter(|b| codec.is_some() && credible_source.is_some() && (1..=2000).contains(b))
+        .map(|b| b as u32);
+    OpenedFacts {
+        delivery: match kind {
+            RadioRelayKind::Audio => "direct",
+            RadioRelayKind::Playlist => "playlist",
+            RadioRelayKind::Hls => "hls",
+        },
+        codec: codec.map(str::to_owned),
+        profile: facts["profile"]
+            .as_str()
+            .filter(|profile| {
+                codec == Some("aac")
+                    && matches!(
+                        *profile,
+                        "LC" | "AAC-LC"
+                            | "HE-AAC"
+                            | "HE-AACv2"
+                            | "AAC-Main"
+                            | "AAC-SSR"
+                            | "AAC-LTP"
+                    )
+            })
+            .map(str::to_owned),
+        bitrate_kbps,
+        bitrate_source: bitrate_kbps.and(credible_source),
+        sample_rate: sampled_number(facts, codec, "sample_rate", 768_000),
+        channels: sampled_number(facts, codec, "channels", 32),
+    }
+}
+
+fn sampled_number(facts: &Value, codec: Option<&str>, key: &str, max: u32) -> Option<u32> {
+    codec?;
+    facts[key]
+        .as_u64()
+        .filter(|n| (1..=u64::from(max)).contains(n))
+        .map(|n| n as u32)
 }
 
 // A child URL skips the master's runtime CODECS / audio group checks. Require
@@ -415,7 +458,7 @@ mod tests {
         let ranked: Vec<_> = station
             .candidates
             .iter()
-            .map(|c| (c.url.path(), c.bitrate_kbps, c.can_encode()))
+            .map(|c| (c.url.path(), c.facts.bitrate_kbps, c.can_encode()))
             .collect();
         assert_eq!(
             ranked,
@@ -438,9 +481,28 @@ mod tests {
         let actual: Vec<_> = station
             .candidates
             .iter()
-            .map(|c| (c.url.path(), c.bitrate_kbps))
+            .map(|c| (c.url.path(), c.facts.bitrate_kbps))
             .collect();
         assert_eq!(actual, [("/bbc", Some(97)), ("/mp3", None)]);
+    }
+
+    #[test]
+    fn reports_only_bounded_sampled_facts_for_direct_audio() {
+        let mut entry = json!({"format":"audio", "url":"https://radio.example.org/audio",
+            "content_type":"audio/aac", "codec":"aac", "profile":"https://upstream.example.org/private",
+            "bitrate":128, "bitrate_source":"icy-br", "sample_rate":4294967297u64, "channels":-2});
+        let facts = |entry: &Value| {
+            let station = parse_station(&json!({"streams":[entry]}), "fm").unwrap();
+            serde_json::to_value(&station.candidates[0].facts).unwrap()
+        };
+        assert_eq!(
+            facts(&entry),
+            json!({"delivery":"direct", "codec":"aac", "bitrateKbps":128, "bitrateSource":"icy-br"})
+        );
+        entry["codec"] = Value::Null;
+        entry["sample_rate"] = json!(48000);
+        entry["channels"] = json!(2);
+        assert_eq!(facts(&entry), json!({"delivery":"direct"}));
     }
 
     #[test]
@@ -457,7 +519,7 @@ mod tests {
             facts["bitrate"] = rate;
             facts["bitrate_source"] = json!(source);
             let station = parse_station(&json!({"streams":[facts]}), "fm").unwrap();
-            assert_eq!(station.candidates[0].bitrate_kbps, None);
+            assert_eq!(station.candidates[0].facts.bitrate_kbps, None);
         }
     }
 
@@ -470,7 +532,7 @@ mod tests {
         let paths: Vec<_> = station
             .candidates
             .iter()
-            .map(|c| (c.url.path(), c.bitrate_kbps))
+            .map(|c| (c.url.path(), c.facts.bitrate_kbps))
             .collect();
         assert_eq!(paths, [("/child", Some(195)), ("/master", None)]);
     }
@@ -491,7 +553,7 @@ mod tests {
         let station =
             parse_station(&json!({"streams":[{"format":"hls", "url":url}]}), "fm").unwrap();
         assert_eq!(station.candidates[0].kind, RadioRelayKind::Hls);
-        assert_eq!(station.candidates[0].bitrate_kbps, None);
+        assert_eq!(station.candidates[0].facts.bitrate_kbps, None);
     }
 
     #[test]

@@ -305,6 +305,31 @@ paths:
                           items: { $ref: "#/components/schemas/RadioCatalogStream" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/streams/{trace}:
+    get:
+      summary: Get source details for an open radio relay
+      parameters:
+        - name: trace
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Catalog facts for the candidate actually opened, not measurements of the renderer output.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [delivery]
+                properties:
+                  delivery: { type: string, enum: [direct, playlist, hls] }
+                  codec: { type: string }
+                  profile: { type: string }
+                  bitrateKbps: { type: integer }
+                  bitrateSource: { type: string, enum: [icy-br, measured] }
+                  sampleRate: { type: integer, description: Sample rate in Hz. }
+                  channels: { type: integer }
+        "404": { description: No open radio relay for this trace. }
   /media/radio/{stationId}:
     parameters:
       - name: stationId
@@ -317,6 +342,10 @@ paths:
         required: true
         description: Canonical source MIME bound when the station was queued. Must still be offered by the station.
         schema: { type: string, enum: [audio/mpeg, audio/aac, audio/mp4, audio/flac, audio/ogg, audio/wav] }
+      - name: trace
+        in: query
+        description: Optional radioStreamTrace from the playback zone. A successful GET associates source details with this trace.
+        schema: { type: string, format: uuid }
       - name: q
         in: query
         description: Lossy bitrate preset. Requires `c` and a direct, non-WAV audio source.
@@ -2003,6 +2032,7 @@ components:
           description: Raw user-set icon override (null = none; the effective icon is kind-derived)
         private: { type: boolean, description: Control restricted to the device's host machine }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
+        radioStreamTrace: { type: string, format: uuid, description: Lookup key for the current radio relay when available. }
         activeQuality:
           $ref: "#/components/schemas/AudioQuality"
           description: Effective quality of the loaded media. Live radio uses Original unless a lossy radio transcode was selected.
@@ -2121,6 +2151,7 @@ components:
         gaplessArmed: { type: boolean }
         eventsActive: { type: boolean }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
+        radioStreamTrace: { type: string, format: uuid, description: Lookup key for the current radio relay when available. }
         activeQuality:
           $ref: "#/components/schemas/AudioQuality"
           description: Effective quality of the loaded media. Live radio uses Original unless a lossy radio transcode was selected.

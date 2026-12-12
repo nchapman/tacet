@@ -431,6 +431,8 @@ pub struct ZoneSnapshot {
     pub current_item_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_track: Option<Track>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio_stream_trace: Option<String>,
     pub audio_quality: AudioQuality,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_quality: Option<AudioQuality>,
@@ -469,6 +471,8 @@ pub struct PlaybackEvent {
     pub current_item_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_track: Option<Track>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio_stream_trace: Option<String>,
     pub audio_quality: AudioQuality,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_quality: Option<AudioQuality>,

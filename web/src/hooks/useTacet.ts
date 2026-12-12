@@ -285,6 +285,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
             currentTrack: ev.currentTrack,
             audioQuality: ev.audioQuality ?? z.audioQuality,
             activeQuality: ev.activeQuality,
+            radioStreamTrace: ev.radioStreamTrace,
             shuffle: ev.shuffle ?? z.shuffle,
             repeat: ev.repeat ?? z.repeat,
             gaplessArmed: ev.gaplessArmed,
@@ -327,6 +328,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
             currentIndex: ev.currentIndex,
             currentItemId: ev.currentItemId,
             currentTrack: ev.currentTrack,
+            radioStreamTrace: ev.currentItemId === z.currentItemId && ev.currentTrack?.id === z.currentTrack?.id
+              ? z.radioStreamTrace : undefined,
             queue: ev.items ?? [],
           };
           return next;
