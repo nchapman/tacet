@@ -99,6 +99,37 @@ impl Format {
     }
 }
 
+// An Icecast listener can join inside an ADTS frame. Only discard bytes when
+// three matching headers occur at the boundaries declared by the frame sizes.
+// A partial first frame cannot be longer than the 13-bit ADTS length field.
+fn find_adts_boundary(bytes: &[u8], cursor: &mut usize) -> io::Result<Option<usize>> {
+    while *cursor < 8191 {
+        let start = *cursor;
+        let mut pos = start;
+        for index in 0..3 {
+            let Some(header) = bytes.get(pos..pos + 7) else {
+                return Ok(None);
+            };
+            let Some(len) = adts_frame_len(header) else {
+                break;
+            };
+            // MPEG version, profile, sampling frequency and channel configuration.
+            if header[1] & 8 != bytes[start + 1] & 8
+                || header[2] & 0xfd != bytes[start + 2] & 0xfd
+                || header[3] & 0xc0 != bytes[start + 3] & 0xc0
+            {
+                break;
+            }
+            if index == 2 {
+                return Ok(Some(start));
+            }
+            pos += len;
+        }
+        *cursor += 1;
+    }
+    Err(invalid("no ADTS frame boundary in upstream radio audio"))
+}
+
 pub(super) async fn open(mut response: Response, expected: Format) -> io::Result<RadioInput> {
     // Generic and missing headers are deliberately not enough for passthrough.
     if content_type(&response)?.and_then(Format::from_mime) != Some(expected) {
@@ -107,7 +138,8 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
         ));
     }
     let mut prefix = BytesMut::new();
-    let tail = loop {
+    let mut sync_cursor = 1;
+    let (start, tail) = loop {
         let chunk = response
             .chunk()
             .await
@@ -116,7 +148,12 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
         let take = chunk.len().min(MAX_AUDIO_PREFIX - prefix.len());
         prefix.extend_from_slice(&chunk[..take]);
         match expected.matches_prefix(&prefix) {
-            Some(true) => break chunk.slice(take..),
+            Some(true) => break (0, chunk.slice(take..)),
+            Some(false) if expected == Format::Aac && !prefix.starts_with(b"ID3") => {
+                if let Some(offset) = find_adts_boundary(&prefix, &mut sync_cursor)? {
+                    break (offset, chunk.slice(take..));
+                }
+            }
             Some(false) => return Err(invalid("radio body does not match its audio content type")),
             None if prefix.len() == MAX_AUDIO_PREFIX => {
                 return Err(invalid("radio audio header exceeds its size limit"));
@@ -124,7 +161,7 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
             None => {}
         }
     };
-    let buffered = [prefix.freeze(), tail]
+    let buffered = [prefix.freeze().slice(start..), tail]
         .into_iter()
         .filter(|chunk| !chunk.is_empty())
         .map(Ok);

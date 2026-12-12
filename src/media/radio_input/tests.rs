@@ -318,6 +318,37 @@ async fn audio_requires_matching_mime_and_header_and_preserves_original_bytes() 
 }
 
 #[tokio::test]
+async fn aac_mid_frame_join_preserves_audio_from_the_verified_boundary() {
+    use futures_util::TryStreamExt;
+
+    let url = Url::parse("https://radio.example.com/kalx-320.aac").unwrap();
+    let frames = ADTS.repeat(4);
+    let open = |prefix: &[u8], data: &[u8]| {
+        let body = [prefix, data].concat();
+        let chunks = body.chunks(3).map(Bytes::copy_from_slice).collect();
+        audio::open(
+            response(url.clone(), Some("audio/aacp"), chunks),
+            audio::Format::Aac,
+        )
+    };
+    let input = open(&[0xaf, 0xa1, 0x26, 0xca, 0x33], &frames)
+        .await
+        .unwrap();
+    assert_eq!(
+        input.try_collect::<Vec<_>>().await.unwrap().concat(),
+        frames
+    );
+    // A stray sync word, or a second one at a different distance than the
+    // claimed frame length, is not enough to identify a boundary.
+    assert!(open(b"junk", ADTS).await.is_err());
+    assert!(open(b"junk", &[ADTS, b"gap", ADTS].concat()).await.is_err());
+    let mut mismatched = ADTS.repeat(3);
+    mismatched[ADTS.len() + 2] ^= 0x04; // Different sample rate at the correct boundary.
+    assert!(open(b"junk", &mismatched).await.is_err());
+    assert!(open(&vec![0; 8192], &frames).await.is_err());
+}
+
+#[tokio::test]
 async fn playlist_resolves_nested_wrappers_and_uses_final_response_url() {
     use futures_util::TryStreamExt;
 
