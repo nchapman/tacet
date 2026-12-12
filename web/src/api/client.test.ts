@@ -77,6 +77,25 @@ describe("TacetClient v1", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[4][1]?.body))).toEqual({ positionSec: 0 });
   });
 
+  it("reads the radio library and saves/removes encoded station IDs without a track prefix", async () => {
+    const initial = { favorites: [], recent: ["bbc-radio-1", "jazz-fm"] };
+    const saved = { ...initial, favorites: ["rock/pop"] };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(initial))
+      .mockResolvedValueOnce(Response.json(saved))
+      .mockResolvedValueOnce(Response.json(initial));
+    const client = new TacetClient({ fetchImpl: fetchMock });
+
+    await expect(client.getRadioLibrary()).resolves.toEqual(initial);
+    await expect(client.setRadioFavorite("rock/pop", true)).resolves.toEqual(saved);
+    await expect(client.setRadioFavorite("rock/pop", false)).resolves.toEqual(initial);
+    expect(fetchMock.mock.calls.map(([url, opts]) => [url, opts?.method ?? "GET"])).toEqual([
+      ["/api/v1/radio/library", "GET"],
+      ["/api/v1/radio/favorites/rock%2Fpop", "PUT"],
+      ["/api/v1/radio/favorites/rock%2Fpop", "DELETE"],
+    ]);
+  });
+
   it("plays radio by station ID through the zone queue replacement route", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ zoneId: "uuid:wiim" }));
     const client = new TacetClient({ fetchImpl: fetchMock });

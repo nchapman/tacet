@@ -36,6 +36,7 @@ import type {
   QueuePosition,
   QueueSource,
   RadioCatalog,
+  RadioLibrary,
   RadioStreamFacts,
   RadioPreviewResponse,
   RecommendBundleVariant,
@@ -107,6 +108,7 @@ export interface EventHandlers {
   onGroupsUpdated?: (ev: GroupsUpdatedEvent) => void;
   onSettingsUpdated?: (ev: Settings) => void;
   onQobuzStatus?: (ev: QobuzStatus) => void;
+  onRadioLibraryUpdated?: () => void;
   onLibraryUpdated?: (ev: LibraryStatus) => void;
   onPlaylistsUpdated?: (ev: PlaylistsUpdatedEvent) => void;
   onEnrichmentStatus?: (ev: EnrichmentStatus) => void;
@@ -534,6 +536,7 @@ export class TacetClient {
     bind<GroupsUpdatedEvent>("groups.updated", handlers.onGroupsUpdated);
     bind<Settings>("settings.updated", handlers.onSettingsUpdated);
     bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
+    bind<null>("radio.library.updated", handlers.onRadioLibraryUpdated);
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
     bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);
     bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
@@ -986,6 +989,19 @@ export class TacetClient {
 
   getRadioStreamFacts(trace: string, opts?: RequestOptions): Promise<RadioStreamFacts> {
     return this.request(`/api/v1/radio/streams/${encodeURIComponent(trace)}`, {}, undefined, opts);
+  }
+
+  getRadioLibrary(opts?: RequestOptions): Promise<RadioLibrary> {
+    return this.request("/api/v1/radio/library", {}, undefined, opts);
+  }
+
+  setRadioFavorite(stationId: string, favorite: boolean, opts?: RequestOptions): Promise<RadioLibrary> {
+    return this.request(
+      `/api/v1/radio/favorites/${encodeURIComponent(stationId)}`,
+      { method: favorite ? "PUT" : "DELETE" },
+      undefined,
+      opts,
+    );
   }
 
   async getRadioCatalog(opts?: RequestOptions): Promise<RadioCatalog> {

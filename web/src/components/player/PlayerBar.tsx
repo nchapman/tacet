@@ -9,6 +9,7 @@ import { NowPlayingOverlay } from "@/components/player/NowPlayingOverlay";
 import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SignalPathPopover } from "@/components/player/SignalPathPopover";
 import { getZonePlaybackFlags, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
+import { RadioHeart } from "@/components/player/RadioHeart";
 import { RadioIconButton } from "@/components/RadioButton";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
@@ -140,6 +141,9 @@ export const PlayerBar = memo(function PlayerBar({
   const positionSec = usePlaybackClock(activeZone, getClockOffsetMs);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
   const { isRadio, artist, album, subtitle } = getNowPlayingMetadata(track);
+  const stationId = isRadio && track ? track.externalId || track.id.replace(/^radio:/, "") : null;
+  const radioHeart = stationId && track ? <RadioHeart key={stationId} stationId={stationId} name={track.title} /> : null;
+
   const trackAlbumPrefetch = useAlbumHoverPrefetch(track?.albumId);
   const trackArtistPrefetch = useArtistHoverPrefetch(artist);
 
@@ -357,7 +361,7 @@ export const PlayerBar = memo(function PlayerBar({
             </PopoverContent>
           </Popover>
 
-          {track?.id && (
+          {isRadio ? radioHeart : track?.id && (
             <RadioIconButton
               kind="track"
               seedId={track.id}
@@ -448,6 +452,7 @@ export const PlayerBar = memo(function PlayerBar({
               </div>
             </button>
 
+            {radioHeart}
             <Button
               type="button"
               variant="ghost"
@@ -482,6 +487,7 @@ export const PlayerBar = memo(function PlayerBar({
 
       {/* ==================== UNIFIED RESPONSIVE FULL-SCREEN PLAYER ==================== */}
       <NowPlayingOverlay
+        radioHeart={radioHeart}
         open={expanded}
         panel={overlayPanel}
         onPanelChange={openOverlay}

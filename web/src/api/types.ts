@@ -791,6 +791,11 @@ export interface RadioStreamFacts {
 }
 
 // The station catalog mirrors the upstream release JSON, including its snake_case fields.
+export interface RadioLibrary {
+  favorites: string[];
+  recent: string[];
+}
+
 export interface RadioCatalog {
   schema_version: 3;
   generated_at: string;

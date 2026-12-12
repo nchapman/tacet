@@ -1,5 +1,5 @@
 import { ChevronDown, Laptop, ListOrdered, Minimize2, Speaker } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { fmtCount, fmtDuration } from "@/api/format";
 import type { Group, QobuzQuality, RepeatMode, SavedRenderer, StreamMode, TransportAction, ZoneSnapshot } from "@/api/types";
 import { DeviceList } from "@/components/player/DevicePicker";
@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { windowChrome } from "@/lib/windowChrome";
 
 interface NowPlayingOverlayProps {
+  radioHeart?: ReactNode;
   open: boolean;
   panel: "player" | "devices";
   onPanelChange: (panel: "player" | "devices") => void;
@@ -67,6 +68,7 @@ interface NowPlayingOverlayProps {
 }
 
 export function NowPlayingOverlay({
+  radioHeart,
   open,
   panel,
   onPanelChange,
@@ -303,9 +305,12 @@ export function NowPlayingOverlay({
             </div>
 
             <div className="w-full min-w-0 lg:mt-7">
-              <h1 className="truncate text-xl lg:text-2xl font-bold tracking-tight text-white">
-                {track?.title || "Nothing Playing"}
-              </h1>
+              <div className="flex items-center justify-between gap-2">
+                <h1 className="truncate text-xl lg:text-2xl font-bold tracking-tight text-white">
+                  {track?.title || "Nothing Playing"}
+                </h1>
+                {radioHeart}
+              </div>
               <div className="mt-0.5 lg:mt-1 flex items-center gap-1.5 text-sm text-muted-foreground truncate">
                 {track ? (
                   <>

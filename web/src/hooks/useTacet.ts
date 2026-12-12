@@ -240,6 +240,12 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       }
     };
 
+    const refreshRadioLibrary = async () => {
+      // A pending initial GET may predate the confirmed start or favorite change.
+      const queryKey = queryKeys.radio.library;
+      await queryClient.cancelQueries({ queryKey, fetchStatus: "fetching" });
+      await queryClient.invalidateQueries({ queryKey });
+    };
     const unsubscribe = tacetClient.subscribeEvents({
       onOpen: () => {
         setConnection("live");
@@ -249,6 +255,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onError: () => setConnection("reconnecting"),
       onResync: resyncAll,
       onSnapshot: (snap) => {
+        if (queryClient.getQueryData(queryKeys.radio.library)) void refreshRadioLibrary();
         syncClockOffset(snap.serverTime);
         const snapZones = snap.zones ?? [];
         replaceZones(snapZones, true);
@@ -342,6 +349,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       },
       onSettingsUpdated: (s) => setSettings(s),
       onQobuzStatus: (st) => setQobuzStatus(st),
+      onRadioLibraryUpdated: refreshRadioLibrary,
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onPlaylistsUpdated: (ev) => {
         void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.list() });

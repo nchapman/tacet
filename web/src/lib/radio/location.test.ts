@@ -1,0 +1,80 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { stationInfo } from "./discovery";
+import { areaOptions, loadArea, locateByIp, readGeoIp, regionalStations, saveArea } from "./location";
+
+const stations = ["mountain-chill", "octave-radio", "bff-fm", "somafm-deep-space-one", "somafm-lush", "kalx-90-7", "fip"].map(id =>
+  stationInfo({ id, name: id, genre: null, homepage: null, artwork: null, streams: [], radiobrowser: null }));
+const record = { country_code: "US", region: "California", city: "San Francisco", latitude: 37.7749, longitude: -122.4194, accuracy_radius: 15 };
+
+afterEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("station geography", () => {
+  it("only claims a city for a cluster of distinct stations within the accuracy budget", () => {
+    const area = readGeoIp(record);
+    const result = regionalStations(stations, area)!;
+    expect(result.title).toBe("Around San Francisco");
+    expect(result.items.map(s => s.family).sort()).toEqual(["bff-fm", "kalx", "somafm"]);
+    expect(regionalStations(stations.filter(s => s.family !== "kalx"), area)?.title).toBe("From California");
+    for (const accuracy_radius of [100, null]) {
+      expect(regionalStations(stations, readGeoIp({ ...record, accuracy_radius }))?.title).toBe("From California");
+    }
+  });
+
+  it("widens rural suggestions honestly and never pads a region with distant picks", () => {
+    const options = new Map(areaOptions(stations));
+    const ouray = options.get("Ouray, Colorado, United States")!;
+    const region = regionalStations(stations, ouray)!;
+    expect(region.title).toBe("From Colorado");
+    expect(region.items.map(s => s.id)).toEqual(["mountain-chill", "octave-radio"]);
+    expect(regionalStations(stations, { ...ouray, region: "Utah" })?.title).toBe("From the United States");
+    expect(regionalStations(stations, { country: "Peru" })).toBeNull();
+  });
+
+  it("keeps only the coarse estimate for 12 hours and lets manual selections replace it", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...record, ip: "192.0.2.6", postal_code: "94103" }));
+    vi.stubGlobal("fetch", request);
+    expect(loadArea()).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+    const area = await locateByIp(new AbortController().signal);
+    expect(request).toHaveBeenCalledWith("https://icanhazgeoip.com/json", expect.objectContaining({ credentials: "omit", referrerPolicy: "no-referrer" }));
+    saveArea(area);
+    expect(loadArea()).toMatchObject({ center: { lat: 37.8, lon: -122.4 } });
+    expect(JSON.stringify(sessionStorage)).not.toMatch(/192\.0\.2\.6|94103|37\.7749/);
+    expect(localStorage.length).toBe(0);
+    vi.advanceTimersByTime(12 * 3600_000);
+    expect(loadArea()).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    saveArea({ country: "France" });
+    vi.advanceTimersByTime(24 * 3600_000);
+    expect(loadArea()).toEqual({ country: "France" });
+    saveArea(null);
+    expect(loadArea()).toBeNull();
+  });
+
+  it("ignores and removes corrupt entries without masking the other store", () => {
+    const key = "tacet.radio.area.v1";
+    const area = readGeoIp(record);
+    saveArea(area);
+    localStorage.setItem(key, "{");
+    expect(loadArea()).toEqual(area);
+    expect(localStorage.getItem(key)).toBeNull();
+    saveArea({ country: "France" });
+    sessionStorage.setItem(key, JSON.stringify({ country: 7 }));
+    expect(loadArea()).toEqual({ country: "France" });
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it("rejects unavailable and malformed estimates without inventing coordinates", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 429 })));
+    await expect(locateByIp(new AbortController().signal)).rejects.toThrow();
+    expect(() => readGeoIp({ country_code: null })).toThrow();
+    expect(readGeoIp({ country_code: "GB", latitude: null, longitude: 0 }).center).toBeUndefined();
+  });
+});

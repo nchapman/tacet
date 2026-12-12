@@ -79,6 +79,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.spyOn(tacetClient, "getRadioLibrary").mockResolvedValue({ favorites: [], recent: [] });
   vi.spyOn(tacetClient, "subscribeEvents").mockImplementation((handlers) => {
     events = handlers;
     return () => {};
@@ -140,7 +141,10 @@ describe("Radio Now Playing", () => {
     const desktop = container.querySelector('footer[aria-label="Player controls"]')!;
     const mobile = [...container.querySelectorAll("button")].find((el) => el.textContent?.includes("· Den"))!;
     const overlay = container.querySelector('[role="dialog"][aria-label="Now Playing"]')!;
-    const overlaySubtitle = overlay.querySelector("h1")!.nextElementSibling!;
+    const overlaySubtitle = overlay.querySelector("h1")!.parentElement!.nextElementSibling!;
+    for (const surface of [desktop, overlay]) {
+      expect(surface.querySelector('[aria-label="Add Jazz FM to favorites"]')).not.toBeNull();
+    }
     for (const surface of [desktop, mobile, overlaySubtitle]) {
       expect(surface.textContent).toContain(subtitle);
     }
@@ -174,11 +178,13 @@ describe("Radio route", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/radio/catalog", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     await act(() => respond(Response.json(catalog)));
     await waitForText("Jazz FM");
+    expect(stage().textContent).toContain("Around the world");
+    await act(() => button("All stations").click());
     expect(stage().textContent).toContain("2 stations");
     expect(stage().textContent).toContain("Jazz · France");
     const links = [...stage().querySelectorAll("a")];
-    expect(links.map((link) => link.href)).toEqual(["https://github.com/nchapman/tacet-radio", "https://example.com/jazz"]);
-    expect(links[1].rel).toBe("noopener noreferrer");
+    expect(links.map((link) => link.href)).toEqual(["https://example.com/jazz", "https://github.com/nchapman/tacet-radio"]);
+    expect(links[0].rel).toBe("noopener noreferrer");
     expect(stage().innerHTML).not.toContain(stream);
     expect(stage().innerHTML).not.toContain(hlsStream);
     expect(stage().innerHTML).not.toContain(variantUrl);
@@ -196,6 +202,38 @@ describe("Radio route", () => {
     await act(() => setGenre("Jazz"));
     expect(stage().textContent).not.toContain("Public FM");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the country constraint when adding a genre to a home search", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(catalog)));
+    await render("/radio");
+    await waitForText("Around the world");
+    await act(() => setFilter("fm"));
+    const country = stage().querySelector<HTMLSelectElement>('select[aria-label="Country"]')!;
+    await act(() => {
+      country.value = "France";
+      country.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(() => setGenre("Public Radio"));
+    expect(stage().textContent).toContain("No stations match your filters.");
+    await act(() => button("Clear filters").click());
+    expect(stage().textContent).toContain("2 stations");
+  });
+
+  it("refreshes presets when another controller saves or a delayed start is confirmed", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(catalog)));
+    await render("/radio");
+    await waitForText("Jazz FM");
+    expect(stage().textContent).not.toContain("Your stations");
+    vi.mocked(tacetClient.getRadioLibrary).mockResolvedValue({ favorites: ["public-fm", "retired"], recent: ["jazz-fm"] });
+    await act(() => events.onRadioLibraryUpdated?.());
+    await waitForText("Your stations");
+    const presets = stage().querySelector('section[aria-label="Your stations"]')!;
+    expect(presets.textContent).toContain("Public FM");
+    expect(presets.textContent).not.toContain("retired");
+    await act(() => button("Recent").click());
+    expect(presets.textContent).toContain("Jazz FM");
+    expect(presets.textContent).not.toContain("Public FM");
   });
 
   it("replaces the selected zone's queue with a station only when Play is pressed", async () => {

@@ -175,6 +175,8 @@ export const queryKeys = {
   },
   radio: {
     stream: (trace?: string) => ["radio", "stream", trace] as const,
+    library: ["radio", "library"] as const,
+    favorite: ["radio", "favorite"] as const,
     catalog: ["radio", "catalog"] as const,
     preview: (kind: string, id: string, limit = 25) => ["radio", "preview", kind, id, limit] as const,
   },
