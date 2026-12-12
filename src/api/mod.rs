@@ -360,6 +360,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
         .route("/api/v1/radio/catalog", get(radio_catalog::get_catalog))
+        .route("/api/v1/radio/library", get(radio_catalog::library::get))
+        .route(
+            "/api/v1/radio/favorites/{stationId}",
+            put(radio_catalog::library::save).delete(radio_catalog::library::remove),
+        )
         .route(
             "/api/v1/radio/streams/{trace}",
             get(radio_catalog::get_stream),

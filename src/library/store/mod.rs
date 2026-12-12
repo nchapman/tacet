@@ -5,6 +5,7 @@ mod ingest;
 mod playlists;
 mod prefs;
 mod query;
+pub(crate) mod radio;
 pub use query::LocalRecIndexRow;
 mod versions;
 

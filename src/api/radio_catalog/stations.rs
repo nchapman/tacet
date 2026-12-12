@@ -58,6 +58,13 @@ impl RadioCatalog {
     }
 }
 
+pub(super) fn station_uuid(station: &Value) -> Option<&str> {
+    station["radiobrowser"]["stationuuid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
     let codec = station["radiobrowser"]["codec"]
         .as_str()
@@ -115,6 +122,7 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
         source_type: SOURCE_TYPE_REMOTE.into(),
         provider: SOURCE_RADIO.into(),
         external_id: id.into(),
+        radio_station_uuid: station_uuid(station).map(str::to_owned),
         title: station["name"]
             .as_str()
             .filter(|s| !s.trim().is_empty())

@@ -950,3 +950,5 @@ async fn v3_catalog_measurement_does_not_authorize_encoding() {
 }
 
 mod opened;
+
+mod library;

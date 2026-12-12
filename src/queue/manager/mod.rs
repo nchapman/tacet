@@ -55,6 +55,7 @@ pub(super) struct ZoneInner {
     pub(super) user_stopped: bool,
     pub(super) loaded_at: Instant,
     active_listen: Option<listen::ActiveListen>,
+    confirmed_radio_item: Option<String>,
     pub(super) last_command_at: Instant,
     pub(super) last_seek_at: Instant,
     pub(super) last_poll: Instant,
@@ -633,6 +634,7 @@ impl Manager {
                         user_stopped: false,
                         loaded_at: Instant::now() - Duration::from_secs(60),
                         active_listen: None,
+                        confirmed_radio_item: None,
                         last_command_at: Instant::now() - Duration::from_secs(60),
                         last_seek_at: Instant::now() - Duration::from_secs(60),
                         last_poll: Instant::now() - Duration::from_secs(60),
@@ -1244,7 +1246,7 @@ impl Manager {
         }
     }
 
-    pub(crate) async fn test_poll_zone(&self, zone_id: &str) {
+    pub(crate) async fn test_poll_zone(self: &Arc<Self>, zone_id: &str) {
         if let Some(z) = self.get_zone(zone_id) {
             {
                 let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());

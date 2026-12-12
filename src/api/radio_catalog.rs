@@ -1,3 +1,4 @@
+pub(super) mod library;
 mod stations;
 mod streams;
 
@@ -79,6 +80,7 @@ pub(super) struct RadioCatalog {
 }
 
 struct CachedCatalog {
+    index: Arc<std::sync::OnceLock<crate::library::store::radio::StationIndex>>,
     result: Result<Bytes, StatusCode>,
     expires_at: Instant,
 }
@@ -405,6 +407,7 @@ impl RadioCatalog {
             FAILURE_TTL
         };
         *cache = Some(CachedCatalog {
+            index: Arc::default(),
             result: result.clone(),
             expires_at: Instant::now() + ttl,
         });

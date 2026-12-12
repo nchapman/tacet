@@ -462,6 +462,20 @@ CREATE INDEX IF NOT EXISTS idx_daily_pick_seen_at
     ON daily_pick_seen(presented_at);
 "#,
     },
+    Migration {
+        version: 11,
+        name: "internet_radio_library",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS radio_library (
+    kind         TEXT NOT NULL CHECK(kind IN ('favorite', 'recent')),
+    station_id   TEXT NOT NULL,
+    station_uuid TEXT,
+    added_at     INTEGER NOT NULL,
+    PRIMARY KEY (kind, station_id)
+);
+CREATE INDEX IF NOT EXISTS idx_radio_library_order ON radio_library(kind, added_at DESC);
+"#,
+    },
 ];
 
 /// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).

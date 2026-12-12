@@ -109,6 +109,9 @@ pub struct Track {
     /// Private UUID seed for this enqueue; never stored or accepted from clients.
     #[serde(skip)]
     pub(crate) radio_play_id: Option<[u8; 16]>,
+    /// Catalog identity for recovering a renamed station, never supplied by players.
+    #[serde(skip)]
+    pub(crate) radio_station_uuid: Option<String>,
     /// Transient ICY bitrate evidence for the selected direct radio stream.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub radio_bitrate_kbps: Option<u32>,

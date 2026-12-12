@@ -129,7 +129,7 @@ paths:
       summary: Server-Sent Events stream for multi-zone state updates
       description: >
         Emits named SSE events: snapshot, zone.playback, zone.volume, zone.queue,
-        zone.error, zones.updated, settings.updated, qobuz.status, library.updated,
+        zone.error, zones.updated, settings.updated, qobuz.status, library.updated, radio.library.updated,
         and resync. Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
         Events for hidden devices are never emitted (the snapshot, zones.updated and all
         per-zone events omit them), so a hidden device leaks nothing over this stream.
@@ -305,6 +305,37 @@ paths:
                           items: { $ref: "#/components/schemas/RadioCatalogStream" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/library:
+    get:
+      summary: Get the server's shared Internet Radio favorites and recently played stations
+      description: Reads local storage without fetching the catalog. Missing station IDs are retained.
+      responses:
+        "200": { $ref: "#/components/responses/RadioLibraryResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/favorites/{stationId}:
+    parameters:
+      - name: stationId
+        in: path
+        required: true
+        description: Raw catalog station ID, not a radio-prefixed track ID or URL.
+        schema: { type: string, minLength: 1, example: bbc-radio-1 }
+    put:
+      summary: Save a shared Internet Radio favorite
+      description: New saves require membership in the cached catalog. Saving again does not reorder favorites. No request body.
+      responses:
+        "200": { $ref: "#/components/responses/RadioLibraryResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
+        "504": { $ref: "#/components/responses/ErrorResponse" }
+    delete:
+      summary: Remove a shared Internet Radio favorite
+      description: Idempotent even if the station is missing from the catalog. No request body.
+      responses:
+        "200": { $ref: "#/components/responses/RadioLibraryResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/radio/streams/{trace}:
     get:
       summary: Get source details for an open radio relay
@@ -1543,12 +1574,32 @@ components:
       required: true
       schema: { type: string }
   responses:
+    RadioLibraryResponse:
+      description: Current shared Internet Radio library, newest first in each list.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/RadioLibrary" }
     ErrorResponse:
       description: Structured JSON error
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   schemas:
+    RadioLibrary:
+      type: object
+      required: [favorites, recent]
+      properties:
+        favorites:
+          type: array
+          description: Saved catalog station IDs, most recently saved first.
+          uniqueItems: true
+          items: { type: string, example: bbc-radio-1 }
+        recent:
+          type: array
+          description: Catalog station IDs by last confirmed playback start across zones. Updated asynchronously, independently of song history.
+          maxItems: 30
+          uniqueItems: true
+          items: { type: string, example: bbc-radio-1 }
     RadioCatalogAudioQuality:
       type: object
       description: Optional facts about the audio itself, present only when detected (schema 3).

@@ -293,6 +293,23 @@ impl Catalog {
             .ok_or(LibraryError::NotFound)
     }
 
+    pub(crate) fn radio_library(
+        &self,
+        index: &super::store::radio::StationIndex,
+        change: Option<super::store::radio::FavoriteChange>,
+    ) -> Result<super::store::radio::RadioLibrary> {
+        self.store.radio_library(index, change)
+    }
+
+    pub(crate) fn record_radio_start(
+        &self,
+        id: &str,
+        uuid: Option<&str>,
+        started_at: i64,
+    ) -> Result<()> {
+        self.store.record_radio_start(id, uuid, started_at)
+    }
+
     pub fn record_play(&self, track: &Track) {
         if let Err(e) = self.store.record_play(track) {
             tracing::warn!(track_id = %track.id, error = %e, "library record play failed");

@@ -615,6 +615,7 @@ impl Manager {
             zi.status.position = Duration::ZERO;
             zi.status.duration = Duration::ZERO;
             zi.user_stopped = true;
+            zi.confirmed_radio_item = None;
             zi.position_updated_at = Utc::now();
             zi.last_command_at = Instant::now();
             zi.revision += 1;
@@ -677,6 +678,7 @@ impl Manager {
             }
             let flushed = flush_active_listen(&mut zi, zone_id, FlushReason::UserSkip);
             zi.current_index = index as i32;
+            zi.confirmed_radio_item = None;
             zi.next_preloaded = false;
             zi.next_uri.clear();
             zi.next_index = -1;
@@ -1011,6 +1013,7 @@ impl Manager {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let flushed = flush_active_listen(&mut zi, zone_id, FlushReason::Interrupted);
             zi.user_stopped = true;
+            zi.confirmed_radio_item = None;
             zi.external_track = None;
             zi.external_artwork_url = None;
             zi.status.state = "STOPPED".into();

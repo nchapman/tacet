@@ -20,6 +20,56 @@ struct PreloadTarget {
 }
 
 impl Manager {
+    // Only actual renderer reports count, not optimistic PLAYING states on command
+    // dispatch, queue loads, preloads, or requests to the public relay.
+    fn confirm_radio_start(
+        self: &Arc<Self>,
+        zi: &mut ZoneInner,
+        zone_id: &str,
+        state: PlaybackState,
+        uri: &str,
+    ) {
+        if !is_live_playback(zi) || state == PlaybackState::Stopped {
+            zi.confirmed_radio_item = None;
+            return;
+        }
+        let item = &zi.queue[zi.current_index as usize];
+        if state != PlaybackState::Playing
+            || zi.confirmed_radio_item.as_ref() == Some(&item.item_id)
+        {
+            return;
+        }
+        // A player can report PLAYING before its play command returns. Match the
+        // per-enqueue trace, not a stale current URI or a station's display name.
+        let Some(trace) = super::radio_trace(&item.track, zone_id) else {
+            return;
+        };
+        if uri.is_empty() && zi.user_stopped {
+            return;
+        }
+        let uri = if uri.is_empty() { &zi.current_uri } else { uri };
+        if !uri.ends_with(&format!("&trace={trace}")) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        zi.confirmed_radio_item = Some(item.item_id.clone());
+        let id = item.track.external_id.clone();
+        let uuid = item.track.radio_station_uuid.clone();
+        let started_at = Utc::now().timestamp_micros();
+        let manager = Arc::clone(self);
+        runtime.spawn_blocking(move || {
+            match manager
+                .catalog
+                .record_radio_start(&id, uuid.as_deref(), started_at)
+            {
+                Ok(()) => manager.broadcast("radio.library.updated", &()),
+                Err(error) => tracing::warn!(%error, "failed to record internet radio start"),
+            }
+        });
+    }
+
     /// Handles push events from UPnP GENA or remote HTTP/SSE players.
     #[expect(clippy::too_many_lines)]
     pub fn apply_device_event(self: &Arc<Self>, ev: DeviceEvent) {
@@ -67,6 +117,17 @@ impl Manager {
                 if recorded_event.is_none() {
                     recorded_event = gapless_ev;
                 }
+            }
+
+            // An early play acknowledgment can precede finish_start_locked's URI
+            // update and look foreign. Its exact enqueue trace is authoritative.
+            if ev.has_state && (!foreign || ev.has_track_uri) {
+                self.confirm_radio_start(
+                    &mut zi,
+                    &ev.renderer_id,
+                    PlaybackState::normalize(&ev.state),
+                    &ev.track_uri,
+                );
             }
 
             // Ignore GENA initial snapshot (seq == 0 on AVTransport) to avoid spurious advances.
@@ -219,7 +280,7 @@ impl Manager {
         });
     }
 
-    async fn poll_all_zones(&self) {
+    async fn poll_all_zones(self: &Arc<Self>) {
         let snapshot: Vec<(String, Arc<Zone>)> = {
             let g = self.zones.read().unwrap_or_else(|e| e.into_inner());
             g.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
@@ -267,7 +328,7 @@ impl Manager {
     }
 
     #[expect(clippy::too_many_lines)]
-    pub(super) async fn poll_one_zone(&self, zone_id: String, z: Arc<Zone>) {
+    pub(super) async fn poll_one_zone(self: &Arc<Self>, zone_id: String, z: Arc<Zone>) {
         let Some(ctrl) = self.poll_controller_if_due(&zone_id, &z) else {
             return;
         };
@@ -322,6 +383,10 @@ impl Manager {
                 if recorded_event.is_none() {
                     recorded_event = gapless_ev;
                 }
+            }
+
+            if !foreign && !suppress_device_index {
+                self.confirm_radio_start(&mut zi, &zone_id, new_state, &st.track_uri);
             }
 
             // Detect native RepeatMode::One loop wraparound on Cast/LinkPlay so each repeat
@@ -1061,6 +1126,7 @@ mod tests {
             user_stopped: false,
             loaded_at: Instant::now(),
             active_listen: None,
+            confirmed_radio_item: None,
             last_command_at: Instant::now(),
             last_seek_at: Instant::now(),
             last_poll: Instant::now(),

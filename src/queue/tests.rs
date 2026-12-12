@@ -1098,7 +1098,7 @@ fn gena_event(renderer_id: &str) -> crate::upnp::DeviceEvent {
     }
 }
 
-async fn setup_external_zone(mgr: &Manager, id: &str) -> Arc<MockPollNative> {
+async fn setup_external_zone(mgr: &Arc<Manager>, id: &str) -> Arc<MockPollNative> {
     let mock = Arc::new(MockPollNative {
         info: crate::upnp::RendererInfo {
             id: id.into(),
@@ -1787,6 +1787,72 @@ fn test_station() -> Track {
     }
 }
 
+async fn wait_for_radio_recent(cat: &Catalog, expected: &[&str]) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if cat.radio_library(&Default::default(), None).unwrap().recent == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("radio start should be recorded");
+}
+
+#[tokio::test]
+async fn radio_recent_requires_renderer_confirmation_and_ignores_duplicate_reports() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let zone = "upnp:test";
+    mgr.register_renderer(ProbeCtrl::probe(zone, false));
+    mgr.set_queue(zone, vec![test_station()], 0, true)
+        .await
+        .unwrap();
+    let uri = mgr
+        .get_zone(zone)
+        .unwrap()
+        .inner
+        .lock()
+        .unwrap()
+        .current_uri
+        .clone();
+    let report = |state: &str, uri: &str| {
+        mgr.apply_device_event(crate::upnp::DeviceEvent {
+            renderer_id: zone.into(),
+            state: state.into(),
+            has_state: true,
+            has_track_uri: true,
+            track_uri: uri.into(),
+            ..Default::default()
+        })
+    };
+    report("BUFFERING", &uri);
+    report("PLAYING", "http://somewhere.example/other");
+    assert!(
+        cat.radio_library(&Default::default(), None)
+            .unwrap()
+            .recent
+            .is_empty()
+    );
+    report("PLAYING", &uri);
+    wait_for_radio_recent(&cat, &["test-fm"]).await;
+    cat.record_radio_start("other", None, chrono::Utc::now().timestamp_micros())
+        .unwrap();
+    report("PLAYING", &uri);
+    report("PAUSED", &uri);
+    report("PLAYING", &uri);
+    assert_eq!(
+        cat.radio_library(&Default::default(), None).unwrap().recent,
+        ["other", "test-fm"]
+    );
+    report("STOPPED", &uri);
+    report("PLAYING", &uri);
+    wait_for_radio_recent(&cat, &["test-fm", "other"]).await;
+    assert_eq!(cat.play_history(10, 0, None, None).unwrap().1, 0);
+    mgr.close();
+}
+
 #[tokio::test]
 async fn radio_stream_trace_follows_the_queue_entry_and_zone() {
     let mgr = Manager::new(
@@ -2033,6 +2099,7 @@ async fn native_cast_keeps_radio_queue_ownership_with_server_url_and_no_metadata
     }
     // Cast can report only the new queue index and the content ID, without a title.
     mgr.test_poll_zone(zone_id).await;
+    wait_for_radio_recent(&mgr.catalog, &["test-fm"]).await;
     let snap = mgr.zone_snapshot(zone_id).unwrap();
     assert_eq!(snap.current_index, 1);
     assert_eq!(
