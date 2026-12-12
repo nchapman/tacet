@@ -712,3 +712,195 @@ fn reopen_budget_trickle_of_slow_reopens_stays_bounded() {
     }
     assert!(denied, "a trickle of slow reopens must stay bounded");
 }
+
+#[tokio::test]
+async fn inspection_requires_a_public_station_and_verifies_declared_audio() {
+    assert!(
+        crate::media::inspect_radio("http://127.0.0.1/live")
+            .await
+            .is_err()
+    );
+    let start = checked_url(None, "https://radio.example.com/misleading.m3u8").unwrap();
+    for (declared, canonical, data) in [
+        ("Audio/AAC+; charset=binary", "audio/aac", ADTS),
+        ("audio/mp3", "audio/mpeg", &[0xff, 0xfb, 0x90, 0x64]),
+        ("audio/x-flac", "audio/flac", b"fLaC\0\0\0\x22"),
+        ("audio/m4a", "audio/mp4", b"\0\0\0\x10ftypM4A \0\0\0\0"),
+        ("audio/x-wav", "audio/wav", b"RIFF\0\0\0\0WAVE"),
+    ] {
+        let inspection: crate::media::RadioInspection =
+            playlist::inspect(start.clone(), async |_| {
+                Ok(bitrate_response(
+                    &[declared],
+                    &["192"],
+                    reqwest::Body::from(data),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(inspection.kind, RadioRelayKind::Audio);
+        assert_eq!(inspection.mime, canonical);
+        assert_eq!(inspection.bitrate_kbps, Some(192));
+    }
+    for mime in [
+        &["audio/mpeg"][..],
+        &["text/html"],
+        &["audio/aac", "audio/aac"],
+    ] {
+        assert!(
+            playlist::inspect(start.clone(), async |_| {
+                Ok(bitrate_response(
+                    mime,
+                    &["192"],
+                    reqwest::Body::from(ADTS.repeat(3)),
+                ))
+            })
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn generic_audio_inspection_and_relay_require_strong_matching_bytes() {
+    let start = checked_url(None, "https://radio.example.com/live").unwrap();
+    let mut frame = vec![0xff, 0xfb, 0x90, 0x64];
+    frame.resize(417, 0x55);
+    for (mime, data, canonical) in [
+        (None, ADTS.repeat(4), "audio/aac"),
+        (
+            Some("application/octet-stream"),
+            frame.repeat(3),
+            "audio/mpeg",
+        ),
+        (None, b"fLaC\0\0\0\x22".to_vec(), "audio/flac"),
+    ] {
+        let source = || {
+            response(
+                start.clone(),
+                mime,
+                data.chunks(3).map(Bytes::copy_from_slice).collect(),
+            )
+        };
+        let result = playlist::inspect(start.clone(), async |_| Ok(source()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            RadioInspection {
+                kind: RadioRelayKind::Audio,
+                mime: canonical,
+                bitrate_kbps: None
+            }
+        );
+        let expected = audio::Format::from_mime(result.mime).unwrap();
+        let input = audio::open(source(), expected).await.unwrap();
+        assert_eq!(input.try_collect::<Vec<_>>().await.unwrap().concat(), data);
+        assert!(audio::open(source(), audio::Format::Wav).await.is_err());
+    }
+    for data in [
+        ADTS.repeat(2),
+        frame.repeat(2),
+        b"\0\0\0\x10ftypmp42\0\0\0\0".to_vec(),
+        vec![0; 128 * 1024 + 1],
+    ] {
+        assert!(
+            playlist::inspect(start.clone(), async |url| {
+                Ok(response(url, None, vec![Bytes::copy_from_slice(&data)]))
+            })
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn inspection_follows_plain_wrappers_like_playback_without_inheriting_target_bitrate() {
+    let start = checked_url(None, "https://radio.example.com/start").unwrap();
+    let fetch = async |url: Url| {
+        let mut response = match url.path() {
+            "/start" => response(
+                Url::parse("https://cdn.example.com/sub/list.pls").unwrap(),
+                Some("audio/x-scpls"),
+                vec![Bytes::from_static(
+                    b"[playlist]\nFile1=bad\nFile2=list.m3u8\n",
+                )],
+            ),
+            "/sub/bad" => response(
+                url,
+                Some("audio/mpeg"),
+                vec![Bytes::from_static(b"not audio")],
+            ),
+            "/sub/list.m3u8" => response(
+                url,
+                Some("application/vnd.apple.mpegurl"),
+                vec![Bytes::from_static(b"#EXTM3U\n#EXTINF:-1,Radio\n../live\n")],
+            ),
+            "/live" => response(url, None, vec![ADTS.repeat(3).into()]),
+            _ => panic!("unexpected target: {url}"),
+        };
+        response
+            .headers_mut()
+            .insert("icy-br", "256".parse().unwrap());
+        Ok(response)
+    };
+    let info = playlist::inspect(start.clone(), fetch).await.unwrap();
+    assert_eq!(
+        info,
+        RadioInspection {
+            kind: RadioRelayKind::Playlist,
+            mime: "audio/aac",
+            bitrate_kbps: None
+        }
+    );
+    let input = playlist::open(start, audio::Format::from_mime(info.mime).unwrap(), fetch)
+        .await
+        .unwrap();
+    assert_eq!(
+        input.try_collect::<Vec<_>>().await.unwrap().concat(),
+        ADTS.repeat(3)
+    );
+}
+
+#[tokio::test]
+async fn inspection_validates_live_hls_and_rejects_unsafe_or_unsupported_playlists() {
+    let start = checked_url(None, "https://radio.example.com/start").unwrap();
+    let info = playlist::inspect(start.clone(), async |url: Url| {
+        let body: &[u8] = match url.path() {
+            "/start" => b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nvariant\n",
+            "/variant" => b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nsegment.ts\n",
+            _ => panic!("inspection must not fetch segments"),
+        };
+        Ok(response(url, None, vec![Bytes::from_static(body)]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        info,
+        RadioInspection {
+            kind: RadioRelayKind::Hls,
+            mime: "audio/aac",
+            bitrate_kbps: None
+        }
+    );
+    for body in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nsegment.ts\n#EXT-X-ENDLIST\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\n//127.0.0.1/segment.ts\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,CODECS=\"mp3\"\nvariant\n",
+        "#EXTM3U\nvalid\n//192.168.1.1/live\n",
+        "[playlist]\nFile1=file:///etc/passwd\n",
+    ] {
+        assert!(
+            playlist::inspect(start.clone(), async |url| {
+                assert_eq!(url, start);
+                Ok(response(
+                    url,
+                    Some("text/plain"),
+                    vec![Bytes::from_static(body.as_bytes())],
+                ))
+            })
+            .await
+            .is_err()
+        );
+    }
+}

@@ -293,6 +293,10 @@ impl Catalog {
             .ok_or(LibraryError::NotFound)
     }
 
+    pub(crate) fn radio_directory_entry(&self, id: &str) -> Result<Option<String>> {
+        self.store.radio_directory_entry(id)
+    }
+
     pub(crate) fn radio_library(
         &self,
         index: &super::store::radio::StationIndex,
@@ -306,8 +310,9 @@ impl Catalog {
         id: &str,
         uuid: Option<&str>,
         started_at: i64,
+        entry: Option<&str>,
     ) -> Result<()> {
-        self.store.record_radio_start(id, uuid, started_at)
+        self.store.record_radio_start(id, uuid, started_at, entry)
     }
 
     pub fn record_play(&self, track: &Track) {

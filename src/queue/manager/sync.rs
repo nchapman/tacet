@@ -57,13 +57,16 @@ impl Manager {
         zi.confirmed_radio_item = Some(item.item_id.clone());
         let id = item.track.external_id.clone();
         let uuid = item.track.radio_station_uuid.clone();
+        let entry = item.track.radio_directory_entry.clone();
         let started_at = Utc::now().timestamp_micros();
         let manager = Arc::clone(self);
         runtime.spawn_blocking(move || {
-            match manager
-                .catalog
-                .record_radio_start(&id, uuid.as_deref(), started_at)
-            {
+            match manager.catalog.record_radio_start(
+                &id,
+                uuid.as_deref(),
+                started_at,
+                entry.as_deref(),
+            ) {
                 Ok(()) => manager.broadcast("radio.library.updated", &()),
                 Err(error) => tracing::warn!(%error, "failed to record internet radio start"),
             }

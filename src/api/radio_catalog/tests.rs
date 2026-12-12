@@ -43,12 +43,19 @@ async fn mock_app_with_state(
     let manager = QueueManager::new(Arc::clone(&catalog), None, 4320, StreamMode::Relay);
     let mut state = AppState::new(catalog, None, manager, None, String::new());
     let mut radio_catalog = RadioCatalog::with_client(
+        Arc::clone(&state.catalog),
         reqwest::Client::builder()
             .no_proxy()
             .timeout(timeout)
             .build()
             .unwrap(),
         url,
+    );
+    radio_catalog.browser = browser::RadioBrowser::for_test(
+        radio_catalog
+            .url
+            .trim_end_matches("/catalog.json")
+            .to_owned(),
     );
     radio_catalog.test_hls_available = Some(true);
     Arc::get_mut(&mut state).unwrap().radio_catalog = radio_catalog;
@@ -951,4 +958,5 @@ async fn v3_catalog_measurement_does_not_authorize_encoding() {
 
 mod opened;
 
+mod directory_integration;
 mod library;

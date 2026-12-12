@@ -112,6 +112,9 @@ pub struct Track {
     /// Catalog identity for recovering a renamed station, never supplied by players.
     #[serde(skip)]
     pub(crate) radio_station_uuid: Option<String>,
+    /// Private directory snapshot, retained only when a player confirms a start.
+    #[serde(skip)]
+    pub(crate) radio_directory_entry: Option<String>,
     /// Transient ICY bitrate evidence for the selected direct radio stream.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub radio_bitrate_kbps: Option<u32>,

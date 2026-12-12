@@ -126,6 +126,7 @@ impl AppState {
         let groups = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
 
         Arc::new(Self {
+            radio_catalog: radio_catalog::RadioCatalog::new(Arc::clone(&catalog)),
             catalog,
             cache: RwLock::new(None),
             auto_scanner: RwLock::new(None),
@@ -135,7 +136,6 @@ impl AppState {
             mixes: RwLock::new(None),
             releases: RwLock::new(None),
             radio: RwLock::new(radio),
-            radio_catalog: radio_catalog::RadioCatalog::new(),
             qobuz,
             manager,
             groups,
@@ -360,6 +360,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
         .route("/api/v1/radio/catalog", get(radio_catalog::get_catalog))
+        .route(
+            "/api/v1/radio/directory",
+            get(radio_catalog::directory::get),
+        )
         .route("/api/v1/radio/library", get(radio_catalog::library::get))
         .route(
             "/api/v1/radio/favorites/{stationId}",

@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep, timeout};
 use url::{Host, Url};
 
+use super::RadioRelayKind;
+
 mod audio;
 mod hls;
 mod playlist;
@@ -81,6 +83,26 @@ pub(super) async fn open(
     })
     .await
     .map_err(|_| timed_out("radio input timed out"))?
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RadioInspection {
+    pub kind: RadioRelayKind,
+    pub mime: &'static str,
+    pub bitrate_kbps: Option<u32>,
+}
+
+/// Resolve an unknown station using the relay's guarded requests and validators.
+/// Playback must still revalidate the new response against this result.
+pub(crate) async fn inspect_radio(url: &str) -> io::Result<RadioInspection> {
+    static INSPECTIONS: Semaphore = Semaphore::const_new(4);
+    let url = checked_url(None, url)?;
+    let _permit = INSPECTIONS.try_acquire().map_err(|_| {
+        io::Error::new(io::ErrorKind::WouldBlock, "radio inspection slots are busy")
+    })?;
+    timeout(OPEN_TIMEOUT, playlist::inspect(url, get))
+        .await
+        .map_err(|_| timed_out("radio inspection timed out"))?
 }
 
 /// Reads a direct audio response's declared ICY bitrate, without reading audio.

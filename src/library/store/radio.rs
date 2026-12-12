@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use super::{LibraryError, LibraryStore, Result};
@@ -12,6 +12,9 @@ const MAX_RECENT: usize = 30;
 pub(crate) struct RadioLibrary {
     pub favorites: Vec<String>,
     pub recent: Vec<String>,
+    // Private snapshots may contain stream URLs. Only the API's display projection is public.
+    #[serde(skip)]
+    pub directory_entries: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -39,25 +42,43 @@ impl StationIndex {
 
 pub(crate) enum FavoriteChange {
     Save(String),
+    SaveDirectory {
+        id: String,
+        uuid: String,
+        entry: String,
+    },
     Remove(String),
 }
 
 impl LibraryStore {
+    pub(crate) fn radio_directory_entry(&self, id: &str) -> Result<Option<String>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        Ok(conn.query_row(
+            "SELECT directory_entry FROM radio_library WHERE station_id = ?1 AND directory_entry IS NOT NULL
+             ORDER BY added_at DESC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
     pub(crate) fn record_radio_start(
         &self,
         id: &str,
         uuid: Option<&str>,
         started_at: i64,
+        entry: Option<&str>,
     ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
         let tx = conn.transaction()?;
         // Blocking workers may finish out of order across zones.
         tx.execute(
-            "INSERT INTO radio_library(kind, station_id, station_uuid, added_at) VALUES ('recent', ?1, ?2, ?3)
-             ON CONFLICT(kind, station_id) DO UPDATE SET added_at = excluded.added_at, station_uuid = excluded.station_uuid
+            "INSERT INTO radio_library(kind, station_id, station_uuid, added_at, directory_entry) VALUES ('recent', ?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, station_id) DO UPDATE SET added_at = excluded.added_at,
+                station_uuid = excluded.station_uuid, directory_entry = excluded.directory_entry
              WHERE excluded.added_at > added_at",
-            params![id, uuid, started_at],
+            params![id, uuid, started_at, entry],
         )?;
         tx.execute(
             "DELETE FROM radio_library WHERE rowid IN (
@@ -90,6 +111,14 @@ impl LibraryStore {
                     )?;
                 }
             }
+            Some(FavoriteChange::SaveDirectory { id, uuid, entry }) => {
+                tx.execute(
+                    "INSERT INTO radio_library(kind, station_id, station_uuid, added_at, directory_entry)
+                     VALUES ('favorite', ?1, ?2, ?3, ?4)
+                     ON CONFLICT(kind, station_id) DO UPDATE SET directory_entry = excluded.directory_entry",
+                    params![id, uuid, Utc::now().timestamp_micros(), entry],
+                )?;
+            }
             Some(FavoriteChange::Remove(id)) => {
                 tx.execute(
                     "DELETE FROM radio_library WHERE kind = 'favorite' AND station_id = ?1",
@@ -100,9 +129,12 @@ impl LibraryStore {
         }
         let mut library = RadioLibrary::default();
         {
-            let mut stmt = tx.prepare("SELECT kind, station_id FROM radio_library ORDER BY kind, added_at DESC, rowid DESC")?;
+            let mut stmt = tx.prepare("SELECT kind, station_id, directory_entry FROM radio_library ORDER BY kind, added_at DESC, rowid DESC")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
+                if let Some(entry) = row.get(2)? {
+                    library.directory_entries.insert(row.get(1)?, entry);
+                }
                 if row.get::<_, String>(0)? == "favorite" {
                     library.favorites.push(row.get(1)?);
                 } else {
@@ -174,11 +206,11 @@ mod tests {
         }
         for n in 0..=MAX_RECENT {
             store
-                .record_radio_start(&n.to_string(), None, n as i64)
+                .record_radio_start(&n.to_string(), None, n as i64, None)
                 .unwrap();
         }
-        store.record_radio_start("1", None, 100).unwrap();
-        store.record_radio_start("1", None, 1).unwrap();
+        store.record_radio_start("1", None, 100, None).unwrap();
+        store.record_radio_start("1", None, 1, None).unwrap();
         drop(store);
         let reopened = LibraryStore::open(path).unwrap();
         let library = reopened.radio_library(&index, None).unwrap();
@@ -197,7 +229,9 @@ mod tests {
         store
             .radio_library(&old, Some(FavoriteChange::Save("old".into())))
             .unwrap();
-        store.record_radio_start("old", Some("stable"), 1).unwrap();
+        store
+            .record_radio_start("old", Some("stable"), 1, None)
+            .unwrap();
         let mut ambiguous = StationIndex::default();
         ambiguous.insert("one", Some("stable"));
         ambiguous.insert("two", Some("stable"));
@@ -207,7 +241,9 @@ mod tests {
         );
         let mut new = StationIndex::default();
         new.insert("new", Some("stable"));
-        store.record_radio_start("new", Some("stable"), 2).unwrap();
+        store
+            .record_radio_start("new", Some("stable"), 2, None)
+            .unwrap();
         let library = store.radio_library(&new, None).unwrap();
         assert_eq!(library.favorites, ["new"]);
         assert_eq!(library.recent, ["new"]);

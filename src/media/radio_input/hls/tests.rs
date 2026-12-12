@@ -55,7 +55,27 @@ fn single_audio_variant_is_resolved_relative_to_response_url() {
 }
 
 #[test]
-fn reject_multiple_renditions_video_attributes_and_unsafe_variant_uris() {
+fn choose_highest_bandwidth_from_bounded_explicit_aac_variants_only() {
+    let low = "#EXT-X-STREAM-INF:BANDWIDTH=48000,CODECS=\"mp4a.40.5\"\nlow.m3u8\n";
+    let high = "#EXT-X-STREAM-INF:BANDWIDTH=192000,CODECS=\"mp4a.40.2\"\nhigh.m3u8\n";
+    for variants in [format!("{low}{high}"), format!("{high}{low}")] {
+        let Playlist::Variant(url) = parse(&format!("#EXTM3U\n{variants}")).unwrap() else {
+            panic!()
+        };
+        assert!(url.path().ends_with("/high.m3u8"));
+    }
+    for invalid in [
+        low.replace("low.m3u8", "http://127.0.0.1/private"),
+        low.replace("mp4a.40.5", "avc1"),
+        low.replace(",CODECS=\"mp4a.40.5\"", ""),
+        low.repeat(16),
+    ] {
+        assert!(parse(&format!("#EXTM3U\n{high}{invalid}")).is_err());
+    }
+}
+
+#[test]
+fn reject_ambiguous_renditions_video_attributes_and_unsafe_variant_uris() {
     for tail in [
         "#EXT-X-STREAM-INF:BANDWIDTH=10\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=20\nb.m3u8\n",
         "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\"\n#EXT-X-STREAM-INF:BANDWIDTH=10\na.m3u8\n",

@@ -10,7 +10,7 @@ use url::Url;
 
 use super::{HLS_SEGMENT_TIMEOUT, RadioInput, bounded_body, checked_url, get, invalid, timed_out};
 
-const MAX_PLAYLIST_BYTES: usize = 128 * 1024;
+pub(super) const MAX_PLAYLIST_BYTES: usize = 128 * 1024;
 const MAX_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
 const MAX_TARGET_SECONDS: u64 = 30;
@@ -36,6 +36,29 @@ pub(super) async fn open(url: Url) -> io::Result<RadioInput> {
         Ok(live.next_segment().await?.map(|bytes| (bytes, live)))
     });
     Ok(Box::pin(stream::once(async { Ok(first) }).chain(rest)))
+}
+
+// Inspect the same live playlist subset as open(), without fetching segments
+// or starting FFmpeg. The relay verifies the actual payload at startup.
+pub(super) async fn inspect(
+    bytes: &[u8],
+    base: &Url,
+    fetch: &impl AsyncFn(Url) -> io::Result<reqwest::Response>,
+) -> io::Result<()> {
+    let media = match parse_playlist(bytes, base)? {
+        Playlist::Media(media) => media,
+        Playlist::Variant(url) => {
+            let (bytes, base) = bounded_body(fetch(url).await?, MAX_PLAYLIST_BYTES).await?;
+            let Playlist::Media(media) = parse_playlist(&bytes, &base)? else {
+                return Err(invalid("nested HLS master playlists are not supported"));
+            };
+            media
+        }
+    };
+    if media.ended {
+        return Err(invalid("HLS input must be live"));
+    }
+    Ok(())
 }
 
 async fn load_initial(url: Url) -> io::Result<(Url, Media, Instant)> {
@@ -355,6 +378,9 @@ fn valid_start(attributes: &str) -> bool {
 
 fn parse_master<'a>(mut lines: impl Iterator<Item = &'a str>, base: &Url) -> io::Result<Url> {
     let mut variant = None;
+    let mut best_bandwidth = 0;
+    let mut all_aac = true;
+    let mut count = 0;
     let mut start_seen = false;
     while let Some(line) = lines.next() {
         if common_tag(line, &mut start_seen)? {
@@ -362,32 +388,44 @@ fn parse_master<'a>(mut lines: impl Iterator<Item = &'a str>, base: &Url) -> io:
         }
         let attributes = line
             .strip_prefix("#EXT-X-STREAM-INF:")
-            .filter(|_| variant.is_none())
-            .ok_or_else(|| invalid("only one HLS rendition is supported"))?;
-        check_variant_attributes(attributes)?;
+            .ok_or_else(|| invalid("unsupported HLS master tag"))?;
+        let (bandwidth, aac) = variant_attributes(attributes)?;
+        all_aac &= aac;
+        count += 1;
+        if count > 16 || (count > 1 && !all_aac) {
+            return Err(invalid("unsupported HLS rendition set"));
+        }
         let uri = lines
             .next()
             .filter(|line| !line.starts_with('#') && !line.contains("{$"))
             .ok_or_else(|| invalid("missing HLS variant URI"))?;
-        variant = Some(checked_url(Some(base), uri)?);
+        // Validate the entire master, but request only one audio rendition.
+        // Bandwidth ranks variants; it never authorizes transcoding.
+        let url = checked_url(Some(base), uri)?;
+        if bandwidth > best_bandwidth {
+            variant = Some(url);
+            best_bandwidth = bandwidth;
+        }
     }
     variant.ok_or_else(|| invalid("missing HLS variant"))
 }
 
-fn check_variant_attributes(attributes: &str) -> io::Result<()> {
+fn variant_attributes(attributes: &str) -> io::Result<(u64, bool)> {
     // Only numeric bandwidth hints and one explicitly audio codec are accepted.
     // A codec list (including video), rendition groups, or variable substitution
     // are not part of this input subset.
-    let mut bandwidth = false;
+    let mut bandwidth = None;
     let mut average = false;
     let mut codec = false;
     let unsupported = || invalid("unsupported HLS rendition attributes");
     for field in attributes.split(',') {
         let (name, value) = field.split_once('=').ok_or_else(unsupported)?;
-        let positive_bitrate = || value.parse::<u64>().is_ok_and(|n| n > 0);
+        let positive_bitrate = || decimal_integer(value).filter(|&n| n > 0);
         match name {
-            "BANDWIDTH" if !bandwidth && positive_bitrate() => bandwidth = true,
-            "AVERAGE-BANDWIDTH" if !average && positive_bitrate() => average = true,
+            "BANDWIDTH" if bandwidth.is_none() => {
+                bandwidth = Some(positive_bitrate().ok_or_else(unsupported)?)
+            }
+            "AVERAGE-BANDWIDTH" if !average && positive_bitrate().is_some() => average = true,
             "CODECS"
                 if !codec
                     && matches!(value, "\"mp4a.40.2\"" | "\"mp4a.40.5\"" | "\"mp4a.40.29\"") =>
@@ -397,10 +435,10 @@ fn check_variant_attributes(attributes: &str) -> io::Result<()> {
             _ => return Err(unsupported()),
         }
     }
-    if !bandwidth {
-        return Err(invalid("HLS rendition is missing bandwidth"));
-    }
-    Ok(())
+    Ok((
+        bandwidth.ok_or_else(|| invalid("HLS rendition is missing bandwidth"))?,
+        codec,
+    ))
 }
 
 // HLS decimal-integer is one to twenty ASCII digits in the u64 range.

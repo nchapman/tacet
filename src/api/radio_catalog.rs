@@ -1,3 +1,6 @@
+mod browser;
+pub(super) mod directory;
+mod inspect;
 pub(super) mod library;
 mod stations;
 mod streams;
@@ -63,6 +66,10 @@ struct RadioTranscode {
 }
 
 pub(super) struct RadioCatalog {
+    directory: directory::Directory,
+    browser: browser::RadioBrowser,
+    #[cfg(test)]
+    test_inspect: Option<fn(&str) -> std::io::Result<crate::media::RadioInspection>>,
     http: reqwest::Client,
     url: String,
     cache: Mutex<Option<CachedCatalog>>,
@@ -123,8 +130,9 @@ impl From<reqwest::Error> for FetchError {
 }
 
 impl RadioCatalog {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(catalog: Arc<crate::library::Catalog>) -> Self {
         Self::with_client(
+            catalog,
             reqwest::Client::builder()
                 .https_only(true)
                 .timeout(FETCH_TIMEOUT)
@@ -134,8 +142,16 @@ impl RadioCatalog {
         )
     }
 
-    fn with_client(http: reqwest::Client, url: String) -> Self {
+    fn with_client(
+        catalog: Arc<crate::library::Catalog>,
+        http: reqwest::Client,
+        url: String,
+    ) -> Self {
         Self {
+            directory: directory::Directory::new(catalog),
+            #[cfg(test)]
+            test_inspect: None,
+            browser: browser::RadioBrowser::new(),
             http,
             url,
             cache: Mutex::new(None),
@@ -183,9 +199,25 @@ impl RadioCatalog {
         renderer: &RendererInfo,
         quality: AudioQuality,
     ) -> ApiResult<Track> {
-        let mut station = self.resolve_station(station_id).await?;
+        if let Some(uuid) = directory::uuid(station_id) {
+            return self
+                .queue_directory(station_id, uuid, renderer, quality)
+                .await;
+        }
+        let station = self.resolve_station(station_id).await?;
+        self.select_track(station.track, &station.candidates, renderer, quality)
+            .await
+    }
+
+    async fn select_track(
+        &self,
+        mut track: Track,
+        candidates: &[stations::Candidate],
+        renderer: &RendererInfo,
+        quality: AudioQuality,
+    ) -> ApiResult<Track> {
         let mut needs_ffmpeg = false;
-        let passthrough = station.candidates.iter().find(|candidate| {
+        let passthrough = candidates.iter().find(|candidate| {
             if check_radio_mime(renderer, candidate.mime).is_err() {
                 return false;
             }
@@ -201,29 +233,34 @@ impl RadioCatalog {
         // encoding is the only way to make the station playable on this zone.
         if can_encode
             && let Some(candidate) = passthrough
-                .or_else(|| station.candidates.iter().find(|c| c.can_encode()))
+                .or_else(|| candidates.iter().find(|c| c.can_encode()))
                 .filter(|c| c.can_encode())
         {
-            station.track.radio_bitrate_kbps = self.probe(candidate).await;
+            // A directory source has already been opened and inspected. Never
+            // use a listed bitrate to trigger transcoding, even if ICY is absent.
+            track.radio_bitrate_kbps = if track.radio_directory_entry.is_some() {
+                candidate.facts.bitrate_kbps
+            } else {
+                self.probe(candidate).await
+            };
             if quality.lossy_bitrate_kbps().is_some_and(|target| {
-                station
-                    .track
+                track
                     .radio_bitrate_kbps
                     .is_some_and(|source| source > target)
             }) {
-                station.track.mime = candidate.mime.into();
-                return Ok(station.track);
+                track.mime = candidate.mime.into();
+                return Ok(track);
             }
         }
         if let Some(candidate) = passthrough {
-            station.track.mime = candidate.mime.into();
-            Ok(station.track)
+            track.mime = candidate.mime.into();
+            Ok(track)
         } else if needs_ffmpeg {
             Err(radio_hls_unavailable())
         } else {
             Err(QueueError::CapabilityUnsupported(format!(
-                "radio station {station_id:?} has no compatible stream for zone {:?}",
-                renderer.name
+                "radio station {:?} has no compatible stream for zone {:?}",
+                track.external_id, renderer.name
             ))
             .into())
         }
@@ -269,9 +306,12 @@ impl RadioCatalog {
         transcode: Option<RadioTranscode>,
         trace: Option<Trace>,
     ) -> ApiResult<Response> {
-        let station = self.resolve_station(station_id).await?;
-        let mut matching = station
-            .candidates
+        let candidates = if directory::uuid(station_id).is_some() {
+            vec![self.directory.bound(station_id, mime).await?]
+        } else {
+            self.resolve_station(station_id).await?.candidates
+        };
+        let mut matching = candidates
             .into_iter()
             .filter(|c| c.mime == mime && (transcode.is_none() || c.can_encode()))
             .peekable();

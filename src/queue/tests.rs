@@ -1837,7 +1837,7 @@ async fn radio_recent_requires_renderer_confirmation_and_ignores_duplicate_repor
     );
     report("PLAYING", &uri);
     wait_for_radio_recent(&cat, &["test-fm"]).await;
-    cat.record_radio_start("other", None, chrono::Utc::now().timestamp_micros())
+    cat.record_radio_start("other", None, chrono::Utc::now().timestamp_micros(), None)
         .unwrap();
     report("PLAYING", &uri);
     report("PAUSED", &uri);

@@ -476,6 +476,11 @@ CREATE TABLE IF NOT EXISTS radio_library (
 CREATE INDEX IF NOT EXISTS idx_radio_library_order ON radio_library(kind, added_at DESC);
 "#,
     },
+    Migration {
+        version: 12,
+        name: "radio_directory_snapshots",
+        sql: "ALTER TABLE radio_library ADD COLUMN directory_entry TEXT;",
+    },
 ];
 
 /// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).

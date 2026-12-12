@@ -1,6 +1,6 @@
 use std::io;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream};
 use reqwest::Response;
 
@@ -31,6 +31,17 @@ impl Format {
             "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => Self::Wav,
             _ => return None,
         })
+    }
+
+    pub(super) fn mime(self) -> &'static str {
+        match self {
+            Self::Mpeg => "audio/mpeg",
+            Self::Aac => "audio/aac",
+            Self::Mp4 => "audio/mp4",
+            Self::Flac => "audio/flac",
+            Self::Ogg => "audio/ogg",
+            Self::Wav => "audio/wav",
+        }
     }
 
     pub(super) fn ffmpeg_demuxer(self) -> &'static str {
@@ -132,10 +143,10 @@ fn mpeg_frame_len(header: &[u8]) -> Option<usize> {
     })
 }
 
-fn find_mpeg_boundary(bytes: &[u8], cursor: &mut usize) -> io::Result<Option<usize>> {
+fn find_mpeg_boundary(bytes: &[u8], cursor: &mut usize, limit: usize) -> io::Result<Option<usize>> {
     // A partial frame is shorter than the largest supported frame: padded
     // MPEG-2.5 Layer II at 160 kbit/s and 8 kHz (2881 bytes).
-    while *cursor < 2881 {
+    while *cursor < limit {
         let start = *cursor;
         let mut pos = start;
         for index in 0..3 {
@@ -165,8 +176,8 @@ fn find_mpeg_boundary(bytes: &[u8], cursor: &mut usize) -> io::Result<Option<usi
 // An Icecast listener can join inside an ADTS frame. Only discard bytes when
 // three matching headers occur at the boundaries declared by the frame sizes.
 // A partial first frame cannot be longer than the 13-bit ADTS length field.
-fn find_adts_boundary(bytes: &[u8], cursor: &mut usize) -> io::Result<Option<usize>> {
-    while *cursor < 8191 {
+fn find_adts_boundary(bytes: &[u8], cursor: &mut usize, limit: usize) -> io::Result<Option<usize>> {
+    while *cursor < limit {
         let start = *cursor;
         let mut pos = start;
         for index in 0..3 {
@@ -193,9 +204,75 @@ fn find_adts_boundary(bytes: &[u8], cursor: &mut usize) -> io::Result<Option<usi
     Err(invalid("no ADTS frame boundary in upstream radio audio"))
 }
 
+pub(super) fn is_generic(mime: Option<&str>) -> bool {
+    mime.is_none_or(|value| {
+        value.parse::<mime_guess::Mime>().is_ok_and(|mime| {
+            mime.essence_str()
+                .eq_ignore_ascii_case("application/octet-stream")
+        })
+    })
+}
+
+pub(super) enum Generic {
+    Audio(Format, RadioInput),
+    Document(Bytes),
+}
+
+// Without an audio declaration, require an audio-specific signature. An MP4
+// ftyp box can also identify video, and a single sync word can occur by chance.
+fn sniff(bytes: &[u8]) -> Option<Format> {
+    for format in [Format::Flac, Format::Ogg, Format::Wav] {
+        if format.matches_prefix(bytes) == Some(true) {
+            return Some(format);
+        }
+    }
+    let frames = bytes.get(id3_len(bytes)?..)?;
+    if frames.first() != Some(&0xff) {
+        return None;
+    }
+    // With no declared format, only accept three compatible headers at the
+    // start (after any ID3 tag), never a sync found by scanning arbitrary data.
+    if matches!(find_mpeg_boundary(frames, &mut 0, 1), Ok(Some(0))) {
+        return Some(Format::Mpeg);
+    }
+    if matches!(find_adts_boundary(frames, &mut 0, 1), Ok(Some(0))) {
+        return Some(Format::Aac);
+    }
+    None
+}
+
+pub(super) async fn generic(mut response: Response, limit: usize) -> io::Result<Generic> {
+    let mut prefix = BytesMut::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| http_error(&err, "radio stream read failed"))?
+    {
+        let take = chunk.len().min(limit - prefix.len());
+        let before = prefix.len();
+        prefix.extend_from_slice(&chunk[..take]);
+        if before < MAX_AUDIO_PREFIX
+            && let Some(format) = sniff(&prefix[..prefix.len().min(MAX_AUDIO_PREFIX)])
+        {
+            let input = buffered_stream(response, prefix.freeze(), chunk.slice(take..));
+            return Ok(Generic::Audio(format, input));
+        }
+        if take < chunk.len() {
+            return Err(invalid("radio response exceeds its size limit"));
+        }
+    }
+    Ok(Generic::Document(prefix.freeze()))
+}
+
 pub(super) async fn open(mut response: Response, expected: Format) -> io::Result<RadioInput> {
-    // Generic and missing headers are deliberately not enough for passthrough.
-    if content_type(&response)?.and_then(Format::from_mime) != Some(expected) {
+    let mime = content_type(&response)?;
+    if is_generic(mime) {
+        return match generic(response, MAX_AUDIO_PREFIX).await? {
+            Generic::Audio(format, input) if format == expected => Ok(input),
+            _ => Err(invalid("unverified generic radio audio")),
+        };
+    }
+    if mime.and_then(Format::from_mime) != Some(expected) {
         return Err(invalid(
             "upstream radio content type does not match the expected audio type",
         ));
@@ -213,12 +290,12 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
         match expected.matches_prefix(&prefix) {
             Some(true) => break (0, chunk.slice(take..)),
             Some(false) if expected == Format::Mpeg && !prefix.starts_with(b"ID3") => {
-                if let Some(offset) = find_mpeg_boundary(&prefix, &mut sync_cursor)? {
+                if let Some(offset) = find_mpeg_boundary(&prefix, &mut sync_cursor, 2881)? {
                     break (offset, chunk.slice(take..));
                 }
             }
             Some(false) if expected == Format::Aac && !prefix.starts_with(b"ID3") => {
-                if let Some(offset) = find_adts_boundary(&prefix, &mut sync_cursor)? {
+                if let Some(offset) = find_adts_boundary(&prefix, &mut sync_cursor, 8191)? {
                     break (offset, chunk.slice(take..));
                 }
             }
@@ -229,14 +306,22 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
             None => {}
         }
     };
-    let buffered = [prefix.freeze().slice(start..), tail]
+    Ok(buffered_stream(
+        response,
+        prefix.freeze().slice(start..),
+        tail,
+    ))
+}
+
+fn buffered_stream(response: Response, prefix: Bytes, tail: Bytes) -> RadioInput {
+    let buffered = [prefix, tail]
         .into_iter()
         .filter(|chunk| !chunk.is_empty())
         .map(Ok);
     let rest = response
         .bytes_stream()
         .map(|chunk| chunk.map_err(|err| http_error(&err, "radio stream read failed")));
-    Ok(Box::pin(stream::iter(buffered).chain(rest)))
+    Box::pin(stream::iter(buffered).chain(rest))
 }
 
 fn id3_len(bytes: &[u8]) -> Option<usize> {

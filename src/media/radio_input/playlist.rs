@@ -4,7 +4,10 @@ use std::io;
 use reqwest::Response;
 use url::Url;
 
-use super::{RadioInput, audio, bounded_body, checked_url, content_type, invalid, mime_essence};
+use super::{
+    RadioInput, RadioInspection, RadioRelayKind, audio, bounded_body, checked_url, content_type,
+    hls, invalid, mime_essence, response_bitrate,
+};
 
 const MAX_WRAPPER_BYTES: usize = 64 * 1024;
 const MAX_WRAPPER_DEPTH: usize = 3;
@@ -15,6 +18,40 @@ pub(super) async fn open(
     expected: audio::Format,
     fetch: impl AsyncFn(Url) -> io::Result<Response>,
 ) -> io::Result<RadioInput> {
+    match resolve(url, Some(expected), fetch).await? {
+        Resolved::Audio { input, .. } => Ok(input),
+        Resolved::Hls => Err(invalid("HLS is not supported in a plain radio playlist")),
+    }
+}
+
+enum Resolved {
+    Audio {
+        input: RadioInput,
+        inspection: RadioInspection,
+    },
+    Hls,
+}
+
+pub(super) async fn inspect(
+    url: Url,
+    fetch: impl AsyncFn(Url) -> io::Result<Response>,
+) -> io::Result<RadioInspection> {
+    match resolve(url, None, fetch).await? {
+        Resolved::Audio { inspection, .. } => Ok(inspection),
+        Resolved::Hls => Ok(RadioInspection {
+            kind: RadioRelayKind::Hls,
+            mime: "audio/aac",
+            bitrate_kbps: None,
+        }),
+    }
+}
+
+// Both inspection and playback must follow the same target order and limits.
+async fn resolve(
+    url: Url,
+    expected: Option<audio::Format>,
+    fetch: impl AsyncFn(Url) -> io::Result<Response>,
+) -> io::Result<Resolved> {
     let mut pending = vec![(url, 0)];
     let mut visited = HashSet::new();
     let mut targets = 0;
@@ -26,16 +63,63 @@ pub(super) async fn open(
         let result = async {
             let response = fetch(url).await?;
             let mime = content_type(&response)?;
-            if mime.and_then(audio::Format::from_mime).is_some() {
-                return audio::open(response, expected).await.map(Some);
+            if mime.is_some_and(|value| value.parse::<mime_guess::Mime>().is_err()) {
+                return Err(invalid("invalid radio content type"));
             }
-            if !is_wrapper_type(mime) {
+            let audio_target = |format: audio::Format, input, bitrate_kbps| {
+                if expected.is_some_and(|wanted| wanted != format) {
+                    return Err(invalid("radio playlist target format mismatch"));
+                }
+                let inspection = RadioInspection {
+                    kind: if depth == 0 {
+                        RadioRelayKind::Audio
+                    } else {
+                        RadioRelayKind::Playlist
+                    },
+                    mime: format.mime(),
+                    bitrate_kbps,
+                };
+                Ok(Some(Resolved::Audio { input, inspection }))
+            };
+            if let Some(format) = mime.and_then(audio::Format::from_mime) {
+                let rate = if depth == 0 {
+                    response_bitrate(&response, format)
+                } else {
+                    None
+                };
+                let input = audio::open(response, expected.unwrap_or(format)).await?;
+                return audio_target(format, input, rate);
+            }
+            let allow_hls = depth == 0 && expected.is_none();
+            let limit = if allow_hls {
+                hls::MAX_PLAYLIST_BYTES
+            } else {
+                MAX_WRAPPER_BYTES
+            };
+            let (body, base) = if audio::is_generic(mime) {
+                let base = response.url().clone();
+                match audio::generic(response, limit).await? {
+                    audio::Generic::Audio(format, input) => {
+                        return audio_target(format, input, None);
+                    }
+                    audio::Generic::Document(body) => (body, base),
+                }
+            } else if mime.is_some_and(is_wrapper_type) {
+                bounded_body(response, limit).await?
+            } else {
                 return Err(invalid("unsupported radio playlist content type"));
+            };
+            if allow_hls
+                && body
+                    .split(|&b| b == b'\n')
+                    .any(|line| line.starts_with(b"#EXT-X-"))
+            {
+                hls::inspect(&body, &base, &fetch).await?;
+                return Ok(Some(Resolved::Hls));
             }
-            if depth == MAX_WRAPPER_DEPTH {
-                return Err(invalid("radio playlist nesting limit exceeded"));
+            if depth == MAX_WRAPPER_DEPTH || body.len() > MAX_WRAPPER_BYTES {
+                return Err(invalid("radio playlist nesting or size limit exceeded"));
             }
-            let (body, base) = bounded_body(response, MAX_WRAPPER_BYTES).await?;
             let urls = parse(&body, &base)?;
             targets += urls.len();
             pending.extend(urls.into_iter().rev().map(|url| (url, depth + 1)));
@@ -54,23 +138,20 @@ pub(super) async fn open(
     Err(last_error)
 }
 
-fn is_wrapper_type(mime: Option<&str>) -> bool {
-    mime.is_none_or(|mime| {
-        matches!(
-            mime_essence(mime).to_ascii_lowercase().as_str(),
-            "audio/x-scpls"
-                | "audio/scpls"
-                | "application/x-scpls"
-                | "audio/mpegurl"
-                | "audio/x-mpegurl"
-                | "audio/vnd.apple.mpegurl"
-                | "application/mpegurl"
-                | "application/x-mpegurl"
-                | "application/vnd.apple.mpegurl"
-                | "application/octet-stream"
-                | "text/plain"
-        )
-    })
+fn is_wrapper_type(mime: &str) -> bool {
+    matches!(
+        mime_essence(mime).to_ascii_lowercase().as_str(),
+        "audio/x-scpls"
+            | "audio/scpls"
+            | "application/x-scpls"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+            | "audio/vnd.apple.mpegurl"
+            | "application/mpegurl"
+            | "application/x-mpegurl"
+            | "application/vnd.apple.mpegurl"
+            | "text/plain"
+    )
 }
 
 fn parse(body: &[u8], base: &Url) -> io::Result<Vec<Url>> {

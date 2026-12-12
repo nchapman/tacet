@@ -11,7 +11,7 @@ use super::{ApiError, ApiResult, RadioCatalog, catalog_error};
 
 pub(super) const MAX_CANDIDATES: usize = 3;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Candidate {
     pub(super) url: Url,
     pub(super) kind: RadioRelayKind,
@@ -353,7 +353,7 @@ fn codec_mime(codec: &str) -> Option<&'static str> {
 
 /// Preliminary URL filter. The relay independently checks DNS, connection targets,
 /// redirects, and resources referenced by HLS manifests.
-fn public_http_url(raw: &str) -> Option<Url> {
+pub(super) fn public_http_url(raw: &str) -> Option<Url> {
     let raw = raw.trim();
     let (_, rest) = raw.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
