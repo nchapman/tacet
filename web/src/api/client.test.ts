@@ -130,8 +130,8 @@ describe("TacetClient v1", () => {
 
   it("rejects an unsupported radio catalog before handing it to the view", async () => {
     const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ schema_version: 3, stations: [] }))
-      .mockResolvedValueOnce(Response.json({ schema_version: 2, stations: [null] }));
+      .mockResolvedValueOnce(Response.json({ schema_version: 4, stations: [] }))
+      .mockResolvedValueOnce(Response.json({ schema_version: 3, stations: [null] }));
     const client = new TacetClient({ fetchImpl: fetchMock });
 
     await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");

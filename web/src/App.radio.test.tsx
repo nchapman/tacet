@@ -45,6 +45,23 @@ const catalogV2: RadioCatalog = {
   ],
 };
 
+const variantUrl = "https://example.com/high.m3u8";
+const catalogV3: RadioCatalog = {
+  ...catalog,
+  schema_version: 3,
+  stations: [
+    { ...catalog.stations[0], streams: [
+      { url: stream, format: "audio", content_type: "audio/mpeg", codec: "mp3", bitrate: 128, bitrate_source: "icy-br" },
+      { url: hlsStream, format: "hls", content_type: null, renditions: [
+        { url: variantUrl, bandwidth_kbps: 320, codecs: "mp4a.40.2", codec: "aac", profile: "AAC-LC",
+          bitrate: 256, bitrate_source: "measured", sample_rate: 48000, channels: 2 },
+        { url: "https://example.com/low.m3u8", bandwidth_kbps: null, codecs: null },
+      ] },
+    ], urls: [stream, hlsStream] },
+    { ...catalog.stations[1], streams: [{ url: stream, format: "unknown", content_type: null }], urls: [stream] },
+  ],
+};
+
 function makeZone(zoneId: string, name: string): ZoneSnapshot {
   return {
     zoneId,
@@ -152,7 +169,7 @@ describe("Radio Now Playing", () => {
 });
 
 describe("Radio route", () => {
-  it.each([catalog, catalogV2])("opens a direct link and filters schema v$schema_version without fetching streams", async (responseCatalog) => {
+  it.each([catalog, catalogV2, catalogV3])("opens a direct link and filters schema v$schema_version without fetching streams", async (responseCatalog) => {
     let respond!: (res: Response) => void;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
     vi.stubGlobal("fetch", fetchMock);
@@ -170,6 +187,7 @@ describe("Radio route", () => {
     expect(links[1].rel).toBe("noopener noreferrer");
     expect(stage().innerHTML).not.toContain(stream);
     expect(stage().innerHTML).not.toContain(hlsStream);
+    expect(stage().innerHTML).not.toContain(variantUrl);
     expect(stage().textContent).toContain("Choose a playback device in the player bar");
     expect(stationButton("Play Jazz FM").disabled).toBe(true);
     await act(() => stationButton("Play Jazz FM").click());

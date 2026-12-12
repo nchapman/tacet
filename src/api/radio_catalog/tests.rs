@@ -126,7 +126,7 @@ async fn rejects_malformed_json_and_incompatible_catalogs() {
     for body in [
         "{not json}".to_owned(),
         r#"[1, "2026-01-01T00:00:00Z", [], 0, []]"#.to_owned(),
-        FIXTURE.replace("\"schema_version\": 1", "\"schema_version\": 3"),
+        FIXTURE.replace("\"schema_version\": 1", "\"schema_version\": 4"),
         FIXTURE.replace("\"stations\": [", "\"not_stations\": ["),
         r#"{"schema_version":1,"generated_at":"2026-01-01T00:00:00Z","sources":[],"station_count":0,"stations":{}}"#.to_owned(),
     ] {
@@ -817,4 +817,104 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
         *attempts.lock().unwrap(),
         ["changed.mp3", "fallback.mp3", "changed.mp3", "fallback.mp3"]
     );
+}
+
+// FIP's 195 kbps HLS rendition and 192 kbps direct feed are a near tie.
+// Lowering the direct rate makes it a fallback behind all the sampled children.
+#[tokio::test]
+async fn v3_queue_and_media_share_the_best_playable_candidate() {
+    use serde_json::json;
+
+    for (direct_rate, hls_available, expected) in [
+        (192, true, "direct.aac"),
+        (64, true, "195.m3u8"),
+        (64, false, "direct.aac"),
+    ] {
+        let mut fixture = v2_fixture();
+        fixture["schema_version"] = json!(3);
+        let children = [99, 160, 195].map(|rate| {
+            json!({
+                "url":format!("https://radio.example.com/{rate}.m3u8"), "codec":"aac",
+                "profile":"AAC-LC", "bitrate":rate, "bitrate_source":"measured"
+            })
+        });
+        fixture["stations"][0]["streams"] = json!([
+            {"format":"audio", "url":"https://radio.example.com/wrong.aac", "content_type":"audio/aac", "codec":"mp3", "bitrate":320, "bitrate_source":"icy-br"},
+            {"format":"audio", "url":"https://radio.example.com/low.mp3", "content_type":"audio/mpeg", "codec":"mp3", "bitrate":32, "bitrate_source":"icy-br"},
+            {"format":"hls", "url":"https://radio.example.com/master", "renditions":children},
+            {"format":"audio", "url":"https://radio.example.com/direct.aac", "content_type":"audio/aac", "codec":"aac", "bitrate":direct_rate, "bitrate_source":"icy-br"}
+        ]);
+        let fixture = fixture.to_string();
+        let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
+        let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+        drop(app);
+        let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
+        radio.test_hls_available = Some(hls_available);
+        radio.test_relay = Some(Box::new(move |url, kind, _| {
+            assert_eq!(kind == RadioRelayKind::Audio, expected == "direct.aac");
+            assert_eq!(url, format!("https://radio.example.com/{expected}"));
+            Box::pin(async { Ok(Body::from("audio")) })
+        }));
+        let app = build_router(Arc::clone(&state));
+        let (zone, token, ack) = super::super::tests::register_ack_player(
+            &app,
+            &state.players,
+            "Station player",
+            "station_v3",
+        )
+        .await;
+        let response = super::super::tests::send_owner(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/zones/{zone}/queue"),
+            r#"{"source":{"type":"radio","stationId":"test-fm"}}"#,
+            &token,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let track = &state.manager.zone_snapshot(&zone).unwrap().queue[0].track;
+        assert_eq!(track.mime, "audio/aac");
+        assert_eq!(track.radio_bitrate_kbps, None);
+        let target = "/media/radio/test-fm?mime=audio/aac";
+        assert_live_headers(
+            &media_request(&app, Method::HEAD, target).await,
+            "audio/aac",
+        );
+        let get = media_request(&app, Method::GET, target).await;
+        assert_live_headers(&get, "audio/aac");
+        assert_eq!(to_bytes(get.into_body(), 16).await.unwrap(), "audio");
+        ack.abort();
+    }
+}
+
+#[tokio::test]
+async fn v3_catalog_measurement_does_not_authorize_encoding() {
+    let mut fixture = v2_fixture();
+    fixture["schema_version"] = serde_json::json!(3);
+    fixture["stations"][0]["streams"] = serde_json::json!([{
+        "format":"audio", "content_type":"audio/mpeg", "codec":"mp3",
+        "url":"https://radio.example.com/high.mp3", "bitrate":320, "bitrate_source":"icy-br"
+    }]);
+    let fixture = fixture.to_string();
+    let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
+    let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+    drop(app);
+    let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
+    radio.test_transcode_available = Some(true);
+    let opus_only = RendererInfo {
+        kind: "player".into(),
+        sink_protocols: vec!["audio/webm; codecs=opus".into()],
+        ..Default::default()
+    };
+    for live_rate in [None, Some(96), Some(128), Some(160)] {
+        radio.test_probe = Some(Box::new(move |_, _| live_rate));
+        let track = radio
+            .queue_track("test-fm", &opus_only, AudioQuality::Opus128)
+            .await;
+        if live_rate == Some(160) {
+            assert_eq!(track.unwrap().radio_bitrate_kbps, live_rate);
+        } else {
+            assert_eq!(track.unwrap_err().code, "CAPABILITY_UNSUPPORTED");
+        }
+    }
 }

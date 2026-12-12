@@ -277,14 +277,14 @@ paths:
       summary: Get the published internet radio station catalog
       responses:
         "200":
-          description: Tacet Radio release catalog (schema 1 or 2), returned without modification.
+          description: Tacet Radio release catalog (schema 1, 2, or 3), returned without modification.
           content:
             application/json:
               schema:
                 type: object
                 required: [schema_version, generated_at, sources, station_count, stations]
                 properties:
-                  schema_version: { type: integer, enum: [1, 2] }
+                  schema_version: { type: integer, enum: [1, 2, 3] }
                   generated_at: { type: string, format: date-time }
                   sources:
                     type: array
@@ -300,14 +300,8 @@ paths:
                           items: { type: string, format: uri }
                         streams:
                           type: array
-                          description: Per-URL format and content type supplied by schema version 2.
-                          items:
-                            type: object
-                            required: [url, format, content_type]
-                            properties:
-                              url: { type: string, format: uri }
-                              format: { type: string, enum: [audio, hls, playlist, unknown] }
-                              content_type: { type: string }
+                          description: Per-URL probe results since schema 2. Schema 3 may add quality facts and HLS renditions.
+                          items: { $ref: "#/components/schemas/RadioCatalogStream" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
   /media/radio/{stationId}:
@@ -1525,6 +1519,41 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   schemas:
+    RadioCatalogAudioQuality:
+      type: object
+      description: Optional facts about the audio itself, present only when detected (schema 3).
+      properties:
+        codec: { type: string }
+        profile: { type: string }
+        bitrate: { type: integer, description: Audio bitrate in kbps. }
+        bitrate_source:
+          type: string
+          enum: [icy-br, stream-header, measured]
+          description: Server-advertised ICY bitrate, a codec header rate, or an estimate from sampled audio packets.
+        sample_rate: { type: integer, description: Sample rate in Hz. }
+        channels: { type: integer }
+    RadioCatalogStream:
+      allOf:
+        - $ref: "#/components/schemas/RadioCatalogAudioQuality"
+        - type: object
+          required: [url, format, content_type]
+          properties:
+            url: { type: string, format: uri }
+            format: { type: string, enum: [audio, hls, playlist, unknown] }
+            content_type: { type: [string, "null"] }
+            renditions:
+              type: array
+              description: Variants advertised by an HLS master playlist.
+              items: { $ref: "#/components/schemas/RadioCatalogRendition" }
+    RadioCatalogRendition:
+      allOf:
+        - $ref: "#/components/schemas/RadioCatalogAudioQuality"
+        - type: object
+          required: [url]
+          properties:
+            url: { type: string, format: uri }
+            bandwidth_kbps: { type: [integer, "null"], description: Advertised delivery bandwidth in kbps (not audio bitrate). }
+            codecs: { type: [string, "null"], description: Advertised HLS CODECS attribute. }
     StreamMode:
       type: string
       enum: [direct, relay]

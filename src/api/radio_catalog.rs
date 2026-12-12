@@ -262,13 +262,12 @@ impl RadioCatalog {
         transcode: Option<RadioTranscode>,
     ) -> ApiResult<Response> {
         let station = self.resolve_station(station_id).await?;
-        let matching: Vec<_> = station
+        let mut matching = station
             .candidates
-            .iter()
+            .into_iter()
             .filter(|c| c.mime == mime && (transcode.is_none() || c.can_encode()))
-            .take(stations::MAX_CANDIDATES)
-            .collect();
-        if matching.is_empty() {
+            .peekable();
+        if matching.peek().is_none() {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "RADIO_STATION_UNSUPPORTED_STREAM",
@@ -286,9 +285,13 @@ impl RadioCatalog {
                 false,
             ));
         }
-        // HLS is last in the ranking. Avoid probing for FFmpeg when a direct
-        // candidate succeeds (including HEAD) and only require it for HLS.
-        if matches!(matching[0].kind, RadioRelayKind::Hls) && !self.hls_available() {
+        // Count startup attempts, not unavailable deliveries. Keep this lazy so a
+        // successful direct candidate never needs to check for an HLS remuxer.
+        let mut matching = matching
+            .filter(|c| c.kind != RadioRelayKind::Hls || self.hls_available())
+            .take(stations::MAX_CANDIDATES)
+            .peekable();
+        if matching.peek().is_none() {
             return Err(radio_hls_unavailable());
         }
         let stream = if method == Method::HEAD {
@@ -325,7 +328,7 @@ impl RadioCatalog {
     async fn start_matching(
         &self,
         station_id: &str,
-        matching: Vec<&stations::Candidate>,
+        matching: impl Iterator<Item = stations::Candidate>,
         transcode: Option<RadioTranscode>,
     ) -> ApiResult<Body> {
         let mut timed_out = false;
@@ -333,14 +336,11 @@ impl RadioCatalog {
             let attempt_timeout = if transcode.is_some() {
                 RADIO_TRANSCODE_ATTEMPT_TIMEOUT
             } else if candidate.kind == RadioRelayKind::Hls {
-                if !self.hls_available() {
-                    break;
-                }
                 RADIO_HLS_ATTEMPT_TIMEOUT
             } else {
                 RADIO_ATTEMPT_TIMEOUT
             };
-            match tokio::time::timeout(attempt_timeout, self.start_candidate(candidate, transcode))
+            match tokio::time::timeout(attempt_timeout, self.start_candidate(&candidate, transcode))
                 .await
             {
                 Ok(Ok(body)) => return Ok(Body::from_stream(body.into_data_stream())),
@@ -421,7 +421,7 @@ impl RadioCatalog {
             return Err(FetchError::NotObject);
         }
         let shape: CatalogShape = serde_json::from_slice(&body)?;
-        if !matches!(shape.schema_version, 1 | 2) {
+        if !matches!(shape.schema_version, 1..=3) {
             return Err(FetchError::Version(shape.schema_version));
         }
         Ok(Bytes::from(body))

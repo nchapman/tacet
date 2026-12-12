@@ -986,7 +986,7 @@ export class TacetClient {
   async getRadioCatalog(opts?: RequestOptions): Promise<RadioCatalog> {
     const catalog = await this.request<RadioCatalog>("/api/v1/radio/catalog", {}, undefined, opts);
     if (
-      (catalog?.schema_version !== 1 && catalog?.schema_version !== 2) || !Array.isArray(catalog.stations) ||
+      ![1, 2, 3].includes(catalog?.schema_version) || !Array.isArray(catalog.stations) ||
       !catalog.stations.every((station) =>
         typeof station?.id === "string" && typeof station.name === "string" &&
         (station.genre === null || typeof station.genre === "string") &&
