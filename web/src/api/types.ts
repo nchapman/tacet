@@ -780,19 +780,19 @@ export interface DiscoverShelfPage {
 
 // The station catalog mirrors the upstream release JSON, including its snake_case fields.
 export interface RadioCatalog {
-  schema_version: 1 | 2 | 3;
+  schema_version: 3;
   generated_at: string;
   sources: { name: string; repo: string; license: string; commit: string }[];
   station_count: number;
   stations: RadioCatalogStation[];
 }
 
-// Schema v3 adds probe facts only when known; HLS delivery bandwidth is separate.
+// Probe facts are present only when known; HLS delivery bandwidth is separate.
 interface RadioCatalogAudioQuality {
   codec?: string;
   profile?: string;
   bitrate?: number; // Audio kbps.
-  bitrate_source?: "icy-br" | "stream-header" | "measured";
+  bitrate_source?: "icy-br" | "measured";
   sample_rate?: number; // Hz.
   channels?: number;
 }
@@ -816,16 +816,16 @@ export interface RadioCatalogStation {
   genre: string | null;
   homepage: string | null;
   artwork: string | null;
-  urls: string[];
-  streams?: RadioCatalogStream[]; // Per-URL probe results, added in schema v2.
+  urls?: string[];
+  streams: RadioCatalogStream[];
   radiobrowser: {
     stationuuid: string;
-    codec: string;
-    bitrate: number;
-    country: string;
-    language: string;
+    codec: string | null;
+    bitrate: number | null;
+    country: string | null;
+    language: string | null;
     lastcheckok: boolean;
-    lastchecktime: string;
+    lastchecktime: string | null;
   } | null;
 }
 

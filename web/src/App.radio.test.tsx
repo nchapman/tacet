@@ -20,45 +20,32 @@ vi.mock("@/hooks/useLocalPlayer", () => ({
 
 const stream = "https://example.com/live.mp3";
 const hlsStream = "https://example.com/live.m3u8";
+const variantUrl = "https://example.com/high.m3u8";
 const catalog: RadioCatalog = {
-  schema_version: 1,
+  schema_version: 3,
   generated_at: "2026-12-11T02:11:10+00:00",
   sources: [],
   station_count: 2,
   stations: [
     {
-      id: "jazz-fm", name: "Jazz FM", genre: "Jazz", homepage: "https://example.com/jazz", artwork: null, urls: [stream],
+      id: "jazz-fm", name: "Jazz FM", genre: "Jazz", homepage: "https://example.com/jazz", artwork: null,
+      urls: [stream],
+      streams: [{ url: stream, format: "audio", content_type: "audio/mpeg", codec: "mp3", bitrate: 128, bitrate_source: "icy-br" }],
       radiobrowser: {
-        stationuuid: "jazz", codec: "MP3", bitrate: 128, country: "France", language: "french",
+        stationuuid: "jazz", codec: "MP3", bitrate: 128, country: "France", language: null,
         lastcheckok: true, lastchecktime: "2026-12-11T00:00:00Z",
       },
     },
-    { id: "public-fm", name: "Public FM", genre: "Public Radio", homepage: "javascript:alert(1)", artwork: null, urls: [], radiobrowser: null },
-  ],
-};
-const catalogV2: RadioCatalog = {
-  ...catalog,
-  schema_version: 2,
-  stations: [
-    { ...catalog.stations[0], streams: [{ url: stream, format: "audio", content_type: "audio/mpeg" }] },
-    { ...catalog.stations[1], urls: [hlsStream], streams: [{ url: hlsStream, format: "hls", content_type: null }] },
-  ],
-};
-
-const variantUrl = "https://example.com/high.m3u8";
-const catalogV3: RadioCatalog = {
-  ...catalog,
-  schema_version: 3,
-  stations: [
-    { ...catalog.stations[0], streams: [
-      { url: stream, format: "audio", content_type: "audio/mpeg", codec: "mp3", bitrate: 128, bitrate_source: "icy-br" },
-      { url: hlsStream, format: "hls", content_type: null, renditions: [
+    {
+      id: "public-fm", name: "Public FM", genre: "Public Radio", homepage: "javascript:alert(1)", artwork: null,
+      urls: [hlsStream],
+      streams: [{ url: hlsStream, format: "hls", content_type: null, renditions: [
         { url: variantUrl, bandwidth_kbps: 320, codecs: "mp4a.40.2", codec: "aac", profile: "AAC-LC",
           bitrate: 256, bitrate_source: "measured", sample_rate: 48000, channels: 2 },
-        { url: "https://example.com/low.m3u8", bandwidth_kbps: null, codecs: null },
-      ] },
-    ], urls: [stream, hlsStream] },
-    { ...catalog.stations[1], streams: [{ url: stream, format: "unknown", content_type: null }], urls: [stream] },
+        { url: "https://example.com/low.m3u8" },
+      ] }],
+      radiobrowser: null,
+    },
   ],
 };
 
@@ -169,7 +156,14 @@ describe("Radio Now Playing", () => {
 });
 
 describe("Radio route", () => {
-  it.each([catalog, catalogV2, catalogV3])("opens a direct link and filters schema v$schema_version without fetching streams", async (responseCatalog) => {
+  it.each([1, 2, 4])("rejects schema v%i instead of displaying stations", async (schema_version) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...catalog, schema_version })));
+    await render("/radio");
+    await waitForText("Unsupported radio catalog format");
+    expect(stage().textContent).not.toContain("Jazz FM");
+  });
+
+  it("opens a direct link and filters schema v3 without fetching streams", async () => {
     let respond!: (res: Response) => void;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
     vi.stubGlobal("fetch", fetchMock);
@@ -178,7 +172,7 @@ describe("Radio route", () => {
     expect(stage().querySelector("h1")?.textContent).toBe("Radio");
     expect(stage().textContent).toContain("Loading radio catalog");
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/radio/catalog", expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    await act(() => respond(Response.json(responseCatalog)));
+    await act(() => respond(Response.json(catalog)));
     await waitForText("Jazz FM");
     expect(stage().textContent).toContain("2 stations");
     expect(stage().textContent).toContain("Jazz · France");
@@ -254,7 +248,7 @@ describe("Radio route", () => {
     const zone = makeZone("uuid:den", "Den");
     saveZoneId(zone.zoneId);
     const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json(catalogV2))
+      .mockResolvedValueOnce(Response.json(catalog))
       .mockResolvedValueOnce(Response.json({ error: { message: "Station unavailable" } }, { status: 422 }));
     vi.stubGlobal("fetch", fetchMock);
     await render("/radio");

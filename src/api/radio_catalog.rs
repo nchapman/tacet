@@ -421,7 +421,7 @@ impl RadioCatalog {
             return Err(FetchError::NotObject);
         }
         let shape: CatalogShape = serde_json::from_slice(&body)?;
-        if !matches!(shape.schema_version, 1..=3) {
+        if shape.schema_version != 3 {
             return Err(FetchError::Version(shape.schema_version));
         }
         Ok(Bytes::from(body))
