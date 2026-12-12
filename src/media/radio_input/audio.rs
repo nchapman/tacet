@@ -238,7 +238,7 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
     Ok(Box::pin(stream::iter(buffered).chain(rest)))
 }
 
-pub(super) fn id3_len(bytes: &[u8]) -> Option<usize> {
+fn id3_len(bytes: &[u8]) -> Option<usize> {
     if !bytes.starts_with(b"ID3") {
         return Some(0);
     }
@@ -256,7 +256,7 @@ pub(super) fn id3_len(bytes: &[u8]) -> Option<usize> {
     Some(10 + size)
 }
 
-pub(super) fn adts_frame_len(bytes: &[u8]) -> Option<usize> {
+fn adts_frame_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 7 || bytes[0] != 0xff || bytes[1] & 0xf6 != 0xf0 || (bytes[2] >> 2) & 0xf > 12
     {
         return None;

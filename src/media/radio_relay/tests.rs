@@ -150,7 +150,14 @@ async fn ffmpeg_remuxes_live_hls_without_changing_aac() {
     )
     .await;
 
-    for (format, segment) in [("MPEG-TS", &mpegts), ("packed AAC", &original)] {
+    // Each packed segment begins with a timed ID3 PRIV tag.
+    let tag = b"ID3\x04\0\0\0\0\0\x3fPRIV\0\0\0\x35\0\0com.apple.streaming.transportStreamTimestamp\0\0\0\0\0\0\0\0\0";
+    let tagged = [tag.as_slice(), &original, tag, &original].concat();
+    let twice = original.repeat(2);
+    for (format, segment, expected) in [
+        ("MPEG-TS", &mpegts, &original),
+        ("packed AAC with ID3", &tagged, &twice),
+    ] {
         // Leave the input open until the body starts so FFmpeg cannot rely on EOF to flush.
         let (finish, eof) = oneshot::channel::<()>();
         let input = stream::iter(
@@ -170,7 +177,7 @@ async fn ffmpeg_remuxes_live_hls_without_changing_aac() {
             HLS_IDLE_TIMEOUT,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("{format}: {err}"));
         finish.send(()).unwrap();
         let audio = timeout(
             Duration::from_secs(3),
@@ -179,7 +186,62 @@ async fn ffmpeg_remuxes_live_hls_without_changing_aac() {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(audio.as_ref(), original, "{format}");
+        assert_eq!(audio.as_ref(), expected, "{format}");
+        assert_released(slots).await;
+    }
+}
+
+#[tokio::test]
+async fn ffmpeg_rejects_unusable_hls_before_returning_a_body() {
+    let Ok(path) = radio_ffmpeg() else {
+        eprintln!("skipping radio relay fixture: FFmpeg is unavailable");
+        return;
+    };
+    let mp2 = fixture(
+        path,
+        &[
+            "-f", "lavfi", "-i", "sine", "-t", "1", "-c:a", "mp2", "-f", "mpegts", "pipe:1",
+        ],
+    )
+    .await;
+    let video = fixture(
+        path,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=16x16",
+            "-t",
+            "1",
+            "-c:v",
+            "mpeg2video",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ],
+    )
+    .await;
+    for (name, bytes) in [
+        ("MP2 audio", mp2),
+        ("video only", video),
+        ("empty", vec![]),
+        ("malformed", vec![0x47; 188 * 8]),
+    ] {
+        let slots = slots();
+        let error = timeout(
+            Duration::from_secs(5),
+            start_relay(
+                Some(radio_command(path)),
+                Box::pin(stream::iter([Ok(Bytes::from(bytes))])),
+                slots.clone().try_acquire_owned().unwrap(),
+                Instant::now() + Duration::from_secs(3),
+                HLS_IDLE_TIMEOUT,
+            ),
+        )
+        .await
+        .unwrap()
+        .expect_err(name);
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut, "{name}");
         assert_released(slots).await;
     }
 }
@@ -308,6 +370,11 @@ fn ffmpeg_limits_input_to_the_pipe_protocol() {
         .position(|arg| *arg == "-format_whitelist")
         .unwrap();
     assert_eq!(args[formats + 1], "aac,mpegts");
+    assert!(
+        args[..input]
+            .windows(2)
+            .any(|pair| pair == ["-codec_whitelist", "aac"])
+    );
     let maps: Vec<_> = args.windows(2).filter(|pair| pair[0] == "-map").collect();
     assert_eq!(maps.len(), 1);
     assert_eq!(maps[0][1], "0:a:0");

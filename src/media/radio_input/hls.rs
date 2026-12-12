@@ -70,7 +70,6 @@ struct Live {
     playlist: Media,
     next_sequence: u64,
     reload_at: Instant,
-    format: Option<segment::Format>,
 }
 
 impl Live {
@@ -80,7 +79,6 @@ impl Live {
             next_sequence: playlist.live_edge(),
             reload_at: loaded_at + playlist.target,
             playlist,
-            format: None,
         }
     }
 
@@ -92,13 +90,7 @@ impl Live {
                     tokio::time::timeout_at(deadline, fetch_body(url.clone(), MAX_SEGMENT_BYTES))
                         .await
                         .map_err(|_| timed_out("HLS segment did not arrive in time"))??;
-                let (format, body) = segment::validate(body)?;
-                if self.format.is_some_and(|previous| previous != format) {
-                    return Err(invalid("HLS segment format changed"));
-                }
-                self.format = Some(format);
-                self.next_sequence += 1;
-                return Ok(Some(body));
+                return self.accept_segment(body).map(Some);
             }
             if self.playlist.ended {
                 return Ok(None);
@@ -111,6 +103,15 @@ impl Live {
             .map_err(|_| timed_out("HLS playlist stopped advancing"))??;
             self.replace(playlist, loaded_at)?;
         }
+    }
+
+    fn accept_segment(&mut self, body: Bytes) -> io::Result<Bytes> {
+        // FFmpeg probes and demuxes the continuous pipe, including timed ID3.
+        if body.is_empty() {
+            return Err(invalid("empty HLS media segment"));
+        }
+        self.next_sequence += 1;
+        Ok(body)
     }
 
     fn replace(&mut self, playlist: Media, loaded_at: Instant) -> io::Result<()> {
@@ -394,257 +395,3 @@ fn parse_media<'a>(lines: impl Iterator<Item = &'a str>, base: &Url) -> io::Resu
 
 #[cfg(test)]
 mod tests;
-
-mod segment {
-    use std::io;
-
-    use bytes::Bytes;
-
-    use super::super::audio::{adts_frame_len, id3_len};
-    use super::invalid;
-
-    const TS_PACKET: usize = 188;
-    const NULL_PID: u16 = 0x1fff;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Format {
-        Adts,
-        TransportStream,
-    }
-
-    pub(super) fn validate(bytes: Bytes) -> io::Result<(Format, Bytes)> {
-        if bytes.first() == Some(&0x47) {
-            check_transport_stream(&bytes).ok_or_else(|| {
-                invalid("unsupported HLS MPEG-TS segment (requires one clear ADTS AAC stream)")
-            })?;
-            return Ok((Format::TransportStream, bytes));
-        }
-        // Packed HLS audio can start with an ID3 timestamp. Don't forward metadata
-        // into the continuous byte stream; only complete ADTS frames are sent.
-        let offset =
-            id3_len(&bytes).ok_or_else(|| invalid("invalid HLS packed audio timestamp"))?;
-        let frames = bytes
-            .get(offset..)
-            .filter(|frames| complete_adts(frames).is_some())
-            .ok_or_else(|| invalid("HLS segment is not clear MPEG-TS or ADTS audio"))?;
-        Ok((Format::Adts, bytes.slice(offset..offset + frames.len())))
-    }
-
-    fn complete_adts(mut bytes: &[u8]) -> Option<()> {
-        if bytes.is_empty() {
-            return None;
-        }
-        while !bytes.is_empty() {
-            bytes = bytes.get(adts_frame_len(bytes)?..)?;
-        }
-        Some(())
-    }
-
-    fn check_transport_stream(bytes: &[u8]) -> Option<()> {
-        let (packets, remainder) = bytes.as_chunks::<TS_PACKET>();
-        if !remainder.is_empty() {
-            return None;
-        }
-        // Some live segments start with a complete AAC PES before the first
-        // PAT/PMT. Resolve the PIDs first, then validate from packet zero.
-        let pat = packets.iter().find(|packet| packet_pid(packet) == 0)?;
-        let (program, pmt_pid) = read_pat(psi(packet_payload(pat)?, payload_start(pat), 0)?)?;
-        let pmt = packets
-            .iter()
-            .find(|packet| packet_pid(packet) == pmt_pid)?;
-        let streams = read_pmt(
-            psi(packet_payload(pmt)?, payload_start(pmt), 2)?,
-            program,
-            pmt_pid,
-        )?;
-
-        let mut frames = Vec::new();
-        let mut remaining_pes = 0;
-        for packet in packets {
-            let pid = packet_pid(packet);
-            let start = payload_start(packet);
-            let payload = packet_payload(packet)?;
-            if pid == 0 {
-                if read_pat(psi(payload, start, 0)?)? != (program, pmt_pid) {
-                    return None;
-                }
-            } else if pid == pmt_pid {
-                if read_pmt(psi(payload, start, 2)?, program, pmt_pid)? != streams {
-                    return None;
-                }
-            } else if pid == streams.audio {
-                let payload = if start {
-                    if remaining_pes != 0 {
-                        return None;
-                    }
-                    let (size, data) = aac_pes(payload)?;
-                    remaining_pes = size;
-                    data
-                } else {
-                    payload
-                };
-                remaining_pes = remaining_pes.checked_sub(payload.len())?;
-                frames.extend_from_slice(payload);
-            } else if streams.id3 != Some(pid) && !matches!(pid, 0x11 | NULL_PID) {
-                return None;
-            }
-        }
-        if remaining_pes != 0 {
-            return None;
-        }
-        complete_adts(&frames)
-    }
-
-    fn packet_pid(packet: &[u8; TS_PACKET]) -> u16 {
-        u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
-    }
-
-    fn payload_start(packet: &[u8; TS_PACKET]) -> bool {
-        packet[1] & 0x40 != 0
-    }
-
-    fn packet_payload(packet: &[u8; TS_PACKET]) -> Option<&[u8]> {
-        if packet[0] != 0x47 || packet[1] & 0x80 != 0 || packet[3] & 0xc0 != 0 {
-            return None;
-        }
-        match (packet[3] >> 4) & 3 {
-            1 => Some(&packet[4..]),
-            2 if packet[4] == 183 => Some(&[]),
-            3 if packet[4] < 183 => Some(&packet[5 + usize::from(packet[4])..]),
-            _ => None,
-        }
-    }
-
-    fn aac_pes(payload: &[u8]) -> Option<(usize, &[u8])> {
-        // Check the actual AAC payload, not just the stream type advertised in
-        // the PMT. Only bounded audio PES packets with complete headers are used.
-        let [0, 0, 1, 0xc0..=0xdf, hi, lo, flags, _, header_len, ..] = payload else {
-            return None;
-        };
-        if flags & 0xf0 != 0x80 {
-            return None;
-        }
-        let header_len = usize::from(*header_len);
-        let data_len = usize::from(u16::from_be_bytes([*hi, *lo])).checked_sub(3 + header_len)?;
-        (data_len > 0).then_some((data_len, payload.get(9 + header_len..)?))
-    }
-
-    fn psi(payload: &[u8], start: bool, table_id: u8) -> Option<&[u8]> {
-        // The small program tables must fit into one packet in this
-        // subset. Reject partial sections and extra tables rather than guessing.
-        if !start || payload.first() != Some(&0) {
-            return None;
-        }
-        let section = &payload[1..];
-        if section.len() < 8 || section[0] != table_id || section[1] & 0xf0 != 0xb0 {
-            return None;
-        }
-        let len = 3 + usize::from(u16::from_be_bytes([section[1] & 0x0f, section[2]]));
-        if !(12..=section.len()).contains(&len)
-            || section[5] & 1 == 0
-            || section[6..8] != [0, 0]
-            || section[len..].iter().any(|&byte| byte != 0xff)
-            || crc32_mpeg(&section[..len]) != 0
-        {
-            return None;
-        }
-        // Exclude CRC, but keep the section header at its standard offsets.
-        Some(&section[..len - 4])
-    }
-
-    fn crc32_mpeg(bytes: &[u8]) -> u32 {
-        let mut crc = u32::MAX;
-        for &byte in bytes {
-            crc ^= u32::from(byte) << 24;
-            for _ in 0..8 {
-                crc = if crc & 0x8000_0000 != 0 {
-                    (crc << 1) ^ 0x04c1_1db7
-                } else {
-                    crc << 1
-                };
-            }
-        }
-        crc
-    }
-
-    fn read_pat(section: &[u8]) -> Option<(u16, u16)> {
-        // Version and current_next share byte 5; bytes 6–7 are section numbers.
-        let &[a, b, c, d] = section.get(8..)? else {
-            return None;
-        };
-        let program_number = u16::from_be_bytes([a, b]);
-        let pmt_pid = u16::from_be_bytes([c & 0x1f, d]);
-        (program_number != 0 && (0x20..NULL_PID).contains(&pmt_pid))
-            .then_some((program_number, pmt_pid))
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Streams {
-        audio: u16,
-        id3: Option<u16>,
-    }
-
-    fn read_pmt(section: &[u8], program: u16, pmt_pid: u16) -> Option<Streams> {
-        if section.len() < 12 || section[3..5] != program.to_be_bytes() {
-            return None;
-        }
-        let clock_pid = u16::from_be_bytes([section[8] & 0x1f, section[9]]);
-        let descriptors = u16::from_be_bytes([section[10] & 0x0f, section[11]]);
-        if descriptors != 0 {
-            return None;
-        }
-        let mut remaining = &section[12..];
-        let mut audio = None;
-        let mut id3 = None;
-        while !remaining.is_empty() {
-            let &[kind, a, b, c, d, ref rest @ ..] = remaining else {
-                return None;
-            };
-            let pid = u16::from_be_bytes([a & 0x1f, b]);
-            if !(0x20..NULL_PID).contains(&pid) || pid == pmt_pid {
-                return None;
-            }
-            let info_len = usize::from(u16::from_be_bytes([c & 0x0f, d]));
-            let (es_info, next) = rest.split_at_checked(info_len)?;
-            match kind {
-                0x0f if audio.is_none() && pid == clock_pid && audio_descriptors(es_info) => {
-                    audio = Some(pid);
-                }
-                0x15 if id3.is_none() && pid != clock_pid && id3_descriptor(es_info) => {
-                    id3 = Some(pid);
-                }
-                _ => return None,
-            }
-            remaining = next;
-        }
-        Some(Streams { audio: audio?, id3 })
-    }
-
-    fn id3_descriptor(bytes: &[u8]) -> bool {
-        // Metadata in PES (type 0x15) isn't necessarily ID3. Require a single
-        // metadata_descriptor naming ID3 for both application and format,
-        // without optional decoder configuration or DSM-CC data.
-        matches!(bytes, [0x26, 13, identifiers @ .., _, 0x0f] if identifiers == b"\xff\xffID3 \xffID3 ")
-    }
-
-    fn audio_descriptors(mut bytes: &[u8]) -> bool {
-        while let [tag, len, rest @ ..] = bytes {
-            let Some((data, next)) = rest.split_at_checked(usize::from(*len)) else {
-                return false;
-            };
-            match (tag, data) {
-                (0x0a, [_, _, _, _]) | (0x52, [_]) => {} // language or stream identifier
-                // BBC Radio 1 signals its maximum bitrate on the AAC stream.
-                // Check the reserved bits; the bitrate is informational only.
-                (0x0e, [first, _, _]) if first & 0xc0 == 0xc0 => {}
-                _ => return false,
-            }
-            bytes = next;
-        }
-        bytes.is_empty()
-    }
-
-    #[cfg(test)]
-    #[path = "segment_tests.rs"]
-    mod tests;
-}

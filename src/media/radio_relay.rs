@@ -125,10 +125,23 @@ fn radio_ffmpeg() -> io::Result<&'static Path> {
 }
 
 fn radio_command(ffmpeg: &Path) -> Command {
-    let mut cmd = radio_pipe_command(ffmpeg, "aac,mpegts");
-    // The MPEG-TS input may carry timed ID3; map only its AAC audio.
+    let mut cmd = radio_pipe_command(ffmpeg, "aac,mpegts", Some("aac"));
+    // Select one required audio stream, never timed ID3. The probe whitelist
+    // restricts decoders, not stream copy: also require the AAC-only bitstream
+    // filter before the ADTS muxer. Neither stage re-encodes AAC payloads.
     map_ffmpeg_audio(&mut cmd, "1");
-    cmd.args(["-c:a", "copy", "-f", "adts", "pipe:1"]);
+    cmd.args([
+        "-xerror",
+        "-abort_on",
+        "empty_output",
+        "-bsf:a",
+        "aac_adtstoasc",
+        "-c:a",
+        "copy",
+        "-f",
+        "adts",
+        "pipe:1",
+    ]);
     cmd
 }
 
@@ -138,7 +151,7 @@ fn radio_transcode_command(
     container: &str,
     spec: &TranscodeSpec,
 ) -> Command {
-    let mut cmd = radio_pipe_command(ffmpeg, demuxer);
+    let mut cmd = radio_pipe_command(ffmpeg, demuxer, None);
     map_ffmpeg_audio(&mut cmd, "1");
     cmd.args(&spec.filter_args)
         .args(&spec.codec_args)
@@ -153,8 +166,11 @@ fn radio_transcode_command(
     cmd
 }
 
-fn radio_pipe_command(ffmpeg: &Path, demuxers: &str) -> Command {
+fn radio_pipe_command(ffmpeg: &Path, demuxers: &str, codec_whitelist: Option<&str>) -> Command {
     let mut cmd = ffmpeg_command(ffmpeg);
+    if let Some(codecs) = codec_whitelist {
+        cmd.args(["-codec_whitelist", codecs]);
+    }
     // Rust handles all network requests and validates the audio input.
     cmd.stdin(Stdio::piped()).args([
         "-protocol_whitelist",

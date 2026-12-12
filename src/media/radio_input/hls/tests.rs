@@ -241,3 +241,26 @@ fn reject_invalid_station_metadata() {
         );
     }
 }
+
+#[test]
+fn segments_are_forwarded_intact_including_packed_audio_metadata() {
+    let mut live = Live::new(Url::parse(BASE).unwrap(), media(100, 2), Instant::now());
+    for timestamp in [0u64, 90_000] {
+        let mut bytes = b"ID3\x04\0\0\0\0\0\x3fPRIV\0\0\0\x35\0\0com.apple.streaming.transportStreamTimestamp\0".to_vec();
+        bytes.extend(timestamp.to_be_bytes());
+        bytes.extend([0xff, 0xf1, 0x50, 0x80, 0x01, 0x1f, 0xfc, 0]);
+        let body = Bytes::from(bytes);
+        assert_eq!(live.accept_segment(body.clone()).unwrap(), body);
+    }
+    assert_eq!(live.next_sequence, 102);
+}
+
+#[test]
+fn empty_segment_does_not_advance_the_cursor() {
+    let mut live = Live::new(Url::parse(BASE).unwrap(), media(100, 1), Instant::now());
+    assert_eq!(
+        live.accept_segment(Bytes::new()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(live.next_sequence, 100);
+}
