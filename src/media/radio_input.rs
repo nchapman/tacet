@@ -363,6 +363,16 @@ async fn get_with_redirects(mut url: Url) -> io::Result<Response> {
     unreachable!("the final hop cannot redirect")
 }
 
+fn station_request(client: &reqwest::Client, url: &Url) -> reqwest::RequestBuilder {
+    client
+        .get(url.clone())
+        .header(
+            header::USER_AGENT,
+            concat!("tacet/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(header::ACCEPT_ENCODING, "identity")
+}
+
 async fn get_hop(url: &Url) -> io::Result<Response> {
     let port = url
         .port_or_known_default()
@@ -400,11 +410,10 @@ async fn get_hop(url: &Url) -> io::Result<Response> {
         Host::Ipv4(ip) => checked_answers([SocketAddr::new(ip.into(), port)])?,
         Host::Ipv6(ip) => checked_answers([SocketAddr::new(ip.into(), port)])?,
     };
-    let response = client
+    let client = client
         .build()
-        .map_err(|_| io::Error::other("radio HTTP client initialization failed"))?
-        .get(url.clone())
-        .header(header::ACCEPT_ENCODING, "identity")
+        .map_err(|_| io::Error::other("radio HTTP client initialization failed"))?;
+    let response = station_request(&client, url)
         .send()
         .await
         .map_err(|err| http_error(&err, "radio HTTP request failed"))?;

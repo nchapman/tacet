@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn station_requests_identify_the_player_to_stream_hosts() {
+    let url = Url::parse("https://radio.example.org/live").unwrap();
+    let request = station_request(&reqwest::Client::new(), &url)
+        .build()
+        .unwrap();
+    assert_eq!(
+        request
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok()),
+        Some(concat!("tacet/", env!("CARGO_PKG_VERSION")))
+    );
+}
+
+#[test]
 fn radio_urls_require_public_http_and_no_userinfo_or_control_characters() {
     for url in [
         "file:///tmp/audio",

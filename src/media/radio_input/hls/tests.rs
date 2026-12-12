@@ -190,3 +190,54 @@ fn validate_ignored_timing_tags() {
         .is_ok()
     );
 }
+
+#[test]
+fn station_metadata_discontinuity_baseline_is_not_a_media_sequence() {
+    let playlist = |baseline| {
+        let Playlist::Media(media) = parse(&format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:7\n#EXT-X-MEDIA-SEQUENCE:2696583\n#EXT-X-DISCONTINUITY-SEQUENCE:{baseline}\n#EXTINF:5.991,\na.ts\n"
+        )).unwrap() else { panic!("expected media playlist") };
+        media
+    };
+    let now = Instant::now();
+    for baseline in [0, 94] {
+        let mut live = Live::new(Url::parse(BASE).unwrap(), playlist(baseline), now);
+        assert_eq!(live.next_sequence, 2696583);
+        live.replace(playlist(baseline), now).unwrap();
+        assert!(live.replace(playlist(baseline + 1), now).is_err());
+    }
+}
+
+#[test]
+fn station_metadata_fine_music_cache_hint_and_basic_timezone() {
+    assert!(
+        parse(concat!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ALLOW-CACHE:NO\n#EXT-X-TARGETDURATION:10\n",
+            "#EXTINF:10.007800,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-12T05:39:53.686+0200\na.ts\n",
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn reject_invalid_station_metadata() {
+    for tags in [
+        "#EXT-X-DISCONTINUITY-SEQUENCE:+1",
+        "#EXT-X-DISCONTINUITY-SEQUENCE:18446744073709551616",
+        "#EXT-X-DISCONTINUITY-SEQUENCE:0\n#EXT-X-DISCONTINUITY-SEQUENCE:0",
+        "#EXTINF:1,\na.ts\n#EXT-X-DISCONTINUITY-SEQUENCE:1",
+        "#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXT-X-DISCONTINUITY",
+        "#EXT-X-ALLOW-CACHE:maybe",
+        "#EXT-X-ALLOW-CACHE:NO\n#EXT-X-ALLOW-CACHE:YES",
+        "#EXT-X-PROGRAM-DATE-TIME:2026-12-12T05:39:53.686+0270",
+        "#EXT-X-PROGRAM-DATE-TIME:2026-12-12T05:39:53.686+020",
+    ] {
+        assert!(
+            parse(&format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n{tags}\n#EXTINF:6,\na.ts\n"
+            ))
+            .is_err(),
+            "accepted {tags}"
+        );
+    }
+}

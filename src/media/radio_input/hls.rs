@@ -117,6 +117,9 @@ impl Live {
         if playlist.target != self.playlist.target {
             return Err(invalid("HLS target duration changed"));
         }
+        if playlist.discontinuity_sequence != self.playlist.discontinuity_sequence {
+            return Err(invalid("HLS discontinuity sequence changed"));
+        }
         if playlist.first < self.playlist.first || playlist.end() < self.playlist.end() {
             return Err(invalid("HLS media sequence went backwards"));
         }
@@ -136,6 +139,7 @@ enum Playlist {
 }
 
 struct Media {
+    discontinuity_sequence: u64,
     first: u64,
     target: Duration,
     segments: Vec<Url>,
@@ -265,7 +269,30 @@ fn check_variant_attributes(attributes: &str) -> io::Result<()> {
     Ok(())
 }
 
+// HLS decimal-integer is one to twenty ASCII digits in the u64 range.
+fn decimal_integer(value: &str) -> Option<u64> {
+    if value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn valid_program_time(value: &str) -> bool {
+    if chrono::DateTime::parse_from_rfc3339(value).is_ok() {
+        return true;
+    }
+    // Some ISO 8601 timestamps use +hhmm instead of RFC 3339's +hh:mm.
+    let Some((stamp, zone)) = value.split_at_checked(value.len().saturating_sub(5)) else {
+        return false;
+    };
+    matches!(zone.as_bytes(), [b'+' | b'-', digits @ ..] if digits.len() == 4 && digits.iter().all(u8::is_ascii_digit))
+        && chrono::DateTime::parse_from_rfc3339(&format!("{stamp}{}:{}", &zone[..3], &zone[3..]))
+            .is_ok()
+}
+
 fn parse_media<'a>(lines: impl Iterator<Item = &'a str>, base: &Url) -> io::Result<Media> {
+    let mut discontinuity_sequence = None;
+    let mut cache_hint_seen = false;
     let mut first = None;
     let mut target = None;
     let mut pending_segment = false;
@@ -299,6 +326,20 @@ fn parse_media<'a>(lines: impl Iterator<Item = &'a str>, base: &Url) -> io::Resu
                     .parse::<u64>()
                     .map_err(|_| invalid("invalid HLS media sequence"))?,
             );
+        } else if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+            if discontinuity_sequence.is_some() || !segments.is_empty() || pending_segment {
+                return Err(invalid("invalid HLS discontinuity sequence"));
+            }
+            discontinuity_sequence = Some(
+                decimal_integer(value)
+                    .ok_or_else(|| invalid("invalid HLS discontinuity sequence"))?,
+            );
+        } else if matches!(line, "#EXT-X-ALLOW-CACHE:YES" | "#EXT-X-ALLOW-CACHE:NO") {
+            // A legacy cache permission; we never cache segments for replay.
+            if cache_hint_seen || !segments.is_empty() || pending_segment {
+                return Err(invalid("invalid HLS cache hint"));
+            }
+            cache_hint_seen = true;
         } else if let Some(value) = line.strip_prefix("#EXTINF:") {
             let limit = target.ok_or_else(|| invalid("missing HLS target duration"))?;
             let duration = value.split_once(',').map(|(value, _)| value);
@@ -311,7 +352,7 @@ fn parse_media<'a>(lines: impl Iterator<Item = &'a str>, base: &Url) -> io::Resu
             }
             pending_segment = true;
         } else if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
-            if pending_program_time || chrono::DateTime::parse_from_rfc3339(value).is_err() {
+            if pending_program_time || !valid_program_time(value) {
                 return Err(invalid("invalid HLS program date/time"));
             }
             // The timestamp annotates the next segment; sequence numbers drive playback.
@@ -343,6 +384,7 @@ fn parse_media<'a>(lines: impl Iterator<Item = &'a str>, base: &Url) -> io::Resu
         return Err(invalid("invalid HLS segment list"));
     }
     Ok(Media {
+        discontinuity_sequence: discontinuity_sequence.unwrap_or(0),
         first,
         target: target.ok_or_else(|| invalid("missing HLS target duration"))?,
         segments,

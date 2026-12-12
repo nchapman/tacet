@@ -58,17 +58,7 @@ impl Format {
                 bytes
             };
         Some(match self {
-            Self::Mpeg => {
-                let &[a, b, c, ..] = bytes.get(..4)? else {
-                    unreachable!()
-                };
-                a == 0xff
-                    && b & 0xe0 == 0xe0
-                    && b & 0x18 != 0x08
-                    && b & 0x06 != 0
-                    && !matches!(c >> 4, 0 | 15)
-                    && c & 0x0c != 0x0c
-            }
+            Self::Mpeg => mpeg_frame_len(bytes.get(..4)?).is_some(),
             Self::Aac => adts_frame_len(bytes.get(..7)?).is_some(),
             Self::Mp4 => {
                 let size = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
@@ -97,6 +87,78 @@ impl Format {
             }
         })
     }
+}
+
+// ISO MPEG audio bitrate indices 1..=14, in kbit/s. Free-format (0)
+// has no header-declared frame size and cannot verify a successor.
+fn mpeg_frame_len(header: &[u8]) -> Option<usize> {
+    let &[0xff, flags, rate, _] = header else {
+        return None;
+    };
+    if flags & 0xe0 != 0xe0 || !matches!(rate >> 4, 1..=14) {
+        return None;
+    }
+    let divisor = match (flags >> 3) & 3 {
+        3 => 1, // MPEG-1
+        2 => 2, // MPEG-2
+        0 => 4, // MPEG-2.5
+        _ => return None,
+    };
+    let hz = [44100, 48000, 32000].get(usize::from((rate >> 2) & 3))? / divisor;
+    let layer = (flags >> 1) & 3;
+    let rates = match (divisor, layer) {
+        (1, 3) => [
+            32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+        ],
+        (1, 2) => [
+            32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+        ],
+        (1, 1) => [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ],
+        (_, 3) => [
+            32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+        ],
+        (_, 1 | 2) => [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+        _ => return None,
+    };
+    let bps = rates[usize::from(rate >> 4) - 1] * 1000;
+    let padding = usize::from((rate >> 1) & 1);
+    Some(match layer {
+        3 => (12 * bps / hz + padding) * 4, // Layer I uses four-byte slots.
+        1 if divisor != 1 => 72 * bps / hz + padding,
+        _ => 144 * bps / hz + padding,
+    })
+}
+
+fn find_mpeg_boundary(bytes: &[u8], cursor: &mut usize) -> io::Result<Option<usize>> {
+    // A partial frame is shorter than the largest supported frame: padded
+    // MPEG-2.5 Layer II at 160 kbit/s and 8 kHz (2881 bytes).
+    while *cursor < 2881 {
+        let start = *cursor;
+        let mut pos = start;
+        for index in 0..3 {
+            let Some(header) = bytes.get(pos..pos + 4) else {
+                return Ok(None);
+            };
+            let Some(len) = mpeg_frame_len(header) else {
+                break;
+            };
+            // Version, layer, and sample rate must agree; bitrate, padding,
+            // CRC protection, and stereo mode may change between frames.
+            if header[1] & 0x1e != bytes[start + 1] & 0x1e
+                || header[2] & 0x0c != bytes[start + 2] & 0x0c
+            {
+                break;
+            }
+            if index == 2 {
+                return Ok(Some(start));
+            }
+            pos += len;
+        }
+        *cursor += 1;
+    }
+    Err(invalid("no MPEG frame boundary in upstream radio audio"))
 }
 
 // An Icecast listener can join inside an ADTS frame. Only discard bytes when
@@ -149,6 +211,11 @@ pub(super) async fn open(mut response: Response, expected: Format) -> io::Result
         prefix.extend_from_slice(&chunk[..take]);
         match expected.matches_prefix(&prefix) {
             Some(true) => break (0, chunk.slice(take..)),
+            Some(false) if expected == Format::Mpeg && !prefix.starts_with(b"ID3") => {
+                if let Some(offset) = find_mpeg_boundary(&prefix, &mut sync_cursor)? {
+                    break (offset, chunk.slice(take..));
+                }
+            }
             Some(false) if expected == Format::Aac && !prefix.starts_with(b"ID3") => {
                 if let Some(offset) = find_adts_boundary(&prefix, &mut sync_cursor)? {
                     break (offset, chunk.slice(take..));
@@ -226,3 +293,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mpeg_tests.rs"]
+mod mpeg_tests;
