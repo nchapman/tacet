@@ -192,6 +192,12 @@ fn timed_out(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, message)
 }
 
+/// The single constructor for a non-2xx upstream status. `hls::upstream_status`
+/// parses this exact format to classify retries, so it must live in one place.
+fn upstream_http_error(status: StatusCode) -> io::Error {
+    io::Error::other(format!("radio upstream HTTP {status}"))
+}
+
 fn http_error(err: &reqwest::Error, message: &'static str) -> io::Error {
     // reqwest errors can include the full (possibly signed) upstream URL.
     if err.is_timeout() {
@@ -377,7 +383,7 @@ async fn get_with_redirects(mut url: Url) -> io::Result<Response> {
             status if status.is_redirection() => {
                 return Err(invalid("unsupported or excessive radio redirects"));
             }
-            status => return Err(io::Error::other(format!("radio upstream HTTP {status}"))),
+            status => return Err(upstream_http_error(status)),
         }
     }
     unreachable!("the final hop cannot redirect")
@@ -456,12 +462,14 @@ type ReopenFetch =
     Arc<dyn Fn(Url) -> Pin<Box<dyn Future<Output = io::Result<Response>> + Send>> + Send + Sync>;
 
 /// Reopen accounting for one recovery episode. `attempts` counts guarded opens
-/// since the last healthy reset, `window_start` bounds the episode's wall time,
-/// and `epoch_start` tracks the current healthy run for the budget reset.
+/// since the last healthy reset and `window_start` bounds the episode's wall
+/// time. `healthy_since` marks the start of the current continuous-audio run;
+/// it is cleared whenever recovery begins so outage and reopen time never
+/// count toward the healthy-run reset.
 struct ReopenBudget {
     attempts: u32,
     window_start: Option<Instant>,
-    epoch_start: Instant,
+    healthy_since: Option<Instant>,
 }
 
 impl ReopenBudget {
@@ -469,17 +477,27 @@ impl ReopenBudget {
         Self {
             attempts: 0,
             window_start: None,
-            epoch_start: Instant::now(),
+            healthy_since: None,
         }
+    }
+
+    // A failure or premature end breaks the healthy run: the reset clock must
+    // restart from the next audio actually delivered, not from now.
+    fn note_interruption(&mut self) {
+        self.healthy_since = None;
     }
 
     // ~30s of continuous audio restores a full budget so occasional station
     // restarts survive long sessions.
     fn on_audio(&mut self, now: Instant) {
-        if now.duration_since(self.epoch_start) >= AUDIO_BUDGET_RESET {
-            self.epoch_start = now;
-            self.attempts = 0;
-            self.window_start = None;
+        match self.healthy_since {
+            None => self.healthy_since = Some(now),
+            Some(start) if now.duration_since(start) >= AUDIO_BUDGET_RESET => {
+                self.healthy_since = Some(now);
+                self.attempts = 0;
+                self.window_start = None;
+            }
+            Some(_) => {}
         }
     }
 
@@ -515,6 +533,7 @@ struct RecoveringAudio {
 impl RecoveringAudio {
     // Starts the next guarded reopen if the episode budget still allows one.
     fn begin_recovery(&mut self) -> bool {
+        self.budget.note_interruption();
         if !self.budget.allow(Instant::now()) {
             return false;
         }

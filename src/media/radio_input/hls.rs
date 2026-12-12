@@ -206,14 +206,10 @@ impl Live {
                     return self.accept_segment(body).map(Some);
                 }
                 // The segment expired (404/410). Reload the playlist and rebase
-                // to the live edge; never replay the missing segment. Throttle
-                // before retrying: when the playlist has not slid yet, the
-                // cursor stays on the same gone segment and an unthrottled
-                // loop would burst requests against a CDN with eviction lag.
-                // Rebase to the live edge and check whether the cursor left the
-                // missing sequence. If the playlist has not slid yet the cursor
-                // stays put; throttle before refetching instead of bursting the
-                // same gone URL against a CDN with eviction lag.
+                // to the live edge; never replay the missing segment. When the
+                // playlist has not slid yet the cursor stays on the same gone
+                // sequence, so throttle before refetching instead of bursting
+                // the same URL against a CDN with eviction lag.
                 let advanced_before = self.next_sequence;
                 let (playlist, loaded_at) =
                     reload_media(&self.url, deadline, backoff, fetch).await?;

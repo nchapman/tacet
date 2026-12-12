@@ -1,3 +1,4 @@
+use super::super::upstream_http_error;
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,9 +39,9 @@ fn media_with(first: u64, count: usize, target: u64, discontinuity: u64) -> Medi
     media
 }
 
-// Mirrors the non-2xx error produced by radio_input::get_with_redirects.
+// The non-2xx error produced by radio_input::get_with_redirects.
 fn http_status_error(status: StatusCode) -> io::Error {
-    io::Error::other(format!("radio upstream HTTP {status}"))
+    upstream_http_error(status)
 }
 
 #[test]
@@ -501,7 +502,7 @@ async fn segment_gone_reloads_playlist_and_rebases_without_replay() {
     assert!(playlist_hits.load(Ordering::SeqCst) >= 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stuck_gone_segment_throttles_instead_of_bursting() {
     // The playlist keeps listing the same gone segment (CDN eviction lag):
     // the live loop must hold off between attempts instead of refetching in a

@@ -642,7 +642,7 @@ fn reopen_budget_resets_after_a_healthy_run() {
     let mut budget = ReopenBudget {
         attempts: 0,
         window_start: None,
-        epoch_start: t0,
+        healthy_since: Some(t0),
     };
     assert!(budget.allow(t0));
     assert!(budget.allow(t0));
@@ -661,7 +661,7 @@ fn reopen_budget_is_bounded_by_attempts_and_wall_time() {
     let mut budget = ReopenBudget {
         attempts: 0,
         window_start: None,
-        epoch_start: t0,
+        healthy_since: Some(t0),
     };
     for _ in 0..MAX_REOPENS {
         assert!(budget.allow(t0));
@@ -671,7 +671,44 @@ fn reopen_budget_is_bounded_by_attempts_and_wall_time() {
     let mut budget = ReopenBudget {
         attempts: 0,
         window_start: Some(t0),
-        epoch_start: t0,
+        healthy_since: Some(t0),
     };
     assert!(!budget.allow(t0 + REOPEN_WINDOW + Duration::from_secs(1)));
+}
+
+#[test]
+fn reopen_budget_does_not_count_outage_time_toward_reset() {
+    let t0 = Instant::now();
+    let mut budget = ReopenBudget::new();
+    budget.on_audio(t0);
+    budget.allow(t0 + Duration::from_secs(20));
+    // A failure at t=20 breaks the healthy run; audio resumes at t=25.
+    budget.note_interruption();
+    budget.on_audio(t0 + Duration::from_secs(25));
+    // At t=30 only ~5s of post-recovery audio has flowed: no reset yet.
+    budget.on_audio(t0 + Duration::from_secs(30));
+    assert_eq!(budget.attempts, 1);
+    // 30s after audio actually resumed (t=55) the budget resets.
+    budget.on_audio(t0 + Duration::from_secs(55));
+    assert_eq!(budget.attempts, 0);
+}
+
+#[test]
+fn reopen_budget_trickle_of_slow_reopens_stays_bounded() {
+    let t0 = Instant::now();
+    let mut budget = ReopenBudget::new();
+    // A station where each reopen is slow (~30s), yields one chunk, then EOFs.
+    // Outage and reopen time must not count toward the healthy-run reset, or
+    // the budget would restore every cycle and reopens would be unbounded.
+    let mut denied = false;
+    for cycle in 0..10u64 {
+        let now = t0 + Duration::from_secs(30 * (cycle + 1));
+        budget.note_interruption();
+        if !budget.allow(now) {
+            denied = true;
+            break;
+        }
+        budget.on_audio(now);
+    }
+    assert!(denied, "a trickle of slow reopens must stay bounded");
 }
