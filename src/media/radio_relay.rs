@@ -1,6 +1,9 @@
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -29,6 +32,13 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 // Let the HLS input deadline fire first, with headroom for FFmpeg to produce output.
 const HLS_IDLE_TIMEOUT: Duration = Duration::from_secs(HLS_SEGMENT_TIMEOUT.as_secs() + 5);
 const OUTPUT_CHUNK: usize = 4096;
+// One episode of HLS reconnects shares a bounded wall-time budget. A healthy
+// run at least this long starts a fresh budget; at most this many guarded
+// reopens are attempted per budget. Each reopened attempt's wait for first
+// audio is reserved against the budget, so the episode total never exceeds it.
+const HLS_RECONNECT_BUDGET: Duration = Duration::from_secs(60);
+const HLS_GOOD_AUDIO_RESET: Duration = Duration::from_secs(30);
+const HLS_MAX_RECONNECTS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RadioRelayKind {
@@ -44,15 +54,18 @@ pub fn radio_hls_available() -> bool {
 
 /// Delivers live radio without seeking or caching. Direct and playlist-resolved
 /// audio pass through unchanged; HLS AAC is remuxed into a continuous ADTS stream.
-/// Opening the body waits for audio so startup failures can be reported as HTTP errors.
+/// Opening the body waits for audio so startup failures can be reported as HTTP
+/// errors. HLS streams that fail mid-stream reopen a whole fresh input within a
+/// bounded budget while the client's response body stays open.
 pub async fn relay_radio(url: &str, kind: RadioRelayKind, mime: &str) -> io::Result<Body> {
-    let (kind, cmd, idle_timeout) = match kind {
-        RadioRelayKind::Audio => (RadioInputKind::Audio, None, IDLE_TIMEOUT),
-        RadioRelayKind::Playlist => (RadioInputKind::Playlist, None, IDLE_TIMEOUT),
+    let (kind, cmd, idle_timeout, reopen) = match kind {
+        RadioRelayKind::Audio => (RadioInputKind::Audio, None, IDLE_TIMEOUT, None),
+        RadioRelayKind::Playlist => (RadioInputKind::Playlist, None, IDLE_TIMEOUT, None),
         RadioRelayKind::Hls => (
             RadioInputKind::Hls,
             Some(radio_command(radio_ffmpeg()?)),
             HLS_IDLE_TIMEOUT,
+            Some(hls_reopen(url, mime)),
         ),
     };
     let permit = listener_permit()?;
@@ -60,7 +73,71 @@ pub async fn relay_radio(url: &str, kind: RadioRelayKind, mime: &str) -> io::Res
     let input = timeout_at(deadline, radio_input::open(url, kind, mime))
         .await
         .map_err(|_| timed_out("radio input timed out opening the station"))??;
-    start_relay(cmd, input, permit, deadline, idle_timeout).await
+    start_relay(cmd, input, permit, deadline, idle_timeout, reopen).await
+}
+
+/// A fresh guarded HLS input open, boxed so the relay worker can own it.
+type HlsOpenFuture = Pin<Box<dyn Future<Output = io::Result<RadioInput>> + Send>>;
+type HlsOpen = Box<dyn Fn() -> HlsOpenFuture + Send>;
+
+/// Rebuilds the FFmpeg command and reopens a whole fresh HLS input (a new
+/// playlist from the original station URL at the live edge) for each attempt.
+/// Every reopen runs the same guarded validation as the initial open.
+struct HlsReopen {
+    command: Box<dyn Fn() -> io::Result<Command> + Send>,
+    open: HlsOpen,
+}
+
+fn hls_reopen(url: &str, mime: &str) -> HlsReopen {
+    let (open_url, open_mime) = (url.to_owned(), mime.to_owned());
+    HlsReopen {
+        command: Box::new(|| -> io::Result<Command> { Ok(radio_command(radio_ffmpeg()?)) }),
+        open: Box::new(move || -> HlsOpenFuture {
+            let (url, mime) = (open_url.clone(), open_mime.clone());
+            Box::pin(async move { radio_input::open(&url, RadioInputKind::Hls, &mime).await })
+        }),
+    }
+}
+
+/// Records when a relay attempt first delivers audio to the client, so the HLS
+/// reopen loop can tell startup failures (no audio yet) from mid-stream ones
+/// and measure how long a reconnect took to resume audio.
+struct Pulse {
+    /// True once any attempt has delivered audio; never cleared.
+    started: AtomicBool,
+    /// Nanos since `epoch` of the current attempt's first audio; 0 before it.
+    first_at: AtomicU64,
+    epoch: Instant,
+}
+
+impl Pulse {
+    fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            first_at: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    fn begin_attempt(&self) {
+        self.first_at.store(0, Ordering::Release);
+    }
+
+    fn mark(&self) {
+        self.started.store(true, Ordering::Release);
+        self.first_at
+            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
+    }
+
+    fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// When the current attempt first delivered audio, if it did.
+    fn first_audio(&self) -> Option<Instant> {
+        let nanos = self.first_at.load(Ordering::Acquire);
+        (nanos != 0).then(|| self.epoch + Duration::from_nanos(nanos))
+    }
 }
 
 fn radio_transcode_container(container: &str) -> bool {
@@ -106,7 +183,7 @@ pub(crate) async fn relay_radio_transcoded(
         })?;
     let spec = build_lossy_spec(quality.as_str(), target, container, false, info);
     let cmd = radio_transcode_command(path, demuxer, container, &spec);
-    start_relay(Some(cmd), input, permit, deadline, IDLE_TIMEOUT).await
+    start_relay(Some(cmd), input, permit, deadline, IDLE_TIMEOUT, None).await
 }
 
 fn listener_permit() -> io::Result<OwnedSemaphorePermit> {
@@ -193,18 +270,27 @@ async fn start_relay(
     permit: OwnedSemaphorePermit,
     deadline: Instant,
     idle_timeout: Duration,
+    reopen: Option<HlsReopen>,
 ) -> io::Result<Body> {
     let (tx, mut rx) = mpsc::channel(1);
     let (finished, result) = oneshot::channel();
     tokio::spawn(async move {
-        let end = match cmd {
-            Some(cmd) => relay_ffmpeg(cmd, input, &tx, deadline, idle_timeout).await,
-            None => tokio::select! {
-                biased;
-                _ = tx.closed() => Ok(()),
-                end = relay_output(input, &tx, deadline, idle_timeout) => end,
+        let pulse = Pulse::new();
+        let end = match reopen {
+            Some(reopen) => {
+                let cmd = cmd.expect("HLS relay always carries a command");
+                hls_session(reopen, cmd, input, &tx, deadline, idle_timeout, &pulse).await
+            }
+            None => match cmd {
+                Some(cmd) => relay_ffmpeg(cmd, input, &tx, deadline, idle_timeout, &pulse).await,
+                None => tokio::select! {
+                    biased;
+                    _ = tx.closed() => Ok(()),
+                    end = relay_output(input, &tx, deadline, idle_timeout, &pulse) => end,
+                },
             },
         };
+        // One listener slot spans the whole session, including every restart.
         drop(permit);
         let _ = finished.send(end);
     });
@@ -225,12 +311,116 @@ async fn start_relay(
     ))
 }
 
+/// Streams one HLS relay session. Only the input and FFmpeg child are replaced
+/// on restart; the client's response body stays the same. Restarts happen only
+/// after audio started, never on client disconnect or permanent validation
+/// failures, and stop once the episode's reconnect budget is exhausted.
+async fn hls_session(
+    reopen: HlsReopen,
+    cmd: Command,
+    mut input: RadioInput,
+    tx: &mpsc::Sender<Bytes>,
+    startup: Instant,
+    idle_timeout: Duration,
+    pulse: &Pulse,
+) -> io::Result<()> {
+    let mut cmd = Some(cmd);
+    let mut deadline = startup;
+    // One episode's reconnect accounting: wall time spent reopening, guarded
+    // opens attempted, and when audio last resumed after a restart.
+    let mut spent = Duration::ZERO;
+    let mut attempts = 0usize;
+    let mut resumed: Option<Instant> = None;
+    // Completion of the guarded open that started the current attempt; its
+    // first-audio reservation stays charged until the attempt settles.
+    let mut window: Option<Instant> = None;
+    loop {
+        pulse.begin_attempt();
+        let end = relay_ffmpeg(
+            cmd.take().expect("HLS relay command"),
+            input,
+            tx,
+            deadline,
+            idle_timeout,
+            pulse,
+        )
+        .await;
+        let now = Instant::now();
+        let audio = pulse.first_audio();
+        if let Some(start) = window.take() {
+            // A reconnect ends when audio resumes (or the attempt fails);
+            // refund the reservation for the time actually used.
+            let used = audio
+                .map_or(now, |at| at.max(start))
+                .saturating_duration_since(start)
+                .min(STARTUP_TIMEOUT);
+            spent = spent.saturating_sub(STARTUP_TIMEOUT - used);
+        }
+        if let Some(at) = audio {
+            resumed = Some(at);
+        }
+        match end {
+            // Client disconnect or a clean end of stream: the body simply ends.
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !pulse.started() {
+                    // Nothing was ever delivered: a startup failure for HTTP.
+                    return Err(err);
+                }
+                if err.kind() == io::ErrorKind::InvalidData {
+                    // Permanent validation failures never reopen.
+                    return Err(err);
+                }
+                if resumed.is_some_and(|at| now.duration_since(at) >= HLS_GOOD_AUDIO_RESET) {
+                    // A long healthy run starts a fresh reconnect budget.
+                    spent = Duration::ZERO;
+                    attempts = 0;
+                }
+                let fresh = loop {
+                    let remaining = HLS_RECONNECT_BUDGET.saturating_sub(spent);
+                    if attempts >= HLS_MAX_RECONNECTS || remaining <= STARTUP_TIMEOUT {
+                        return Err(err);
+                    }
+                    attempts += 1;
+                    let open_start = Instant::now();
+                    let opened = timeout(remaining - STARTUP_TIMEOUT, (reopen.open)()).await;
+                    spent += open_start.elapsed();
+                    match opened {
+                        Err(_) => {
+                            return Err(timed_out("radio relay timed out reopening the station"));
+                        }
+                        Ok(Err(open_err)) if open_err.kind() == io::ErrorKind::InvalidData => {
+                            return Err(open_err);
+                        }
+                        // Transient open failures retry within the budget.
+                        Ok(Err(_)) => continue,
+                        Ok(Ok(fresh)) => break fresh,
+                    }
+                };
+                if tx.is_closed() {
+                    // The client left while we were reopening.
+                    return Ok(());
+                }
+                input = fresh;
+                cmd = Some((reopen.command)()?);
+                let start = Instant::now();
+                window = Some(start);
+                // Reserve the worst-case wait for the reopened attempt's first
+                // audio so the episode total stays within the budget.
+                spent += STARTUP_TIMEOUT;
+                deadline = start + STARTUP_TIMEOUT;
+            }
+        }
+    }
+}
+
 async fn relay_ffmpeg(
     mut cmd: Command,
     input: RadioInput,
     tx: &mpsc::Sender<Bytes>,
     deadline: Instant,
     idle_timeout: Duration,
+    pulse: &Pulse,
 ) -> io::Result<()> {
     let mut child = cmd.spawn()?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -243,7 +433,7 @@ async fn relay_ffmpeg(
         biased;
         _ = tx.closed() => Ok(()),
         end = async {
-            relay_output(output, tx, deadline, idle_timeout).await?;
+            relay_output(output, tx, deadline, idle_timeout, pulse).await?;
             let status = timeout(IDLE_TIMEOUT, child.wait())
                 .await
                 .map_err(|_| timed_out("radio relay FFmpeg did not exit after closing its output"))??;
@@ -283,6 +473,7 @@ async fn relay_output(
     tx: &mpsc::Sender<Bytes>,
     deadline: Instant,
     idle_timeout: Duration,
+    pulse: &Pulse,
 ) -> io::Result<()> {
     let mut input = input.filter(|chunk| future::ready(!matches!(chunk, Ok(b) if b.is_empty())));
     let first = timeout_at(deadline, input.next())
@@ -292,6 +483,7 @@ async fn relay_output(
     if tx.send(first).await.is_err() {
         return Ok(());
     }
+    pulse.mark();
 
     loop {
         // Don't read until there is room for a chunk. A stalled client and a

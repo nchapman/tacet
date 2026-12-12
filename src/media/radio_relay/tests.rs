@@ -23,6 +23,7 @@ async fn direct_audio_is_unchanged() {
         slots.clone().try_acquire_owned().unwrap(),
         Instant::now() + STARTUP_TIMEOUT,
         IDLE_TIMEOUT,
+        None,
     )
     .await
     .unwrap();
@@ -43,6 +44,7 @@ async fn direct_audio_reports_startup_failure() {
         slots.clone().try_acquire_owned().unwrap(),
         Instant::now() + STARTUP_TIMEOUT,
         IDLE_TIMEOUT,
+        None,
     )
     .await
     .unwrap_err();
@@ -65,6 +67,7 @@ async fn direct_audio_applies_backpressure_and_drops_input_with_body() {
         slots.clone().try_acquire_owned().unwrap(),
         Instant::now() + STARTUP_TIMEOUT,
         IDLE_TIMEOUT,
+        None,
     )
     .await
     .unwrap();
@@ -96,6 +99,7 @@ async fn direct_audio_idle_timeout_releases_listener() {
         slots.clone().try_acquire_owned().unwrap(),
         Instant::now() + STARTUP_TIMEOUT,
         Duration::from_millis(50),
+        None,
     )
     .await
     .unwrap();
@@ -175,6 +179,7 @@ async fn ffmpeg_remuxes_live_hls_without_changing_aac() {
             slots.clone().try_acquire_owned().unwrap(),
             Instant::now() + Duration::from_secs(3),
             HLS_IDLE_TIMEOUT,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("{format}: {err}"));
@@ -236,6 +241,7 @@ async fn ffmpeg_rejects_unusable_hls_before_returning_a_body() {
                 slots.clone().try_acquire_owned().unwrap(),
                 Instant::now() + Duration::from_secs(3),
                 HLS_IDLE_TIMEOUT,
+                None,
             ),
         )
         .await
@@ -309,6 +315,7 @@ async fn ffmpeg_encodes_direct_radio_into_live_output_containers() {
             slots.clone().try_acquire_owned().unwrap(),
             Instant::now() + Duration::from_secs(3),
             IDLE_TIMEOUT,
+            None,
         )
         .await
         .unwrap();
@@ -395,6 +402,7 @@ async fn assert_released(slots: Arc<Semaphore>) {
 #[cfg(unix)]
 mod lifecycle {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     struct PendingInput(Option<oneshot::Sender<()>>);
 
@@ -489,6 +497,7 @@ mod lifecycle {
             slots.clone().try_acquire_owned().unwrap(),
             Instant::now() + STARTUP_TIMEOUT,
             IDLE_TIMEOUT,
+            None,
         )
         .await
         .unwrap();
@@ -513,6 +522,7 @@ mod lifecycle {
             slots.clone().try_acquire_owned().unwrap(),
             Instant::now() + STARTUP_TIMEOUT,
             IDLE_TIMEOUT,
+            None,
         ));
         let pid = child_pid(&dir).await;
         task.abort();
@@ -535,6 +545,7 @@ mod lifecycle {
             slots.clone().try_acquire_owned().unwrap(),
             Instant::now() + Duration::from_millis(500),
             IDLE_TIMEOUT,
+            None,
         )
         .await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -557,6 +568,7 @@ mod lifecycle {
             slots.clone().try_acquire_owned().unwrap(),
             Instant::now() + STARTUP_TIMEOUT,
             Duration::from_millis(100),
+            None,
         )
         .await
         .unwrap();
@@ -571,5 +583,288 @@ mod lifecycle {
         assert!(err.to_string().contains("stopped producing audio"));
         assert!(chunks.next().await.is_none());
         assert_cleaned_up(&pid, dropped, slots).await;
+    }
+
+    /// A fake FFmpeg child: a shell that writes its pid and runs `script`.
+    fn fake_ffmpeg(dir: &Path, script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir)
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    fn pending_input() -> RadioInput {
+        Box::pin(stream::pending::<io::Result<Bytes>>())
+    }
+
+    /// An HLS reopen context with scriptable children and counted guarded
+    /// opens, so restarts can be observed without a real station.
+    fn counted_reopen(
+        dir: &Path,
+        child_script: impl Fn(usize) -> &'static str + Send + 'static,
+        open_result: impl Fn(usize) -> io::Result<RadioInput> + Send + 'static,
+    ) -> (HlsReopen, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let dir = dir.to_owned();
+        let command_spawns = Arc::clone(&spawns);
+        let open_opens = Arc::clone(&opens);
+        (
+            HlsReopen {
+                command: Box::new(move || -> io::Result<Command> {
+                    let n = command_spawns.fetch_add(1, Ordering::SeqCst);
+                    Ok(fake_ffmpeg(&dir, child_script(n)))
+                }),
+                open: Box::new(move || -> HlsOpenFuture {
+                    let n = open_opens.fetch_add(1, Ordering::SeqCst);
+                    let result = open_result(n);
+                    Box::pin(async move { result })
+                }),
+            },
+            spawns,
+            opens,
+        )
+    }
+
+    async fn assert_reaped(pid: &str) {
+        let status = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .unwrap();
+        assert!(!status.success(), "child {pid} was not reaped");
+    }
+
+    async fn read_pid(dir: &tempfile::TempDir, name: &str) -> String {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(contents) = tokio::fs::read_to_string(dir.path().join(name)).await
+                    && let Ok(pid) = contents.trim().parse::<u32>()
+                {
+                    return pid.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn next_chunk(chunks: &mut axum::body::BodyDataStream) -> Result<Bytes, axum::Error> {
+        timeout(Duration::from_secs(3), chunks.next())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hls_reopen_replaces_the_child_and_counts_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first child crashes after audio; the reopened child stays alive.
+        let (reopen, spawns, opens) = counted_reopen(
+            dir.path(),
+            |_| "echo $$ > pid; printf BBBB; sleep 30",
+            |_| Ok(pending_input()),
+        );
+        let slots = slots();
+        let body = start_relay(
+            Some(fake_ffmpeg(
+                dir.path(),
+                "echo $$ > pid1; printf AAAA; exit 7",
+            )),
+            pending_input(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap();
+        let mut chunks = body.into_data_stream();
+        // The same response body keeps delivering audio across the restart.
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "AAAA");
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "BBBB");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        // The listener slot is held across the restart, not re-borrowed.
+        assert!(slots.clone().try_acquire_owned().is_err());
+        let pid = read_pid(&dir, "pid").await;
+        let pid1 = read_pid(&dir, "pid1").await;
+        drop(chunks);
+        assert_released(slots).await;
+        assert_reaped(&pid).await;
+        assert_reaped(&pid1).await;
+        // Client disconnect ends the session; no further restart is attempted.
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hls_startup_failure_never_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reopen, spawns, opens) = counted_reopen(
+            dir.path(),
+            |_| "echo $$ > pid; sleep 30",
+            |_| Ok(pending_input()),
+        );
+        let slots = slots();
+        // The child exits before producing any audio: an HTTP startup error.
+        let err = start_relay(
+            Some(fake_ffmpeg(dir.path(), "echo $$ > pid; exit 7")),
+            pending_input(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("before producing audio"));
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert_released(slots).await;
+        let pid = read_pid(&dir, "pid").await;
+        assert_reaped(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn hls_validation_failure_never_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reopen, spawns, opens) = counted_reopen(
+            dir.path(),
+            |_| "echo $$ > pid; sleep 30",
+            |_| Ok(pending_input()),
+        );
+        let slots = slots();
+        // Audio starts, then the input fails permanent validation mid-stream.
+        let input =
+            stream::once(future::ready(Ok(Bytes::from_static(b"A")))).chain(stream::once(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid radio URL",
+                ))
+            }));
+        let body = start_relay(
+            Some(fake_ffmpeg(dir.path(), "echo $$ > pid; printf X; sleep 30")),
+            Box::pin(input),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap();
+        let pid = read_pid(&dir, "pid").await;
+        let mut chunks = body.into_data_stream();
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "X");
+        let err = timeout(Duration::from_secs(3), chunks.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        // axum wraps the stream error twice (StreamBody, then the boxed body).
+        let err = err
+            .into_inner()
+            .downcast::<axum::Error>()
+            .unwrap()
+            .into_inner()
+            .downcast::<io::Error>()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "invalid radio URL");
+        assert!(chunks.next().await.is_none());
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert_released(slots).await;
+        assert_reaped(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn hls_reopen_retries_transient_open_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reopen, spawns, opens) = counted_reopen(
+            dir.path(),
+            |_| "echo $$ > pid; printf BBBB; sleep 30",
+            |n| {
+                if n == 0 {
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "station unreachable",
+                    ))
+                } else {
+                    Ok(pending_input())
+                }
+            },
+        );
+        let slots = slots();
+        let body = start_relay(
+            Some(fake_ffmpeg(
+                dir.path(),
+                "echo $$ > pid; printf AAAA; exit 7",
+            )),
+            pending_input(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap();
+        let mut chunks = body.into_data_stream();
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "AAAA");
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "BBBB");
+        // The transient open failure was retried within the same episode.
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        let pid = read_pid(&dir, "pid").await;
+        drop(chunks);
+        assert_released(slots).await;
+        assert_reaped(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn hls_reopen_attempts_are_bounded_and_end_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every reopened child dies instantly without producing audio.
+        let (reopen, spawns, opens) = counted_reopen(
+            dir.path(),
+            |_| "echo $$ > pid; exit 7",
+            |_| Ok(pending_input()),
+        );
+        let slots = slots();
+        let body = start_relay(
+            Some(fake_ffmpeg(
+                dir.path(),
+                "echo $$ > pid1; printf AAAA; exit 7",
+            )),
+            pending_input(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap();
+        let mut chunks = body.into_data_stream();
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "AAAA");
+        let err = timeout(Duration::from_secs(5), chunks.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("before producing audio"));
+        assert!(chunks.next().await.is_none());
+        assert_eq!(opens.load(Ordering::SeqCst), HLS_MAX_RECONNECTS);
+        assert_eq!(spawns.load(Ordering::SeqCst), HLS_MAX_RECONNECTS);
+        assert_released(slots).await;
+        let pid = read_pid(&dir, "pid").await;
+        let pid1 = read_pid(&dir, "pid1").await;
+        assert_reaped(&pid).await;
+        assert_reaped(&pid1).await;
     }
 }

@@ -116,6 +116,7 @@ fn mpeg_frame_len(header: &[u8]) -> Option<usize> {
         (1, 1) => [
             32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
         ],
+        // MPEG-2/2.5 (LSF): Layer I has its own table; Layers II and III share one.
         (_, 3) => [
             32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
         ],

@@ -1,13 +1,16 @@
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use reqwest::{Response, StatusCode, dns, header};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 use url::{Host, Url};
 
 mod audio;
@@ -26,6 +29,14 @@ static BITRATE_PROBES: Semaphore = Semaphore::const_new(8);
 const MAX_REDIRECTS: usize = 4;
 const MAX_DNS_ANSWERS: usize = 32;
 const MAX_URL_BYTES: usize = 8192;
+// Bounded mid-stream recovery for direct audio: a premature end or read error
+// reopens the final resolved URL through the same guarded open path. One
+// episode is capped by attempt count and wall time; a healthy run of audio
+// restores the budget so occasional station restarts survive long sessions.
+const MAX_REOPENS: u32 = 5;
+const REOPEN_WINDOW: Duration = Duration::from_secs(60);
+const AUDIO_BUDGET_RESET: Duration = Duration::from_secs(30);
+const REOPEN_BACKOFF: Duration = Duration::from_millis(250);
 
 pub(super) type RadioInput = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
@@ -54,7 +65,16 @@ pub(super) async fn open(
     }
     timeout(OPEN_TIMEOUT, async {
         match kind {
-            RadioInputKind::Audio => audio::open(get(url).await?, expected).await,
+            RadioInputKind::Audio => {
+                let response = get(url).await?;
+                // audio::open consumes the response; capture the final resolved
+                // URL (after redirects) so a mid-stream failure can reopen it
+                // through the same guarded path.
+                let resolved = response.url().clone();
+                let input = audio::open(response, expected).await?;
+                let fetch: ReopenFetch = Arc::new(|url| Box::pin(get(url)));
+                Ok(recoverable(input, resolved, expected, fetch))
+            }
             RadioInputKind::Playlist => playlist::open(url, expected, get).await,
             RadioInputKind::Hls => unreachable!(),
         }
@@ -426,6 +446,174 @@ async fn get_hop(url: &Url) -> io::Result<Response> {
         ));
     }
     Ok(response)
+}
+
+// --- Bounded mid-stream recovery for direct radio audio ---------------------
+
+/// A guarded fetch used to reopen a direct audio stream. Type-erased so the
+/// recovery stream stays a plain `RadioInput`; production wires it to `get`.
+type ReopenFetch =
+    Arc<dyn Fn(Url) -> Pin<Box<dyn Future<Output = io::Result<Response>> + Send>> + Send + Sync>;
+
+/// Reopen accounting for one recovery episode. `attempts` counts guarded opens
+/// since the last healthy reset, `window_start` bounds the episode's wall time,
+/// and `epoch_start` tracks the current healthy run for the budget reset.
+struct ReopenBudget {
+    attempts: u32,
+    window_start: Option<Instant>,
+    epoch_start: Instant,
+}
+
+impl ReopenBudget {
+    fn new() -> Self {
+        Self {
+            attempts: 0,
+            window_start: None,
+            epoch_start: Instant::now(),
+        }
+    }
+
+    // ~30s of continuous audio restores a full budget so occasional station
+    // restarts survive long sessions.
+    fn on_audio(&mut self, now: Instant) {
+        if now.duration_since(self.epoch_start) >= AUDIO_BUDGET_RESET {
+            self.epoch_start = now;
+            self.attempts = 0;
+            self.window_start = None;
+        }
+    }
+
+    // Whether another guarded reopen fits the attempt count and wall-time cap.
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.attempts >= MAX_REOPENS {
+            return false;
+        }
+        match self.window_start {
+            None => self.window_start = Some(now),
+            Some(start) if now.duration_since(start) > REOPEN_WINDOW => return false,
+            Some(_) => {}
+        }
+        self.attempts += 1;
+        true
+    }
+}
+
+/// Wraps a direct audio stream so a premature end or transient read error
+/// reopens the final resolved URL through the same guarded open path and
+/// splices the continuation, without altering passthrough bytes. Recovery is
+/// driven entirely by polling: a consumer that disconnects drops the stream,
+/// cancelling any in-flight reopen, so a disconnect never triggers a retry.
+struct RecoveringAudio {
+    stream: RadioInput,
+    url: Url,
+    format: audio::Format,
+    fetch: ReopenFetch,
+    budget: ReopenBudget,
+    reopen: Option<Pin<Box<dyn Future<Output = io::Result<RadioInput>> + Send>>>,
+}
+
+impl RecoveringAudio {
+    // Starts the next guarded reopen if the episode budget still allows one.
+    fn begin_recovery(&mut self) -> bool {
+        if !self.budget.allow(Instant::now()) {
+            return false;
+        }
+        let delay = if self.budget.attempts <= 1 {
+            Duration::ZERO
+        } else {
+            REOPEN_BACKOFF * 2u32.saturating_pow(self.budget.attempts - 2)
+        };
+        let fetch = Arc::clone(&self.fetch);
+        let url = self.url.clone();
+        let format = self.format;
+        self.reopen = Some(Box::pin(async move {
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+            let response = fetch(url).await?;
+            audio::open(response, format).await
+        }));
+        true
+    }
+}
+
+impl Stream for RecoveringAudio {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(reopen) = this.reopen.as_mut() {
+                match reopen.as_mut().poll(cx) {
+                    Poll::Ready(Ok(stream)) => {
+                        this.reopen = None;
+                        this.stream = stream;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.reopen = None;
+                        if !retryable(&err) {
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                        if !this.begin_recovery() {
+                            tracing::warn!(error = %err, "radio recovery budget exhausted; ending stream");
+                            return Poll::Ready(None);
+                        }
+                        continue;
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            match this.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    this.budget.on_audio(Instant::now());
+                    return Poll::Ready(Some(Ok(chunk)));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    if !retryable(&err) {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+                Poll::Ready(None) => {}
+                Poll::Pending => return Poll::Pending,
+            }
+            // Premature end or transient read error: splice a reopened continuation.
+            if !this.begin_recovery() {
+                tracing::warn!("radio recovery budget exhausted; ending stream");
+                return Poll::Ready(None);
+            }
+        }
+    }
+}
+
+// Validation failures (mime mismatch, non-public DNS, bad audio prefix, unsafe
+// redirect/encoding) are permanent and never retried; transport failures may be.
+// A deterministic upstream HTTP status is only transient when it says "retry":
+// 408/429/5xx. Other 4xx and 5xx-free application errors are permanent, so the
+// recovery budget is not burned on failures that can never succeed.
+fn retryable(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::InvalidData {
+        return false;
+    }
+    match hls::upstream_status(err) {
+        Some(status) => matches!(status, 408 | 429 | 500..=599),
+        None => true,
+    }
+}
+
+fn recoverable(
+    input: RadioInput,
+    url: Url,
+    format: audio::Format,
+    fetch: ReopenFetch,
+) -> RadioInput {
+    Box::pin(RecoveringAudio {
+        stream: input,
+        url,
+        format,
+        fetch,
+        budget: ReopenBudget::new(),
+        reopen: None,
+    })
 }
 
 #[cfg(test)]

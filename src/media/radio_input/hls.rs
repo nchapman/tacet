@@ -1,9 +1,11 @@
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use url::Url;
 
 use super::{HLS_SEGMENT_TIMEOUT, RadioInput, bounded_body, checked_url, get, invalid, timed_out};
@@ -15,6 +17,10 @@ const MAX_TARGET_SECONDS: u64 = 30;
 // Keep one segment of headroom without starting at the back of the window.
 const LIVE_EDGE_SEGMENTS: usize = 2;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+// Short backoff between transient fetch retries, always bounded by the segment
+// deadline so a failing upstream cannot stall the relay indefinitely.
+const RETRY_BACKOFF: Duration = Duration::from_millis(250);
+const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(5);
 
 pub(super) async fn open(url: Url) -> io::Result<RadioInput> {
     let (playlist_url, playlist, loaded_at) = load_initial(url).await?;
@@ -65,6 +71,102 @@ async fn fetch_body(url: Url, limit: usize) -> io::Result<(Bytes, Url)> {
     .map_err(|_| timed_out("HLS fetch timed out"))?
 }
 
+/// How the live loop should respond to a failed fetch.
+#[derive(Debug, PartialEq, Eq)]
+enum FetchClass {
+    /// Timeout, 5xx, 429, or a transport error: retry with backoff.
+    Transient,
+    /// 404/410: the resource expired; reload the playlist and rebase.
+    Gone,
+    /// Anything else (bad request, forbidden, validation failure): fatal.
+    Permanent,
+}
+
+// A single fetch attempt, boxed so the retry loop stays `Send` and the fetcher
+// can be swapped out in tests without touching the network guards.
+type BoxFetch = Pin<Box<dyn Future<Output = io::Result<(Bytes, Url)>> + Send>>;
+type Fetcher = dyn Fn(Url, usize) -> BoxFetch + Send + Sync;
+
+fn fetch_boxed(url: Url, limit: usize) -> BoxFetch {
+    Box::pin(fetch_body(url, limit))
+}
+
+fn classify_fetch_error(err: &io::Error) -> FetchClass {
+    match err.kind() {
+        io::ErrorKind::TimedOut => FetchClass::Transient,
+        io::ErrorKind::Other => match upstream_status(err) {
+            Some(status) => match status {
+                404 | 410 => FetchClass::Gone,
+                408 | 429 | 500..=599 => FetchClass::Transient,
+                _ => FetchClass::Permanent,
+            },
+            // Connection resets, DNS/read failures, and other transport errors.
+            None => FetchClass::Transient,
+        },
+        _ => FetchClass::Permanent,
+    }
+}
+
+// radio_input::get reports a non-2xx upstream as "radio upstream HTTP <code> …";
+// recover the status so 404/410 can rebase while 5xx/429 retry. Shared with the
+// direct-audio recovery policy so both paths classify statuses identically.
+pub(super) fn upstream_status(err: &io::Error) -> Option<u16> {
+    let message = err.to_string();
+    let rest = message.strip_prefix("radio upstream HTTP ")?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Fetch with short-backoff retries for transient errors, inside `deadline`.
+/// Returns `Ok(None)` when the resource is gone (404/410) so the caller can
+/// reload the playlist and rebase; `Err` on permanent errors or deadline expiry.
+async fn fetch_with_retry(
+    deadline: Instant,
+    backoff: Duration,
+    mut fetch: impl FnMut() -> BoxFetch + Send,
+) -> io::Result<Option<(Bytes, Url)>> {
+    let mut delay = backoff;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out("HLS fetch did not complete in time"));
+        }
+        match timeout(remaining, fetch()).await {
+            Ok(Ok(ok)) => return Ok(Some(ok)),
+            Ok(Err(err)) => match classify_fetch_error(&err) {
+                FetchClass::Gone => return Ok(None),
+                FetchClass::Permanent => return Err(err),
+                FetchClass::Transient => {}
+            },
+            // The attempt used up the rest of the segment deadline.
+            Err(_) => return Err(timed_out("HLS fetch did not complete in time")),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out("HLS fetch did not complete in time"));
+        }
+        sleep(delay.min(remaining)).await;
+        delay = (delay * 2).min(RETRY_BACKOFF_CAP);
+    }
+}
+
+/// Reload and parse the media playlist, retrying transient fetch errors.
+async fn reload_media(
+    url: &Url,
+    deadline: Instant,
+    backoff: Duration,
+    fetch: &Fetcher,
+) -> io::Result<(Media, Instant)> {
+    let (bytes, base) =
+        fetch_with_retry(deadline, backoff, || fetch(url.clone(), MAX_PLAYLIST_BYTES))
+            .await?
+            .ok_or_else(|| invalid("HLS playlist is gone"))?;
+    let loaded_at = Instant::now();
+    match parse_playlist(&bytes, &base)? {
+        Playlist::Media(media) => Ok((media, loaded_at)),
+        Playlist::Variant(_) => Err(invalid("nested HLS master playlists are not supported")),
+    }
+}
+
 struct Live {
     url: Url,
     playlist: Media,
@@ -83,24 +185,57 @@ impl Live {
     }
 
     async fn next_segment(&mut self) -> io::Result<Option<Bytes>> {
-        let deadline = Instant::now() + HLS_SEGMENT_TIMEOUT;
+        self.next_segment_with(HLS_SEGMENT_TIMEOUT, RETRY_BACKOFF, &fetch_boxed)
+            .await
+    }
+
+    async fn next_segment_with(
+        &mut self,
+        window: Duration,
+        backoff: Duration,
+        fetch: &Fetcher,
+    ) -> io::Result<Option<Bytes>> {
+        let deadline = Instant::now() + window;
         loop {
             if let Some(url) = self.playlist.segment(self.next_sequence) {
-                let (body, _) =
-                    tokio::time::timeout_at(deadline, fetch_body(url.clone(), MAX_SEGMENT_BYTES))
-                        .await
-                        .map_err(|_| timed_out("HLS segment did not arrive in time"))??;
-                return self.accept_segment(body).map(Some);
+                let url = url.clone();
+                let fetched =
+                    fetch_with_retry(deadline, backoff, || fetch(url.clone(), MAX_SEGMENT_BYTES))
+                        .await?;
+                if let Some((body, _)) = fetched {
+                    return self.accept_segment(body).map(Some);
+                }
+                // The segment expired (404/410). Reload the playlist and rebase
+                // to the live edge; never replay the missing segment. Throttle
+                // before retrying: when the playlist has not slid yet, the
+                // cursor stays on the same gone segment and an unthrottled
+                // loop would burst requests against a CDN with eviction lag.
+                // Rebase to the live edge and check whether the cursor left the
+                // missing sequence. If the playlist has not slid yet the cursor
+                // stays put; throttle before refetching instead of bursting the
+                // same gone URL against a CDN with eviction lag.
+                let advanced_before = self.next_sequence;
+                let (playlist, loaded_at) =
+                    reload_media(&self.url, deadline, backoff, fetch).await?;
+                self.replace(playlist, loaded_at)?;
+                self.next_sequence = self.next_sequence.max(self.playlist.live_edge());
+                if self.next_sequence == advanced_before {
+                    let delay = RETRY_BACKOFF_CAP;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(timed_out("HLS fetch did not complete in time"));
+                    }
+                    sleep(delay.min(remaining)).await;
+                }
+                continue;
             }
             if self.playlist.ended {
                 return Ok(None);
             }
-            let (playlist, loaded_at) = tokio::time::timeout_at(deadline, async {
-                sleep_until(self.reload_at).await;
-                load_media(self.url.clone()).await
-            })
-            .await
-            .map_err(|_| timed_out("HLS playlist stopped advancing"))??;
+            tokio::time::timeout_at(deadline, sleep_until(self.reload_at))
+                .await
+                .map_err(|_| timed_out("HLS playlist stopped advancing"))?;
+            let (playlist, loaded_at) = reload_media(&self.url, deadline, backoff, fetch).await?;
             self.replace(playlist, loaded_at)?;
         }
     }
@@ -115,16 +250,18 @@ impl Live {
     }
 
     fn replace(&mut self, playlist: Media, loaded_at: Instant) -> io::Result<()> {
-        if playlist.target != self.playlist.target {
-            return Err(invalid("HLS target duration changed"));
-        }
-        if playlist.discontinuity_sequence != self.playlist.discontinuity_sequence {
-            return Err(invalid("HLS discontinuity sequence changed"));
-        }
+        // The media window only slides forward; a shrinking window is fatal.
         if playlist.first < self.playlist.first || playlist.end() < self.playlist.end() {
             return Err(invalid("HLS media sequence went backwards"));
         }
-        if self.next_sequence < playlist.first {
+        // A changed target duration or discontinuity baseline means the source
+        // re-synced. FFmpeg's pipe stays continuous ADTS across the rejoin, so
+        // rebase to the live edge and adopt the new cadence instead of failing.
+        let resynced = playlist.target != self.playlist.target
+            || playlist.discontinuity_sequence != self.playlist.discontinuity_sequence;
+        if resynced {
+            self.next_sequence = self.next_sequence.max(playlist.live_edge());
+        } else if self.next_sequence < playlist.first {
             self.next_sequence = playlist.live_edge();
         }
         // Wait a full target duration even when the playlist hasn't changed.

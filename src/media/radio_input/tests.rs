@@ -1,5 +1,10 @@
 use super::*;
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use futures_util::{StreamExt, TryStreamExt, stream};
+
 #[test]
 fn station_requests_identify_the_player_to_stream_hosts() {
     let url = Url::parse("https://radio.example.org/live").unwrap();
@@ -440,4 +445,233 @@ async fn hls_rejects_a_non_aac_relay_type_before_fetching() {
     )
     .await;
     assert!(matches!(result, Err(err) if err.to_string().contains("requires an AAC")));
+}
+
+// --- Bounded mid-stream recovery for direct radio audio ---------------------
+
+/// Scripts the guarded reopen fetch: each call pops the next response and
+/// records the URL it was asked to reopen. Running out of scripted responses
+/// panics, so an unexpected extra retry fails the test loudly.
+fn scripted_fetch(responses: Vec<io::Result<Response>>) -> (ReopenFetch, Arc<Mutex<Vec<Url>>>) {
+    let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (q, s) = (queue.clone(), seen.clone());
+    let fetch: ReopenFetch = Arc::new(move |url: Url| {
+        let (q, s) = (q.clone(), s.clone());
+        Box::pin(async move {
+            s.lock().unwrap().push(url);
+            q.lock()
+                .unwrap()
+                .pop_front()
+                .expect("reopen exceeded the scripted responses")
+        })
+    });
+    (fetch, seen)
+}
+
+#[tokio::test]
+async fn eof_reopens_the_resolved_url_and_splices_continuation() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    let first = Bytes::from_static(ADTS);
+    let second = Bytes::from_static(ADTS);
+    let original: RadioInput = Box::pin(stream::iter([Ok(first.clone())]));
+    let (fetch, seen) = scripted_fetch(vec![Ok(response(
+        url.clone(),
+        Some("audio/aacp"),
+        vec![second.clone()],
+    ))]);
+    let mut input = recoverable(original, url.clone(), audio::Format::Aac, fetch);
+    assert_eq!(input.next().await.unwrap().unwrap(), first);
+    assert_eq!(input.next().await.unwrap().unwrap(), second);
+    // The continuation came from one guarded reopen of the final resolved URL.
+    assert_eq!(*seen.lock().unwrap(), vec![url]);
+}
+
+#[tokio::test]
+async fn recovery_splices_passthrough_bytes_without_transformation() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    // Distinct frames so any dropped, duplicated, reordered, or rewritten byte
+    // (or merged/split chunk) is visible.
+    let frames: Vec<Bytes> = (0..5u8)
+        .map(|i| {
+            let mut frame = ADTS.to_vec();
+            frame[7] = i;
+            Bytes::from(frame)
+        })
+        .collect();
+    let head = frames[..2].to_vec();
+    let original: RadioInput = Box::pin(stream::iter(head.into_iter().map(Ok)));
+    let (fetch, _seen) = scripted_fetch(vec![Ok(response(
+        url.clone(),
+        Some("audio/aacp"),
+        frames[2..].to_vec(),
+    ))]);
+    let mut input = recoverable(original, url, audio::Format::Aac, fetch);
+    let mut got = Vec::new();
+    for _ in 0..frames.len() {
+        got.push(input.next().await.unwrap().unwrap());
+    }
+    assert_eq!(got, frames);
+}
+
+#[tokio::test]
+async fn permanent_validation_failure_during_reopen_is_not_retried() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    // A mismatched content type on reopen is a permanent validation failure.
+    let original: RadioInput = Box::pin(stream::iter([Ok(Bytes::from_static(ADTS))]));
+    let (fetch, seen) = scripted_fetch(vec![Ok(response(
+        url.clone(),
+        Some("text/html"),
+        vec![Bytes::from_static(b"<html></html>")],
+    ))]);
+    let mut input = recoverable(original, url.clone(), audio::Format::Aac, fetch);
+    assert_eq!(
+        input.next().await.unwrap().unwrap(),
+        Bytes::from_static(ADTS)
+    );
+    let err = input.next().await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // A reopen fetch that fails validation outright (e.g. non-public DNS) also
+    // surfaces immediately without a retry loop.
+    let (fetch, seen) = scripted_fetch(vec![Err(invalid(
+        "radio destination is not a public address",
+    ))]);
+    let mut input = recoverable(Box::pin(stream::empty()), url, audio::Format::Aac, fetch);
+    let err = input.next().await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deterministic_upstream_status_on_reopen_is_not_retried() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    // A 403 on reopen is a permanent application failure: one attempt, no loop.
+    let (fetch, seen) = scripted_fetch(vec![Err(io::Error::other(
+        "radio upstream HTTP 403 Forbidden",
+    ))]);
+    let mut input = recoverable(
+        Box::pin(stream::empty()),
+        url.clone(),
+        audio::Format::Aac,
+        fetch,
+    );
+    assert!(input.next().await.unwrap().is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn retryable_upstream_status_keeps_using_the_reopen_budget() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    // 503 says "retry": recovery keeps attempting within the bounded budget.
+    let (fetch, seen) = scripted_fetch(
+        (0..MAX_REOPENS)
+            .map(|_| Err(io::Error::other("radio upstream HTTP 503")))
+            .collect(),
+    );
+    let input = recoverable(Box::pin(stream::empty()), url, audio::Format::Aac, fetch);
+    // Budget exhaustion ends the body cleanly; the point is the attempt count.
+    input.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), MAX_REOPENS as usize);
+}
+
+#[tokio::test]
+async fn reopen_budget_exhaustion_ends_the_stream() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    let original: RadioInput = Box::pin(stream::empty());
+    // Every reopen validates, but the station immediately ends again.
+    let responses = (0..MAX_REOPENS)
+        .map(|_| {
+            Ok(response(
+                url.clone(),
+                Some("audio/aacp"),
+                vec![Bytes::from_static(ADTS)],
+            ))
+        })
+        .collect();
+    let (fetch, seen) = scripted_fetch(responses);
+    let input = recoverable(original, url, audio::Format::Aac, fetch);
+    let body = input.try_collect::<Vec<_>>().await.unwrap().concat();
+    assert_eq!(body, ADTS.repeat(MAX_REOPENS as usize));
+    assert_eq!(seen.lock().unwrap().len(), MAX_REOPENS as usize);
+}
+
+#[tokio::test]
+async fn consumer_disconnect_cancels_the_inflight_reopen() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let fetch: ReopenFetch = {
+        let cancelled = cancelled.clone();
+        Arc::new(move |_url: Url| {
+            let opened_tx = opened_tx.clone();
+            let cancelled = cancelled.clone();
+            Box::pin(async move {
+                opened_tx.send(()).unwrap();
+                struct CancelGuard(Arc<AtomicBool>);
+                impl Drop for CancelGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _guard = CancelGuard(cancelled);
+                std::future::pending::<io::Result<Response>>().await
+            })
+        })
+    };
+    let mut input = recoverable(Box::pin(stream::empty()), url, audio::Format::Aac, fetch);
+    // One poll drives the EOF into an in-flight reopen that never completes.
+    let mut next = Box::pin(input.next());
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(next.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(opened_rx.try_recv().is_ok());
+    assert!(!cancelled.load(Ordering::SeqCst));
+    // The consumer disconnects: dropping the stream cancels the reopen.
+    drop(next);
+    drop(input);
+    assert!(cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn reopen_budget_resets_after_a_healthy_run() {
+    let t0 = Instant::now();
+    let mut budget = ReopenBudget {
+        attempts: 0,
+        window_start: None,
+        epoch_start: t0,
+    };
+    assert!(budget.allow(t0));
+    assert!(budget.allow(t0));
+    assert_eq!(budget.attempts, 2);
+    // ~30s of continuous audio restores the full budget.
+    budget.on_audio(t0 + AUDIO_BUDGET_RESET);
+    assert_eq!(budget.attempts, 0);
+    assert!(budget.window_start.is_none());
+    assert!(budget.allow(t0 + AUDIO_BUDGET_RESET));
+    assert_eq!(budget.attempts, 1);
+}
+
+#[test]
+fn reopen_budget_is_bounded_by_attempts_and_wall_time() {
+    let t0 = Instant::now();
+    let mut budget = ReopenBudget {
+        attempts: 0,
+        window_start: None,
+        epoch_start: t0,
+    };
+    for _ in 0..MAX_REOPENS {
+        assert!(budget.allow(t0));
+    }
+    assert!(!budget.allow(t0));
+    // An old episode window ends recovery even with attempts remaining.
+    let mut budget = ReopenBudget {
+        attempts: 0,
+        window_start: Some(t0),
+        epoch_start: t0,
+    };
+    assert!(!budget.allow(t0 + REOPEN_WINDOW + Duration::from_secs(1)));
 }
