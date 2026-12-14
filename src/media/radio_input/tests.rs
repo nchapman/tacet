@@ -374,7 +374,7 @@ async fn playlist_resolves_nested_wrappers_and_uses_final_response_url() {
 
     let start = checked_url(None, "https://radio.example.com/listen.pls").unwrap();
     let expected = audio::Format::from_mime("audio/aac").unwrap();
-    let input = playlist::open(start, expected, async |url: Url| {
+    let (input, resolved) = playlist::open(start, expected, async |url: Url| {
         let (base, mime, body): (_, _, &[u8]) = match url.as_str() {
             "https://radio.example.com/listen.pls" => (
                 Url::parse("https://cdn.example.com/path/listen.pls").unwrap(),
@@ -389,13 +389,21 @@ async fn playlist_resolves_nested_wrappers_and_uses_final_response_url() {
                 None,
                 b"\xef\xbb\xbf#EXTM3U\r\n#EXTINF:-1,Radio\r\n../live\r\n",
             ),
-            "https://cdn.example.com/live" => (url, Some("audio/x-aacp"), ADTS),
+            "https://cdn.example.com/live" => (
+                Url::parse("https://audio.example.com/final").unwrap(),
+                Some("audio/x-aacp"),
+                ADTS,
+            ),
             _ => panic!("unexpected URL: {url}"),
         };
         Ok(response(base, mime, vec![Bytes::from_static(body)]))
     })
     .await
     .unwrap();
+    assert_eq!(
+        resolved.unwrap().as_str(),
+        "https://audio.example.com/final"
+    );
     assert_eq!(input.try_collect::<Vec<_>>().await.unwrap().concat(), ADTS);
 }
 
@@ -467,6 +475,59 @@ fn scripted_fetch(responses: Vec<io::Result<Response>>) -> (ReopenFetch, Arc<Mut
         })
     });
     (fetch, seen)
+}
+
+#[tokio::test]
+async fn playlist_rejoins_live_aac_but_never_appends_a_new_container_or_replays_a_file() {
+    let wrapper = Url::parse("https://radio.example.com/listen.m3u").unwrap();
+    let target = wrapper.join("audio").unwrap();
+    let endpoint = Url::parse("https://cdn.example.com/final").unwrap();
+    for (format, prefix, finite) in [
+        (audio::Format::Aac, ADTS, false),
+        (audio::Format::Aac, ADTS, true),
+        (audio::Format::Wav, b"RIFF\0\0\0\0WAVE", false),
+    ] {
+        let audio = || {
+            response(
+                endpoint.clone(),
+                Some(format.mime()),
+                vec![Bytes::from_static(prefix)],
+            )
+        };
+        let mut first = audio();
+        if finite {
+            first
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, prefix.len().into());
+        }
+        let list = response(
+            wrapper.clone(),
+            Some("audio/x-mpegurl"),
+            vec![Bytes::from_static(b"#EXTM3U\naudio\n")],
+        );
+        let (fetch, seen) = scripted_fetch(vec![Ok(list), Ok(first), Ok(audio())]);
+        let mut stream = open_passthrough(
+            wrapper.clone(),
+            RadioInputKind::Playlist,
+            format,
+            |url| fetch(url),
+            fetch.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), prefix);
+        let mut expected = vec![wrapper.clone(), target.clone()];
+        if format == audio::Format::Aac && !finite {
+            assert_eq!(stream.next().await.unwrap().unwrap(), prefix);
+            expected.push(endpoint.clone());
+        } else {
+            assert!(
+                stream.next().await.is_none(),
+                "replayed {format:?} (finite={finite})"
+            );
+        }
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
 }
 
 #[tokio::test]
@@ -853,9 +914,11 @@ async fn inspection_follows_plain_wrappers_like_playback_without_inheriting_targ
             bitrate_kbps: None
         }
     );
-    let input = playlist::open(start, audio::Format::from_mime(info.mime).unwrap(), fetch)
-        .await
-        .unwrap();
+    let (input, resolved) =
+        playlist::open(start, audio::Format::from_mime(info.mime).unwrap(), fetch)
+            .await
+            .unwrap();
+    assert_eq!(resolved.unwrap().path(), "/live");
     assert_eq!(
         input.try_collect::<Vec<_>>().await.unwrap().concat(),
         ADTS.repeat(3)

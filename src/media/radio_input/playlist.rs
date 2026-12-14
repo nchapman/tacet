@@ -17,9 +17,9 @@ pub(super) async fn open(
     url: Url,
     expected: audio::Format,
     fetch: impl AsyncFn(Url) -> io::Result<Response>,
-) -> io::Result<RadioInput> {
+) -> io::Result<(RadioInput, Option<Url>)> {
     match resolve(url, Some(expected), fetch).await? {
-        Resolved::Audio { input, .. } => Ok(input),
+        Resolved::Audio { input, reopen, .. } => Ok((input, reopen)),
         Resolved::Hls => Err(invalid("HLS is not supported in a plain radio playlist")),
     }
 }
@@ -27,6 +27,7 @@ pub(super) async fn open(
 enum Resolved {
     Audio {
         input: RadioInput,
+        reopen: Option<Url>,
         inspection: RadioInspection,
     },
     Hls,
@@ -66,6 +67,13 @@ async fn resolve(
             if mime.is_some_and(|value| value.parse::<mime_guess::Mime>().is_err()) {
                 return Err(invalid("invalid radio content type"));
             }
+            // Only splice live, self-synchronizing frames. Replaying a file or
+            // appending a second container header can corrupt the response.
+            let reopen = (matches!(expected, Some(audio::Format::Mpeg | audio::Format::Aac))
+                && !response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_LENGTH))
+            .then(|| response.url().clone());
             let audio_target = |format: audio::Format, input, bitrate_kbps| {
                 if expected.is_some_and(|wanted| wanted != format) {
                     return Err(invalid("radio playlist target format mismatch"));
@@ -79,7 +87,11 @@ async fn resolve(
                     mime: format.mime(),
                     bitrate_kbps,
                 };
-                Ok(Some(Resolved::Audio { input, inspection }))
+                Ok(Some(Resolved::Audio {
+                    input,
+                    reopen,
+                    inspection,
+                }))
             };
             if let Some(format) = mime.and_then(audio::Format::from_mime) {
                 let rate = if depth == 0 {

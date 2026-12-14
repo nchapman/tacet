@@ -53,6 +53,75 @@ async fn direct_audio_reports_startup_failure() {
     assert_released(slots).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn relay_buffers_a_burst_while_the_listener_pauses_then_drains_before_error() {
+    let (ready, upstream) = oneshot::channel();
+    let burst = (0..24)
+        .map(|i| Bytes::from(vec![i; OUTPUT_CHUNK]))
+        .collect::<Vec<_>>();
+    let expected = burst.concat();
+    let input = stream::iter(burst.into_iter().map(Ok)).chain(stream::once(async {
+        ready.send(()).unwrap();
+        Err(io::Error::other("station disconnected"))
+    }));
+    let body = start_relay(
+        None,
+        Box::pin(input),
+        slots().try_acquire_owned().unwrap(),
+        Instant::now() + STARTUP_TIMEOUT,
+        IDLE_TIMEOUT,
+        None,
+    )
+    .await
+    .unwrap();
+    // Don't poll the response while the station delivers a complete burst.
+    timeout(Duration::from_secs(1), upstream)
+        .await
+        .expect("upstream blocked on listener")
+        .unwrap();
+    let mut audio = body.into_data_stream();
+    let mut received = Vec::new();
+    loop {
+        match audio.next().await.unwrap() {
+            Ok(bytes) => received.extend_from_slice(&bytes),
+            Err(err) => {
+                assert!(err.to_string().contains("station disconnected"));
+                break;
+            }
+        }
+    }
+    assert_eq!(received, expected);
+    assert!(audio.next().await.is_none());
+}
+
+#[tokio::test]
+async fn large_station_chunks_are_bounded_and_reassembled_without_loss() {
+    let burst = Bytes::from(
+        (0..BUFFER_BYTES * 3 + 7)
+            .map(|i| i as u8)
+            .collect::<Vec<_>>(),
+    );
+    let input = stream::iter([Ok(burst.clone())]);
+    let body = start_relay(
+        None,
+        Box::pin(input),
+        slots().try_acquire_owned().unwrap(),
+        Instant::now() + STARTUP_TIMEOUT,
+        PASSTHROUGH_IDLE_TIMEOUT,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut audio = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = audio.next().await {
+        let chunk = chunk.unwrap();
+        assert!(chunk.len() <= OUTPUT_CHUNK);
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(bytes.as_slice(), burst.as_ref());
+}
+
 #[tokio::test]
 async fn direct_audio_applies_backpressure_and_drops_input_with_body() {
     let (polled, mut polls) = mpsc::unbounded_channel();
@@ -72,8 +141,8 @@ async fn direct_audio_applies_backpressure_and_drops_input_with_body() {
     .await
     .unwrap();
     assert!(slots.clone().try_acquire_owned().is_err());
-    // Only the pre-read chunk and the one-slot buffer can be read ahead.
-    for _ in 0..2 {
+    // Only the pre-read chunk and the bounded FIFO can be read ahead.
+    for _ in 0..=BUFFER_SLOTS {
         assert_eq!(
             timeout(Duration::from_secs(3), polls.recv()).await.unwrap(),
             Some(())
@@ -87,6 +156,28 @@ async fn direct_audio_applies_backpressure_and_drops_input_with_body() {
     drop(body);
     assert_released(slots).await;
     assert_eq!(polls.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn passthrough_allows_the_station_read_timeout_then_a_short_reconnect() {
+    let input =
+        stream::once(future::ready(Ok(Bytes::from_static(b"first")))).chain(stream::once(async {
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            Ok(Bytes::from_static(b"resumed"))
+        }));
+    let body = start_relay(
+        None,
+        Box::pin(input),
+        slots().try_acquire_owned().unwrap(),
+        Instant::now() + STARTUP_TIMEOUT,
+        PASSTHROUGH_IDLE_TIMEOUT,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut audio = body.into_data_stream();
+    assert_eq!(audio.next().await.unwrap().unwrap(), "first");
+    assert_eq!(audio.next().await.unwrap().unwrap(), "resumed");
 }
 
 #[tokio::test]
@@ -705,6 +796,39 @@ mod lifecycle {
         // Client disconnect ends the session; no further restart is attempted.
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_body_during_a_stalled_hls_reopen_releases_the_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, mut events) = mpsc::unbounded_channel();
+        let reopen = HlsReopen {
+            open: Box::new(move || {
+                started.send(()).unwrap();
+                Box::pin(future::pending())
+            }),
+            command: Box::new(|| panic!("cancelled reopen must not spawn a child")),
+            good_audio_reset: TEST_GOOD_AUDIO_RESET,
+        };
+        let slots = slots();
+        let body = start_relay(
+            Some(fake_ffmpeg(dir.path(), "printf audio; exit 7")),
+            pending_input(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            HLS_IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        drop(body);
+        assert_released(slots).await;
     }
 
     #[tokio::test]

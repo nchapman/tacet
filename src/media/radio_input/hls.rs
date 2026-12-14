@@ -283,8 +283,16 @@ impl Live {
         } else if self.next_sequence < playlist.first {
             self.next_sequence = playlist.live_edge();
         }
-        // Wait a full target duration even when the playlist hasn't changed.
-        self.reload_at = loaded_at + playlist.target;
+        // A CDN may still be serving the previous window. Poll after half a
+        // target when no new segment appeared (RFC 8216 §6.3.4), not a full
+        // segment later when the player's headroom could already be gone.
+        let stale = !resynced && playlist.end() == self.playlist.end();
+        self.reload_at = loaded_at
+            + if stale {
+                playlist.target / 2
+            } else {
+                playlist.target
+            };
         self.playlist = playlist;
         Ok(())
     }

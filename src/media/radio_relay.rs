@@ -29,9 +29,17 @@ static RADIO_LISTENERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Sem
 static RADIO_FFMPEG: LazyLock<Option<PathBuf>> = LazyLock::new(which_ffmpeg);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+// Don't abort the response at the same instant a stalled station read
+// triggers a guarded reconnect.
+const PASSTHROUGH_IDLE_TIMEOUT: Duration =
+    Duration::from_secs(radio_input::READ_TIMEOUT.as_secs() + 10);
 // Let the HLS input deadline fire first, with headroom for FFmpeg to produce output.
 const HLS_IDLE_TIMEOUT: Duration = Duration::from_secs(HLS_SEGMENT_TIMEOUT.as_secs() + 5);
 const OUTPUT_CHUNK: usize = 4096;
+// Per listener, after passthrough/remux/encoding. No fill delay and no
+// overwriting unread bytes: arbitrary drops can break codec framing.
+const BUFFER_BYTES: usize = 128 * 1024;
+const BUFFER_SLOTS: usize = BUFFER_BYTES / OUTPUT_CHUNK;
 // One episode of HLS reconnects shares a bounded wall-time budget. A healthy
 // run at least this long starts a fresh budget; at most this many guarded
 // reopens are attempted per budget. Each reopened attempt's wait for first
@@ -59,8 +67,13 @@ pub fn radio_hls_available() -> bool {
 /// bounded budget while the client's response body stays open.
 pub async fn relay_radio(url: &str, kind: RadioRelayKind, mime: &str) -> io::Result<Body> {
     let (kind, cmd, idle_timeout, reopen) = match kind {
-        RadioRelayKind::Audio => (RadioInputKind::Audio, None, IDLE_TIMEOUT, None),
-        RadioRelayKind::Playlist => (RadioInputKind::Playlist, None, IDLE_TIMEOUT, None),
+        RadioRelayKind::Audio => (RadioInputKind::Audio, None, PASSTHROUGH_IDLE_TIMEOUT, None),
+        RadioRelayKind::Playlist => (
+            RadioInputKind::Playlist,
+            None,
+            PASSTHROUGH_IDLE_TIMEOUT,
+            None,
+        ),
         RadioRelayKind::Hls => (
             RadioInputKind::Hls,
             Some(radio_command(radio_ffmpeg()?)),
@@ -278,7 +291,7 @@ async fn start_relay(
     idle_timeout: Duration,
     reopen: Option<HlsReopen>,
 ) -> io::Result<Body> {
-    let (tx, mut rx) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::channel(BUFFER_SLOTS);
     let (finished, result) = oneshot::channel();
     tokio::spawn(async move {
         let audio_start = AudioStart::new();
@@ -380,8 +393,11 @@ async fn hls_session(
                     // Nothing was ever delivered: a startup failure for HTTP.
                     return Err(err);
                 }
-                if err.kind() == io::ErrorKind::InvalidData {
-                    // Permanent validation failures never reopen.
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::BrokenPipe
+                ) {
+                    // Neither invalid input nor a stalled listener improves by reopening.
                     return Err(err);
                 }
                 // Only the attempt that just failed can earn a reset, and only
@@ -398,7 +414,11 @@ async fn hls_session(
                     }
                     attempts += 1;
                     let open_start = Instant::now();
-                    let opened = timeout(remaining - STARTUP_TIMEOUT, (reopen.open)()).await;
+                    let opened = tokio::select! {
+                        biased;
+                        _ = tx.closed() => return Ok(()),
+                        result = timeout(remaining - STARTUP_TIMEOUT, (reopen.open)()) => result,
+                    };
                     spent += open_start.elapsed();
                     match opened {
                         Err(_) => {
@@ -491,31 +511,40 @@ async fn relay_output(
     audio_start: &AudioStart,
 ) -> io::Result<()> {
     let mut input = input.filter(|chunk| future::ready(!matches!(chunk, Ok(b) if b.is_empty())));
-    let first = timeout_at(deadline, input.next())
+    let mut pending = timeout_at(deadline, input.next())
         .await
         .map_err(|_| timed_out("radio relay timed out before producing audio"))?
         .ok_or_else(|| io::Error::other("radio relay ended before producing audio"))??;
-    if tx.send(first).await.is_err() {
-        return Ok(());
-    }
-    audio_start.mark();
-
+    let mut first = true;
     loop {
-        // Don't read until there is room for a chunk. A stalled client and a
-        // stalled station are separate deadlines, neither grows a queue.
-        let Ok(slot) = timeout(IDLE_TIMEOUT, tx.reserve())
-            .await
-            .map_err(|_| timed_out("radio relay client stopped reading audio"))?
+        // Reserve before reading more. Backpressure is a listener stall,
+        // not a station failure, including across an HLS restart.
+        let Ok(slot) = timeout(IDLE_TIMEOUT, tx.reserve()).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "radio relay client stopped reading audio",
+            )
+        })?
         else {
             return Ok(());
         };
-        let Some(chunk) = timeout(idle_timeout, input.next())
-            .await
-            .map_err(|_| timed_out("radio relay stopped producing audio"))?
-        else {
-            return Ok(());
-        };
-        slot.send(chunk?);
+        if pending.is_empty() {
+            let Some(chunk) = timeout(idle_timeout, input.next())
+                .await
+                .map_err(|_| timed_out("radio relay stopped producing audio"))?
+            else {
+                return Ok(());
+            };
+            pending = chunk?;
+        }
+        // A Bytes slice can retain a much larger network allocation. Own
+        // only the bytes charged to this slot, even for large HTTP chunks.
+        let part = pending.split_to(pending.len().min(OUTPUT_CHUNK));
+        slot.send(Bytes::copy_from_slice(&part));
+        if first {
+            audio_start.mark();
+            first = false;
+        }
     }
 }
 

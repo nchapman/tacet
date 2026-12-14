@@ -584,6 +584,31 @@ async fn segment_transient_error_is_retried_within_the_deadline() {
     assert_eq!(live.next_sequence, 105);
 }
 
+#[tokio::test(start_paused = true)]
+async fn stale_live_playlist_is_polled_again_before_the_second_segment_runs_out() {
+    let start = Instant::now();
+    let mut live = Live::new(Url::parse(BASE).unwrap(), media(100, 6), start);
+    live.next_sequence = live.playlist.end();
+    let polls = AtomicUsize::new(0);
+    let fetch = move |url: Url, limit: usize| -> BoxFetch {
+        let bytes = if limit == MAX_PLAYLIST_BYTES {
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            Bytes::from(media_text(100 + n as u64, 6))
+        } else {
+            assert_eq!(url.path(), "/live/106.ts");
+            Bytes::from_static(b"next")
+        };
+        Box::pin(async move { Ok((bytes, url)) })
+    };
+    let segment = live
+        .next_segment_with(HLS_SEGMENT_TIMEOUT, RETRY_BACKOFF, &fetch)
+        .await
+        .unwrap();
+    assert_eq!(segment.unwrap(), "next");
+    assert_eq!(start.elapsed(), Duration::from_secs(9));
+    assert_eq!(live.reload_at - Instant::now(), Duration::from_secs(6));
+}
+
 #[tokio::test]
 async fn playlist_transient_error_is_retried_during_poll() {
     let url = Url::parse(BASE).unwrap();

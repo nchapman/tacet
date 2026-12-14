@@ -23,7 +23,7 @@ mod playlist;
 pub(super) const HLS_SEGMENT_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(25);
 const BITRATE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 // Short catalog probes must not contend with live relay sessions.
@@ -65,24 +65,37 @@ pub(super) async fn open(
         }
         return hls::open(url).await;
     }
-    timeout(OPEN_TIMEOUT, async {
-        match kind {
-            RadioInputKind::Audio => {
-                let response = get(url).await?;
-                // audio::open consumes the response; capture the final resolved
-                // URL (after redirects) so a mid-stream failure can reopen it
-                // through the same guarded path.
-                let resolved = response.url().clone();
-                let input = audio::open(response, expected).await?;
-                let fetch: ReopenFetch = Arc::new(|url| Box::pin(get(url)));
-                Ok(recoverable(input, resolved, expected, fetch))
-            }
-            RadioInputKind::Playlist => playlist::open(url, expected, get).await,
-            RadioInputKind::Hls => unreachable!(),
-        }
-    })
+    let fetch: ReopenFetch = Arc::new(|url| Box::pin(get(url)));
+    timeout(
+        OPEN_TIMEOUT,
+        open_passthrough(url, kind, expected, get, fetch),
+    )
     .await
     .map_err(|_| timed_out("radio input timed out"))?
+}
+
+async fn open_passthrough(
+    url: Url,
+    kind: RadioInputKind,
+    expected: audio::Format,
+    initial: impl AsyncFn(Url) -> io::Result<Response>,
+    fetch: ReopenFetch,
+) -> io::Result<RadioInput> {
+    let (input, reopen) = match kind {
+        RadioInputKind::Audio => {
+            let response = initial(url).await?;
+            let resolved = response.url().clone();
+            (audio::open(response, expected).await?, Some(resolved))
+        }
+        RadioInputKind::Playlist => playlist::open(url, expected, initial).await?,
+        RadioInputKind::Hls => unreachable!(),
+    };
+    // Reopen only the verified audio endpoint, never a wrapper or another
+    // playlist entry. Each reconnect rechecks the URL and expected format.
+    Ok(match reopen {
+        Some(resolved) => recoverable(input, resolved, expected, fetch),
+        None => input,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
