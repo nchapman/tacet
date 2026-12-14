@@ -6,7 +6,8 @@ import { PlayingBars } from "@/components/ui/PlayingBars";
 import type { useRadioLibrary } from "@/hooks/useRadioLibrary";
 import { matchesStation } from "@/lib/internetRadio";
 import { countryName } from "@/lib/radio/location";
-import { RadioArt, StationMark, type Motif } from "./RadioArt";
+import type { Motif } from "@/lib/radio/motifs";
+import { RadioArt, StationMark } from "./RadioArt";
 
 function website(value?: string) {
   if (!value || !/^https?:\/\//i.test(value.trim())) return;

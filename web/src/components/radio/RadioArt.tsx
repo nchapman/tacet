@@ -1,10 +1,8 @@
 import { useId } from "react";
 import { artworkSwatches, markColors } from "@/lib/artworkColors";
+import type { Motif } from "@/lib/radio/motifs";
 import { rgbToHsl } from "@/lib/ultrablur";
 import "./radio.css";
-
-export const motifs = ["groove", "orbit", "tower", "dawn", "keys", "tide"] as const;
-export type Motif = typeof motifs[number];
 
 const defaultStripes = ["#ea4726", "#ff9351", "#ffd382", "#fde1b0", "#ee4d41", "#ca1b53", "#651c40"];
 const repeat = (n: number, draw: (i: number) => React.ReactNode) => Array.from({ length: n }, (_, i) => draw(i));
@@ -36,7 +34,7 @@ export function RadioArt({ motif, colors }: { motif: Motif; colors?: string[] })
     : defaultStripes;
   const waves = theme ? [theme.base, theme.mid, theme.dark, theme.night] : ["#1e9089", "#006565", "#175661", "#0e384d"];
   return (
-    <svg viewBox="0 0 600 380" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 size-full" aria-hidden="true" fill="none">
+    <svg data-motif={motif} viewBox="0 0 600 380" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 size-full" aria-hidden="true" fill="none">
       {motif === "groove" && <>
         <rect width="600" height="380" fill={theme?.dark ?? "#721f38"} />
         <g transform="rotate(-30 300 190)">
@@ -68,6 +66,30 @@ export function RadioArt({ motif, colors }: { motif: Motif; colors?: string[] })
             stroke={theme?.bright ?? "#afebff"} strokeWidth={i === 3 ? 4 : 1} opacity=".68" />)}
         </g>
         <circle cx="130" cy="71" r="9" fill={theme?.accent ?? "#fae2bb"} />
+      </>}
+      {motif === "amp" && <>
+        <rect width="600" height="380" fill={theme?.night ?? "#28102e"} />
+        <circle cx="352" cy="134" r="199" fill={theme?.base ?? "#e83932"} />
+        <g fill={theme?.bright ?? "#ffc752"}>
+          <path d="M37 0H173L93 93L151 74L-9 248L51 129L-8 151Z" />
+          <path d="M611 79L443 246L516 220L412 384H529L581 183L534 200Z" />
+        </g>
+        <g transform="translate(250 221) rotate(-34)">
+          <path fill={theme?.paper ?? "#ffe9bb"} d="M-71-123C-8-109 13-111 51-134Q100-164 174-124
+            C194-112 181-97 159-98C72-104 62-44 103-28V28C68 52 106 82 133 83
+            C153 84 154 103 130 110C67 130 30 81-32 129C-214 270-304-179-71-123Z" />
+          <g fill={theme?.night ?? "#28102e"}>
+            <path d="M-45-51Q21-57 69-85Q44-46 98-28V28Q40 61 96 96Q32 75-8 98L-45 79Z" />
+            <rect x="-72" y="-46" width="16" height="92" rx="3" />
+            <circle cx="-72" cy="68" r="10" /><circle cx="-104" cy="87" r="10" />
+          </g>
+          <rect x="64" y="-28" width="420" height="56" fill={theme?.night ?? "#28102e"} stroke={theme?.paper ?? "#ffe9bb"} strokeWidth="5" />
+          <g fill={theme?.light ?? "#fa7950"}>
+            {repeat(2, i => <rect key={i} x={i * 58 - 31} y="-38" width="20" height="76" rx="5" />)}
+            {repeat(13, i => <rect key={i} x={84 + i * (19 + i)} y="-27" width="3" height="54" />)}
+          </g>
+          {repeat(6, i => <path key={i} d={`M-65 ${i * 8 - 20}H480`} stroke={theme?.paper ?? "#ffe9bb"} strokeWidth="1.4" />)}
+        </g>
       </>}
       {motif === "tower" && <>
         <rect width="600" height="380" fill={theme?.bright ?? "#fbd160"} />

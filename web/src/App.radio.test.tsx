@@ -206,6 +206,22 @@ describe("Radio route", () => {
     expect(stage().textContent).not.toContain("Collections");
   });
 
+  it("uses genres and collection IDs for illustrations without rearranging either rail", async () => {
+    const metal = { ...jazz, name: "The Pit", id: "pit", genres: ["Metal"], artworkColors: ["#00FF00"] };
+    vi.spyOn(tacetClient, "getRadioHome").mockResolvedValue({
+      ...home, featured: [metal, folk, jazz], world: [],
+      collections: [{ ...collection, id: "late-night-jazz" }, { ...collection, id: "classic-rock", name: "Road Trip" }],
+    });
+    await render("/radio");
+    await waitForText("On the dial");
+    const motifs = (rail: string) => Array.from(stage().querySelectorAll(`section[aria-label="${rail}"] svg[data-motif]`),
+      el => el.getAttribute("data-motif"));
+    expect(plays()).toEqual(["Play The Pit", "Play Public FM", "Play Jazz FM"]);
+    expect(motifs("On the dial")).toEqual(["amp", "dawn", "keys"]);
+    expect(motifs("Collections")).toEqual(["keys", "amp"]);
+    expect(stage().querySelector(".radio-poster svg circle")?.getAttribute("fill")).toMatch(/^hsl\(120 /);
+  });
+
   it("refreshes the public shelves at the next UTC day without requesting station pages", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-11T23:59:59.000Z"));
@@ -236,7 +252,7 @@ describe("Radio route", () => {
     { colors: ["#000000", "#E3E3E3", "#747374"], highlight: /^hsl\(0 0% / },
     { colors: ["#FF0000", "#0066CC"], highlight: /^hsl\(210 / },
   ])("keeps illustrated highlights faithful to the palette $colors", async ({ colors, highlight }) => {
-    const station = { ...jazz, artworkColors: colors };
+    const station = { ...jazz, genres: ["Soul"], artworkColors: colors };
     vi.spyOn(tacetClient, "getRadioHome").mockResolvedValue({ ...home, featured: [station] });
     await render("/radio");
     await waitForText("On the dial");

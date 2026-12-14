@@ -4,8 +4,9 @@ import { useRadioNearby } from "@/hooks/useRadioDirectory";
 import { Button } from "@/components/ui/button";
 import type { RadioHomeResponse } from "@/api/types";
 import { areaName, loadArea, nearbyTitle } from "@/lib/radio/location";
+import { collectionMotif, featuredMotifs } from "@/lib/radio/motifs";
 import { LocationPicker } from "./LocationPicker";
-import { motifs, RadioArt } from "./RadioArt";
+import { RadioArt } from "./RadioArt";
 import { StationCard, type StationControls } from "./StationCard";
 
 interface HomeProps {
@@ -102,6 +103,7 @@ export function RadioHome({ home, controls, browse }: HomeProps) {
     return () => window.clearTimeout(timer);
   }, [area]);
   const { featured = [], collections = [], world = [] } = home ?? {};
+  const sleeves = featuredMotifs(featured);
   const regional = useRadioNearby(area);
   const [expanded, setExpanded] = useState(false);
   const pages = regional.data?.pages ?? [];
@@ -118,7 +120,7 @@ export function RadioHome({ home, controls, browse }: HomeProps) {
       <Personal controls={controls} />
       {featured.length > 0 && <Rail title="On the dial" icon={<Sparkles className="text-violet-400" />} variant="features"
         tools={<span className="text-xs text-muted-foreground">·&nbsp; Today’s picks</span>}>
-        {featured.map((s, i) => <StationCard motif={motifs[i % motifs.length]} key={s.id} station={s} controls={controls} variant="poster" />)}
+        {featured.map((s, i) => <StationCard motif={sleeves[i]} key={s.id} station={s} controls={controls} variant="poster" />)}
       </Rail>}
       <section>
         <div className="radio-heading flex-wrap">
@@ -144,9 +146,9 @@ export function RadioHome({ home, controls, browse }: HomeProps) {
       </section>
       <Sounds home={home} browse={browse} />
       {collections.length > 0 && <Rail title="Collections" icon={<Disc3 className="text-amber-300" />} variant="features">
-        {collections.map((c, i) => <li key={c.id}>
+        {collections.map(c => <li key={c.id}>
           <button onClick={() => browse(c.id)} className="group flex w-full cursor-pointer items-center gap-4 rounded-xl border border-white/[.06] bg-white/[.035] p-3 text-left transition-colors hover:bg-white/[.075]">
-            <span className="relative size-16 shrink-0 overflow-hidden rounded-full"><RadioArt motif={motifs[i % motifs.length]} /></span>
+            <span className="relative size-16 shrink-0 overflow-hidden rounded-full"><RadioArt motif={collectionMotif(c.id)} /></span>
             <span className="min-w-0 flex-1"><span className="block font-semibold tracking-tight">{c.name}</span>
               <span className="mt-1 block text-xs text-muted-foreground">{c.stationCount} {c.stationCount === 1 ? "station" : "stations"}</span></span>
             <ChevronRight className="size-4 text-muted-foreground group-hover:text-white" />

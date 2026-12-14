@@ -49,8 +49,8 @@
   background: #272a36;
 }
 .radio-poster > button:first-of-type {
-  background: linear-gradient(10deg, #000d, transparent 72%);
-  text-shadow: 0 1px 5px #0004;
+  background: linear-gradient(10deg, #000d, #0008 36%, transparent 76%);
+  text-shadow: 0 1px 4px #0009;
 }
 .radio-poster > svg { transition: transform .45s; }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
