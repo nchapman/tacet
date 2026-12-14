@@ -36,6 +36,8 @@ rust-embed = { version = "8", features = ["include-exclude"] }
 # Serialization & time
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-normalization = "0.1"
+isocountry = "0.3"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 
 # Database

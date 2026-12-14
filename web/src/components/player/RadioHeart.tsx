@@ -1,17 +1,12 @@
-import { useQuery } from "@tanstack/react-query";
 import { Heart } from "lucide-react";
-import { useMemo } from "react";
-import type { DirectoryStation, RadioCatalog } from "@/api/types";
+import type { RadioStation } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { useRadioLibrary } from "@/hooks/useRadioLibrary";
-import { catalogAliases } from "@/lib/internetRadio";
-import { queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
 interface RadioHeartProps {
   stationId: string;
-  station?: DirectoryStation;
-  directoryIds?: string[];
+  station?: RadioStation;
   name: string;
   className?: string;
   library?: ReturnType<typeof useRadioLibrary>;
@@ -23,15 +18,12 @@ export function RadioHeart(props: RadioHeartProps) {
 
 function ConnectedHeart(props: RadioHeartProps) {
   const library = useRadioLibrary();
-  // Recognize aliases already discovered in Radio without loading the catalog for playback.
-  const { data } = useQuery<RadioCatalog>({ queryKey: queryKeys.radio.catalog, enabled: false });
-  const aliases = useMemo(() => data && catalogAliases(data.stations), [data]);
-  const stationId = aliases?.owners.get(props.stationId) ?? props.stationId;
-  return <HeartButton {...props} library={library} stationId={stationId} directoryIds={aliases?.byId.get(stationId)} />;
+  return <HeartButton {...props} library={library} />;
 }
 
-function HeartButton({ stationId: id, directoryIds, station, name, className, library }: RadioHeartProps & { library: ReturnType<typeof useRadioLibrary> }) {
-  const stationId = directoryIds?.find(alias => library.favorites.includes(alias) || library.isPending(alias)) ?? id;
+function HeartButton({ stationId: id, station, name, className, library }: RadioHeartProps & { library: ReturnType<typeof useRadioLibrary> }) {
+  const known = library.stations.get(id) ?? station;
+  const stationId = known?.aliases.find(alias => library.favorites.includes(alias) || library.isPending(alias)) ?? known?.id ?? id;
   const error = !library.errorStationId || library.errorStationId === stationId ? library.error : null;
   const saved = library.favorites.includes(stationId);
   const busy = library.isLoading || library.isPending(stationId);
@@ -57,7 +49,7 @@ function HeartButton({ stationId: id, directoryIds, station, name, className, li
       }}
       onClick={(event) => {
         event.stopPropagation();
-        if (!busy) library.toggleFavorite(stationId, station);
+        if (!busy) library.toggleFavorite(stationId, known);
       }}
     >
       <Heart size={16} aria-hidden="true" fill={saved ? "currentColor" : "none"} />

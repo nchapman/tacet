@@ -272,61 +272,158 @@ paths:
                         additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/catalog:
+  /api/v1/radio/home:
     get:
-      summary: Get the active internet radio station catalog
+      summary: Get public Internet Radio shelves, collections and filters
+      description: Refresh daily without persisting the response. The server chooses a daily fallback for featured stations.
       responses:
         "200":
-          description: Schema 4 catalog with ordered collections. An unavailable hosted lineup yields an empty collections list.
+          description: Catalog overview
           content:
             application/json:
               schema:
                 type: object
-                required: [schema_version, generated_at, station_count, stations, collections]
+                required: [stationCount, featured, world, collections, filters, popularGenres]
                 properties:
-                  schema_version: { type: integer, enum: [4] }
-                  featured: { type: array, items: { type: string } }
-                  collections:
-                    type: array
-                    items:
-                      type: object
-                      required: [id, name, description, station_ids]
-                      properties:
-                        id: { type: string }
-                        name: { type: string }
-                        description: { type: string }
-                        station_ids: { type: array, items: { type: string } }
-                  generated_at: { type: string, format: date-time }
-                  station_count: { type: integer, minimum: 1 }
+                  stationCount: { type: integer, minimum: 0 }
+                  featured: { type: array, items: { $ref: "#/components/schemas/RadioStation" } }
+                  world: { type: array, items: { $ref: "#/components/schemas/RadioStation" } }
+                  collections: { type: array, items: { $ref: "#/components/schemas/RadioCollection" } }
+                  filters: { $ref: "#/components/schemas/RadioFilters" }
+                  popularGenres: { type: array, items: { type: string } }
+        "502": { $ref: "#/components/responses/ErrorResponse" }
+        "504": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/stations:
+    get:
+      summary: Browse or search Internet Radio stations
+      description: >
+        Live Radio Browser search requires includeDirectory=true, a trimmed query of 2–120
+        characters and no collection. Saved and live directory stations remain available
+        without the catalog. Do not persist queries.
+      parameters:
+        - name: query
+          in: query
+          schema: { type: string, maxLength: 512 }
+        - name: collection
+          in: query
+          description: Collection ID validated against the loaded home response.
+          schema: { type: string }
+        - { name: genre, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/RadioCountry" }
+        - { name: language, in: query, schema: { type: string } }
+        - name: sort
+          in: query
+          description: Omit for collection order within a collection or relevance otherwise.
+          schema: { type: string, enum: [relevance, asc, desc] }
+        - { $ref: "#/components/parameters/RadioOffset" }
+        - { $ref: "#/components/parameters/RadioLimit" }
+        - { $ref: "#/components/parameters/RadioIncludeDirectory" }
+      responses:
+        "200":
+          description: Matching stations and global filters including saved and live stations.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RadioPage"
+                  - type: object
+                    required: [filters]
+                    properties:
+                      collection: { $ref: "#/components/schemas/RadioCollection" }
+                      filters: { $ref: "#/components/schemas/RadioFilters" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { description: Unknown collection. }
+        "502": { description: Catalog unavailable for a collection request. }
+        "504": { description: Catalog timed out for a collection request. }
+  /api/v1/radio/nearby:
+    get:
+      summary: Find stations near a point or in an area
+      description: >
+        Supply lat and lon together and/or country. Region requires country. The server
+        ranks stations within 80 km, falling back to region then country when supplied
+        and the narrower level has no matches. Saved and opt-in live results remain
+        available without the catalog. Do not persist coordinates.
+      parameters:
+        - { $ref: "#/components/parameters/RadioLatitude" }
+        - { $ref: "#/components/parameters/RadioLongitude" }
+        - { $ref: "#/components/parameters/RadioCountry" }
+        - { name: region, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/RadioIncludeDirectory" }
+        - { $ref: "#/components/parameters/RadioOffset" }
+        - { $ref: "#/components/parameters/RadioLimit" }
+      responses:
+        "200":
+          description: A page from the first matching level, or none if no stations matched.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RadioPage"
+                  - type: object
+                    required: [level]
+                    properties:
+                      level: { type: string, enum: [nearby, region, country, none] }
+                      maxDistanceKm: { type: number, minimum: 0 }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/stations/{id}:
+    get:
+      summary: Resolve station metadata without a live Radio Browser lookup
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Catalog ID, known alias or cached or saved directory ID.
+          schema: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Known station
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RadioStation" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { description: Catalog unavailable for a catalog station lookup. }
+        "504": { description: Catalog timed out for a catalog station lookup. }
+  /api/v1/radio/directory:
+    get:
+      summary: Query Radio Browser directly
+      description: >
+        Provide exactly one of query (2–120 trimmed characters), lat and lon with
+        radiusKm, or country with optional region. The web app uses stations and nearby instead.
+      parameters:
+        - { name: query, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/RadioLatitude" }
+        - { $ref: "#/components/parameters/RadioLongitude" }
+        - { name: radiusKm, in: query, schema: { type: integer, minimum: 1, maximum: 250 } }
+        - { $ref: "#/components/parameters/RadioCountry" }
+        - { name: region, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Directory display metadata without stream URLs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stations]
+                properties:
                   stations:
                     type: array
                     items:
                       type: object
-                      required: [id, name, genres, radiobrowser, streams]
+                      required: [id, name, countryCode, region, language, tags, votes, clicks]
                       properties:
                         id: { type: string }
                         name: { type: string }
-                        description: { type: [string, "null"] }
-                        country: { type: [string, "null"] }
-                        network_id: { type: [string, "null"] }
-                        featured: { type: boolean }
-                        radiobrowser:
-                          type: array
-                          items:
-                            type: object
-                            required: [stationuuid]
-                            properties:
-                              stationuuid: { type: string }
-                        genres: { type: array, items: { type: string } }
-                        artwork: { type: [string, "null"], description: Local artwork paths are relative to /api/v1/radio/. }
-                        urls:
-                          type: array
-                          items: { type: string, format: uri }
-                        streams:
-                          type: array
-                          description: Per-URL probe results with optional audio quality facts and HLS renditions.
-                          items: { $ref: "#/components/schemas/RadioCatalogStream" }
-        "502": { $ref: "#/components/responses/ErrorResponse" }
+                        countryCode: { type: string }
+                        region: { type: string }
+                        language: { type: string }
+                        tags: { type: array, items: { type: string } }
+                        lat: { type: number }
+                        lon: { type: number }
+                        homepage: { type: string }
+                        votes: { type: integer }
+                        clicks: { type: integer }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/radio/artwork/{name}:
     get:
@@ -354,11 +451,11 @@ paths:
       - name: stationId
         in: path
         required: true
-        description: Raw catalog station ID, not a radio-prefixed track ID or URL.
+        description: Catalog or directory station ID, not a radio-prefixed track ID or URL.
         schema: { type: string, minLength: 1, example: bbc-radio-1 }
     put:
       summary: Save a shared Internet Radio favorite
-      description: New saves require membership in the cached catalog. Saving again does not reorder favorites. No request body.
+      description: Saving again does not reorder favorites. No request body.
       responses:
         "200": { $ref: "#/components/responses/RadioLibraryResponse" }
         "403": { $ref: "#/components/responses/ErrorResponse" }
@@ -403,7 +500,7 @@ paths:
       - name: stationId
         in: path
         required: true
-        description: Station ID from GET /api/v1/radio/catalog, not a stream URL.
+        description: Catalog or directory station ID, not a stream URL.
         schema: { type: string, minLength: 1 }
       - name: mime
         in: query
@@ -423,7 +520,7 @@ paths:
         description: Output container. Requires `q`. ADTS carries AAC; the other containers carry Opus.
         schema: { type: string, enum: [ogg, webm, mp4, adts] }
     get:
-      summary: Relay a live catalog station
+      summary: Relay a live radio station
       description: >
         Tacet tries a bounded set of public candidates for the requested source MIME only.
         Without `q` and `c`, direct audio and audio resolved from supported PLS/M3U
@@ -465,11 +562,11 @@ paths:
         "503": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
     head:
-      summary: Check the catalog entry and radio relay availability
+      summary: Check station and radio relay availability
       description: Does not open a station stream, verify its bitrate, or start encoding.
       responses:
         "200":
-          description: The catalog has a matching candidate and the requested relay mode is available.
+          description: The station has a matching candidate and the requested relay mode is available.
           headers:
             Cache-Control: { schema: { type: string, const: no-store } }
             Accept-Ranges: { schema: { type: string, const: none } }
@@ -1600,6 +1697,32 @@ components:
       name: tacet_player_session
       description: HttpOnly SameSite=Lax cookie scoped to /api/v1/players/{zoneId}
   parameters:
+    RadioOffset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    RadioLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 36 }
+    RadioIncludeDirectory:
+      name: includeDirectory
+      in: query
+      description: Opt in to live Radio Browser results.
+      schema: { type: boolean, default: false }
+    RadioLatitude:
+      name: lat
+      in: query
+      schema: { type: number, minimum: -90, maximum: 90 }
+    RadioLongitude:
+      name: lon
+      in: query
+      schema: { type: number, minimum: -180, maximum: 180 }
+    RadioCountry:
+      name: country
+      in: query
+      description: ISO 3166-1 alpha-2 country code.
+      schema: { type: string, example: US }
     ZoneId:
       name: zoneId
       in: path
@@ -1628,50 +1751,64 @@ components:
       properties:
         favorites:
           type: array
-          description: Saved catalog station IDs, most recently saved first.
+          description: Saved station IDs, most recently saved first.
           uniqueItems: true
           items: { type: string, example: bbc-radio-1 }
         recent:
           type: array
-          description: Catalog station IDs by last confirmed playback start across zones. Updated asynchronously, independently of song history.
+          description: Station IDs by last confirmed playback start across zones. Updated asynchronously, independently of song history.
           maxItems: 30
           uniqueItems: true
           items: { type: string, example: bbc-radio-1 }
-    RadioCatalogAudioQuality:
+        stations:
+          type: array
+          description: >
+            Known favorites and recent stations. Match each listed ID against id or aliases.
+            Includes catalog metadata once loaded and saved directory snapshots even without the catalog.
+          items: { $ref: "#/components/schemas/RadioStation" }
+    RadioStation:
       type: object
-      description: Optional facts about the audio itself, present only when detected.
+      description: Display metadata only, without raw catalog records, stream URLs or source claims.
+      required: [id, name, countryCode, region, genres, languages, aliases]
       properties:
-        codec: { type: string }
-        profile: { type: string }
-        bitrate: { type: integer, description: Audio bitrate in kbps. }
-        bitrate_source:
-          type: string
-          enum: [icy-br, measured]
-          description: Server-advertised ICY bitrate or an estimate from sampled audio packets.
-        sample_rate: { type: integer, description: Sample rate in Hz. }
-        channels: { type: integer }
-    RadioCatalogStream:
-      allOf:
-        - $ref: "#/components/schemas/RadioCatalogAudioQuality"
-        - type: object
-          required: [url, format, content_type]
-          properties:
-            url: { type: string, format: uri }
-            format: { type: string, enum: [audio, hls, playlist, unknown] }
-            content_type: { type: [string, "null"] }
-            target_format: { type: string }
-            target_content_type: { type: string }
-            renditions:
-              type: array
-              description: Variants advertised by an HLS master playlist. Playback starts at the master.
-              items: { $ref: "#/components/schemas/RadioCatalogRendition" }
-    RadioCatalogRendition:
-      allOf:
-        - $ref: "#/components/schemas/RadioCatalogAudioQuality"
-        - type: object
-          properties:
-            bandwidth_kbps: { type: [integer, "null"], description: Advertised delivery bandwidth in kbps (not audio bitrate). }
-            codecs: { type: [string, "null"], description: Advertised HLS CODECS attribute. }
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        countryCode: { type: string, pattern: '^([A-Z]{2})?$', description: ISO 3166-1 alpha-2 or empty. }
+        region: { type: string, description: Empty if unknown. }
+        genres: { type: array, items: { type: string }, description: First letter uppercase. }
+        languages: { type: array, items: { type: string }, description: Lowercase. }
+        networkId: { type: string }
+        artworkUrl: { type: string, format: uri-reference, description: Same-origin artwork. }
+        homepage: { type: string }
+        aliases:
+          type: array
+          description: Unambiguous Radio Browser IDs excluding id itself.
+          items: { type: string, pattern: '^rb-' }
+    RadioCollection:
+      type: object
+      required: [id, name, description, stationCount]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        stationCount: { type: integer, minimum: 0 }
+    RadioFilters:
+      type: object
+      required: [genres, countries, languages]
+      properties:
+        genres: { type: array, items: { type: string } }
+        countries: { type: array, items: { type: string, pattern: '^[A-Z]{2}$' } }
+        languages: { type: array, items: { type: string } }
+    RadioPage:
+      type: object
+      required: [stations, total, offset, limit, directoryUnavailable]
+      properties:
+        stations: { type: array, items: { $ref: "#/components/schemas/RadioStation" } }
+        total: { type: integer, minimum: 0, description: Matching stations before pagination. }
+        offset: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 100 }
+        directoryUnavailable: { type: boolean, description: Live lookup failed; available matches are still returned. }
     StreamMode:
       type: string
       enum: [direct, relay]
@@ -2035,7 +2172,7 @@ components:
           additionalProperties: false
           required: [type, stationId]
           description: >
-            A live internet radio station from the published catalog. Tacet binds one
+            A live internet radio station from the catalog or directory. Tacet binds one
             source MIME and normally passes it through. A supported lossy zone preset
             can encode direct audio when an ICY bitrate probe establishes a strictly
             higher source bitrate. Preset changes do not restart a loaded station.
@@ -2044,7 +2181,7 @@ components:
             capabilities with the same bound source MIME. Radio items are not persisted.
           properties:
             type: { const: radio }
-            stationId: { type: string, minLength: 1, description: Station ID from GET /api/v1/radio/catalog, not a stream URL. }
+            stationId: { type: string, minLength: 1, description: Catalog or directory station ID, not a stream URL. }
     QueueItem:
       type: object
       required: [itemId, track]

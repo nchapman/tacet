@@ -150,7 +150,7 @@ impl Directory {
         }
     }
 
-    async fn saved(&self, uuid: &str) -> ApiResult<Option<Entry>> {
+    pub(super) async fn saved(&self, uuid: &str) -> ApiResult<Option<Entry>> {
         let catalog = Arc::clone(&self.catalog);
         let id = format!("rb-{uuid}");
         tokio::task::spawn_blocking(move || {

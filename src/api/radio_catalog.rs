@@ -1,7 +1,10 @@
 mod browser;
 pub(super) mod directory;
+pub(super) mod discovery;
+mod index;
 mod inspect;
 pub(super) mod library;
+pub(super) mod nearby;
 mod release;
 mod stations;
 mod streams;
@@ -88,8 +91,7 @@ pub(super) struct RadioCatalog {
 }
 
 struct CachedCatalog {
-    index: Arc<std::sync::OnceLock<crate::library::store::radio::StationIndex>>,
-    result: Result<Bytes, StatusCode>,
+    result: Result<Arc<index::Index>, StatusCode>,
     expires_at: Instant,
 }
 
@@ -422,7 +424,7 @@ impl RadioCatalog {
         })
     }
 
-    async fn load(&self) -> Result<Bytes, StatusCode> {
+    async fn load(&self) -> Result<Arc<index::Index>, StatusCode> {
         // One refresh at a time. Other requests await the async mutex without
         // blocking a runtime thread; briefly caching errors also prevents retry storms.
         let mut cache = self.cache.lock().await;
@@ -443,18 +445,19 @@ impl RadioCatalog {
             FAILURE_TTL
         };
         *cache = Some(CachedCatalog {
-            index: Arc::default(),
             result: result.clone(),
             expires_at: Instant::now() + ttl,
         });
         result
     }
 
-    async fn fetch(&self) -> Result<Bytes, FetchError> {
+    async fn fetch(&self) -> Result<Arc<index::Index>, FetchError> {
         if let Some(root) = self.local.clone() {
-            return tokio::task::spawn_blocking(move || release::local(&root))
-                .await
-                .map_err(std::io::Error::other)?;
+            return tokio::task::spawn_blocking(move || {
+                release::local(&root).map(index::Index::build).map(Arc::new)
+            })
+            .await
+            .map_err(std::io::Error::other)?;
         }
         let collections_url = format!(
             "{}/collections.json",
@@ -465,9 +468,13 @@ impl RadioCatalog {
             self.fetch_asset(&collections_url)
         );
         let catalog = catalog?;
-        tokio::task::spawn_blocking(move || release::hosted(catalog, collections))
-            .await
-            .map_err(std::io::Error::other)?
+        tokio::task::spawn_blocking(move || {
+            release::hosted(catalog, collections)
+                .map(index::Index::build)
+                .map(Arc::new)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     async fn fetch_asset(&self, url: &str) -> Result<Vec<u8>, FetchError> {
@@ -513,11 +520,6 @@ pub(super) async fn get_artwork(
         data,
     )
         .into_response())
-}
-
-pub(super) async fn get_catalog(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    let body = state.radio_catalog.load().await.map_err(catalog_error)?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 pub(super) async fn get_stream(

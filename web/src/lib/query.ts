@@ -11,7 +11,7 @@ import {
   type Query,
 } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import type { QobuzStatus } from "@/api/types";
+import type { QobuzStatus, RadioNearbyQuery, RadioStationsQuery } from "@/api/types";
 import { TacetAPIError } from "@/api/client";
 
 export const QUERY_PERSIST_STORAGE_KEY = "tacet.queryCache";
@@ -177,7 +177,10 @@ export const queryKeys = {
     stream: (trace?: string) => ["radio", "stream", trace] as const,
     library: ["radio", "library"] as const,
     favorite: ["radio", "favorite"] as const,
-    catalog: ["radio", "catalog"] as const,
+    home: (day: number) => ["radio", "home", day] as const,
+    discovery: ["radio", "discovery"] as const,
+    stations: (params: RadioStationsQuery) => ["radio", "discovery", "stations", params] as const,
+    nearby: (params: RadioNearbyQuery | null) => ["radio", "discovery", "nearby", params] as const,
     preview: (kind: string, id: string, limit = 25) => ["radio", "preview", kind, id, limit] as const,
   },
   albums: ["album"] as const,

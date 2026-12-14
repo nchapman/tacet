@@ -1,20 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { stationInfo } from "./discovery";
-import { areaOptions, loadArea, locateByIp, readGeoIp, regionalStations, saveArea } from "./location";
+import { areaOptions, loadArea, locateByIp, readGeoIp, nearbyTitle, saveArea } from "./location";
 
-function station(id: string, state: string, geo_lat: number, geo_long: number, network_id?: string) {
-  return stationInfo({ id, name: id, genres: [], country: "US", network_id, homepage: null, artwork: null, streams: [],
-    radiobrowser: [{ stationuuid: id, language: null, state, geo_lat, geo_long }] });
-}
-const stations = [
-  station("mountain", "Colorado", 38.02, -107.67), station("octave", "Colorado", 40.02, -105.27),
-  station("bay", "California", 37.77, -122.42), station("deep", "California", 37.77, -122.42, "network"),
-  station("lush", "California", 37.77, -122.42, "network"), station("campus", "California", 37.87, -122.27),
-];
 const record = { country_code: "US", region: "California", city: "San Francisco", latitude: 37.7749, longitude: -122.4194, accuracy_radius: 15 };
 
 afterEach(() => {
+  saveArea(null);
   localStorage.clear();
   sessionStorage.clear();
   vi.useRealTimers();
@@ -22,28 +13,27 @@ afterEach(() => {
 });
 
 describe("station geography", () => {
-  it("keeps sparse results without repeating a broadcaster or claiming a city for imprecise estimates", () => {
+  it("uses the server distance and local accuracy to avoid overclaiming a city", () => {
     const area = readGeoIp(record);
-    const result = regionalStations(stations, area)!;
-    expect(result.title).toBe("Around San Francisco");
-    expect(result.items.map(s => s.family).sort()).toEqual(["bay", "campus", "network"]);
-    expect(regionalStations(stations.filter(s => s.family !== "campus"), area)?.title).toBe("Around San Francisco");
+    expect(nearbyTitle(area, { level: "nearby", maxDistanceKm: 65 })).toBe("Around San Francisco");
+    expect(nearbyTitle(area, { level: "nearby", maxDistanceKm: 66 })).toBe("Near the estimated location");
+    expect(nearbyTitle(area, { level: "nearby" })).toBe("Near the estimated location");
     for (const accuracy_radius of [100, null]) {
-      expect(regionalStations(stations, readGeoIp({ ...record, accuracy_radius }))?.title).toBe("Near the estimated location");
+      expect(nearbyTitle(readGeoIp({ ...record, accuracy_radius }), { level: "nearby", maxDistanceKm: 0 })).toBe("Near the estimated location");
     }
   });
 
-  it("widens rural suggestions honestly and never pads a region with distant picks", () => {
-    const options = new Map(areaOptions(stations));
+  it("labels broader results and restores manual choices without storing coordinates", () => {
+    const options = new Map(areaOptions(["PE"]));
+    expect(options.get("Peru")).toEqual({ countryCode: "PE", country: "Peru" });
     const ouray = options.get("Ouray, Colorado, United States")!;
-    const nearby = regionalStations(stations, ouray)!;
-    expect(nearby.title).toBe("Around Ouray");
-    expect(nearby.items.map(s => s.id)).toEqual(["mountain"]);
-    const region = regionalStations(stations, { ...ouray, center: undefined })!;
-    expect(region.title).toBe("From Colorado");
-    expect(region.items.map(s => s.id)).toEqual(["mountain", "octave"]);
-    expect(regionalStations(stations, { ...ouray, center: undefined, region: "Utah" })?.title).toBe("From the United States");
-    expect(regionalStations(stations, { country: "Peru" })).toBeNull();
+    expect(nearbyTitle(ouray, { level: "nearby", maxDistanceKm: 1 })).toBe("Around Ouray");
+    expect(nearbyTitle(ouray, { level: "region" })).toBe("From Colorado");
+    expect(nearbyTitle(ouray, { level: "country" })).toBe("From the United States");
+    expect(nearbyTitle(ouray, { level: "none" })).toBe("Ouray, Colorado, United States");
+    saveArea(ouray);
+    expect(JSON.stringify(localStorage)).not.toMatch(/center|38.02|-107.67/);
+    expect(loadArea()).toEqual(ouray);
   });
 
   it("preserves the GeoIP coordinates and accuracy for 12 hours without retaining IP or postal code", async () => {
@@ -56,14 +46,15 @@ describe("station geography", () => {
     expect(request).toHaveBeenCalledWith("https://icanhazgeoip.com/json", expect.objectContaining({ credentials: "omit", referrerPolicy: "no-referrer" }));
     saveArea(area);
     expect(loadArea()?.center).toEqual({ lat: record.latitude, lon: record.longitude, radius: record.accuracy_radius });
-    expect(JSON.stringify(sessionStorage)).not.toMatch(/192\.0\.2\.6|94103/);
+    expect(sessionStorage.length).toBe(0);
+    expect(JSON.stringify(area)).not.toMatch(/192\.0\.2\.6|94103/);
     expect(localStorage.length).toBe(0);
     vi.advanceTimersByTime(12 * 3600_000);
     expect(loadArea()).toBeNull();
     expect(sessionStorage.length).toBe(0);
-    saveArea({ country: "France" });
+    saveArea({ country: "France", countryCode: "FR" });
     vi.advanceTimersByTime(24 * 3600_000);
-    expect(loadArea()).toEqual({ country: "France" });
+    expect(loadArea()).toEqual({ country: "France", countryCode: "FR" });
     saveArea(null);
     expect(loadArea()).toBeNull();
   });
@@ -82,9 +73,9 @@ describe("station geography", () => {
       expect(loadArea()).toEqual(area);
       expect(localStorage.getItem(key)).toBeNull();
     }
-    saveArea({ country: "France" });
+    saveArea({ country: "France", countryCode: "FR" });
     sessionStorage.setItem(key, JSON.stringify({ country: 7 }));
-    expect(loadArea()).toEqual({ country: "France" });
+    expect(loadArea()).toEqual({ country: "France", countryCode: "FR" });
     expect(sessionStorage.getItem(key)).toBeNull();
   });
 

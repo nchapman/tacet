@@ -84,7 +84,14 @@ async fn directory_rejects_ambiguous_or_invalid_requests_and_unprepared_relays()
 #[tokio::test]
 async fn favorite_survives_a_cold_directory_and_listed_bitrate_never_authorizes_encoding() {
     let (app, state) = directory_app().await;
-    let rows = metadata(&app, Method::GET, "/api/v1/radio/directory?query=River").await;
+    let rows = metadata(
+        &app,
+        Method::GET,
+        "/api/v1/radio/stations?query=River&includeDirectory=true",
+    )
+    .await;
+    assert_eq!(rows["total"], 1);
+    assert_eq!(rows["stations"][0]["id"], ID);
     let favorite = format!("/api/v1/radio/favorites/{ID}");
     let saved = metadata(&app, Method::PUT, &favorite).await;
     assert_eq!(
@@ -159,7 +166,12 @@ async fn inspection_reports_capacity_timeout_and_exhausted_sources_separately() 
 #[tokio::test]
 async fn directory_queue_reuses_the_inspected_source_and_records_only_a_confirmed_start() {
     let (app, state) = directory_app().await;
-    let rows = metadata(&app, Method::GET, "/api/v1/radio/directory?query=River").await;
+    let rows = metadata(
+        &app,
+        Method::GET,
+        "/api/v1/radio/stations?query=River&includeDirectory=true",
+    )
+    .await;
     let (zone, token, ack) = register_ack_player(&app, &state.players, "Radio", "directory").await;
     let response = send_owner(
         &app,

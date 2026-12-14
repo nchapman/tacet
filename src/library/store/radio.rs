@@ -34,13 +34,17 @@ impl StationIndex {
     pub fn alias(&mut self, id: &str, uuid: &str) {
         // A shared Radio Browser record cannot safely identify a rename.
         self.by_uuid
-            .entry(uuid.into())
+            .entry(uuid.to_ascii_lowercase())
             .and_modify(|owner| {
                 if owner.as_deref() != Some(id) {
                     *owner = None;
                 }
             })
             .or_insert_with(|| Some(id.into()));
+    }
+
+    pub fn owner(&self, uuid: &str) -> Option<&str> {
+        self.by_uuid.get(&uuid.to_ascii_lowercase())?.as_deref()
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -168,7 +172,7 @@ fn reconcile_ids(
     while let Some(row) = rows.next()? {
         let id: String = row.get(1)?;
         if !index.contains(&id)
-            && let Some(Some(new_id)) = index.by_uuid.get(&row.get::<_, String>(2)?)
+            && let Some(new_id) = index.owner(&row.get::<_, String>(2)?)
         {
             let kind: String = row.get(0)?;
             // DELETE can address either the old or the new ID.

@@ -25,7 +25,7 @@ impl Candidate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Station {
     pub(super) track: Track,
     pub(super) candidates: Vec<Candidate>,
@@ -43,23 +43,13 @@ impl RadioCatalog {
         if matches!(station_id, "." | "..") || station_id.contains(['/', '\\']) {
             return Err(not_found());
         }
-        let body = self.load().await.map_err(catalog_error)?;
-        let station_id = station_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let catalog: Value = serde_json::from_slice(&body)
-                .map_err(|_| catalog_error(StatusCode::BAD_GATEWAY))?;
-            let station = catalog["stations"]
-                .as_array()
-                .and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|s| s["id"].as_str() == Some(station_id.as_str()))
-                })
-                .ok_or_else(not_found)?;
-            parse_station(station, &station_id)
-        })
-        .await
-        .map_err(|_| catalog_error(StatusCode::BAD_GATEWAY))?
+        self.load()
+            .await
+            .map_err(catalog_error)?
+            .playback
+            .get(station_id)
+            .ok_or_else(not_found)?
+            .clone()
     }
 }
 
@@ -96,7 +86,7 @@ pub(super) fn station_uuid(station: &Value) -> Option<&str> {
     unique.then_some(first)
 }
 
-fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
+pub(super) fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
     let mut has_url = false;
     let mut candidates = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -576,8 +566,7 @@ mod staged_release {
     fn inspect_local_release() {
         use super::super::release;
         let root = std::path::PathBuf::from(std::env::var_os("TACET_RADIO_CATALOG").unwrap());
-        let bytes = release::local(&root).unwrap();
-        let catalog: Value = serde_json::from_slice(&bytes).unwrap();
+        let catalog = release::local(&root).unwrap();
         let rows = catalog["stations"].as_array().unwrap();
         let mut art = std::collections::HashSet::new();
         let mut supported = 0;

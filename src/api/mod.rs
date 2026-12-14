@@ -359,7 +359,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
         .route("/api/v1/events", get(handlers_zones::events_sse))
-        .route("/api/v1/radio/catalog", get(radio_catalog::get_catalog))
+        .route("/api/v1/radio/home", get(radio_catalog::discovery::home))
+        .route(
+            "/api/v1/radio/stations",
+            get(radio_catalog::discovery::list),
+        )
+        .route(
+            "/api/v1/radio/stations/{id}",
+            get(radio_catalog::discovery::detail),
+        )
+        .route("/api/v1/radio/nearby", get(radio_catalog::nearby::get))
         .route(
             "/api/v1/radio/artwork/{name}",
             get(radio_catalog::get_artwork),

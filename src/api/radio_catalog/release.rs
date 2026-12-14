@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Bytes, FetchError, MAX_CATALOG_BYTES};
+use super::{FetchError, MAX_CATALOG_BYTES};
 
 fn bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -38,19 +38,19 @@ fn read(root: &Path, name: &str, limit: usize) -> io::Result<Vec<u8>> {
     bounded(entry, limit)
 }
 
-pub(super) fn local(root: &Path) -> Result<Bytes, FetchError> {
+pub(super) fn local(root: &Path) -> Result<Value, FetchError> {
     let mut catalog: Value =
         serde_json::from_slice(&read(root, "catalog.json", MAX_CATALOG_BYTES)?)?;
     let ids = validate(&catalog)?;
     catalog["collections"] =
         parse_collections(&ids, &read(root, "collections.json", MAX_CATALOG_BYTES)?)?;
-    Ok(serde_json::to_vec(&catalog)?.into())
+    Ok(catalog)
 }
 
 pub(super) fn hosted(
     bytes: Vec<u8>,
     collections: Result<Vec<u8>, FetchError>,
-) -> Result<Bytes, FetchError> {
+) -> Result<Value, FetchError> {
     let mut catalog: Value = serde_json::from_slice(&bytes)?;
     let ids = validate(&catalog)?;
     // A missing or mismatched companion asset shouldn't disable station playback.
@@ -67,7 +67,7 @@ pub(super) fn hosted(
     {
         row["artwork"] = Value::Null;
     }
-    Ok(serde_json::to_vec(&catalog)?.into())
+    Ok(catalog)
 }
 
 fn validate(catalog: &Value) -> Result<HashSet<&str>, FetchError> {

@@ -75,6 +75,23 @@ describe("radio favorites", () => {
     expect(card.getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("resolves a playing alias to the saved ID from the library alone", async () => {
+    const station = { id: "jazz", name: "Jazz", aliases: ["rb-one", "rb-two"], countryCode: "", region: "", genres: [], languages: [] };
+    const library = { favorites: ["rb-two"], recent: ["rb-one"], stations: [station] };
+    request.mockResolvedValueOnce(Response.json(library))
+      .mockResolvedValueOnce(Response.json({ favorites: [], recent: library.recent }));
+    await render(<RadioHeart stationId="rb-one" name="Jazz" />);
+    const heart = container.querySelector("button")!;
+    expect(heart.getAttribute("aria-pressed")).toBe("true");
+    await act(() => heart.click());
+    await flush();
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+      ["/api/v1/radio/library", "GET"], ["/api/v1/radio/favorites/rb-two", "DELETE"],
+    ]);
+    expect(client.getQueryData(queryKeys.radio.library)).toEqual({ ...library, favorites: [] });
+    expect(heart.getAttribute("aria-pressed")).toBe("false");
+  });
+
   it("refreshes an active library on focus even while the cached data is fresh", async () => {
     client.setQueryData(queryKeys.radio.library, initial);
     request.mockResolvedValueOnce(Response.json({ ...initial, favorites: ["bbc"] }));

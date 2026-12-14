@@ -70,7 +70,7 @@ async fn request(app: &Router) -> Response {
     app.clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/radio/catalog")
+                .uri("/api/v1/radio/home")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -126,8 +126,9 @@ async fn follows_release_redirect_and_coalesces_concurrent_requests() {
             .await
             .unwrap();
         let catalog: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(catalog["collections"][0]["station_ids"][0], "test-fm");
-        assert_eq!(catalog["extra"], "preserved");
+        assert_eq!(catalog["collections"][0]["stationCount"], 1);
+        assert_eq!(catalog["world"][0]["id"], "test-fm");
+        assert!(catalog.get("extra").is_none());
     }
     // Two release assets and one redirect; no station URLs were fetched.
     assert_eq!(hits.load(Ordering::Relaxed), 3);
@@ -177,12 +178,11 @@ fn hosted_catalog_drops_unavailable_art_and_mismatched_collections() {
     let lineup = serde_json::json!({"schema_version":1,"collections":[
         {"id":"new","name":"New","description":"New picks","station_ids":["unknown"]}
     ]});
-    let bytes = release::hosted(
+    let catalog = release::hosted(
         fixture.to_string().into_bytes(),
         Ok(lineup.to_string().into_bytes()),
     )
     .unwrap();
-    let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(catalog["collections"], serde_json::json!([]));
     assert_eq!(catalog["stations"][0]["id"], "test-fm");
     assert!(catalog["stations"][0]["artwork"].is_null());
@@ -354,10 +354,9 @@ async fn queue_binds_the_zone_compatible_output_mime() {
     let body = to_bytes(response.into_body(), MAX_CATALOG_BYTES)
         .await
         .unwrap();
-    let mut expected: Value = serde_json::from_str(&fixture).unwrap();
-    expected["collections"] = json!([]);
-    expected["stations"][0]["artwork"] = Value::Null;
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+    let home = serde_json::from_slice::<Value>(&body).unwrap();
+    assert_eq!(home["world"][0]["id"], "test-fm");
+    assert!(home["world"][0].get("streams").is_none());
 
     let (zone, token, ack) = super::super::tests::register_ack_player(
         &app,
@@ -992,6 +991,7 @@ async fn catalog_measurement_does_not_authorize_encoding() {
 mod opened;
 
 mod directory_integration;
+mod discovery;
 mod library;
 
 #[tokio::test]
@@ -1025,9 +1025,11 @@ async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates(
     let bytes = to_bytes(request(&app).await.into_body(), MAX_CATALOG_BYTES)
         .await
         .unwrap();
+    let home = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert_eq!(home["collections"][0]["id"], "test");
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap()["collections"],
-        groups["collections"]
+        home["world"][0]["artworkUrl"],
+        format!("/api/v1/radio/{art}")
     );
     let station = state
         .radio_catalog

@@ -3,11 +3,14 @@ import { ChevronRight, LocateFixed, MapPin } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { fold, type Station } from "@/lib/radio/discovery";
 import { areaName, areaOptions, locateByIp, saveArea, type Area } from "@/lib/radio/location";
 
-export function LocationPicker({ stations, area, onChange }: {
-  stations: Station[];
+function fold(value: string) {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+export function LocationPicker({ countries, area, onChange }: {
+  countries: string[];
   area: Area | null;
   onChange: (area: Area | null) => void;
 }) {
@@ -17,7 +20,7 @@ export function LocationPicker({ stations, area, onChange }: {
   const [error, setError] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
-  const options = useMemo(() => areaOptions(stations), [stations]);
+  const options = useMemo(() => areaOptions(countries), [countries]);
   const terms = fold(filter).split(/[,\s]+/).filter(Boolean);
   const matches = options.filter(([name]) => terms.every(t => fold(name).includes(t)));
 
@@ -69,7 +72,7 @@ export function LocationPicker({ stations, area, onChange }: {
           <Button variant="secondary" className="w-full" disabled={busy} onClick={locate}>
             <LocateFixed />{busy ? "Finding your area…" : "Use approximate location"}
           </Button>
-          <p className="text-xs leading-relaxed text-muted-foreground">Only when you click, this browser contacts icanhazgeoip.com to estimate your location from your IP. This tab remembers the estimate for up to 12 hours. Manual choices are saved on this device. To find stations, Tacet sends your selected area (including approximate coordinates when available) to Radio Browser. Clear your location to stop these lookups.</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">Only when you click, this browser contacts icanhazgeoip.com to estimate your location from your IP. This tab remembers the estimate for up to 12 hours or until you reload. Manual choices are saved on this device. To find stations, Tacet sends your selected area (including approximate coordinates when available) to Radio Browser. Clear your location to stop these lookups.</p>
           {error && <p role="alert" className="text-sm text-rose-300">Couldn’t find your area. Choose a place below or try again later.</p>}
         </div>
         <Input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Search places" aria-label="Search places" type="search" />

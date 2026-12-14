@@ -790,85 +790,85 @@ export interface RadioStreamFacts {
   channels?: number;
 }
 
-// The station catalog mirrors the upstream release JSON, including its snake_case fields.
-export interface DirectoryStation {
+export interface RadioStation {
   id: string;
   name: string;
+  description?: string;
   countryCode: string;
   region: string;
-  language: string;
-  tags: string[];
-  lat?: number;
-  lon?: number;
+  genres: string[];
+  languages: string[];
+  networkId?: string;
+  artworkUrl?: string;
   homepage?: string;
-  votes: number;
-  clicks: number;
+  aliases: string[];
 }
 
-export type RadioDirectoryRequest =
-  | { query: string }
-  | { lat: number; lon: number; radiusKm: number }
-  | { country: string; region?: string };
-
-export interface RadioLibrary {
-  stations?: DirectoryStation[];
-  favorites: string[];
-  recent: string[];
-}
-
-export interface RadioCatalog {
-  schema_version: 4;
-  collections?: { id: string; name: string; description: string; station_ids: string[] }[];
-  featured?: string[];
-  generated_at: string;
-  station_count: number;
-  stations: RadioCatalogStation[];
-}
-
-// Probe facts are present only when known; HLS delivery bandwidth is separate.
-interface RadioCatalogAudioQuality {
-  codec?: string;
-  profile?: string;
-  bitrate?: number; // Audio kbps.
-  bitrate_source?: "icy-br" | "measured";
-  sample_rate?: number; // Hz.
-  channels?: number;
-}
-
-export interface RadioCatalogRendition extends RadioCatalogAudioQuality {
-  bandwidth_kbps?: number | null;
-  codecs?: string | null;
-}
-
-export interface RadioCatalogStream extends RadioCatalogAudioQuality {
-  url: string;
-  format: "audio" | "hls" | "playlist" | "unknown";
-  content_type: string | null;
-  renditions?: RadioCatalogRendition[];
-  stationuuids?: string[];
-  target_format?: string;
-  target_content_type?: string;
-}
-
-export interface RadioCatalogStation {
+export interface RadioCollection {
   id: string;
   name: string;
+  description: string;
+  stationCount: number;
+}
+
+export interface RadioFilters {
   genres: string[];
-  description?: string;
-  featured?: boolean;
-  network_id?: string | null;
-  country?: string | null;
-  homepage: string | null;
-  artwork: string | null;
-  urls?: string[];
-  streams: RadioCatalogStream[];
-  radiobrowser: {
-    stationuuid: string;
-    language: string | null;
-    state?: string | null;
-    geo_lat?: number | null;
-    geo_long?: number | null;
-  }[];
+  countries: string[];
+  languages: string[];
+}
+
+export interface RadioHomeResponse {
+  stationCount: number;
+  featured: RadioStation[];
+  world: RadioStation[];
+  collections: RadioCollection[];
+  filters: RadioFilters;
+  popularGenres: string[];
+}
+
+interface RadioPageQuery {
+  includeDirectory?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export interface RadioStationsQuery extends RadioPageQuery {
+  query?: string;
+  collection?: string;
+  genre?: string;
+  country?: string;
+  language?: string;
+  sort?: "relevance" | "asc" | "desc";
+}
+
+type RadioCoordinates = { lat: number; lon: number };
+export type RadioNearbyQuery = RadioPageQuery & (
+  | (RadioCoordinates & { country?: never; region?: never })
+  | ({ country: string; region?: string } & (RadioCoordinates | { lat?: never; lon?: never }))
+);
+
+export interface RadioPage {
+  stations: RadioStation[];
+  total: number;
+  offset: number;
+  limit: number;
+  directoryUnavailable: boolean;
+}
+
+export interface RadioStationsResponse extends RadioPage {
+  collection?: RadioCollection;
+  filters: RadioFilters;
+}
+
+export interface RadioNearbyResponse extends RadioPage {
+  level: "nearby" | "region" | "country" | "none";
+  maxDistanceKm?: number;
+}
+
+export interface RadioLibrary {
+  stations?: RadioStation[];
+  favorites: string[];
+  recent: string[];
 }
 
 export type RadioSeedKind = "track" | "album" | "artist";

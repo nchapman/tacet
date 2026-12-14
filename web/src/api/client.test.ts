@@ -147,19 +147,34 @@ describe("TacetClient v1", () => {
     expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/library/albums/local%3Aa%2Fb");
   });
 
-  it("rejects unsupported catalog versions even without stations to inspect", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ schema_version: 3, stations: [] }));
+  it("reads radio home and station details without requesting streams", async () => {
+    const station = { id: "jazz/fm", name: "Jazz FM", countryCode: "FR", region: "", genres: ["Jazz"], languages: [], aliases: ["rb-a"] };
+    const home = { stationCount: 1, featured: [station], world: [], collections: [], popularGenres: ["Jazz"],
+      filters: { countries: ["FR"], genres: ["Jazz"], languages: [] } };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(home)).mockResolvedValueOnce(Response.json(station));
     const client = new TacetClient({ fetchImpl: fetchMock });
-    await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
+    await expect(client.getRadioHome()).resolves.toEqual(home);
+    await expect(client.getRadioStation(station.id)).resolves.toEqual(station);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/v1/radio/home", "/api/v1/radio/stations/jazz%2Ffm"]);
   });
 
-  it("rejects malformed v4 stations, including a URLs-only station", async () => {
-    const station = { id: "fm", name: "FM", genres: [], homepage: null, artwork: null, radiobrowser: [], urls: ["https://example.com/live"] };
-    for (const invalid of [null, station, { ...station, streams: [], genres: null }, { ...station, streams: [], radiobrowser: {} }]) {
-      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ schema_version: 4, stations: [invalid] }));
-      const client = new TacetClient({ fetchImpl: fetchMock });
-      await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
-    }
+  it("encodes paged radio filters and sends only the permitted nearby fields without browser caching", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ stations: [], total: 0 }));
+    const client = new TacetClient({ fetchImpl: fetchMock });
+    const { signal } = new AbortController();
+    await client.getRadioStations({}, { signal });
+    await client.getRadioStations({ query: "R&B FM", collection: "easy/listening", genre: "Soul", country: "US",
+      language: "english", sort: "desc", offset: 36, limit: 36 }, { signal });
+    await client.getRadioStations({ query: "jazz", includeDirectory: true }, { signal });
+    const location = { lat: 0, lon: -1.23, country: "GB", region: "South East", city: "Oxford", radius: 8, includeDirectory: true };
+    await client.getRadioNearby(location, { signal });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/radio/stations",
+      "/api/v1/radio/stations?query=R%26B+FM&collection=easy%2Flistening&genre=Soul&country=US&language=english&sort=desc&offset=36&limit=36",
+      "/api/v1/radio/stations?query=jazz&includeDirectory=true",
+      "/api/v1/radio/nearby?lat=0&lon=-1.23&country=GB&region=South+East&includeDirectory=true",
+    ]);
+    for (const [, options] of fetchMock.mock.calls) expect(options).toMatchObject({ signal, cache: "no-store" });
   });
 
   it("queries unified library search and qobuz artist endpoints", async () => {

@@ -35,9 +35,12 @@ import type {
   QueueEvent,
   QueuePosition,
   QueueSource,
-  DirectoryStation,
-  RadioCatalog,
-  RadioDirectoryRequest,
+  RadioHomeResponse,
+  RadioNearbyQuery,
+  RadioNearbyResponse,
+  RadioStation,
+  RadioStationsQuery,
+  RadioStationsResponse,
   RadioLibrary,
   RadioStreamFacts,
   RadioPreviewResponse,
@@ -993,10 +996,26 @@ export class TacetClient {
     return this.request(`/api/v1/radio/streams/${encodeURIComponent(trace)}`, {}, undefined, opts);
   }
 
-  async getRadioDirectory(params: RadioDirectoryRequest, opts?: RequestOptions): Promise<{ stations: DirectoryStation[] }> {
-    const data = await this.request<{ stations: DirectoryStation[] }>("/api/v1/radio/directory", { cache: "no-store" }, params, opts);
-    if (!Array.isArray(data?.stations)) throw new Error("Unsupported radio directory format");
-    return data;
+  getRadioHome(opts?: RequestOptions): Promise<RadioHomeResponse> {
+    return this.request("/api/v1/radio/home", {}, undefined, opts);
+  }
+
+  getRadioStations(params: RadioStationsQuery = {}, opts?: RequestOptions): Promise<RadioStationsResponse> {
+    const { query, collection, genre, country, language, sort, offset, limit, includeDirectory } = params;
+    return this.request("/api/v1/radio/stations", { cache: "no-store" }, {
+      query, collection, genre, country, language, sort, offset, limit, includeDirectory: includeDirectory?.toString(),
+    }, opts);
+  }
+
+  getRadioNearby(params: RadioNearbyQuery, opts?: RequestOptions): Promise<RadioNearbyResponse> {
+    const { lat, lon, country, region, offset, limit, includeDirectory } = params;
+    return this.request("/api/v1/radio/nearby", { cache: "no-store" }, {
+      lat, lon, country, region, offset, limit, includeDirectory: includeDirectory?.toString(),
+    }, opts);
+  }
+
+  getRadioStation(id: string, opts?: RequestOptions): Promise<RadioStation> {
+    return this.request(`/api/v1/radio/stations/${encodeURIComponent(id)}`, {}, undefined, opts);
   }
 
   getRadioLibrary(opts?: RequestOptions): Promise<RadioLibrary> {
@@ -1010,29 +1029,6 @@ export class TacetClient {
       undefined,
       opts,
     );
-  }
-
-  async getRadioCatalog(opts?: RequestOptions): Promise<RadioCatalog> {
-    const catalog = await this.request<RadioCatalog>("/api/v1/radio/catalog", {}, undefined, opts);
-    const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === "string");
-    const nullable = (value: unknown) => value === null || typeof value === "string";
-    const optional = (value: unknown) => value === undefined || nullable(value);
-    if (
-      catalog?.schema_version !== 4 || !Array.isArray(catalog.stations) ||
-      (catalog.collections !== undefined && (!Array.isArray(catalog.collections) || !catalog.collections.every(c =>
-        typeof c?.id === "string" && typeof c.name === "string" && typeof c.description === "string" && strings(c.station_ids)))) ||
-      (catalog.featured !== undefined && !strings(catalog.featured)) ||
-      !catalog.stations.every(station => {
-        if (typeof station?.id !== "string" || typeof station.name !== "string" || !Array.isArray(station.streams)
-          || !nullable(station.homepage) || !optional(station.artwork)) return false;
-        const rb = station.radiobrowser;
-        return strings(station.genres) && optional(station.country) && optional(station.description) && optional(station.network_id)
-          && Array.isArray(rb) && rb.every(c => typeof c?.stationuuid === "string" && optional(c.language) && optional(c.state));
-      })
-    ) {
-      throw new Error("Unsupported radio catalog format");
-    }
-    return catalog;
   }
 
   previewRadio(req: StartRadioRequest, opts?: RequestOptions): Promise<RadioPreviewResponse> {

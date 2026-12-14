@@ -5,7 +5,11 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
-use super::{ApiError, ApiResult, AppState, catalog_error, directory, stations};
+use super::{
+    ApiError, ApiResult, AppState, catalog_error, directory,
+    index::{Record, Station},
+    stations,
+};
 use crate::library::store::radio::{FavoriteChange, RadioLibrary, StationIndex};
 
 pub(in crate::api) async fn get(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
@@ -52,7 +56,7 @@ pub(in crate::api) async fn save(
     let loaded = state.radio_catalog.load().await;
     let change = loaded.is_ok().then(|| FavoriteChange::Save(id.clone()));
     let library = snapshot(Arc::clone(&state), change).await?;
-    if !library.favorites.contains(&id) {
+    if !library.library.favorites.contains(&id) {
         loaded.map_err(catalog_error)?;
         return Err(not_found());
     }
@@ -69,63 +73,45 @@ struct LibraryResponse {
     #[serde(flatten)]
     library: RadioLibrary,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    stations: Vec<directory::DisplayStation>,
+    stations: Vec<Station>,
 }
 
-fn response(mut library: RadioLibrary) -> Response {
-    let stations = library
-        .favorites
-        .iter()
-        .chain(&library.recent)
-        .filter_map(|id| directory::decode(id, &library.directory_entries.remove(id)?))
-        .map(Into::into)
-        .collect();
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(LibraryResponse { library, stations }),
-    )
-        .into_response()
+fn response(data: LibraryResponse) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
 }
 
-async fn snapshot(state: Arc<AppState>, change: Option<FavoriteChange>) -> ApiResult<RadioLibrary> {
-    // Reads and removals are local even during a slow catalog refresh. Build the
-    // identity index once per cached release, off the audio/request threads.
+async fn snapshot(
+    state: Arc<AppState>,
+    change: Option<FavoriteChange>,
+) -> ApiResult<LibraryResponse> {
+    // Reads and removals stay local even while the catalog is refreshing.
     let cache = &state.radio_catalog.cache;
     let cached = if matches!(change, Some(FavoriteChange::Save(_))) {
         Some(cache.lock().await)
     } else {
         cache.try_lock().ok()
     }
-    .and_then(|cache| {
-        let entry = cache.as_ref()?;
-        Some((
-            entry.result.as_ref().ok()?.clone(),
-            Arc::clone(&entry.index),
-        ))
-    });
+    .and_then(|cache| cache.as_ref()?.result.as_ref().ok().cloned());
     tokio::task::spawn_blocking(move || {
         let empty = StationIndex::default();
-        let index = cached.as_ref().map_or(&empty, |(body, index)| {
-            index.get_or_init(|| station_index(body))
-        });
-        state.catalog.radio_library(index, change)
+        let identities = cached.as_ref().map_or(&empty, |index| &index.identities);
+        let library = state.catalog.radio_library(identities, change)?;
+        let mut seen = std::collections::HashSet::new();
+        let stations = library
+            .favorites
+            .iter()
+            .chain(&library.recent)
+            .filter_map(|id| {
+                if let Some(station) = cached.as_ref().and_then(|index| index.station(id)) {
+                    return seen.insert(station.id.clone()).then(|| station.clone());
+                }
+                let entry = directory::decode(id, library.directory_entries.get(id)?)?;
+                seen.insert(id.clone())
+                    .then(|| Record::directory(entry).station)
+            })
+            .collect();
+        Ok(LibraryResponse { library, stations })
     })
     .await
     .map_err(|_| ApiError::internal("STORE_ERROR", "radio library task failed"))?
-    .map_err(Into::into)
-}
-
-fn station_index(body: &[u8]) -> StationIndex {
-    let mut index = StationIndex::default();
-    if let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(body) {
-        for station in catalog["stations"].as_array().into_iter().flatten() {
-            if let Some(id) = station["id"].as_str().filter(|id| valid_id(id)) {
-                index.insert(id, stations::station_uuid(station));
-                for uuid in stations::station_uuids(station) {
-                    index.alias(id, uuid);
-                }
-            }
-        }
-    }
-    index
 }

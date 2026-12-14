@@ -53,8 +53,10 @@ async fn radio_library_validates_new_favorites_but_works_offline_and_rejects_csr
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(library_json(&app, Method::PUT, favorite).await, saved);
-    assert_eq!(library_json(&app, Method::GET, library).await, saved);
+    let warmed = library_json(&app, Method::PUT, favorite).await;
+    assert_eq!(warmed["favorites"], saved["favorites"]);
+    assert_eq!(warmed["stations"][0]["name"], "Test FM");
+    assert_eq!(library_json(&app, Method::GET, library).await, warmed);
     assert_eq!(hits.load(Ordering::Relaxed), 1);
     *state.radio_catalog.cache.lock().await = None;
     assert_eq!(library_json(&app, Method::PUT, favorite).await, saved);
@@ -133,22 +135,21 @@ async fn radio_library_follows_confirmed_player_and_catalog_rename() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        library_json(&app, Method::PUT, "/api/v1/radio/favorites/test-fm").await,
-        json!({"favorites":["test-fm"],"recent":["test-fm"]})
-    );
+    let saved = library_json(&app, Method::PUT, "/api/v1/radio/favorites/test-fm").await;
+    assert_eq!(saved["favorites"], json!(["test-fm"]));
+    assert_eq!(saved["recent"], saved["favorites"]);
+    assert_eq!(saved["stations"].as_array().unwrap().len(), 1);
     fixture["stations"][0]["radiobrowser"] =
         json!([{"stationuuid":"other"}, {"stationuuid":"stable"}]);
     fixture["stations"][0]["id"] = "new-id".into();
     fixture["stations"][0]["name"] = "New Name".into();
     *state.radio_catalog.cache.lock().await = Some(CachedCatalog {
-        index: Arc::default(),
-        result: Ok(Bytes::from(fixture.to_string())),
+        result: Ok(Arc::new(index::Index::build(fixture))),
         expires_at: Instant::now() + CATALOG_TTL,
     });
-    assert_eq!(
-        library_json(&app, Method::GET, library).await,
-        json!({"favorites":["new-id"],"recent":["new-id"]})
-    );
+    let updated = library_json(&app, Method::GET, library).await;
+    assert_eq!(updated["favorites"], json!(["new-id"]));
+    assert_eq!(updated["recent"], updated["favorites"]);
+    assert_eq!(updated["stations"][0]["name"], "New Name");
     ack.abort();
 }

@@ -118,6 +118,9 @@ describe("query config and helpers", () => {
     writer.setQueryData(queryKeys.library.search("miles"), { albums: [], artists: [], tracks: [] }, { updatedAt });
     writer.setQueryData(queryKeys.qobuz.search("miles"), { albums: [], artists: [], tracks: [] }, { updatedAt });
 
+    const radio = [queryKeys.radio.home(1), queryKeys.radio.library, queryKeys.radio.stations({ query: "private" }),
+      queryKeys.radio.nearby({ lat: 42, lon: 12 })];
+    for (const key of radio) writer.setQueryData(key, { stations: [] });
     await persistQueryClientSave({ ...persistOpts, queryClient: writer });
 
     // Restore into a brand-new QueryClient (simulating a page reload).
@@ -134,6 +137,8 @@ describe("query config and helpers", () => {
     expect(reader.getQueryData(queryKeys.library.albums({ sort: "title", limit: 60, offset: 60 }))).toBeUndefined();
     expect(reader.getQueryData(queryKeys.library.search("miles"))).toBeUndefined();
     expect(reader.getQueryData(queryKeys.qobuz.search("miles"))).toBeUndefined();
+
+    for (const key of radio) expect(reader.getQueryData(key)).toBeUndefined();
 
     // Mismatched buster discards stale schema cleanly.
     const bumped = createQueryClient();

@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, LayoutGrid, Loader2, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { tacetClient } from "@/api/client";
 import type { QueueSource, ZoneSnapshot } from "@/api/types";
@@ -12,41 +12,71 @@ import { Input } from "@/components/ui/input";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { useRadioLibrary } from "@/hooks/useRadioLibrary";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
-import { buildDirectory } from "@/lib/radio/discovery";
+
+function useEditionDay() {
+  const [day, setDay] = useState(() => Math.floor(Date.now() / 86400000));
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDay(Math.floor(Date.now() / 86400000)), (day + 1) * 86400000 - Date.now() + 100);
+    return () => clearTimeout(timer);
+  }, [day]);
+  return day;
+}
 
 export function RadioView({ activeZone, onPlay }: {
   activeZone: ZoneSnapshot | null;
   onPlay: (source: QueueSource) => Promise<unknown>;
 }) {
-  const catalog = useQuery({
-    queryKey: queryKeys.radio.catalog,
-    queryFn: ({ signal }) => tacetClient.getRadioCatalog({ signal }),
+  const day = useEditionDay();
+  const home = useQuery({
+    queryKey: queryKeys.radio.home(day),
+    queryFn: ({ signal }) => tacetClient.getRadioHome({ signal }),
   });
   const client = useQueryClient();
-  // An offline library read may finish before the new identity index is available.
+  // A library request started before /home warmed the station metadata may
+  // still be in flight. Replace it rather than reusing its incomplete snapshot.
   useEffect(() => {
-    if (catalog.data) void client.invalidateQueries({ queryKey: queryKeys.radio.library });
-  }, [catalog.data, client]);
-  const directory = useMemo(() => buildDirectory(catalog.data), [catalog.data]);
-  const total = directory.all.length;
+    if (!home.dataUpdatedAt) return;
+    const queryKey = queryKeys.radio.library;
+    void client.cancelQueries({ queryKey, fetchStatus: "fetching" }).then(() => client.invalidateQueries({ queryKey }));
+  }, [home.dataUpdatedAt, client]);
+  const total = home.data?.stationCount ?? 0;
   const library = useRadioLibrary();
+  // A successful page can contain only saved/live stations during an outage.
+  // Refresh it on recovery or when the server's saved directory set changes.
+  const previous = useRef<{ home: number; directory?: string } | null>(null);
+  useEffect(() => {
+    const before = previous.current;
+    const directory = library.directoryMembership;
+    if (home.isPending) return;
+    const updated = home.isError ? 0 : home.dataUpdatedAt;
+    previous.current = { home: updated, directory };
+    if (!before) return;
+    const refreshed = updated > 0 && before.home !== updated;
+    const savedChanged = before.directory !== undefined && directory !== undefined && before.directory !== directory;
+    if (refreshed || savedChanged) void client.invalidateQueries({ queryKey: queryKeys.radio.discovery });
+  }, [client, home.dataUpdatedAt, home.isError, home.isPending, library.directoryMembership]);
   const [params, setParams] = useSearchParams();
-  const [filter, setFilter] = useState("");
+  const [search, setSearch] = useState({ scope: "", value: "" });
   const [pendingId, setPendingId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const requested = params.get("browse") ?? "";
-  const group = directory.groups.find(g => g.id === requested);
+  const group = home.data?.collections.find(g => g.id === requested);
+  // History navigation and a refresh that drops the active collection must
+  // never turn a private collection filter into a public directory search.
+  const searchScope = home.data && !group ? "all" : requested || "all";
+  const filter = search.scope === searchScope ? search.value : "";
   // Don't send collection filters to live search while the lineup is loading.
-  const scope = requested && catalog.data && !group ? "all" : requested;
+  const waitingForCollection = requested && requested !== "all" && (!home.data || home.isFetching);
+  const scope = requested && !group ? "all" : requested;
   const genre = params.get("genre") ?? "";
   const browsing = !!(scope || filter || genre);
 
-  function navigate(scope: string, genre = "", replace = false) {
+  function navigate(scope: string, genre = "", replace = false, value = "") {
     const next = new URLSearchParams(params);
     if (scope) next.set("browse", scope); else next.delete("browse");
     if (genre) next.set("genre", genre); else next.delete("genre");
     setParams(next, { replace });
-    if (!replace) setFilter("");
+    setSearch({ scope: scope || "all", value });
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }
   const buffering = activeZone?.state === "buffering";
@@ -70,7 +100,7 @@ export function RadioView({ activeZone, onPlay }: {
             <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
             <Input type="search" aria-label="Filter stations" placeholder={group ? `Search ${group.name}` : "Search stations"}
               value={filter} className="pl-9" onChange={e => {
-                setFilter(e.target.value);
+                setSearch({ scope: searchScope, value: [...e.target.value].slice(0, 512).join("") });
                 if (scrollRef.current) scrollRef.current.scrollTop = 0;
               }} />
           </div>
@@ -80,25 +110,25 @@ export function RadioView({ activeZone, onPlay }: {
       </PageHeader>
       <PageBody scrollRef={scrollRef}>
         <div className="mx-auto max-w-7xl space-y-4 px-4 pt-3 sm:px-8">
-          {catalog.isPending && <p role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
+          {home.isPending && <p role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" /> Loading radio catalog…
           </p>}
-          {catalog.isError && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-3 text-sm text-red-200">
+          {home.isError && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-3 text-sm text-red-200">
             <div role="alert" className="min-w-0 break-words">
-              <p>{catalog.data ? "Could not refresh the radio catalog." : "Could not load the radio catalog."}</p>
-              <p className="text-xs">{queryErrorMessage(catalog.error)}</p>
+              <p>{home.data ? "Could not refresh the radio catalog." : "Could not load the radio catalog."}</p>
+              <p className="text-xs">{queryErrorMessage(home.error)}</p>
             </div>
-            <Button variant="outline" size="sm" disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>Retry</Button>
+            <Button variant="outline" size="sm" disabled={home.isFetching} onClick={() => void home.refetch()}>Retry</Button>
           </div>}
-          {catalog.data && !total && <p className="py-10 text-center text-sm text-muted-foreground">No stations are available in the catalog.</p>}
+          {home.data && !total && <p className="py-10 text-center text-sm text-muted-foreground">No stations are available in the catalog.</p>}
           {!activeZone && <p className="text-xs text-muted-foreground">Choose a playback device in the player bar to play a station.</p>}
           {library.error && <div role="alert" className="flex items-center justify-between gap-3 text-sm text-rose-300">
             {library.errorStationId ? "Could not update radio favorites. Please try again." : "Could not load your stations."}
             {!library.errorStationId && <Button variant="outline" size="sm" onClick={() => void library.refetch()}>Retry</Button>}
           </div>}
-          {browsing ? <StationDirectory key={scope || "all"} directory={directory} controls={controls} scope={scope} filter={filter} genre={genre}
-            setGenre={value => navigate(scope || "all", value, true)} clear={() => { setFilter(""); navigate(scope || "all", "", true); }} />
-            : <RadioHome directory={directory} controls={controls} browse={navigate} />}
+          {browsing ? !waitingForCollection && <StationDirectory key={scope || "all"} filters={home.data?.filters} collection={group} controls={controls} scope={scope} filter={filter} genre={genre}
+            setGenre={value => navigate(scope || "all", value, true, filter)} clear={() => navigate(scope || "all", "", true)} />
+            : <RadioHome home={home.data} controls={controls} browse={navigate} />}
           <div className="mt-10 flex items-center justify-between border-t border-white/[.07] pt-5 text-xs text-muted-foreground">
             <a href="https://github.com/nchapman/tacet-radio" target="_blank" rel="noopener noreferrer" className="hover:text-white">Catalog by tacet-radio</a>
             {!browsing && total > 0 && <button className="cursor-pointer hover:text-white" onClick={() => navigate("all")}>Browse {total} stations</button>}

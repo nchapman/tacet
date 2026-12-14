@@ -303,15 +303,15 @@ impl RadioBrowser {
     }
 }
 
-fn valid_coords(lat: f64, lon: f64) -> bool {
+pub(super) fn valid_coords(lat: f64, lon: f64) -> bool {
     (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
 }
 
-fn valid_country(country: &str) -> bool {
+pub(super) fn valid_country(country: &str) -> bool {
     country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn distance_km(lat: f64, lon: f64, y: f64, x: f64) -> f64 {
+pub(super) fn distance_km(lat: f64, lon: f64, y: f64, x: f64) -> f64 {
     let h = ((lat - y).to_radians() / 2.0).sin().powi(2)
         + lat.to_radians().cos()
             * y.to_radians().cos()
