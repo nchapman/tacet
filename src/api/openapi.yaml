@@ -1766,6 +1766,13 @@ components:
             Known favorites and recent stations. Match each listed ID against id or aliases.
             Includes catalog metadata once loaded and saved directory snapshots even without the catalog.
           items: { $ref: "#/components/schemas/RadioStation" }
+    ArtworkColors:
+      type: array
+      description: Dominant logo colors by coverage, available even without an artwork URL.
+      minItems: 1
+      maxItems: 3
+      uniqueItems: true
+      items: { type: string, pattern: '^#[0-9A-F]{6}$' }
     RadioStation:
       type: object
       description: Display metadata only, without raw catalog records, stream URLs or source claims.
@@ -1780,6 +1787,7 @@ components:
         languages: { type: array, items: { type: string }, description: Lowercase. }
         networkId: { type: string }
         artworkUrl: { type: string, format: uri-reference, description: Same-origin artwork. }
+        artworkColors: { $ref: "#/components/schemas/ArtworkColors" }
         homepage: { type: string }
         aliases:
           type: array
@@ -1879,6 +1887,7 @@ components:
         bitDepth: { type: integer }
         channels: { type: integer }
         artworkUrl: { type: string }
+        artworkColors: { $ref: "#/components/schemas/ArtworkColors" }
         playCount: { type: integer }
         lastPlayedAt: { type: string, format: date-time }
         addedAt: { type: string, format: date-time }

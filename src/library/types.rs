@@ -124,6 +124,8 @@ pub struct Track {
     pub size: i64,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub artwork_url: String,
+    #[serde(default, skip_serializing_if = "is_empty_vec")]
+    pub artwork_colors: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub play_count: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

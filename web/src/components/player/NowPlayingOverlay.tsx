@@ -148,7 +148,7 @@ export function NowPlayingOverlay({
       aria-label="Now Playing"
       className="fixed inset-0 z-50 flex flex-col bg-[#09090b] overflow-hidden select-none"
     >
-      <AmbientBackdrop artworkUrl={track?.artworkUrl} intensity="full" />
+      <AmbientBackdrop artworkUrl={track?.artworkUrl} artworkColors={track?.artworkColors} intensity="full" />
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(0,0,0,0.12)_0%,rgba(9,9,11,0.62)_100%)]"

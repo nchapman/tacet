@@ -51,7 +51,7 @@ export function StationCard({ station, controls, variant, motif }: {
     return (
       <li className="min-w-0">
         <div className="radio-poster">
-          <RadioArt motif={motif} />
+          <RadioArt motif={motif} colors={station.artworkColors} />
           <button type="button" {...play} className="group absolute inset-0 flex items-end justify-between gap-2 p-4 text-left sm:p-[5%]">
             <span className="min-w-0">
               <span className="block truncate text-[10px] font-semibold tracking-[.13em] text-white/90 uppercase">{status || location || genres[0]}</span>
@@ -66,7 +66,7 @@ export function StationCard({ station, controls, variant, motif }: {
     );
   }
 
-  const mark = <StationMark id={id} name={name} wide={variant === "preset"} />;
+  const mark = <StationMark id={id} name={name} colors={station.artworkColors} wide={variant === "preset"} />;
   const preset = variant === "preset";
   const detailed = variant === "directory";
   const meta = preset ? region || country || genres[0] : detailed

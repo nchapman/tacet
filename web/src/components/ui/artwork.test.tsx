@@ -231,6 +231,29 @@ describe("AmbientBackdrop", () => {
     expect(layers[0].style.backgroundImage).toContain("rgb(42, 98, 128)");
   });
 
+  it("uses supplied swatches without sampling the logo and restores the normal backdrop on track change", async () => {
+    const image = vi.fn();
+    vi.stubGlobal("Image", image);
+    await render(<AmbientBackdrop artworkColors={["#FFFFFF", "#FF0000"]} artworkUrl="/radio.png" />);
+    expect(image).not.toHaveBeenCalled();
+    expect(meshLayers()[0].style.backgroundImage).toContain("rgb(237, 18, 18)");
+    await render(<AmbientBackdrop artworkColors={["#FFFFFF", "#FF0000"]} />);
+    expect(meshLayers()).toHaveLength(1);
+    await render(<AmbientBackdrop />);
+    await settleCrossfade();
+    expect(meshLayers()).toHaveLength(1);
+    expect(meshLayers()[0].style.backgroundImage).toContain("rgb(42, 98, 128)");
+  });
+
+  it("finishes the current color transition when the logo URL changes mid-fade", async () => {
+    await render(<AmbientBackdrop />);
+    await render(<AmbientBackdrop artworkColors={["#FF0000"]} />);
+    await render(<AmbientBackdrop artworkColors={["#FF0000"]} artworkUrl="/radio.png" />);
+    await settleCrossfade();
+    expect(meshLayers()).toHaveLength(1);
+    expect(meshLayers()[0].style.backgroundImage).toContain("rgb(237, 18, 18)");
+  });
+
   it("scales mesh opacity with the requested intensity", async () => {
     await render(<AmbientBackdrop intensity="full" />);
     expect(meshLayers()[0].className).toContain("opacity-95");

@@ -1007,7 +1007,7 @@ async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates(
     let art = format!("artwork/{name}");
     fs::write(root.join(&art), png).unwrap();
     let catalog = json!({"schema_version":4,"generated_at":"2026-12-13","station_count":1,
-    "stations":[{"id":"tacet-fm","name":"FM","artwork":art,"genres":["jazz","soul"],
+    "stations":[{"id":"tacet-fm","name":"FM","artwork":art,"artwork_colors":["#FFFF00","#882244"],"genres":["jazz","soul"],
     "radiobrowser":[{"stationuuid":"other"},{"stationuuid":"fm"}],"streams":[
         {"format":"playlist","url":"https://radio.example.org/list","target_format":"audio","target_content_type":"audio/aacp","codec":"aac"},
         {"format":"audio","url":"https://radio.example.org/direct","content_type":"audio/mpeg","codec":"mp3"},
@@ -1049,6 +1049,14 @@ async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates(
             ("/direct", "audio/mpeg"),
             ("/master", "audio/aac")
         ]
+    );
+    assert_eq!(
+        home["world"][0]["artworkColors"],
+        json!(["#FFFF00", "#882244"])
+    );
+    assert_eq!(
+        json!(station.track)["artworkColors"],
+        home["world"][0]["artworkColors"]
     );
     let url = &station.track.artwork_url;
     assert_eq!(url, &format!("/api/v1/radio/{art}"));

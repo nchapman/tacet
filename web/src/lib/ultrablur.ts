@@ -217,6 +217,11 @@ export function extractPaletteFromPixels(rgba: Uint8ClampedArray, width: number,
     if (picked.length === 4) break;
   }
 
+  return paletteFromSwatches(picked);
+}
+
+// Reuse the same dark-mode normalization for pre-extracted station palettes.
+export function paletteFromSwatches(picked: RGB[]): UltraBlurPalette {
   // If the cover is monochromatic or single-hue, synthesize harmonious neighboring stops.
   const base = picked[0];
   const c1 = normalizeSwatch(base, { minL: 0.34, maxL: 0.50, targetBoostS: 1.2 });

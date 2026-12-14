@@ -154,6 +154,7 @@ pub(super) fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
         album: "Internet Radio".into(),
         genre: station["genres"][0].as_str().unwrap_or_default().into(),
         artwork_url,
+        artwork_colors: super::release::artwork_colors(station),
         available: true,
         ..Default::default()
     };

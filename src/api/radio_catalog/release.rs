@@ -152,6 +152,32 @@ fn slug(id: &str) -> bool {
     })
 }
 
+// The hosted JSON includes the logo swatches even when the PNG isn't staged.
+// Keep only literal sRGB values, in coverage order, never arbitrary CSS.
+pub(super) fn artwork_colors(row: &Value) -> Vec<String> {
+    let mut colors = Vec::new();
+    for color in row["artwork_colors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some(hex) = color.strip_prefix('#')
+            && hex.len() == 6
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let color = color.to_ascii_uppercase();
+            if !colors.contains(&color) {
+                colors.push(color);
+                if colors.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    colors
+}
+
 pub(super) fn artwork_name(path: &str) -> Option<&str> {
     let name = path.strip_prefix("artwork/")?;
     let hash = name.strip_suffix(".png")?;

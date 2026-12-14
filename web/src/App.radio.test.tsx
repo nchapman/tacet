@@ -114,7 +114,7 @@ function setGenre(value: string) {
 describe("Radio Now Playing", () => {
   it("uses the station cover in both players and Now Playing when artwork is missing or fails", async () => {
     const track: Track = {
-      id: "radio:rb-cbc", source: "radio", title: "CBC Radio 1 Toronto", artist: "", album: "Internet Radio",
+      id: "radio:rb-cbc", source: "radio", title: "CBC Radio 1 Toronto", artist: "", album: "Internet Radio", artworkColors: ["#02909C", "#BEC24A"],
       durationSec: 0, mime: "audio/mpeg", ext: "",
     };
     const zone = { ...makeZone("uuid:den", "Den"), state: "playing", currentTrack: track } satisfies ZoneSnapshot;
@@ -128,12 +128,14 @@ describe("Radio Now Playing", () => {
       container.querySelector('[role="dialog"][aria-label="Now Playing"]')!];
     const marks = () => surfaces.map(el => el.querySelector(".radio-mark")?.textContent);
     expect(marks()).toEqual(["CBC", "CBC", "CBC"]);
+    for (const el of surfaces) expect(el.querySelector<HTMLElement>(".radio-mark")?.style.backgroundColor).toBe("rgb(2, 144, 156)");
     await update({ ...track, artworkUrl: "/cbc.png" });
     expect(marks()).toEqual([undefined, undefined, undefined]);
     await act(() => {
       for (const el of surfaces) el.querySelector('img[src$="/cbc.png"]')!.dispatchEvent(new Event("error"));
     });
     expect(marks()).toEqual(["CBC", "CBC", "CBC"]);
+    for (const el of surfaces) expect(el.querySelector<HTMLElement>(".radio-mark")?.style.backgroundColor).toBe("rgb(2, 144, 156)");
     await update({ ...track, id: "radio:wncw-88-7", title: "WNCW 88.7" });
     expect(marks()).toEqual(["WNCW", "WNCW", "WNCW"]);
     await update({ ...track, id: "song", source: "local" });
@@ -217,6 +219,29 @@ describe("Radio route", () => {
     await advance(10);
     expect(plays()).toEqual(["Play Public FM"]);
     expect(request.mock.calls.map(([url]) => url)).toEqual(["/api/v1/radio/home", "/api/v1/radio/home"]);
+  });
+
+  it("colors the featured illustration and generated station mark from the same station", async () => {
+    const branded = { ...jazz, artworkColors: ["#FFFFFF", "#FF0000", "#000000"] };
+    vi.spyOn(tacetClient, "getRadioHome").mockResolvedValue({ ...home, featured: [branded], world: [branded] });
+    await render("/radio");
+    await waitForText("On the dial");
+    const mark = stage().querySelector<HTMLElement>(".radio-mark")!;
+    expect(mark.style.backgroundColor).toBe("rgb(255, 0, 0)");
+    expect(mark.style.color).toBe("rgb(0, 0, 0)");
+    expect(stage().querySelector(".radio-poster svg rect")?.getAttribute("fill")).toMatch(/^hsl\(0 /);
+  });
+
+  it.each([
+    { colors: ["#000000", "#E3E3E3", "#747374"], highlight: /^hsl\(0 0% / },
+    { colors: ["#FF0000", "#0066CC"], highlight: /^hsl\(210 / },
+  ])("keeps illustrated highlights faithful to the palette $colors", async ({ colors, highlight }) => {
+    const station = { ...jazz, artworkColors: colors };
+    vi.spyOn(tacetClient, "getRadioHome").mockResolvedValue({ ...home, featured: [station] });
+    await render("/radio");
+    await waitForText("On the dial");
+    const stripes = stage().querySelectorAll(".radio-poster svg path[stroke]");
+    expect(stripes[1].getAttribute("stroke")).toMatch(highlight);
   });
 
   it("uses server artwork, ordered collections, all sounds and secondary aliases after home warms the library", async () => {

@@ -86,6 +86,7 @@ export interface Track {
   ext: string;
   size?: number;
   artworkUrl?: string;
+  artworkColors?: string[];
   isrc?: string;
   playCount?: number;
   lastPlayedAt?: string;
@@ -800,6 +801,7 @@ export interface RadioStation {
   languages: string[];
   networkId?: string;
   artworkUrl?: string;
+  artworkColors?: string[];
   homepage?: string;
   aliases: string[];
 }

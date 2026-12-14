@@ -15,6 +15,16 @@ async fn app() -> Router {
     let mut a = row("cafe", "Café Radio", "FR", "jazz");
     a["radiobrowser"] = json!([{"stationuuid":UUID, "geo_lat":48.86, "geo_long":2.35,"state":"Île-de-France", "language":"French,English", "url":"private-token"}]);
     a["network_id"] = json!("group");
+    a["artwork_colors"] = json!([
+        "#02909c",
+        "url(https://invalid)",
+        null,
+        "#123",
+        "#02909C",
+        "#BEC24A",
+        "#FAFAFA",
+        "#111111"
+    ]);
     let mut b = row("sister", "Jazz Sister", "FR", "jazz");
     b["network_id"] = json!("group");
     fixture["stations"] = json!([
@@ -68,6 +78,12 @@ async fn home_and_station_details_are_projections_not_the_raw_catalog() {
     let station = read(&app, "stations/cafe").await;
     assert_eq!(station["languages"], json!(["french", "english"]));
     assert_eq!(station["networkId"], "group");
+    assert_eq!(
+        station["artworkColors"],
+        json!(["#02909C", "#BEC24A", "#FAFAFA"])
+    );
+    assert!(station.get("artworkUrl").is_none());
+    assert!(home["featured"][0].get("artworkColors").is_none());
     assert_eq!(read(&app, &format!("stations/rb-{UUID}")).await, station);
     assert_eq!(station["aliases"], json!([format!("rb-{UUID}")]));
     assert_eq!(

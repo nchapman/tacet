@@ -310,7 +310,8 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
   });
 
   const isAlbumPage = location.pathname.startsWith("/albums/");
-  const ambientArtwork = (isAlbumPage && albumAmbientArt) || tacet.activeZone?.currentTrack?.artworkUrl;
+  const ambientTrack = isAlbumPage && albumAmbientArt ? undefined : tacet.activeZone?.currentTrack;
+  const ambientArtwork = (isAlbumPage && albumAmbientArt) || ambientTrack?.artworkUrl;
   const ambientIntensity = isAlbumPage && albumAmbientArt ? "hero" : "subtle";
 
   const albumRouteElement = (
@@ -356,7 +357,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
       onNotify={handleNotify}
     >
       <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-[#09090b] text-foreground">
-      <AmbientBackdrop artworkUrl={ambientArtwork} intensity={ambientIntensity} />
+      <AmbientBackdrop artworkUrl={ambientArtwork} artworkColors={ambientTrack?.artworkColors} intensity={ambientIntensity} />
 
       {windowChrome && <AppTitlebar chrome={windowChrome} />}
 

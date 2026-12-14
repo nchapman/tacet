@@ -1,9 +1,11 @@
 import { Disc3 } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
+import { artworkSwatches } from "@/lib/artworkColors";
 import {
   extractUltraBlurPalette,
   getCachedUltraBlurPalette,
+  paletteFromSwatches,
   type UltraBlurPalette,
 } from "@/lib/ultrablur";
 import { cn } from "@/lib/utils";
@@ -158,6 +160,7 @@ function meshBackground(p: UltraBlurPalette): string {
 
 interface AmbientBackdropProps {
   artworkUrl?: string;
+  artworkColors?: string[];
   className?: string;
   intensity?: "subtle" | "hero" | "full";
 }
@@ -189,9 +192,17 @@ function initialLayer(src: string): ResolvedLayer {
  * the entire app shell (with subtle noise dithering to eliminate banding and an
  * automatic blurred-image fallback if a remote CDN blocks CORS canvas reads).
  */
-export const AmbientBackdrop = memo(function AmbientBackdrop({ artworkUrl, className, intensity = "hero" }: AmbientBackdropProps) {
-  const src = resolveArtworkSrc(artworkUrl, "sm");
-  const [active, setActive] = useState<ResolvedLayer>(() => initialLayer(src));
+export const AmbientBackdrop = memo(function AmbientBackdrop({ artworkUrl, artworkColors, className, intensity = "hero" }: AmbientBackdropProps) {
+  // Zone snapshots can recreate arrays every second. Key the crossfade by value.
+  const [first = "", second = "", third = ""] = artworkColors ?? [];
+  const supplied = useMemo(() => {
+    const colors = artworkSwatches([first, second, third]);
+    if (!colors.length) return;
+    return { key: `colors:${colors.map(c => c.hex).join(",")}`, palette: paletteFromSwatches(colors), fallbackSrc: "" };
+  }, [first, second, third]);
+  // A logo change must not cancel a palette crossfade in progress.
+  const src = supplied ? "" : resolveArtworkSrc(artworkUrl, "sm");
+  const [active, setActive] = useState<ResolvedLayer>(() => supplied ?? initialLayer(src));
   const [prev, setPrev] = useState<ResolvedLayer | null>(null);
   const [entering, setEntering] = useState(false);
   const activeRef = useRef<ResolvedLayer>(active);
@@ -211,8 +222,8 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({ artworkUrl, class
       clearTimer = window.setTimeout(() => setPrev(null), 900);
     };
 
-    if (!src) {
-      commit({ key: "default", palette: DEFAULT_PALETTE, fallbackSrc: "" });
+    if (supplied || !src) {
+      commit(supplied ?? initialLayer(src));
       return () => {
         cancelled = true;
         window.cancelAnimationFrame(raf);
@@ -240,7 +251,7 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({ artworkUrl, class
       window.cancelAnimationFrame(raf);
       window.clearTimeout(clearTimer);
     };
-  }, [src]);
+  }, [src, supplied]);
 
   const meshOpacity =
     intensity === "full"

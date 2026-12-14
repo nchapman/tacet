@@ -10,7 +10,7 @@ type TrackArtProps = Omit<ComponentProps<typeof AlbumArt>, "artworkUrl" | "fallb
 
 export function TrackArt({ track, ...props }: TrackArtProps) {
   const fallback = track && isInternetRadio(track)
-    ? <StationMark id={track.externalId || track.id.replace(/^radio:/, "")} name={track.title} />
+    ? <StationMark id={track.externalId || track.id.replace(/^radio:/, "")} name={track.title} colors={track.artworkColors} />
     : undefined;
   return <AlbumArt {...props} artworkUrl={track?.artworkUrl} fallback={fallback} />;
 }

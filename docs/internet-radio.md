@@ -14,7 +14,7 @@ The server reads the release in place without extracting it or falling back to t
 
 The server loads and indexes the [tacet-radio](https://github.com/nchapman/tacet-radio) JSON files in memory for one hour: `catalog.json` (schema 4) and ordered lists from `collections.json` (schema 1). The hosted catalog remains playable if the companion file is unavailable or invalid; the collections list will be empty. Local releases require both files. Playback respects the published stream order, skipping unsupported formats.
 
-Only local releases include station artwork. The server checks each requested PNG against its SHA-256 name. Hosted stations and missing images use generated covers. When testing a release, use a separate `--data-dir` if you don't want the normal favorite and recent station ID reconciliation to apply to your library.
+Only local releases include station artwork. The server checks each requested PNG against its SHA-256 name. Hosted stations and missing images use generated covers. Station and track responses can carry `artworkColors` (up to three `#RRGGBB` swatches in order of coverage), even without an `artworkUrl`. The web player uses these for generated covers and ambient backdrops without fetching third-party logos. When testing a release, use a separate `--data-dir` if you don't want the normal favorite and recent station ID reconciliation to apply to your library.
 
 ## Discovery and privacy
 

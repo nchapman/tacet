@@ -27,6 +27,8 @@ pub(super) struct Station {
     homepage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     artwork_url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    artwork_colors: Vec<String>,
 }
 
 impl Station {
@@ -149,6 +151,7 @@ impl Record {
             genres: genres(row["genres"].as_array().unwrap().iter().filter_map(text)),
             languages: languages(claims.iter().filter_map(|claim| text(&claim["language"]))),
             homepage: homepage(text(&row["homepage"])),
+            artwork_colors: release::artwork_colors(row),
             artwork_url: text(&row["artwork"])
                 .and_then(release::artwork_name)
                 .map(|name| format!("/api/v1/radio/artwork/{name}")),
@@ -169,6 +172,7 @@ impl Record {
             description: None,
             network_id: None,
             artwork_url: None,
+            artwork_colors: Vec::new(),
             aliases: Vec::new(),
         };
         Self::new(
