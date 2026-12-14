@@ -274,17 +274,28 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/radio/catalog:
     get:
-      summary: Get the published internet radio station catalog
+      summary: Get the active internet radio station catalog
       responses:
         "200":
-          description: tacet-radio v0.4 catalog (schema 3), returned without modification.
+          description: Schema 3 is passed through unchanged. Local schema 4 releases include their ordered collections.
           content:
             application/json:
               schema:
                 type: object
-                required: [schema_version, generated_at, sources, station_count, stations]
+                required: [schema_version, generated_at, station_count, stations]
                 properties:
-                  schema_version: { type: integer, const: 3 }
+                  schema_version: { type: integer, enum: [3, 4] }
+                  featured: { type: array, items: { type: string } }
+                  collections:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, description, station_ids]
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        description: { type: string }
+                        station_ids: { type: array, items: { type: string } }
                   generated_at: { type: string, format: date-time }
                   sources:
                     type: array
@@ -296,6 +307,8 @@ paths:
                       type: object
                       required: [streams]
                       properties:
+                        genres: { type: array, items: { type: string } }
+                        artwork: { type: [string, "null"], description: Schema 4 paths are relative to /api/v1/radio/. }
                         urls:
                           type: array
                           items: { type: string, format: uri }
@@ -305,6 +318,20 @@ paths:
                           items: { $ref: "#/components/schemas/RadioCatalogStream" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/radio/artwork/{name}:
+    get:
+      summary: Read a verified local radio logo
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}\.png$' }
+      responses:
+        "200":
+          description: Immutable content-addressed PNG
+          content:
+            image/png: {}
+        "404": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/radio/library:
     get:
       summary: Get the server's shared Internet Radio favorites and recently played stations
@@ -1630,9 +1657,8 @@ components:
       allOf:
         - $ref: "#/components/schemas/RadioCatalogAudioQuality"
         - type: object
-          required: [url]
           properties:
-            url: { type: string, format: uri }
+            url: { type: string, format: uri, description: Omitted in schema 4; playback starts at the master. }
             bandwidth_kbps: { type: [integer, "null"], description: Advertised delivery bandwidth in kbps (not audio bitrate). }
             codecs: { type: [string, "null"], description: Advertised HLS CODECS attribute. }
     StreamMode:

@@ -1,5 +1,6 @@
 import { ExternalLink, Loader2, Play } from "lucide-react";
 import { RadioHeart } from "@/components/player/RadioHeart";
+import { AlbumArt } from "@/components/ui/artwork";
 import { PlayingBars } from "@/components/ui/PlayingBars";
 import type { useRadioLibrary } from "@/hooks/useRadioLibrary";
 import type { Station } from "@/lib/radio/discovery";
@@ -20,7 +21,7 @@ export function StationCard({ station, controls, variant }: {
   station: Station; controls: StationControls; variant: Variant;
 }) {
   const { id, name, place, country, feature, homepage, sounds } = station;
-  const current = id === controls.playingId || (!!station.directoryId && station.directoryId === controls.playingId);
+  const current = id === controls.playingId || (!!controls.playingId && station.directoryIds?.includes(controls.playingId));
   const starting = controls.pendingId === id;
   const status = starting ? "Starting…" : current ? (controls.buffering ? "Buffering…" : "Playing") : "";
   const play = {
@@ -31,9 +32,9 @@ export function StationCard({ station, controls, variant }: {
   };
   const icon = status === "Playing" ? <PlayingBars /> : status ? <Loader2 className="size-4 animate-spin" />
     : <Play className="size-4 fill-current" aria-hidden="true" />;
-  const heart = <RadioHeart library={controls.library} stationId={id} directoryId={station.directoryId} station={station.directoryStation} name={name}
+  const heart = <RadioHeart library={controls.library} stationId={id} directoryIds={station.directoryIds} station={station.directoryStation} name={name}
     className={variant === "poster" ? "absolute right-3 top-3 bg-black/40 text-white backdrop-blur-sm hover:bg-black/65 aria-pressed:text-rose-300" : "-mr-1"} />;
-  const locality = place?.city || station.directoryStation?.region;
+  const locality = place?.city || station.pin?.region || station.directoryStation?.region;
   const location = [locality, country].filter(Boolean).join(" · ");
   if (variant === "poster" && feature) {
     return (
@@ -54,6 +55,7 @@ export function StationCard({ station, controls, variant }: {
     );
   }
 
+  const mark = <StationMark id={id} name={name} wide={variant === "preset"} />;
   const preset = variant === "preset";
   const detailed = variant === "directory";
   const meta = preset ? locality || country || sounds[0] : detailed
@@ -63,11 +65,12 @@ export function StationCard({ station, controls, variant }: {
     <li className={preset ? "relative min-w-0" : "flex min-w-0 items-center gap-1"}>
       <button type="button" {...play} className={`group min-w-0 text-left ${preset ? "block w-full" : "flex flex-1 items-center gap-3"}`}>
         <span className={`relative block shrink-0 ${preset ? "radio-preset-art mb-2" : "size-12 rounded-lg overflow-hidden"}`}>
-          <StationMark id={id} name={name} wide={preset} />
+          {station.artworkUrl ? <AlbumArt artworkUrl={station.artworkUrl} alt="" className="size-full [&_img]:object-contain" fallback={mark} /> : mark}
           <span className={`absolute inset-0 grid place-items-center rounded-lg bg-black/60 text-white transition-opacity ${status ? "" : "opacity-0 group-focus-visible:opacity-100 group-enabled:group-hover:opacity-100"}`}>{icon}</span>
         </span>
         <span className={`block min-w-0 ${preset ? "pr-9" : ""}`}>
           <span className={`block text-sm font-medium ${detailed ? "break-words" : "truncate"}`}>{name}</span>
+          {detailed && station.description && <span className="block text-xs text-zinc-300">{station.description}</span>}
           <span title={meta} className={`block truncate text-xs ${status ? "text-emerald-300" : "text-muted-foreground"}`}>{status || meta || "Internet Radio"}</span>
         </span>
       </button>

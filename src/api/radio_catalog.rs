@@ -2,6 +2,7 @@ mod browser;
 pub(super) mod directory;
 mod inspect;
 pub(super) mod library;
+mod release;
 mod stations;
 mod streams;
 
@@ -34,7 +35,7 @@ use super::errors::{ApiError, ApiResult};
 const CATALOG_URL: &str =
     "https://github.com/nchapman/tacet-radio/releases/latest/download/catalog.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
 const FAILURE_TTL: Duration = Duration::from_secs(15);
 const RADIO_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -72,6 +73,7 @@ pub(super) struct RadioCatalog {
     test_inspect: Option<fn(&str) -> std::io::Result<crate::media::RadioInspection>>,
     http: reqwest::Client,
     url: String,
+    local: Option<std::path::PathBuf>,
     cache: Mutex<Option<CachedCatalog>>,
     streams: Arc<OpenStreams>,
     #[cfg(test)]
@@ -98,16 +100,18 @@ struct CatalogShape {
     schema_version: u64,
     #[serde(rename = "generated_at")]
     _generated_at: String,
-    #[serde(rename = "sources")]
-    _sources: Vec<IgnoredAny>,
-    #[serde(rename = "station_count")]
-    _station_count: u64,
+    sources: Option<Vec<IgnoredAny>>,
+    station_count: u64,
     #[serde(rename = "stations")]
     _stations: Vec<IgnoredAny>,
 }
 
 #[derive(Debug, thiserror::Error)]
 enum FetchError {
+    #[error("invalid radio release")]
+    Invalid,
+    #[error("local radio release: {0}")]
+    Local(#[from] std::io::Error),
     #[error("upstream request failed: {0}")]
     Http(reqwest::Error),
     #[error("upstream returned HTTP {0}")]
@@ -131,7 +135,7 @@ impl From<reqwest::Error> for FetchError {
 
 impl RadioCatalog {
     pub(super) fn new(catalog: Arc<crate::library::Catalog>) -> Self {
-        Self::with_client(
+        let mut source = Self::with_client(
             catalog,
             reqwest::Client::builder()
                 .https_only(true)
@@ -139,7 +143,11 @@ impl RadioCatalog {
                 .build()
                 .expect("radio catalog HTTP client"),
             CATALOG_URL.to_owned(),
-        )
+        );
+        source.local = std::env::var_os("TACET_RADIO_CATALOG")
+            .filter(|path| !path.is_empty())
+            .map(Into::into);
+        source
     }
 
     fn with_client(
@@ -154,6 +162,7 @@ impl RadioCatalog {
             browser: browser::RadioBrowser::new(),
             http,
             url,
+            local: None,
             cache: Mutex::new(None),
             streams: Arc::default(),
             #[cfg(test)]
@@ -455,6 +464,11 @@ impl RadioCatalog {
     }
 
     async fn fetch(&self) -> Result<Bytes, FetchError> {
+        if let Some(root) = self.local.clone() {
+            return tokio::task::spawn_blocking(move || release::local(&root))
+                .await
+                .map_err(std::io::Error::other)?;
+        }
         let mut response = self.http.get(&self.url).send().await?;
         if !response.status().is_success() {
             return Err(FetchError::Status(response.status()));
@@ -473,15 +487,32 @@ impl RadioCatalog {
             }
             body.extend_from_slice(&chunk);
         }
-        if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(FetchError::NotObject);
-        }
-        let shape: CatalogShape = serde_json::from_slice(&body)?;
-        if shape.schema_version != 3 {
-            return Err(FetchError::Version(shape.schema_version));
-        }
-        Ok(Bytes::from(body))
+        tokio::task::spawn_blocking(move || release::catalog(body, None))
+            .await
+            .map_err(std::io::Error::other)?
     }
+}
+
+pub(super) async fn get_artwork(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let missing = || ApiError::not_found("RADIO_ARTWORK_NOT_FOUND", "radio artwork not found");
+    let root = state.radio_catalog.local.clone().ok_or_else(missing)?;
+    let data = tokio::task::spawn_blocking(move || release::artwork(&root, &name))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(missing)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        data,
+    )
+        .into_response())
 }
 
 pub(super) async fn get_catalog(State(state): State<Arc<AppState>>) -> ApiResult<Response> {

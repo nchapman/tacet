@@ -27,12 +27,20 @@ impl StationIndex {
     pub fn insert(&mut self, id: &str, uuid: Option<&str>) {
         self.by_id.insert(id.into(), uuid.map(str::to_owned));
         if let Some(uuid) = uuid {
-            // A shared Radio Browser record cannot safely identify a rename.
-            self.by_uuid
-                .entry(uuid.into())
-                .and_modify(|id| *id = None)
-                .or_insert_with(|| Some(id.into()));
+            self.alias(id, uuid);
         }
+    }
+
+    pub fn alias(&mut self, id: &str, uuid: &str) {
+        // A shared Radio Browser record cannot safely identify a rename.
+        self.by_uuid
+            .entry(uuid.into())
+            .and_modify(|owner| {
+                if owner.as_deref() != Some(id) {
+                    *owner = None;
+                }
+            })
+            .or_insert_with(|| Some(id.into()));
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -153,7 +161,7 @@ fn reconcile_ids(
     change: Option<&FavoriteChange>,
 ) -> Result<()> {
     let mut stmt = tx.prepare(
-        "SELECT kind, station_id, station_uuid FROM radio_library WHERE station_uuid IS NOT NULL",
+        "SELECT kind, station_id, station_uuid FROM radio_library WHERE station_uuid IS NOT NULL AND directory_entry IS NULL",
     )?;
     let mut rows = stmt.query([])?;
     let mut renamed = Vec::new();
@@ -219,6 +227,23 @@ mod tests {
         assert_eq!(library.recent[0], "1");
         assert_eq!(library.recent[1], MAX_RECENT.to_string());
         assert_eq!(library.recent.last().unwrap(), "2");
+    }
+
+    #[test]
+    fn a_catalog_alias_does_not_discard_a_saved_directory_snapshot() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut index = StationIndex::default();
+        let save = FavoriteChange::SaveDirectory {
+            id: "rb-old".into(),
+            uuid: "old".into(),
+            entry: "snapshot".into(),
+        };
+        store.radio_library(&index, Some(save)).unwrap();
+        index.insert("tacet-new", Some("new"));
+        index.alias("tacet-new", "old");
+        let library = store.radio_library(&index, None).unwrap();
+        assert_eq!(library.favorites, ["rb-old"]);
+        assert_eq!(library.directory_entries["rb-old"], "snapshot");
     }
 
     #[test]

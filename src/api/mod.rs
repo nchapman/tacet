@@ -361,6 +361,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/events", get(handlers_zones::events_sse))
         .route("/api/v1/radio/catalog", get(radio_catalog::get_catalog))
         .route(
+            "/api/v1/radio/artwork/{name}",
+            get(radio_catalog::get_artwork),
+        )
+        .route(
             "/api/v1/radio/directory",
             get(radio_catalog::directory::get),
         )

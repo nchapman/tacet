@@ -119,7 +119,7 @@ export const nearbyKm = 80;
 /** Studio towns take precedence over sometimes imprecise directory coordinates. */
 export function regionalStations(stations: Station[], area: Area) {
   const ranked = stations.map(station => {
-    const { lat, lon } = station.place ?? station.directoryStation ?? {};
+    const { lat, lon } = station.place ?? station.pin ?? station.directoryStation ?? {};
     const distance = area.center && coordinate(lat, 90) && coordinate(lon, 180) ? km(area.center, { lat, lon }) : Infinity;
     return { station, distance };
   }).sort((a, b) => a.distance - b.distance
@@ -147,7 +147,7 @@ export function regionalStations(stations: Station[], area: Area) {
   if (!national.length) return null;
   if (area.region) {
     const region = fold(area.region);
-    const matches = distinct(national.filter(({ station }) => fold(station.place?.region ?? station.directoryStation?.region ?? "") === region));
+    const matches = distinct(national.filter(({ station }) => fold(station.place?.region ?? station.pin?.region ?? station.directoryStation?.region ?? "") === region));
     if (matches.length) return { level: "region", title: `From ${area.region}`, items: matches };
   }
   const article = ["United Kingdom", "United States", "Netherlands"].includes(area.country) ? "the " : "";

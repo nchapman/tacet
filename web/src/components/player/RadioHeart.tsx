@@ -4,14 +4,14 @@ import { useMemo } from "react";
 import type { DirectoryStation, RadioCatalog } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { useRadioLibrary } from "@/hooks/useRadioLibrary";
-import { directoryIdFor } from "@/lib/internetRadio";
+import { catalogAliases } from "@/lib/internetRadio";
 import { queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
 interface RadioHeartProps {
   stationId: string;
   station?: DirectoryStation;
-  directoryId?: string;
+  directoryIds?: string[];
   name: string;
   className?: string;
   library?: ReturnType<typeof useRadioLibrary>;
@@ -25,14 +25,13 @@ function ConnectedHeart(props: RadioHeartProps) {
   const library = useRadioLibrary();
   // Recognize aliases already discovered in Radio without loading the catalog for playback.
   const { data } = useQuery<RadioCatalog>({ queryKey: queryKeys.radio.catalog, enabled: false });
-  const curated = useMemo(() => data?.stations.find(s => s.id === props.stationId || directoryIdFor(s) === props.stationId),
-    [data, props.stationId]);
-  return <HeartButton {...props} library={library} stationId={curated?.id ?? props.stationId}
-    directoryId={curated && directoryIdFor(curated)} />;
+  const aliases = useMemo(() => data && catalogAliases(data.stations), [data]);
+  const stationId = aliases?.owners.get(props.stationId) ?? props.stationId;
+  return <HeartButton {...props} library={library} stationId={stationId} directoryIds={aliases?.byId.get(stationId)} />;
 }
 
-function HeartButton({ stationId: id, directoryId, station, name, className, library }: RadioHeartProps & { library: ReturnType<typeof useRadioLibrary> }) {
-  const stationId = directoryId && (library.favorites.includes(directoryId) || library.isPending(directoryId)) ? directoryId : id;
+function HeartButton({ stationId: id, directoryIds, station, name, className, library }: RadioHeartProps & { library: ReturnType<typeof useRadioLibrary> }) {
+  const stationId = directoryIds?.find(alias => library.favorites.includes(alias) || library.isPending(alias)) ?? id;
   const error = !library.errorStationId || library.errorStationId === stationId ? library.error : null;
   const saved = library.favorites.includes(stationId);
   const busy = library.isLoading || library.isPending(stationId);

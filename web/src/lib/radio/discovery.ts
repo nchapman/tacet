@@ -1,6 +1,6 @@
-import type { DirectoryStation, RadioCatalogStation } from "@/api/types";
-import { directoryIdFor } from "@/lib/internetRadio";
-import { collections, editions, features, type Pick } from "./editorial";
+import type { DirectoryStation, RadioCatalog, RadioCatalogStation } from "@/api/types";
+import { catalogAliases } from "@/lib/internetRadio";
+import { collections, editions, features, motifs, type Pick } from "./editorial";
 import { radioPlaces, type RadioPlace } from "./places";
 
 const placeById = new Map(radioPlaces.flatMap(place => place.ids.map(id => [id, place] as const)));
@@ -44,7 +44,10 @@ export interface Station {
   family: string;
   country: string;
   place?: RadioPlace;
-  directoryId?: string;
+  directoryIds?: string[];
+  artworkUrl?: string;
+  description?: string;
+  pin?: { lat: number; lon: number; region?: string };
   directoryStation?: DirectoryStation;
   languages: string[];
   sounds: string[];
@@ -71,6 +74,22 @@ export function stationFamily(id: string) {
 
 export function stationInfo(station: RadioCatalogStation): Station {
   const { id, radiobrowser, genre } = station;
+  if (Array.isArray(radiobrowser)) {
+    const code = station.country?.toUpperCase() ?? "";
+    const country = /^[A-Z]{2}$/.test(code) ? countryName(code) : "";
+    const languages = [...new Set(radiobrowser.flatMap(c => (c.language ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean)))];
+    const sounds = (station.genres ?? []).filter(Boolean).map(g => g[0].toUpperCase() + g.slice(1));
+    const { name, description, artwork } = station;
+    const artworkUrl = artwork && /^artwork\/[0-9a-f]{64}\.png$/.test(artwork) ? `/api/v1/radio/${artwork}` : undefined;
+    const search = fold([name, description, code, country, ...languages, ...sounds].join(" "));
+    // Conflicting coordinates are not evidence of a single studio location.
+    const pins = radiobrowser.filter(c => typeof c.geo_lat === "number" && typeof c.geo_long === "number");
+    const first = pins[0];
+    const pin = first && pins.every(c => c.geo_lat === first.geo_lat && c.geo_long === first.geo_long)
+      ? { lat: first.geo_lat!, lon: first.geo_long!, region: first.state ?? undefined } : undefined;
+    return { id, name, description, artworkUrl, family: station.network_id || id, sounds, country, pin,
+      languages, search, homepage: website(station.homepage) };
+  }
   const feature = features.get(id);
   const place = placeById.get(id);
   const rawCountry = radiobrowser?.country?.trim() ?? "";
@@ -83,8 +102,7 @@ export function stationInfo(station: RadioCatalogStation): Station {
   const name = feature?.title ?? station.name;
   const search = fold([station.name, name, genre, country, rawCountry, place?.city, place?.region, place?.country,
     ...languages, ...sounds, feature?.note].join(" "));
-  const directoryId = directoryIdFor(station);
-  return { id, directoryId, name, family, feature, sounds, country, place, languages, search, homepage: website(station.homepage) };
+  return { id, name, family, feature, sounds, country, place, languages, search, homepage: website(station.homepage) };
 }
 
 export function selectStations(index: Map<string, Station>, ids: readonly string[]) {
@@ -123,12 +141,21 @@ export function worldStations(index: Map<string, Station>, day: number, skip: St
   return result;
 }
 
-export function buildDirectory(stations: RadioCatalogStation[]) {
+export function buildDirectory(stations: RadioCatalogStation[], catalog?: RadioCatalog) {
   const all = stations.map(stationInfo);
   const index = new Map(all.map(s => [s.id, s]));
-  const groups = collections.map(c => ({ ...c, items: selectStations(index, c.ids) })).filter(c => c.items.length);
-  const aliases = new Map(all.flatMap(s => s.directoryId ? [[s.directoryId, s] as const] : []));
-  return { all, index, aliases, groups, ...stationFilters(all) };
+  const lineup = catalog?.schema_version === 4 ? (catalog.collections ?? []).map((c, i) => ({
+    id: c.id, name: c.name, note: c.description, ids: c.station_ids, art: motifs[i % motifs.length],
+  })) : collections;
+  const groups = lineup.map(c => ({ ...c, items: selectStations(index, c.ids) })).filter(c => c.items.length);
+  const aliases = new Map<string, Station>();
+  const { byId } = catalogAliases(stations);
+  for (const station of all) {
+    station.directoryIds = byId.get(station.id);
+    for (const id of station.directoryIds ?? []) aliases.set(id, station);
+  }
+  const featured = catalog?.schema_version === 4 ? selectStations(index, catalog.featured ?? []) : undefined;
+  return { all, index, aliases, groups, featured, ...stationFilters(all) };
 }
 
 export function stationFilters(all: Station[]) {

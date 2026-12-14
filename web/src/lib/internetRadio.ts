@@ -2,9 +2,22 @@ import type { RadioCatalogStation, Track } from "@/api/types";
 
 export const INTERNET_RADIO_LABEL = "Internet Radio";
 
-export function directoryIdFor(station: RadioCatalogStation) {
-  const uuid = station.radiobrowser?.stationuuid;
-  return typeof uuid === "string" && uuid ? `rb-${uuid.toLowerCase()}` : undefined;
+function directoryIdsFor(station: RadioCatalogStation) {
+  const browser = station.radiobrowser;
+  const claims = Array.isArray(browser) ? browser : browser ? [browser] : [];
+  return [...new Set(claims.flatMap(({ stationuuid }) =>
+    typeof stationuuid === "string" && stationuuid.trim() ? [`rb-${stationuuid.trim().toLowerCase()}`] : []))];
+}
+
+// Do not collapse an ambiguous directory record into either curated channel.
+export function catalogAliases(stations: RadioCatalogStation[]) {
+  const owners = new Map<string, string | null>();
+  const byId = new Map(stations.map(s => [s.id, directoryIdsFor(s)]));
+  for (const [id, aliases] of byId) {
+    for (const alias of aliases) owners.set(alias, owners.has(alias) ? null : id);
+  }
+  for (const [id, aliases] of byId) byId.set(id, aliases.filter(alias => owners.get(alias) === id));
+  return { owners, byId };
 }
 
 export function isInternetRadio(track?: Track | null): boolean {

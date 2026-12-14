@@ -121,6 +121,9 @@ fn station_index(body: &[u8]) -> StationIndex {
         for station in catalog["stations"].as_array().into_iter().flatten() {
             if let Some(id) = station["id"].as_str().filter(|id| valid_id(id)) {
                 index.insert(id, stations::station_uuid(station));
+                for uuid in stations::station_uuids(station) {
+                    index.alias(id, uuid);
+                }
             }
         }
     }

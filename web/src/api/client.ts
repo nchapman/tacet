@@ -1014,17 +1014,25 @@ export class TacetClient {
 
   async getRadioCatalog(opts?: RequestOptions): Promise<RadioCatalog> {
     const catalog = await this.request<RadioCatalog>("/api/v1/radio/catalog", {}, undefined, opts);
+    const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === "string");
+    const nullable = (value: unknown) => value === null || typeof value === "string";
+    const optional = (value: unknown) => value === undefined || nullable(value);
     if (
-      catalog?.schema_version !== 3 || !Array.isArray(catalog.stations) ||
-      !catalog.stations.every((station) =>
-        typeof station?.id === "string" && typeof station.name === "string" && Array.isArray(station.streams) &&
-        (station.genre === null || typeof station.genre === "string") &&
-        (station.homepage === null || typeof station.homepage === "string") &&
-        (station.radiobrowser === null || (
-          (station.radiobrowser?.country === null || typeof station.radiobrowser?.country === "string") &&
-          (station.radiobrowser.language === null || typeof station.radiobrowser.language === "string")
-        )),
-      )
+      ![3, 4].includes(catalog?.schema_version) || !Array.isArray(catalog.stations) ||
+      (catalog.collections !== undefined && (!Array.isArray(catalog.collections) || !catalog.collections.every(c =>
+        typeof c?.id === "string" && typeof c.name === "string" && typeof c.description === "string" && strings(c.station_ids)))) ||
+      (catalog.featured !== undefined && !strings(catalog.featured)) ||
+      !catalog.stations.every(station => {
+        if (typeof station?.id !== "string" || typeof station.name !== "string" || !Array.isArray(station.streams)
+          || !nullable(station.homepage) || !optional(station.artwork)) return false;
+        const rb = station.radiobrowser;
+        if (catalog.schema_version === 4) {
+          return strings(station.genres) && optional(station.country) && optional(station.description) && optional(station.network_id)
+            && Array.isArray(rb) && rb.every(c => typeof c?.stationuuid === "string" && optional(c.language) && optional(c.state));
+        }
+        return (station.genre === null || typeof station.genre === "string") && (rb === null ||
+          (typeof rb === "object" && !Array.isArray(rb) && nullable(rb.country) && nullable(rb.language)));
+      })
     ) {
       throw new Error("Unsupported radio catalog format");
     }

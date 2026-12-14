@@ -8,6 +8,17 @@ function station(id: string): RadioCatalogStation {
 }
 
 describe("radio discovery", () => {
+  it("does not merge ambiguous directory identities or load arbitrary artwork", () => {
+    const claim = { stationuuid: "shared", language: null };
+    const { all, aliases } = buildDirectory(["one", "two"].map(id => ({ ...station(id),
+      radiobrowser: [claim, { ...claim, stationuuid: id }], artwork: "artwork/../secret.png", genres: [],
+    })));
+    expect(aliases.has("rb-shared")).toBe(false);
+    expect(aliases.get("rb-two")).toBe(all[1]);
+    expect(all[0].directoryIds).toEqual(["rb-one"]);
+    expect(all[0].artworkUrl).toBeUndefined();
+  });
+
   it("rotates complete, contrasting editions without repeating broadcasters on the world shelf", () => {
     const { index } = buildDirectory([...features.keys()].map(station));
     const seen = new Set<string>();

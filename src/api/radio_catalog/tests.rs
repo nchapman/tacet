@@ -960,3 +960,76 @@ mod opened;
 
 mod directory_integration;
 mod library;
+
+#[tokio::test]
+async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("artwork")).unwrap();
+    let png = b"\x89PNG\r\n\x1a\nfixture";
+    let name = format!("{:x}.png", Sha256::digest(png));
+    let art = format!("artwork/{name}");
+    fs::write(root.join(&art), png).unwrap();
+    let catalog = json!({"schema_version":4,"generated_at":"2026-12-13","station_count":1,
+    "stations":[{"id":"tacet-fm","name":"FM","artwork":art,"genres":["jazz","soul"],
+    "radiobrowser":[{"stationuuid":"other"},{"stationuuid":"fm"}],"streams":[
+        {"format":"playlist","url":"https://radio.example.org/list","target_format":"audio","target_content_type":"audio/aacp","codec":"aac"},
+        {"format":"audio","url":"https://radio.example.org/direct","content_type":"audio/mpeg","codec":"mp3"},
+        {"format":"hls","url":"https://radio.example.org/master","codec":"aac","profile":"AAC-LC","renditions":[{"codec":"aac","profile":"AAC-LC"}]},
+        {"format":"audio","url":"http://localhost/live","content_type":"audio/mpeg"}
+    ]}]});
+    fs::write(root.join("catalog.json"), catalog.to_string()).unwrap();
+    let mut groups = json!({"schema_version":1, "collections":[{"id":"test", "name":"Test", "description":"Jazz", "station_ids":["tacet-fm"]}]});
+    fs::write(root.join("collections.json"), groups.to_string()).unwrap();
+    let (router, mut state) =
+        mock_app_with_state(Router::new(), listener().await, FETCH_TIMEOUT).await;
+    drop(router);
+    Arc::get_mut(&mut state).unwrap().radio_catalog.local = Some(root.into());
+    let app = build_router(Arc::clone(&state));
+    let bytes = to_bytes(request(&app).await.into_body(), MAX_CATALOG_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["collections"],
+        groups["collections"]
+    );
+    let station = state
+        .radio_catalog
+        .resolve_station("tacet-fm")
+        .await
+        .unwrap();
+    assert_eq!(station.track.radio_station_uuid.as_deref(), Some("fm"));
+    assert_eq!(station.track.genre, "jazz");
+    assert_eq!(
+        station
+            .candidates
+            .iter()
+            .map(|c| (c.url.path(), c.mime))
+            .collect::<Vec<_>>(),
+        [
+            ("/list", "audio/aac"),
+            ("/direct", "audio/mpeg"),
+            ("/master", "audio/aac")
+        ]
+    );
+    let url = &station.track.artwork_url;
+    assert_eq!(url, &format!("/api/v1/radio/{art}"));
+    let response = media_request(&app, Method::GET, url).await;
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        to_bytes(response.into_body(), 100).await.unwrap().as_ref(),
+        png
+    );
+    fs::write(root.join(&art), b"damaged").unwrap();
+    assert_eq!(
+        media_request(&app, Method::GET, url).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(release::artwork_name("artwork/../catalog.json").is_none());
+    groups["collections"][0]["station_ids"] = json!(["unknown"]);
+    fs::write(root.join("collections.json"), groups.to_string()).unwrap();
+    assert!(release::local(root).is_err());
+}

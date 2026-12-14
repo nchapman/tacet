@@ -1,6 +1,6 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, LayoutGrid, Loader2, Search } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { tacetClient } from "@/api/client";
 import type { QueueSource, ZoneSnapshot } from "@/api/types";
@@ -22,7 +22,12 @@ export function RadioView({ activeZone, onPlay }: {
     queryKey: queryKeys.radio.catalog,
     queryFn: ({ signal }) => tacetClient.getRadioCatalog({ signal }),
   });
-  const directory = useMemo(() => buildDirectory(catalog.data?.stations ?? []), [catalog.data]);
+  const client = useQueryClient();
+  // An offline library read may finish before the new identity index is available.
+  useEffect(() => {
+    if (catalog.data?.schema_version === 4) void client.invalidateQueries({ queryKey: queryKeys.radio.library });
+  }, [catalog.data, client]);
+  const directory = useMemo(() => buildDirectory(catalog.data?.stations ?? [], catalog.data), [catalog.data]);
   const total = directory.all.length;
   const library = useRadioLibrary();
   const [params, setParams] = useSearchParams();

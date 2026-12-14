@@ -41,7 +41,7 @@ export function StationDirectory({ directory, controls, scope, genre, filter, se
   const options = source === directory.all ? directory : stationFilters(source);
   const terms = fold(filter).trim().split(/\s+/).filter(Boolean);
   const matches = source.filter(s => (!genre || s.sounds.includes(genre)) && (!country || s.country === country)
-    && (!language || s.languages.includes(language)) && (liveRank.has(s.directoryId ?? s.id) || terms.every(term => s.search.includes(term))));
+    && (!language || s.languages.includes(language)) && (liveRank.has(s.id) || s.directoryIds?.some(id => liveRank.has(id)) || terms.every(term => s.search.includes(term))));
   if (!group) matches.sort((a, b) => Number(directory.index.has(b.id)) - Number(directory.index.has(a.id))
     || (relevance ? (liveRank.get(a.id) ?? live.stations.length) - (liveRank.get(b.id) ?? live.stations.length) : 0)
     || (descending ? -1 : 1) * a.name.localeCompare(b.name));

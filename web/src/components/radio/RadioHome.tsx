@@ -60,7 +60,7 @@ function Personal({ controls, directory }: Pick<HomeProps, "controls" | "directo
   const index = new Map<string, Station>();
   for (const station of mergeStations(directory, controls.library.stations)) {
     index.set(station.id, station);
-    if (station.directoryId) index.set(station.directoryId, station);
+    for (const id of station.directoryIds ?? []) index.set(id, station);
   }
   const saved = selectStations(index, favorites);
   const history = selectStations(index, recent);
@@ -144,11 +144,11 @@ export function RadioHome({ directory, controls, browse }: HomeProps) {
   }, [area]);
   const day = useEditionDay();
   const { index, groups, genres, all } = directory;
-  const picks = useMemo(() => dailyPicks(index, day), [index, day]);
+  const picks = useMemo(() => directory.featured ?? dailyPicks(index, day), [directory.featured, index, day]);
   const { result: regional, loading, failed } = useRegionalStations(directory, area);
   const [expanded, setExpanded] = useState(false);
   const nearby = regional?.items ?? (area ? [] : worldStations(index, day, picks));
-  const start = groups.length ? day * 3 % groups.length : 0;
+  const start = !directory.featured && groups.length ? day * 3 % groups.length : 0;
   const collections = [...groups.slice(start), ...groups.slice(0, start)];
 
   return (

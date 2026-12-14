@@ -817,9 +817,11 @@ export interface RadioLibrary {
 }
 
 export interface RadioCatalog {
-  schema_version: 3;
+  schema_version: 3 | 4;
+  collections?: { id: string; name: string; description: string; station_ids: string[] }[];
+  featured?: string[];
   generated_at: string;
-  sources: { name: string; repo: string; license: string; commit: string }[];
+  sources?: { name: string; repo: string; license: string; commit: string }[];
   station_count: number;
   stations: RadioCatalogStation[];
 }
@@ -835,7 +837,7 @@ interface RadioCatalogAudioQuality {
 }
 
 export interface RadioCatalogRendition extends RadioCatalogAudioQuality {
-  url: string;
+  url?: string;
   bandwidth_kbps?: number | null;
   codecs?: string | null;
 }
@@ -845,17 +847,30 @@ export interface RadioCatalogStream extends RadioCatalogAudioQuality {
   format: "audio" | "hls" | "playlist" | "unknown";
   content_type: string | null;
   renditions?: RadioCatalogRendition[];
+  stationuuids?: string[];
+  target_format?: string;
+  target_content_type?: string;
 }
 
 export interface RadioCatalogStation {
   id: string;
   name: string;
-  genre: string | null;
+  genre?: string | null;
+  genres?: string[];
+  description?: string;
+  network_id?: string | null;
+  country?: string | null;
   homepage: string | null;
   artwork: string | null;
   urls?: string[];
   streams: RadioCatalogStream[];
   radiobrowser: {
+    stationuuid: string;
+    language: string | null;
+    state?: string | null;
+    geo_lat?: number | null;
+    geo_long?: number | null;
+  }[] | {
     stationuuid: string;
     codec: string | null;
     bitrate: number | null;

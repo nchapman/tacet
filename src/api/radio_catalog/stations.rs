@@ -44,28 +44,59 @@ impl RadioCatalog {
             return Err(not_found());
         }
         let body = self.load().await.map_err(catalog_error)?;
-        let catalog: Value =
-            serde_json::from_slice(&body).map_err(|_| catalog_error(StatusCode::BAD_GATEWAY))?;
-        let station = catalog["stations"]
-            .as_array()
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|s| s["id"].as_str() == Some(station_id))
-            })
-            .ok_or_else(not_found)?;
-        parse_station(station, station_id)
+        let station_id = station_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let catalog: Value = serde_json::from_slice(&body)
+                .map_err(|_| catalog_error(StatusCode::BAD_GATEWAY))?;
+            let station = catalog["stations"]
+                .as_array()
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|s| s["id"].as_str() == Some(station_id.as_str()))
+                })
+                .ok_or_else(not_found)?;
+            parse_station(station, &station_id)
+        })
+        .await
+        .map_err(|_| catalog_error(StatusCode::BAD_GATEWAY))?
     }
 }
 
+pub(super) fn station_uuids(station: &Value) -> impl Iterator<Item = &str> {
+    let browser = &station["radiobrowser"];
+    std::iter::once(browser)
+        .chain(browser.as_array().into_iter().flatten())
+        .filter_map(|claim| {
+            claim["stationuuid"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+// Library identity, not click attribution. Never let claim order choose a channel.
 pub(super) fn station_uuid(station: &Value) -> Option<&str> {
-    station["radiobrowser"]["stationuuid"]
+    let canonical = station["id"]
         .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|id| id.strip_prefix("tacet-"));
+    let mut claims = station_uuids(station);
+    let first = claims.next()?;
+    if Some(first) == canonical {
+        return Some(first);
+    }
+    let mut unique = true;
+    for uuid in claims {
+        if Some(uuid) == canonical {
+            return Some(uuid);
+        }
+        unique &= uuid == first;
+    }
+    unique.then_some(first)
 }
 
 fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
+    let v4 = station["radiobrowser"].is_array();
     let codec = station["radiobrowser"]["codec"]
         .as_str()
         .unwrap_or_default();
@@ -79,10 +110,17 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
         let Some(url) = public_http_url(raw) else {
             continue;
         };
-        let Some((kind, mime)) = catalog_stream_format(entry, codec) else {
+        let Some((kind, mime)) = catalog_stream_format(entry, codec, v4) else {
             continue;
         };
         match kind {
+            // V4 deliberately strips transient child URLs. Open the master and
+            // let the protected relay select and validate the current variant.
+            RadioRelayKind::Hls if v4 => {
+                if sampled_aac(entry) {
+                    ranked.push(ranked_candidate(url, kind, mime, entry));
+                }
+            }
             RadioRelayKind::Hls => hls_candidates(&mut ranked, url, entry),
             RadioRelayKind::Playlist => {
                 ranked.push(ranked_candidate(url, kind, mime, &Value::Null))
@@ -113,8 +151,14 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
 
     let artwork_url = station["artwork"]
         .as_str()
-        .and_then(public_http_url)
-        .map(String::from)
+        .and_then(|path| {
+            if v4 {
+                super::release::artwork_name(path)
+                    .map(|name| format!("/api/v1/radio/artwork/{name}"))
+            } else {
+                public_http_url(path).map(String::from)
+            }
+        })
         .unwrap_or_default();
     let track = Track {
         id: format!("radio:{id}"),
@@ -129,12 +173,18 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
             .unwrap_or(id)
             .into(),
         album: "Internet Radio".into(),
-        genre: station["genre"].as_str().unwrap_or_default().into(),
+        genre: station["genre"]
+            .as_str()
+            .or_else(|| station["genres"][0].as_str())
+            .unwrap_or_default()
+            .into(),
         artwork_url,
         available: true,
         ..Default::default()
     };
-    ranked.sort_by_key(|(score, _)| *score);
+    if !v4 {
+        ranked.sort_by_key(|(score, _)| *score);
+    }
     let mut seen = std::collections::HashSet::new();
     let candidates = ranked
         .into_iter()
@@ -326,14 +376,27 @@ fn mime_rank(mime: &str) -> u8 {
     }
 }
 
-// Direct audio uses its own content type; only playlist wrappers use the station hint.
-fn catalog_stream_format(stream: &Value, codec: &str) -> Option<(RadioRelayKind, &'static str)> {
+// Only legacy playlist wrappers need the station hint; v4 measures the target itself.
+fn catalog_stream_format(
+    stream: &Value,
+    codec: &str,
+    v4: bool,
+) -> Option<(RadioRelayKind, &'static str)> {
     Some(match stream["format"].as_str()? {
         "audio" => (
             RadioRelayKind::Audio,
             allowed_mime(&normalize_mime(stream["content_type"].as_str()?))?,
         ),
         "hls" => (RadioRelayKind::Hls, "audio/aac"),
+        "playlist" if v4 => {
+            let mime = allowed_mime(&normalize_mime(stream["target_content_type"].as_str()?))?;
+            if stream["target_format"] != "audio"
+                || !direct_codec_matches(mime, stream["codec"].as_str())
+            {
+                return None;
+            }
+            (RadioRelayKind::Playlist, mime)
+        }
         "playlist" => (RadioRelayKind::Playlist, codec_mime(codec)?),
         _ => return None,
     })
@@ -668,5 +731,46 @@ mod tests {
         ] {
             assert!(public_http_url(valid).is_some(), "rejected {valid}");
         }
+    }
+}
+
+#[cfg(test)]
+mod staged_release {
+    use super::*;
+    #[test]
+    #[ignore = "requires TACET_RADIO_CATALOG pointing at a staged v4 release"]
+    fn inspect_local_release() {
+        use super::super::release;
+        let root = std::path::PathBuf::from(std::env::var_os("TACET_RADIO_CATALOG").unwrap());
+        let bytes = release::local(&root).unwrap();
+        let catalog: Value = serde_json::from_slice(&bytes).unwrap();
+        let rows = catalog["stations"].as_array().unwrap();
+        let mut art = std::collections::HashSet::new();
+        let mut supported = 0;
+        let mut candidates = 0;
+        let mut total = 0;
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            if let Some(path) = row["artwork"].as_str()
+                && art.insert(path)
+            {
+                let name = release::artwork_name(path).unwrap();
+                assert!(release::artwork(&root, name).is_some(), "{name}");
+            }
+            total += row["streams"].as_array().unwrap().len();
+            if let Ok(station) = parse_station(row, id) {
+                supported += 1;
+                candidates += station.candidates.len();
+            } else {
+                eprintln!("unsupported: {id}");
+            }
+        }
+        eprintln!(
+            "{supported}/{} stations, {candidates}/{total} streams, {} collections",
+            rows.len(),
+            catalog["collections"].as_array().unwrap().len()
+        );
+        eprintln!("{} logos", art.len());
+        assert!(supported > 0);
     }
 }

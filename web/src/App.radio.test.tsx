@@ -201,7 +201,28 @@ describe("Radio route", () => {
     expect(marks).toEqual(["WNCW", "Dublab", "BF", "東京放送", "𐐀M", "FM"]);
   });
 
-  it.each([1, 2, 4])("rejects schema v%i instead of displaying stations", async (schema_version) => {
+  it("uses v4 artwork, ordered collections, all sounds and secondary directory aliases", async () => {
+    const artwork = `artwork/${"a".repeat(64)}.png`;
+    const stations = catalog.stations.map(({ id, name, streams }, i) => ({
+      id, name, streams, artwork, country: "FR", homepage: null, genres: i ? [] : ["jazz", "soul"],
+      radiobrowser: i ? [] : [{ stationuuid: "one", language: null }, { stationuuid: "two", language: "French" }],
+    }));
+    const collections = [{ id: "slow", name: "Slow Hours", description: "Late listening", station_ids: ["public-fm", "jazz-fm"] }];
+    vi.mocked(tacetClient.getRadioLibrary).mockResolvedValue({ favorites: ["rb-two"], recent: [] });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ schema_version: 4, stations, collections })));
+    await render("/radio");
+    await waitForText("Slow Hours");
+    expect(stage().querySelector('section[aria-label="Your stations"]')?.textContent).toContain("Jazz FM");
+    expect(button("Soul")).toBeTruthy();
+    await act(() => [...stage().querySelectorAll("button")].find(el => el.textContent?.includes("Slow Hours"))!.click());
+    await waitForText("Late listening");
+    expect(stage().textContent!.indexOf("Public FM")).toBeLessThan(stage().textContent!.indexOf("Jazz FM"));
+    expect(stage().textContent).toContain("Jazz, Soul · France");
+    expect(stationButton("Remove Jazz FM from favorites")).toBeTruthy();
+    expect(stationButton("Play Jazz FM").querySelector("img")?.getAttribute("src")).toBe(`/api/v1/radio/${artwork}`);
+  });
+
+  it.each([1, 2, 5])("rejects schema v%i instead of displaying stations", async (schema_version) => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...catalog, schema_version })));
     await render("/radio");
     await waitForText("Unsupported radio catalog format");
