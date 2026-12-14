@@ -39,24 +39,53 @@ fn read(root: &Path, name: &str, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn local(root: &Path) -> Result<Bytes, FetchError> {
-    catalog(read(root, "catalog.json", MAX_CATALOG_BYTES)?, Some(root))
+    let mut catalog: Value =
+        serde_json::from_slice(&read(root, "catalog.json", MAX_CATALOG_BYTES)?)?;
+    let ids = validate(&catalog)?;
+    catalog["collections"] =
+        parse_collections(&ids, &read(root, "collections.json", MAX_CATALOG_BYTES)?)?;
+    Ok(serde_json::to_vec(&catalog)?.into())
 }
 
-pub(super) fn catalog(bytes: Vec<u8>, root: Option<&Path>) -> Result<Bytes, FetchError> {
-    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+pub(super) fn hosted(
+    bytes: Vec<u8>,
+    collections: Result<Vec<u8>, FetchError>,
+) -> Result<Bytes, FetchError> {
+    let mut catalog: Value = serde_json::from_slice(&bytes)?;
+    let ids = validate(&catalog)?;
+    // A missing or mismatched companion asset shouldn't disable station playback.
+    catalog["collections"] = collections
+        .and_then(|bytes| parse_collections(&ids, &bytes))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "radio collections unavailable");
+            Value::Array(Vec::new())
+        });
+    // Only the local bundle contains the PNGs. Don't advertise broken artwork URLs.
+    for row in catalog["stations"]
+        .as_array_mut()
+        .ok_or(FetchError::Invalid)?
+    {
+        row["artwork"] = Value::Null;
+    }
+    Ok(serde_json::to_vec(&catalog)?.into())
+}
+
+fn validate(catalog: &Value) -> Result<HashSet<&str>, FetchError> {
+    if !catalog.is_object() {
         return Err(FetchError::NotObject);
     }
-    let shape: super::CatalogShape = serde_json::from_slice(&bytes)?;
-    match shape.schema_version {
-        3 if shape.sources.is_some() => return Ok(bytes.into()),
-        3 => return Err(FetchError::Invalid),
-        4 => (),
-        other => return Err(FetchError::Version(other)),
+    let version = catalog["schema_version"]
+        .as_u64()
+        .ok_or(FetchError::Invalid)?;
+    if version != 4 {
+        return Err(FetchError::Version(version));
     }
-    let mut catalog: Value = serde_json::from_slice(&bytes)?;
     let rows = catalog["stations"].as_array().ok_or(FetchError::Invalid)?;
     let mut ids = HashSet::new();
-    if rows.is_empty() || rows.len() as u64 != shape.station_count {
+    if !catalog["generated_at"].is_string()
+        || rows.is_empty()
+        || catalog["station_count"].as_u64() != Some(rows.len() as u64)
+    {
         return Err(FetchError::Invalid);
     }
     for row in rows {
@@ -82,36 +111,36 @@ pub(super) fn catalog(bytes: Vec<u8>, root: Option<&Path>) -> Result<Bytes, Fetc
             return Err(FetchError::Invalid);
         }
     }
-    if let Some(root) = root {
-        let mut lineup: Value =
-            serde_json::from_slice(&read(root, "collections.json", MAX_CATALOG_BYTES)?)?;
-        if lineup["schema_version"] != 1 {
+    Ok(ids)
+}
+
+fn parse_collections(ids: &HashSet<&str>, bytes: &[u8]) -> Result<Value, FetchError> {
+    let mut lineup: Value = serde_json::from_slice(bytes)?;
+    if lineup["schema_version"] != 1 {
+        return Err(FetchError::Invalid);
+    }
+    let mut seen = HashSet::new();
+    for group in lineup["collections"]
+        .as_array()
+        .ok_or(FetchError::Invalid)?
+    {
+        let id = group["id"].as_str().ok_or(FetchError::Invalid)?;
+        let members = group["station_ids"].as_array().ok_or(FetchError::Invalid)?;
+        let mut unique = HashSet::new();
+        if !slug(id)
+            || !seen.insert(id)
+            || !group["name"].is_string()
+            || !group["description"].is_string()
+            || members.is_empty()
+            || !members.iter().all(|m| {
+                m.as_str()
+                    .is_some_and(|s| ids.contains(s) && unique.insert(s))
+            })
+        {
             return Err(FetchError::Invalid);
         }
-        let mut seen = HashSet::new();
-        for group in lineup["collections"]
-            .as_array()
-            .ok_or(FetchError::Invalid)?
-        {
-            let id = group["id"].as_str().ok_or(FetchError::Invalid)?;
-            let members = group["station_ids"].as_array().ok_or(FetchError::Invalid)?;
-            let mut unique = HashSet::new();
-            if !slug(id)
-                || !seen.insert(id)
-                || !group["name"].is_string()
-                || !group["description"].is_string()
-                || members.is_empty()
-                || !members.iter().all(|m| {
-                    m.as_str()
-                        .is_some_and(|s| ids.contains(s) && unique.insert(s))
-                })
-            {
-                return Err(FetchError::Invalid);
-            }
-        }
-        catalog["collections"] = lineup["collections"].take();
     }
-    Ok(serde_json::to_vec(&catalog)?.into())
+    Ok(lineup["collections"].take())
 }
 
 fn slug(id: &str) -> bool {

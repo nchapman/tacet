@@ -25,19 +25,21 @@ export function RadioView({ activeZone, onPlay }: {
   const client = useQueryClient();
   // An offline library read may finish before the new identity index is available.
   useEffect(() => {
-    if (catalog.data?.schema_version === 4) void client.invalidateQueries({ queryKey: queryKeys.radio.library });
+    if (catalog.data) void client.invalidateQueries({ queryKey: queryKeys.radio.library });
   }, [catalog.data, client]);
-  const directory = useMemo(() => buildDirectory(catalog.data?.stations ?? [], catalog.data), [catalog.data]);
+  const directory = useMemo(() => buildDirectory(catalog.data), [catalog.data]);
   const total = directory.all.length;
   const library = useRadioLibrary();
   const [params, setParams] = useSearchParams();
   const [filter, setFilter] = useState("");
   const [pendingId, setPendingId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const scope = params.get("browse") ?? "";
+  const requested = params.get("browse") ?? "";
+  const group = directory.groups.find(g => g.id === requested);
+  // Don't send collection filters to live search while the lineup is loading.
+  const scope = requested && catalog.data && !group ? "all" : requested;
   const genre = params.get("genre") ?? "";
   const browsing = !!(scope || filter || genre);
-  const group = directory.groups.find(g => g.id === scope);
 
   function navigate(scope: string, genre = "", replace = false) {
     const next = new URLSearchParams(params);
@@ -99,7 +101,7 @@ export function RadioView({ activeZone, onPlay }: {
             : <RadioHome directory={directory} controls={controls} browse={navigate} />}
           <div className="mt-10 flex items-center justify-between border-t border-white/[.07] pt-5 text-xs text-muted-foreground">
             <a href="https://github.com/nchapman/tacet-radio" target="_blank" rel="noopener noreferrer" className="hover:text-white">Catalog by tacet-radio</a>
-            {!browsing && total > 0 && <button className="cursor-pointer hover:text-white" onClick={() => navigate("all")}>Browse {total} curated stations</button>}
+            {!browsing && total > 0 && <button className="cursor-pointer hover:text-white" onClick={() => navigate("all")}>Browse {total} stations</button>}
           </div>
         </div>
       </PageBody>

@@ -21,31 +21,28 @@ vi.mock("@/hooks/useLocalPlayer", () => ({
 
 const stream = "https://example.com/live.mp3";
 const hlsStream = "https://example.com/live.m3u8";
-const variantUrl = "https://example.com/high.m3u8";
 const catalog: RadioCatalog = {
-  schema_version: 3,
+  schema_version: 4,
   generated_at: "2026-12-11T02:11:10+00:00",
-  sources: [],
+  featured: [],
+  collections: [],
   station_count: 2,
   stations: [
     {
-      id: "jazz-fm", name: "Jazz FM", genre: "Jazz", homepage: "https://example.com/jazz", artwork: null,
+      id: "jazz-fm", name: "Jazz FM", genres: ["jazz"], country: "FR", homepage: "https://example.com/jazz", artwork: null,
       urls: [stream],
       streams: [{ url: stream, format: "audio", content_type: "audio/mpeg", codec: "mp3", bitrate: 128, bitrate_source: "icy-br" }],
-      radiobrowser: {
-        stationuuid: "jazz", codec: "MP3", bitrate: 128, country: "France", language: null,
-        lastcheckok: true, lastchecktime: "2026-12-11T00:00:00Z",
-      },
+      radiobrowser: [{ stationuuid: "jazz", language: null }],
     },
     {
-      id: "public-fm", name: "Public FM", genre: "Public Radio", homepage: "javascript:alert(1)", artwork: null,
+      id: "public-fm", name: "Public FM", genres: ["folk"], homepage: "javascript:alert(1)", artwork: null,
       urls: [hlsStream],
-      streams: [{ url: hlsStream, format: "hls", content_type: null, renditions: [
-        { url: variantUrl, bandwidth_kbps: 320, codecs: "mp4a.40.2", codec: "aac", profile: "AAC-LC",
+      streams: [{ url: hlsStream, format: "hls", content_type: "application/vnd.apple.mpegurl", codec: "aac", profile: "AAC-LC", renditions: [
+        { bandwidth_kbps: 320, codecs: "mp4a.40.2", codec: "aac", profile: "AAC-LC",
           bitrate: 256, bitrate_source: "measured", sample_rate: 48000, channels: 2 },
-        { url: "https://example.com/low.m3u8" },
+        { bandwidth_kbps: 96, codecs: "mp4a.40.2" },
       ] }],
-      radiobrowser: null,
+      radiobrowser: [],
     },
   ],
 };
@@ -201,6 +198,19 @@ describe("Radio route", () => {
     expect(marks).toEqual(["WNCW", "Dublab", "BF", "東京放送", "𐐀M", "FM"]);
   });
 
+  it("fills the home shelves from available stations when the published featured list is empty", async () => {
+    const stations = Array.from({ length: 9 }, (_, i) => ({ ...catalog.stations[1], id: `s-${i}`, name: `Station ${i}`,
+      description: `Music ${i}` }));
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...catalog, stations })));
+    await render("/radio");
+    await waitForText("On the dial");
+    const picks = stage().querySelector('section[aria-label="On the dial"]')!;
+    expect(picks.querySelectorAll(".radio-poster")).toHaveLength(3);
+    expect(picks.textContent).toContain("Music");
+    expect(stage().querySelectorAll(".radio-local li")).toHaveLength(6);
+    expect(stage().textContent).not.toContain("Collections");
+  });
+
   it("uses v4 artwork, ordered collections, all sounds and secondary directory aliases", async () => {
     const artwork = `artwork/${"a".repeat(64)}.png`;
     const stations = catalog.stations.map(({ id, name, streams }, i) => ({
@@ -222,14 +232,14 @@ describe("Radio route", () => {
     expect(stationButton("Play Jazz FM").querySelector("img")?.getAttribute("src")).toBe(`/api/v1/radio/${artwork}`);
   });
 
-  it.each([1, 2, 5])("rejects schema v%i instead of displaying stations", async (schema_version) => {
+  it.each([1, 2, 3, 5])("rejects schema v%i instead of displaying stations", async (schema_version) => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...catalog, schema_version })));
     await render("/radio");
     await waitForText("Unsupported radio catalog format");
     expect(stage().textContent).not.toContain("Jazz FM");
   });
 
-  it("opens a direct link and filters schema v3 without fetching streams", async () => {
+  it("opens a direct link and filters schema v4 without fetching streams", async () => {
     let respond!: (res: Response) => void;
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
     vi.stubGlobal("fetch", fetchMock);
@@ -249,7 +259,6 @@ describe("Radio route", () => {
     expect(links[0].rel).toBe("noopener noreferrer");
     expect(stage().innerHTML).not.toContain(stream);
     expect(stage().innerHTML).not.toContain(hlsStream);
-    expect(stage().innerHTML).not.toContain(variantUrl);
     expect(stage().textContent).toContain("Choose a playback device in the player bar");
     expect(stationButton("Play Jazz FM").disabled).toBe(true);
     await act(() => stationButton("Play Jazz FM").click());
@@ -257,7 +266,7 @@ describe("Radio route", () => {
     await act(() => setFilter("  JAZZ france  "));
     expect(stage().textContent).toContain("1 of 2 stations");
     expect(stage().textContent).not.toContain("Public FM");
-    await act(() => setGenre("Public Radio"));
+    await act(() => setGenre("Folk"));
     expect(stage().textContent).toContain("No stations match your filters.");
     await act(() => button("Clear filters").click());
     expect(stage().textContent).toContain("Public FM");
@@ -276,7 +285,7 @@ describe("Radio route", () => {
       country.value = "France";
       country.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    await act(() => setGenre("Public Radio"));
+    await act(() => setGenre("Folk"));
     expect(stage().textContent).toContain("No stations match your filters.");
     await act(() => button("Clear filters").click());
     expect(stage().textContent).toContain("2 stations");
@@ -410,7 +419,7 @@ describe("Radio Browser", () => {
     const remote = { ...directoryStation(2, "A Jazz station"), tags: ["jazz"], countryCode: "CA", homepage: "javascript:alert(1)" };
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ ...catalog, stations: [
-        { ...jazz, radiobrowser: { ...jazz.radiobrowser, stationuuid: alias.id.slice(3) } }, catalog.stations[1],
+        { ...jazz, radiobrowser: [{ ...jazz.radiobrowser[0], stationuuid: alias.id.slice(3) }] }, catalog.stations[1],
       ] }))
       .mockImplementationOnce(() => new Promise(() => {}))
       .mockResolvedValueOnce(Response.json({ stations: [remote, alias, remote] }))
@@ -463,9 +472,20 @@ describe("Radio Browser", () => {
     expect(names()).toEqual(["Play Jazz FM", "Play A Jazz station", "Play Jazz"]);
   });
 
+  it("searches all stations when the published catalog no longer has a bookmarked collection", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(catalog))
+      .mockResolvedValueOnce(Response.json({ stations: [directoryStation(1, "Remote Jazz")] })));
+    await render("/radio?browse=missing");
+    await waitForText("Jazz FM");
+    vi.useFakeTimers();
+    await act(() => setFilter("jazz"));
+    await advance(500);
+    expect(stage().textContent).toContain("Remote Jazz");
+  });
+
   it("keeps collection searches local", async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...catalog,
-      stations: [{ ...catalog.stations[0], id: "tsf-jazz" }],
+      collections: [{ id: "after-hours", name: "After Hours", description: "Late listening", station_ids: ["jazz-fm"] }],
     }));
     vi.stubGlobal("fetch", request);
     await render("/radio?browse=after-hours");
@@ -512,7 +532,7 @@ describe("Radio Browser", () => {
     saveZoneId(zone.zoneId);
     vi.mocked(tacetClient.getRadioLibrary).mockResolvedValue({ favorites: [alias.id], recent: [], stations: [alias] });
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...catalog, stations: [
-      { ...jazz, radiobrowser: { ...jazz.radiobrowser, stationuuid: alias.id.slice(3) } },
+      { ...jazz, radiobrowser: [{ ...jazz.radiobrowser[0], stationuuid: alias.id.slice(3) }] },
     ] })).mockResolvedValueOnce(Response.json({ favorites: [], recent: [] }));
     vi.stubGlobal("fetch", request);
     await render("/radio");

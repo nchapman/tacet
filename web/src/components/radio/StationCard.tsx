@@ -4,7 +4,7 @@ import { AlbumArt } from "@/components/ui/artwork";
 import { PlayingBars } from "@/components/ui/PlayingBars";
 import type { useRadioLibrary } from "@/hooks/useRadioLibrary";
 import type { Station } from "@/lib/radio/discovery";
-import { RadioArt, StationMark } from "./RadioArt";
+import { RadioArt, StationMark, type Motif } from "./RadioArt";
 
 export interface StationControls {
   library: ReturnType<typeof useRadioLibrary>;
@@ -17,10 +17,10 @@ export interface StationControls {
 
 type Variant = "preset" | "poster" | "local" | "directory";
 
-export function StationCard({ station, controls, variant }: {
-  station: Station; controls: StationControls; variant: Variant;
+export function StationCard({ station, controls, variant, motif }: {
+  station: Station; controls: StationControls; variant: Variant; motif?: Motif;
 }) {
-  const { id, name, place, country, feature, homepage, sounds } = station;
+  const { id, name, country, homepage, sounds } = station;
   const current = id === controls.playingId || (!!controls.playingId && station.directoryIds?.includes(controls.playingId));
   const starting = controls.pendingId === id;
   const status = starting ? "Starting…" : current ? (controls.buffering ? "Buffering…" : "Playing") : "";
@@ -34,23 +34,23 @@ export function StationCard({ station, controls, variant }: {
     : <Play className="size-4 fill-current" aria-hidden="true" />;
   const heart = <RadioHeart library={controls.library} stationId={id} directoryIds={station.directoryIds} station={station.directoryStation} name={name}
     className={variant === "poster" ? "absolute right-3 top-3 bg-black/40 text-white backdrop-blur-sm hover:bg-black/65 aria-pressed:text-rose-300" : "-mr-1"} />;
-  const locality = place?.city || station.pin?.region || station.directoryStation?.region;
+  const locality = station.pin?.region || station.directoryStation?.region;
   const location = [locality, country].filter(Boolean).join(" · ");
-  if (variant === "poster" && feature) {
+  if (variant === "poster" && motif) {
     return (
       <li className="min-w-0">
         <div className="radio-poster">
-          <RadioArt motif={feature.art} />
+          <RadioArt motif={motif} />
           <button type="button" {...play} className="group absolute inset-0 flex items-end justify-between gap-2 p-4 text-left sm:p-[5%]">
             <span className="min-w-0">
               <span className="block truncate text-[10px] font-semibold tracking-[.13em] text-white/90 uppercase">{status || location || sounds[0]}</span>
-              <span className="mt-1 block text-[clamp(1.35rem,7.6cqw,2rem)] leading-[1.1] font-bold tracking-tight text-balance">{name}</span>
+              <span className="mt-1 line-clamp-3 break-words text-[clamp(1.35rem,7.6cqw,2rem)] leading-[1.1] font-bold tracking-tight text-balance">{name}</span>
             </span>
             <span className="grid size-10 shrink-0 place-items-center rounded-full bg-white text-black transition-transform group-enabled:group-hover:scale-110">{icon}</span>
           </button>
           {heart}
         </div>
-        <p className="mt-2.5 text-[13px] leading-relaxed text-balance text-zinc-300/90">{feature.note}</p>
+        {station.description && <p className="mt-2.5 text-[13px] leading-relaxed text-balance text-zinc-300/90">{station.description}</p>}
       </li>
     );
   }

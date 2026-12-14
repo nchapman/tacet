@@ -147,16 +147,19 @@ describe("TacetClient v1", () => {
     expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/library/albums/local%3Aa%2Fb");
   });
 
-  it("rejects malformed v3 stations, including a URLs-only station", async () => {
-    const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ schema_version: 3, stations: [{
-        id: "fm", name: "FM", genre: null, homepage: null, artwork: null, radiobrowser: null, urls: ["https://example.com/live"],
-      }] }))
-      .mockResolvedValueOnce(Response.json({ schema_version: 3, stations: [null] }));
+  it("rejects unsupported catalog versions even without stations to inspect", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ schema_version: 3, stations: [] }));
     const client = new TacetClient({ fetchImpl: fetchMock });
+    await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
+  });
 
-    await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
-    await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
+  it("rejects malformed v4 stations, including a URLs-only station", async () => {
+    const station = { id: "fm", name: "FM", genres: [], homepage: null, artwork: null, radiobrowser: [], urls: ["https://example.com/live"] };
+    for (const invalid of [null, station, { ...station, streams: [], genres: null }, { ...station, streams: [], radiobrowser: {} }]) {
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ schema_version: 4, stations: [invalid] }));
+      const client = new TacetClient({ fetchImpl: fetchMock });
+      await expect(client.getRadioCatalog()).rejects.toThrow("Unsupported radio catalog format");
+    }
   });
 
   it("queries unified library search and qobuz artist endpoints", async () => {

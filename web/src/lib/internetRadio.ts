@@ -3,10 +3,8 @@ import type { RadioCatalogStation, Track } from "@/api/types";
 export const INTERNET_RADIO_LABEL = "Internet Radio";
 
 function directoryIdsFor(station: RadioCatalogStation) {
-  const browser = station.radiobrowser;
-  const claims = Array.isArray(browser) ? browser : browser ? [browser] : [];
-  return [...new Set(claims.flatMap(({ stationuuid }) =>
-    typeof stationuuid === "string" && stationuuid.trim() ? [`rb-${stationuuid.trim().toLowerCase()}`] : []))];
+  return [...new Set(station.radiobrowser.flatMap(({ stationuuid }) =>
+    stationuuid.trim() ? [`rb-${stationuuid.trim().toLowerCase()}`] : []))];
 }
 
 // Do not collapse an ambiguous directory record into either curated channel.

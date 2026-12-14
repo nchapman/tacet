@@ -1,51 +1,65 @@
 import { describe, expect, it } from "vitest";
 import type { RadioCatalogStation } from "@/api/types";
-import { buildDirectory, dailyPicks, stationInfo, worldStations } from "./discovery";
-import { collections, editions, features } from "./editorial";
+import { buildDirectory, dailyStations, stationInfo } from "./discovery";
 
 function station(id: string): RadioCatalogStation {
-  return { id, name: id, genre: null, homepage: null, artwork: null, radiobrowser: null, streams: [] };
+  return { id, name: id, genres: [], homepage: null, artwork: null, radiobrowser: [], streams: [] };
 }
 
 describe("radio discovery", () => {
   it("does not merge ambiguous directory identities or load arbitrary artwork", () => {
     const claim = { stationuuid: "shared", language: null };
-    const { all, aliases } = buildDirectory(["one", "two"].map(id => ({ ...station(id),
+    const { all, aliases } = buildDirectory({ stations: ["one", "two"].map(id => ({ ...station(id),
       radiobrowser: [claim, { ...claim, stationuuid: id }], artwork: "artwork/../secret.png", genres: [],
-    })));
+    })) });
     expect(aliases.has("rb-shared")).toBe(false);
     expect(aliases.get("rb-two")).toBe(all[1]);
     expect(all[0].directoryIds).toEqual(["rb-one"]);
     expect(all[0].artworkUrl).toBeUndefined();
   });
 
-  it("rotates complete, contrasting editions without repeating broadcasters on the world shelf", () => {
-    const { index } = buildDirectory([...features.keys()].map(station));
+  it("rotates catalog picks without repeating broadcasters on the world shelf", () => {
+    const { all } = buildDirectory({ stations: Array.from({ length: 12 }, (_, i) => ({
+      ...station(String(i)), network_id: i < 2 ? "network" : null,
+    })) });
     const seen = new Set<string>();
-    editions.forEach((_, day) => {
-      const picks = dailyPicks(index, day);
-      expect(new Set(picks.map(s => s.feature?.art)).size).toBe(3);
-      picks.forEach(s => seen.add(s.id));
-      const world = worldStations(index, day, picks);
+    for (let day = 0; day < 4; day++) {
+      const picks = dailyStations(all, day, 3);
+      expect(picks).toHaveLength(3);
+      picks.forEach(s => seen.add(s.family));
+      const world = dailyStations(all, day, 6, picks);
       expect(world).toHaveLength(6);
       expect(new Set([...picks, ...world].map(s => s.family)).size).toBe(9);
+    }
+    expect(seen.size).toBe(11);
+    expect(dailyStations([], 0, 3)).toEqual([]);
+  });
+
+  it("keeps published order and skips missing or repeated stations and empty collections", () => {
+    const { featured, groups } = buildDirectory({
+      stations: ["a", "b", "c"].map(station), featured: ["b", "missing", "b", "a"],
+      collections: [
+        { id: "late", name: "Late", description: "", station_ids: ["c", "b", "c"] },
+        { id: "empty", name: "Empty", description: "", station_ids: ["missing"] },
+      ],
     });
-    expect(seen.size).toBe(editions.length * 3);
+    expect(featured.map(s => s.id)).toEqual(["b", "a"]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].items.map(s => s.id)).toEqual(["c", "b"]);
   });
 
-  it("fills holes from later editions but never invents an unavailable station or collection", () => {
-    const { index, groups } = buildDirectory(["fip-groove", "fip-jazz", "tsf-jazz", "kexp-seattle-public-radio"].map(station));
-    expect(dailyPicks(index, 0).map(s => s.id)).toEqual(["fip-groove", "kexp-seattle-public-radio", "tsf-jazz"]);
-    expect(groups.find(g => g.id === "after-hours")?.items.map(s => s.id)).toEqual(["tsf-jazz", "fip-jazz"]);
-    expect(groups.find(g => g.id === "focus")).toBeUndefined();
-    for (const { ids } of collections) expect(new Set(ids).size).toBe(ids.length);
-    expect(dailyPicks(new Map(), 0)).toEqual([]);
+  it("leads with common catalog sounds without changing alphabetical directory filters", () => {
+    const { popularGenres, genres } = buildDirectory({ stations: [
+      { ...station("one"), genres: ["ambient", "soul"] }, { ...station("two"), genres: ["soul"] },
+    ] });
+    expect(popularGenres).toEqual(["Soul", "Ambient"]);
+    expect(genres).toEqual(["Ambient", "Soul"]);
   });
 
-  it("keeps the original title searchable alongside the editorial title and studio", () => {
-    const s = stationInfo({ ...station("wefunk"), name: "WEFUNK Radio Montréal" });
-    expect(s.search).toContain("wefunk radio montreal");
-    expect(s.search).toContain("canada");
+  it("makes names, descriptions, sounds, countries and all directory languages searchable", () => {
+    const s = stationInfo({ ...station("music"), name: "Radio Montréal", description: "Late sets", country: "CA",
+      genres: ["hip-hop"], radiobrowser: [{ stationuuid: "a", language: "French" }, { stationuuid: "b", language: "English" }] });
+    for (const term of ["radio montreal", "late sets", "canada", "hip-hop", "french", "english"]) expect(s.search).toContain(term);
     expect(s.sounds).toContain("Hip-hop");
   });
 });

@@ -64,9 +64,10 @@ impl RadioCatalog {
 }
 
 pub(super) fn station_uuids(station: &Value) -> impl Iterator<Item = &str> {
-    let browser = &station["radiobrowser"];
-    std::iter::once(browser)
-        .chain(browser.as_array().into_iter().flatten())
+    station["radiobrowser"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|claim| {
             claim["stationuuid"]
                 .as_str()
@@ -96,12 +97,9 @@ pub(super) fn station_uuid(station: &Value) -> Option<&str> {
 }
 
 fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
-    let v4 = station["radiobrowser"].is_array();
-    let codec = station["radiobrowser"]["codec"]
-        .as_str()
-        .unwrap_or_default();
     let mut has_url = false;
-    let mut ranked = Vec::new();
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for entry in station["streams"].as_array().into_iter().flatten() {
         let Some(raw) = entry["url"].as_str() else {
             continue;
@@ -110,29 +108,26 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
         let Some(url) = public_http_url(raw) else {
             continue;
         };
-        let Some((kind, mime)) = catalog_stream_format(entry, codec, v4) else {
+        let Some((kind, mime)) = catalog_stream_format(entry) else {
             continue;
         };
-        match kind {
-            // V4 deliberately strips transient child URLs. Open the master and
-            // let the protected relay select and validate the current variant.
-            RadioRelayKind::Hls if v4 => {
-                if sampled_aac(entry) {
-                    ranked.push(ranked_candidate(url, kind, mime, entry));
-                }
-            }
-            RadioRelayKind::Hls => hls_candidates(&mut ranked, url, entry),
-            RadioRelayKind::Playlist => {
-                ranked.push(ranked_candidate(url, kind, mime, &Value::Null))
-            }
-            RadioRelayKind::Audio => {
-                if entry["codec"].is_null() || direct_codec_matches(mime, entry["codec"].as_str()) {
-                    ranked.push(ranked_candidate(url, kind, mime, entry));
-                }
-            }
+        if seen.insert((url.clone(), mime)) {
+            // The release already orders streams by preference. A playlist's
+            // current target may differ from the sample taken at publication.
+            let sample = if kind == RadioRelayKind::Playlist {
+                &Value::Null
+            } else {
+                entry
+            };
+            candidates.push(Candidate {
+                url,
+                kind,
+                mime,
+                facts: opened_facts(kind, sample),
+            });
         }
     }
-    if ranked.is_empty() {
+    if candidates.is_empty() {
         let (code, message) = if has_url {
             (
                 "RADIO_STATION_UNSUPPORTED_STREAM",
@@ -151,14 +146,8 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
 
     let artwork_url = station["artwork"]
         .as_str()
-        .and_then(|path| {
-            if v4 {
-                super::release::artwork_name(path)
-                    .map(|name| format!("/api/v1/radio/artwork/{name}"))
-            } else {
-                public_http_url(path).map(String::from)
-            }
-        })
+        .and_then(super::release::artwork_name)
+        .map(|name| format!("/api/v1/radio/artwork/{name}"))
         .unwrap_or_default();
     let track = Track {
         id: format!("radio:{id}"),
@@ -173,28 +162,13 @@ fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
             .unwrap_or(id)
             .into(),
         album: "Internet Radio".into(),
-        genre: station["genre"]
-            .as_str()
-            .or_else(|| station["genres"][0].as_str())
-            .unwrap_or_default()
-            .into(),
+        genre: station["genres"][0].as_str().unwrap_or_default().into(),
         artwork_url,
         available: true,
         ..Default::default()
     };
-    if !v4 {
-        ranked.sort_by_key(|(score, _)| *score);
-    }
-    let mut seen = std::collections::HashSet::new();
-    let candidates = ranked
-        .into_iter()
-        .map(|(_, candidate)| candidate)
-        .filter(|candidate| seen.insert((candidate.url.clone(), candidate.mime)))
-        .collect();
     Ok(Station { track, candidates })
 }
-
-type Ranked = ((std::cmp::Reverse<u32>, u8, bool, u8), Candidate);
 
 fn direct_codec_matches(mime: &str, codec: Option<&str>) -> bool {
     matches!(
@@ -213,41 +187,6 @@ fn direct_codec_matches(mime: &str, codec: Option<&str>) -> bool {
     )
 }
 
-fn ranked_candidate(url: Url, kind: RadioRelayKind, mime: &'static str, facts: &Value) -> Ranked {
-    let facts = opened_facts(kind, facts);
-    let codec = facts.codec.as_deref();
-    // Coarse, codec-neutral tiers avoid guessing an exact perceptual equivalence.
-    // Fixed boundaries (rather than pairwise tolerances) keep ordering transitive.
-    let quality =
-        if matches!(codec, Some("flac" | "alac")) || (mime == "audio/wav" && codec.is_some()) {
-            u32::MAX
-        } else {
-            facts.bitrate_kbps.map_or(0, |b| 1 + (b + 16) / 32)
-        };
-    let delivery = match kind {
-        RadioRelayKind::Audio => 0,
-        RadioRelayKind::Playlist => 1,
-        RadioRelayKind::Hls => 2,
-    };
-    let score = (
-        std::cmp::Reverse(quality),
-        delivery,
-        url.scheme() != "https",
-        if quality == 0 { mime_rank(mime) } else { 0 },
-    );
-    (
-        score,
-        Candidate {
-            url,
-            kind,
-            mime,
-            facts,
-        },
-    )
-}
-
-// Callers pass only the validated direct source or sampled HLS rendition; a
-// playlist or refreshed master has no evidence about the audio behind it.
 fn opened_facts(kind: RadioRelayKind, facts: &Value) -> OpenedFacts {
     let codec = facts["codec"].as_str();
     let credible_source = match facts["bitrate_source"].as_str() {
@@ -297,8 +236,6 @@ fn sampled_number(facts: &Value, codec: Option<&str>, key: &str, max: u32) -> Op
         .map(|n| n as u32)
 }
 
-// A child URL skips the master's runtime CODECS / audio group checks. Require
-// a sample from that child and reject conflicting manifest declarations.
 fn supported_aac_declaration(facts: &Value) -> bool {
     matches!(
         facts["codecs"].as_str(),
@@ -319,42 +256,6 @@ fn sampled_aac(facts: &Value) -> bool {
     facts["codecs"].is_null() || facts["codecs"] == declaration
 }
 
-fn unprobed_hls(facts: &Value) -> bool {
-    facts["codec"].is_null()
-        && facts["profile"].is_null()
-        && (facts["codecs"].is_null() || supported_aac_declaration(facts))
-}
-
-fn hls_candidates(ranked: &mut Vec<Ranked>, url: Url, entry: &Value) {
-    let kind = RadioRelayKind::Hls;
-    if let Some(children) = entry["renditions"].as_array().filter(|r| !r.is_empty()) {
-        // The relay itself can validate an unprobed single-variant master,
-        // including attributes not recorded by the catalog (e.g. AUDIO groups).
-        let unprobed_master = matches!(children.as_slice(), [only] if unprobed_hls(only)
-            && only["url"].as_str().and_then(public_http_url).is_some());
-        if !unprobed_master {
-            for child in children.iter().filter(|r| sampled_aac(r)) {
-                if let Some(child_url) = child["url"].as_str().and_then(public_http_url) {
-                    ranked.push(ranked_candidate(child_url, kind, "audio/aac", child));
-                }
-            }
-            // A single-variant master can refresh a signed child URI if the one
-            // captured by the catalog has expired. The relay checks it anew.
-            if matches!(children.as_slice(), [child] if sampled_aac(child)
-                && child["url"].as_str().and_then(public_http_url).is_some())
-            {
-                ranked.push(ranked_candidate(url, kind, "audio/aac", &Value::Null));
-            }
-            return;
-        }
-    } else if !entry["renditions"].is_null() && !entry["renditions"].is_array() {
-        return;
-    }
-    if sampled_aac(entry) || unprobed_hls(entry) {
-        ranked.push(ranked_candidate(url, kind, "audio/aac", entry));
-    }
-}
-
 pub(super) fn allowed_mime(mime: &str) -> Option<&'static str> {
     Some(match mime {
         "audio/mpeg" => "audio/mpeg",
@@ -367,51 +268,22 @@ pub(super) fn allowed_mime(mime: &str) -> Option<&'static str> {
     })
 }
 
-fn mime_rank(mime: &str) -> u8 {
-    match mime {
-        "audio/mpeg" => 0,
-        "audio/aac" | "audio/mp4" => 1,
-        "audio/flac" => 2,
-        _ => 3,
-    }
-}
-
-// Only legacy playlist wrappers need the station hint; v4 measures the target itself.
-fn catalog_stream_format(
-    stream: &Value,
-    codec: &str,
-    v4: bool,
-) -> Option<(RadioRelayKind, &'static str)> {
-    Some(match stream["format"].as_str()? {
-        "audio" => (
-            RadioRelayKind::Audio,
-            allowed_mime(&normalize_mime(stream["content_type"].as_str()?))?,
-        ),
-        "hls" => (RadioRelayKind::Hls, "audio/aac"),
-        "playlist" if v4 => {
-            let mime = allowed_mime(&normalize_mime(stream["target_content_type"].as_str()?))?;
-            if stream["target_format"] != "audio"
-                || !direct_codec_matches(mime, stream["codec"].as_str())
-            {
-                return None;
-            }
-            (RadioRelayKind::Playlist, mime)
+fn catalog_stream_format(stream: &Value) -> Option<(RadioRelayKind, &'static str)> {
+    let codec = stream["codec"].as_str();
+    match stream["format"].as_str()? {
+        "audio" => {
+            let mime = allowed_mime(&normalize_mime(stream["content_type"].as_str()?))?;
+            (stream["codec"].is_null() || direct_codec_matches(mime, codec))
+                .then_some((RadioRelayKind::Audio, mime))
         }
-        "playlist" => (RadioRelayKind::Playlist, codec_mime(codec)?),
-        _ => return None,
-    })
-}
-
-fn codec_mime(codec: &str) -> Option<&'static str> {
-    Some(match codec.trim().to_ascii_uppercase().as_str() {
-        "MP3" | "MPEG" => "audio/mpeg",
-        "AAC" | "AAC+" | "AACP" => "audio/aac",
-        "M4A" | "MP4" | "ALAC" => "audio/mp4",
-        "FLAC" => "audio/flac",
-        "OGG" | "VORBIS" | "OPUS" => "audio/ogg",
-        "WAV" => "audio/wav",
-        _ => return None,
-    })
+        // Start at the master; the protected relay validates the current variant.
+        "hls" if sampled_aac(stream) => Some((RadioRelayKind::Hls, "audio/aac")),
+        "playlist" if stream["target_format"] == "audio" => {
+            let mime = allowed_mime(&normalize_mime(stream["target_content_type"].as_str()?))?;
+            direct_codec_matches(mime, codec).then_some((RadioRelayKind::Playlist, mime))
+        }
+        _ => None,
+    }
 }
 
 /// Preliminary URL filter. The relay independently checks DNS, connection targets,
@@ -481,31 +353,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn ranks_actual_fip_rendition_above_mp3_but_below_near_equal_direct_aac() {
-        let station = json!({"streams": [
-            {"format":"audio", "url":"https://radio.example.org/mp3", "content_type":"audio/mpeg",
-             "codec":"mp3", "bitrate":128, "bitrate_source":"icy-br"},
-            {"format":"hls", "url":"https://radio.example.org/master", "renditions":[
-                {"url":"https://radio.example.org/hi?token=1", "codecs":"mp4a.40.2",
-                 "codec":"aac", "profile":"AAC-LC", "bitrate":195, "bitrate_source":"measured"}]},
-            {"format":"audio", "url":"http://radio.example.org/aac", "content_type":"audio/aac",
-             "codec":"aac", "bitrate":192, "bitrate_source":"icy-br"}
-        ]});
-        let station = parse_station(&station, "fip").unwrap();
-        let urls: Vec<_> = station.candidates.iter().map(|c| c.url.as_str()).collect();
-        assert_eq!(
-            urls,
-            [
-                "http://radio.example.org/aac",
-                "https://radio.example.org/hi?token=1",
-                "https://radio.example.org/mp3",
-                "https://radio.example.org/master"
-            ]
-        );
+    fn starts_at_the_sampled_master_not_transient_rendition_urls() {
+        let master = json!({"format":"hls", "url":"https://radio.example.org/master",
+            "codec":"aac", "profile":"AAC-LC", "bitrate":195, "bitrate_source":"measured",
+            "renditions":[{"url":"https://radio.example.org/expired","codec":"aac","profile":"AAC-LC"}]});
+        let station = parse_station(&json!({"streams":[master]}), "fm").unwrap();
+        assert_eq!(station.candidates.len(), 1);
+        assert_eq!(station.candidates[0].url.path(), "/master");
+        assert_eq!(station.candidates[0].facts.bitrate_kbps, Some(195));
     }
 
     #[test]
-    fn equally_ranked_sampled_audio_retains_catalog_order_after_https() {
+    fn preserves_release_order_even_across_protocols() {
         let station = json!({"streams":[
             {"format":"audio", "url":"http://radio.example.org/http", "content_type":"audio/mpeg", "codec":"mp3", "bitrate":128, "bitrate_source":"icy-br"},
             {"format":"audio", "url":"https://radio.example.org/aac", "content_type":"audio/aac", "codec":"aac", "bitrate":128, "bitrate_source":"measured"},
@@ -513,12 +372,12 @@ mod tests {
         ]});
         let parsed = parse_station(&station, "fm").unwrap();
         let paths: Vec<_> = parsed.candidates.iter().map(|c| c.url.path()).collect();
-        assert_eq!(paths, ["/aac", "/mp3", "/http"]);
+        assert_eq!(paths, ["/http", "/aac", "/mp3"]);
     }
 
     #[test]
-    fn only_credible_per_stream_facts_affect_quality() {
-        let station = json!({"radiobrowser":{"codec":"FLAC", "bitrate":1400},"streams":[
+    fn reports_only_credible_per_stream_quality_in_catalog_order() {
+        let station = json!({"radiobrowser":[{"stationuuid":"one","codec":"FLAC", "bitrate":1400}],"streams":[
             {"format":"audio", "url":"https://radio.example.org/320", "content_type":"audio/mpeg", "bitrate":320, "bitrate_source":"icy-br"},
             {"format":"audio", "url":"https://radio.example.org/bad", "content_type":"audio/aac", "codec":"aac", "bitrate":512, "bitrate_source":"estimated"},
             {"format":"hls", "url":"https://radio.example.org/hls", "codec":"aac", "profile":"AAC-LC", "bitrate":160, "bitrate_source":"measured"},
@@ -534,10 +393,10 @@ mod tests {
         assert_eq!(
             ranked,
             [
-                ("/flac", None, true),
-                ("/hls", Some(160), false),
                 ("/320", None, true),
-                ("/bad", None, true)
+                ("/bad", None, true),
+                ("/hls", Some(160), false),
+                ("/flac", None, true)
             ]
         );
     }
@@ -595,75 +454,50 @@ mod tests {
     }
 
     #[test]
-    fn single_sampled_rendition_can_refresh_an_expiring_url_through_its_master() {
-        let master = json!({"format":"hls", "url":"https://radio.example.org/master", "renditions":[
-            {"url":"https://radio.example.org/child?sid=expired", "codec":"aac", "profile":"AAC-LC", "bitrate":195, "bitrate_source":"measured"}
-        ]});
-        let station = parse_station(&json!({"streams":[master]}), "fm").unwrap();
-        let paths: Vec<_> = station
-            .candidates
-            .iter()
-            .map(|c| (c.url.path(), c.facts.bitrate_kbps))
-            .collect();
-        assert_eq!(paths, [("/child", Some(195)), ("/master", None)]);
-    }
-
-    #[test]
-    fn incompatible_or_unsafe_hls_children_never_fall_back_to_master() {
-        let url = "https://radio.example.org/child";
-        for rendition in [
-            json!({"url":url, "codec":"aac", "profile":"HE-AAC", "codecs":"mp4a.40.2"}),
-            json!({"url":url, "codec":"aac", "profile":"AAC-LC", "codecs":"mp4a.40.2,avc1"}),
-            json!({"url":url, "codec":"mp3", "codecs":"mp4a.40.2"}),
-            json!({"url":"http://localhost/audio", "codec":"aac", "profile":"AAC-LC"}),
+    fn rejects_unverified_hls_and_conflicting_declarations() {
+        for mut stream in [
+            json!({}),
+            json!({"codec":"aac", "profile":"HE-AAC", "codecs":"mp4a.40.2"}),
+            json!({"codec":"aac", "profile":"AAC-LC", "codecs":"mp4a.40.2,avc1"}),
+            json!({"codec":"mp3", "codecs":"mp4a.40.2"}),
         ] {
-            let master = json!({"format":"hls", "url":"https://radio.example.org/master", "renditions":[rendition]});
-            let err = parse_station(&json!({"streams":[master]}), "fm").unwrap_err();
+            stream["url"] = json!("https://radio.example.org/master");
+            stream["format"] = json!("hls");
+            let err = parse_station(&json!({"streams":[stream]}), "fm").unwrap_err();
             assert_eq!(err.code, "RADIO_STATION_UNSUPPORTED_STREAM");
         }
-        let station =
-            parse_station(&json!({"streams":[{"format":"hls", "url":url}]}), "fm").unwrap();
-        assert_eq!(station.candidates[0].kind, RadioRelayKind::Hls);
-        assert_eq!(station.candidates[0].facts.bitrate_kbps, None);
     }
 
     #[test]
-    fn ranks_unique_candidates_without_exposing_upstream_in_track() {
+    fn keeps_unique_candidates_without_exposing_upstream_in_track() {
         let station = json!({
-            "name": "Test FM", "genre": "Jazz", "artwork": "https://cdn.example.org/logo.png",
+            "name": "Test FM", "genres": ["Jazz"], "genre": "ignored", "artwork": "https://cdn.example.org/logo.png",
             "streams": [
-                {"format":"hls","url":"https://cdn.example.org/live.m3u8"},
-                {"format":"playlist","url":"https://cdn.example.org/listen.%70LS?token=1"},
-                {"format":"playlist","url":"https://cdn.example.org/listen.m3u"},
-                {"format":"audio","url":"http://cdn.example.org/live.mp3","content_type":"audio/mpeg"},
-                {"format":"audio","url":"https://cdn.example.org/live.aac","content_type":"audio/aac"},
+                {"format":"playlist","url":"https://cdn.example.org/listen.pls","target_format":"audio","target_content_type":"audio/aac","codec":"aac"},
+                {"format":"playlist","url":"https://cdn.example.org/no-target.m3u"},
                 {"format":"audio","url":"https://cdn.example.org/live.mp3?token=2","content_type":"audio/mpeg"},
                 {"format":"audio","url":"https://cdn.example.org/live.mp3?token=2#ignored","content_type":"audio/mpeg"},
                 {"format":"audio","url":"https://cdn.example.org/backup.mp3","content_type":"audio/mpeg"}
             ],
-            "radiobrowser": { "codec": "AAC" }
+            "radiobrowser": [{"stationuuid":"one", "codec":"MP3"}]
         });
         let Station { track, candidates } = parse_station(&station, "test-fm").unwrap();
         let urls: Vec<_> = candidates.iter().map(|c| c.url.as_str()).collect();
         assert_eq!(
             urls,
             [
+                "https://cdn.example.org/listen.pls",
                 "https://cdn.example.org/live.mp3?token=2",
                 "https://cdn.example.org/backup.mp3",
-                "https://cdn.example.org/live.aac",
-                "http://cdn.example.org/live.mp3",
-                "https://cdn.example.org/listen.%70LS?token=1",
-                "https://cdn.example.org/listen.m3u",
-                "https://cdn.example.org/live.m3u8",
             ]
         );
-        assert_eq!(candidates[4].kind, RadioRelayKind::Playlist);
-        assert_eq!(candidates[4].mime, "audio/aac");
+        assert_eq!(candidates[0].kind, RadioRelayKind::Playlist);
+        assert_eq!(candidates[0].mime, "audio/aac");
         assert_eq!(track.id, "radio:test-fm");
         assert_eq!(track.external_id, "test-fm");
         assert_eq!(track.title, "Test FM");
         assert_eq!(track.genre, "Jazz");
-        assert_eq!(track.artwork_url, "https://cdn.example.org/logo.png");
+        assert!(track.artwork_url.is_empty());
         assert!(track.mime.is_empty());
         assert_eq!(track.sample_rate, 0);
         assert_eq!(track.bit_depth, 0);

@@ -277,14 +277,14 @@ paths:
       summary: Get the active internet radio station catalog
       responses:
         "200":
-          description: Schema 3 is passed through unchanged. Local schema 4 releases include their ordered collections.
+          description: Schema 4 catalog with ordered collections. An unavailable hosted lineup yields an empty collections list.
           content:
             application/json:
               schema:
                 type: object
-                required: [schema_version, generated_at, station_count, stations]
+                required: [schema_version, generated_at, station_count, stations, collections]
                 properties:
-                  schema_version: { type: integer, enum: [3, 4] }
+                  schema_version: { type: integer, enum: [4] }
                   featured: { type: array, items: { type: string } }
                   collections:
                     type: array
@@ -297,18 +297,28 @@ paths:
                         description: { type: string }
                         station_ids: { type: array, items: { type: string } }
                   generated_at: { type: string, format: date-time }
-                  sources:
-                    type: array
-                    items: { type: object }
-                  station_count: { type: integer, minimum: 0 }
+                  station_count: { type: integer, minimum: 1 }
                   stations:
                     type: array
                     items:
                       type: object
-                      required: [streams]
+                      required: [id, name, genres, radiobrowser, streams]
                       properties:
+                        id: { type: string }
+                        name: { type: string }
+                        description: { type: [string, "null"] }
+                        country: { type: [string, "null"] }
+                        network_id: { type: [string, "null"] }
+                        featured: { type: boolean }
+                        radiobrowser:
+                          type: array
+                          items:
+                            type: object
+                            required: [stationuuid]
+                            properties:
+                              stationuuid: { type: string }
                         genres: { type: array, items: { type: string } }
-                        artwork: { type: [string, "null"], description: Schema 4 paths are relative to /api/v1/radio/. }
+                        artwork: { type: [string, "null"], description: Local artwork paths are relative to /api/v1/radio/. }
                         urls:
                           type: array
                           items: { type: string, format: uri }
@@ -1629,7 +1639,7 @@ components:
           items: { type: string, example: bbc-radio-1 }
     RadioCatalogAudioQuality:
       type: object
-      description: Optional facts about the audio itself, present only when detected (schema 3).
+      description: Optional facts about the audio itself, present only when detected.
       properties:
         codec: { type: string }
         profile: { type: string }
@@ -1649,16 +1659,17 @@ components:
             url: { type: string, format: uri }
             format: { type: string, enum: [audio, hls, playlist, unknown] }
             content_type: { type: [string, "null"] }
+            target_format: { type: string }
+            target_content_type: { type: string }
             renditions:
               type: array
-              description: Variants advertised by an HLS master playlist.
+              description: Variants advertised by an HLS master playlist. Playback starts at the master.
               items: { $ref: "#/components/schemas/RadioCatalogRendition" }
     RadioCatalogRendition:
       allOf:
         - $ref: "#/components/schemas/RadioCatalogAudioQuality"
         - type: object
           properties:
-            url: { type: string, format: uri, description: Omitted in schema 4; playback starts at the master. }
             bandwidth_kbps: { type: [integer, "null"], description: Advertised delivery bandwidth in kbps (not audio bitrate). }
             codecs: { type: [string, "null"], description: Advertised HLS CODECS attribute. }
     StreamMode:

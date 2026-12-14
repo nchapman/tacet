@@ -817,11 +817,10 @@ export interface RadioLibrary {
 }
 
 export interface RadioCatalog {
-  schema_version: 3 | 4;
+  schema_version: 4;
   collections?: { id: string; name: string; description: string; station_ids: string[] }[];
   featured?: string[];
   generated_at: string;
-  sources?: { name: string; repo: string; license: string; commit: string }[];
   station_count: number;
   stations: RadioCatalogStation[];
 }
@@ -837,7 +836,6 @@ interface RadioCatalogAudioQuality {
 }
 
 export interface RadioCatalogRendition extends RadioCatalogAudioQuality {
-  url?: string;
   bandwidth_kbps?: number | null;
   codecs?: string | null;
 }
@@ -855,9 +853,9 @@ export interface RadioCatalogStream extends RadioCatalogAudioQuality {
 export interface RadioCatalogStation {
   id: string;
   name: string;
-  genre?: string | null;
-  genres?: string[];
+  genres: string[];
   description?: string;
+  featured?: boolean;
   network_id?: string | null;
   country?: string | null;
   homepage: string | null;
@@ -870,15 +868,7 @@ export interface RadioCatalogStation {
     state?: string | null;
     geo_lat?: number | null;
     geo_long?: number | null;
-  }[] | {
-    stationuuid: string;
-    codec: string | null;
-    bitrate: number | null;
-    country: string | null;
-    language: string | null;
-    lastcheckok: boolean;
-    lastchecktime: string | null;
-  } | null;
+  }[];
 }
 
 export type RadioSeedKind = "track" | "album" | "artist";

@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, Disc3, Heart, MapPin, Radio, Sparkles } from "lucide-react";
 import { useRadioDirectory } from "@/hooks/useRadioDirectory";
 import { Button } from "@/components/ui/button";
-import { dailyPicks, mergeStations, selectStations, worldStations, type Directory, type Station } from "@/lib/radio/discovery";
+import { dailyStations, mergeStations, selectStations, type Directory, type Station } from "@/lib/radio/discovery";
 import { areaName, loadArea, nearbyKm, regionalStations, type Area } from "@/lib/radio/location";
 import { LocationPicker } from "./LocationPicker";
-import { RadioArt } from "./RadioArt";
+import { motifs, RadioArt } from "./RadioArt";
 import { StationCard, type StationControls } from "./StationCard";
 
 interface HomeProps {
@@ -78,21 +78,18 @@ function Personal({ controls, directory }: Pick<HomeProps, "controls" | "directo
   );
 }
 
-const leadGenres = ["Jazz", "Ambient", "Soul & funk", "Electronic", "Indie", "Freeform"];
-
-function Sounds({ genres, browse }: { genres: string[]; browse: HomeProps["browse"] }) {
+function Sounds({ directory: { genres, popularGenres }, browse }: Pick<HomeProps, "directory" | "browse">) {
   const [expanded, setExpanded] = useState(false);
-  const sorted = [...leadGenres.filter(g => genres.includes(g)), ...genres.filter(g => !leadGenres.includes(g))];
   if (!genres.length) return null;
   return (
     <section>
       <div className="radio-heading">
         <Radio className="text-sky-400" /><h2>Browse by sound</h2>
-        {genres.length > 6 && <button className="ml-auto min-h-9 cursor-pointer text-xs text-muted-foreground hover:text-white"
+        {genres.length > popularGenres.length && <button className="ml-auto min-h-9 cursor-pointer text-xs text-muted-foreground hover:text-white"
           aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer" : "All genres"}</button>}
       </div>
       <div className="radio-genres">
-        {(expanded ? sorted : sorted.slice(0, 6)).map(genre => <button key={genre} onClick={() => browse("all", genre)}>{genre}</button>)}
+        {(expanded ? genres : popularGenres).map(genre => <button key={genre} onClick={() => browse("all", genre)}>{genre}</button>)}
       </div>
     </section>
   );
@@ -143,24 +140,23 @@ export function RadioHome({ directory, controls, browse }: HomeProps) {
     return () => window.clearTimeout(timer);
   }, [area]);
   const day = useEditionDay();
-  const { index, groups, genres, all } = directory;
-  const picks = useMemo(() => directory.featured ?? dailyPicks(index, day), [directory.featured, index, day]);
+  const { featured, groups, all } = directory;
+  // Keep small catalogs on the world shelf rather than moving every station into posters.
+  const picks = useMemo(() => featured.length || all.length <= 3 ? featured : dailyStations(all, day, 3), [featured, all, day]);
   const { result: regional, loading, failed } = useRegionalStations(directory, area);
   const [expanded, setExpanded] = useState(false);
-  const nearby = regional?.items ?? (area ? [] : worldStations(index, day, picks));
-  const start = !directory.featured && groups.length ? day * 3 % groups.length : 0;
-  const collections = [...groups.slice(start), ...groups.slice(0, start)];
+  const nearby = regional?.items ?? (area ? [] : dailyStations(all, day, 6, picks));
 
   return (
     <div className="radio-home space-y-8 sm:space-y-10">
       <Personal controls={controls} directory={directory} />
       {picks.length > 0 && <Rail title="On the dial" icon={<Sparkles className="text-violet-400" />} variant="features"
         tools={<span className="text-xs text-muted-foreground">·&nbsp; Today’s picks</span>}>
-        {picks.map(s => <StationCard key={s.id} station={s} controls={controls} variant="poster" />)}
+        {picks.map((s, i) => <StationCard motif={motifs[i % motifs.length]} key={s.id} station={s} controls={controls} variant="poster" />)}
       </Rail>}
       <section>
         <div className="radio-heading flex-wrap">
-          <MapPin className="text-emerald-400" /><h2>{regional?.title ?? (area ? areaName(area) : all.length ? "Around the world" : "Explore by location")}</h2>
+          <MapPin className="text-emerald-400" /><h2>{regional?.title ?? (area ? areaName(area) : nearby.length ? "Around the world" : "Explore by location")}</h2>
           <LocationPicker stations={all} area={area} onChange={value => { setExpanded(false); setArea(value); }} />
         </div>
         {loading && <p role="status" className="mb-4 text-sm text-muted-foreground">Finding stations on Radio Browser…</p>}
@@ -172,11 +168,11 @@ export function RadioHome({ directory, controls, browse }: HomeProps) {
         {nearby.length > 6 && <Button variant="secondary" className="mx-auto mt-4 flex" aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer" : "See more"}</Button>}
       </section>
-      <Sounds genres={genres} browse={browse} />
-      {collections.length > 0 && <Rail title="Collections" icon={<Disc3 className="text-amber-300" />} variant="features">
-        {collections.map(c => <li key={c.id}>
+      <Sounds directory={directory} browse={browse} />
+      {groups.length > 0 && <Rail title="Collections" icon={<Disc3 className="text-amber-300" />} variant="features">
+        {groups.map((c, i) => <li key={c.id}>
           <button onClick={() => browse(c.id)} className="group flex w-full cursor-pointer items-center gap-4 rounded-xl border border-white/[.06] bg-white/[.035] p-3 text-left transition-colors hover:bg-white/[.075]">
-            <span className="relative size-16 shrink-0 overflow-hidden rounded-full"><RadioArt motif={c.art} /></span>
+            <span className="relative size-16 shrink-0 overflow-hidden rounded-full"><RadioArt motif={motifs[i % motifs.length]} /></span>
             <span className="min-w-0 flex-1"><span className="block font-semibold tracking-tight">{c.name}</span>
               <span className="mt-1 block text-xs text-muted-foreground">{c.items.length} {c.items.length === 1 ? "station" : "stations"}</span></span>
             <ChevronRight className="size-4 text-muted-foreground group-hover:text-white" />

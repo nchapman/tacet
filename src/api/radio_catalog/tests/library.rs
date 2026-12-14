@@ -97,7 +97,7 @@ async fn radio_library_ignores_media_fetches_and_probes() {
 async fn radio_library_follows_confirmed_player_and_catalog_rename() {
     use serde_json::json;
     let mut fixture = mixed_stream_fixture();
-    fixture["stations"][0]["radiobrowser"] = json!({"stationuuid":"stable"});
+    fixture["stations"][0]["radiobrowser"] = json!([{"stationuuid":"stable"}]);
     let body = fixture.to_string();
     let upstream = Router::new().route("/catalog.json", get(move || async { body }));
     let (app, state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
@@ -137,7 +137,6 @@ async fn radio_library_follows_confirmed_player_and_catalog_rename() {
         library_json(&app, Method::PUT, "/api/v1/radio/favorites/test-fm").await,
         json!({"favorites":["test-fm"],"recent":["test-fm"]})
     );
-    fixture["schema_version"] = 4.into();
     fixture["stations"][0]["radiobrowser"] =
         json!([{"stationuuid":"other"}, {"stationuuid":"stable"}]);
     fixture["stations"][0]["id"] = "new-id".into();

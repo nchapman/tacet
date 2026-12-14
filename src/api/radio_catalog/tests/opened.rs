@@ -64,8 +64,9 @@ async fn opened_facts_follow_successful_fallback_and_response_lifetime() {
 async fn playlist_exposes_only_delivery_and_open_trace_count_is_bounded() {
     use serde_json::json;
     let mut fixture = base_fixture();
-    fixture["stations"][0]["radiobrowser"] = json!({"codec":"MP3", "bitrate":320});
-    fixture["stations"][0]["streams"] = json!([{"format":"playlist", "url":"https://radio.example.org/listen", "codec":"mp3", "bitrate":320,"bitrate_source":"measured", "channels":2}]);
+    fixture["stations"][0]["radiobrowser"] =
+        json!([{"stationuuid":"test","codec":"MP3", "bitrate":320}]);
+    fixture["stations"][0]["streams"] = json!([{"format":"playlist", "target_format":"audio","target_content_type":"audio/mpeg", "url":"https://radio.example.org/listen", "codec":"mp3", "bitrate":320,"bitrate_source":"measured", "channels":2}]);
     let app = media_app(
         fixture.to_string(),
         false,

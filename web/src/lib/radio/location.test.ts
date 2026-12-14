@@ -3,8 +3,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { stationInfo } from "./discovery";
 import { areaOptions, loadArea, locateByIp, readGeoIp, regionalStations, saveArea } from "./location";
 
-const stations = ["mountain-chill", "octave-radio", "bff-fm", "somafm-deep-space-one", "somafm-lush", "kalx-90-7", "fip"].map(id =>
-  stationInfo({ id, name: id, genre: null, homepage: null, artwork: null, streams: [], radiobrowser: null }));
+function station(id: string, state: string, geo_lat: number, geo_long: number, network_id?: string) {
+  return stationInfo({ id, name: id, genres: [], country: "US", network_id, homepage: null, artwork: null, streams: [],
+    radiobrowser: [{ stationuuid: id, language: null, state, geo_lat, geo_long }] });
+}
+const stations = [
+  station("mountain", "Colorado", 38.02, -107.67), station("octave", "Colorado", 40.02, -105.27),
+  station("bay", "California", 37.77, -122.42), station("deep", "California", 37.77, -122.42, "network"),
+  station("lush", "California", 37.77, -122.42, "network"), station("campus", "California", 37.87, -122.27),
+];
 const record = { country_code: "US", region: "California", city: "San Francisco", latitude: 37.7749, longitude: -122.4194, accuracy_radius: 15 };
 
 afterEach(() => {
@@ -19,8 +26,8 @@ describe("station geography", () => {
     const area = readGeoIp(record);
     const result = regionalStations(stations, area)!;
     expect(result.title).toBe("Around San Francisco");
-    expect(result.items.map(s => s.family).sort()).toEqual(["bff-fm", "kalx", "somafm"]);
-    expect(regionalStations(stations.filter(s => s.family !== "kalx"), area)?.title).toBe("Around San Francisco");
+    expect(result.items.map(s => s.family).sort()).toEqual(["bay", "campus", "network"]);
+    expect(regionalStations(stations.filter(s => s.family !== "campus"), area)?.title).toBe("Around San Francisco");
     for (const accuracy_radius of [100, null]) {
       expect(regionalStations(stations, readGeoIp({ ...record, accuracy_radius }))?.title).toBe("Near the estimated location");
     }
@@ -31,10 +38,10 @@ describe("station geography", () => {
     const ouray = options.get("Ouray, Colorado, United States")!;
     const nearby = regionalStations(stations, ouray)!;
     expect(nearby.title).toBe("Around Ouray");
-    expect(nearby.items.map(s => s.id)).toEqual(["mountain-chill"]);
+    expect(nearby.items.map(s => s.id)).toEqual(["mountain"]);
     const region = regionalStations(stations, { ...ouray, center: undefined })!;
     expect(region.title).toBe("From Colorado");
-    expect(region.items.map(s => s.id)).toEqual(["mountain-chill", "octave-radio"]);
+    expect(region.items.map(s => s.id)).toEqual(["mountain", "octave"]);
     expect(regionalStations(stations, { ...ouray, center: undefined, region: "Utah" })?.title).toBe("From the United States");
     expect(regionalStations(stations, { country: "Peru" })).toBeNull();
   });

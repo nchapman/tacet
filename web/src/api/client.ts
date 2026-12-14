@@ -1018,7 +1018,7 @@ export class TacetClient {
     const nullable = (value: unknown) => value === null || typeof value === "string";
     const optional = (value: unknown) => value === undefined || nullable(value);
     if (
-      ![3, 4].includes(catalog?.schema_version) || !Array.isArray(catalog.stations) ||
+      catalog?.schema_version !== 4 || !Array.isArray(catalog.stations) ||
       (catalog.collections !== undefined && (!Array.isArray(catalog.collections) || !catalog.collections.every(c =>
         typeof c?.id === "string" && typeof c.name === "string" && typeof c.description === "string" && strings(c.station_ids)))) ||
       (catalog.featured !== undefined && !strings(catalog.featured)) ||
@@ -1026,12 +1026,8 @@ export class TacetClient {
         if (typeof station?.id !== "string" || typeof station.name !== "string" || !Array.isArray(station.streams)
           || !nullable(station.homepage) || !optional(station.artwork)) return false;
         const rb = station.radiobrowser;
-        if (catalog.schema_version === 4) {
-          return strings(station.genres) && optional(station.country) && optional(station.description) && optional(station.network_id)
-            && Array.isArray(rb) && rb.every(c => typeof c?.stationuuid === "string" && optional(c.language) && optional(c.state));
-        }
-        return (station.genre === null || typeof station.genre === "string") && (rb === null ||
-          (typeof rb === "object" && !Array.isArray(rb) && nullable(rb.country) && nullable(rb.language)));
+        return strings(station.genres) && optional(station.country) && optional(station.description) && optional(station.network_id)
+          && Array.isArray(rb) && rb.every(c => typeof c?.stationuuid === "string" && optional(c.language) && optional(c.state));
       })
     ) {
       throw new Error("Unsupported radio catalog format");

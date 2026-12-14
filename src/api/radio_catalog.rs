@@ -16,7 +16,6 @@ use axum::extract::{Path, Query, State, rejection::QueryRejection};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use tokio::sync::Mutex;
 
 use crate::library::Track;
@@ -92,18 +91,6 @@ struct CachedCatalog {
     index: Arc<std::sync::OnceLock<crate::library::store::radio::StationIndex>>,
     result: Result<Bytes, StatusCode>,
     expires_at: Instant,
-}
-
-// Validate the top-level shape without interpreting station data or reserializing it.
-#[derive(Deserialize)]
-struct CatalogShape {
-    schema_version: u64,
-    #[serde(rename = "generated_at")]
-    _generated_at: String,
-    sources: Option<Vec<IgnoredAny>>,
-    station_count: u64,
-    #[serde(rename = "stations")]
-    _stations: Vec<IgnoredAny>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -469,7 +456,22 @@ impl RadioCatalog {
                 .await
                 .map_err(std::io::Error::other)?;
         }
-        let mut response = self.http.get(&self.url).send().await?;
+        let collections_url = format!(
+            "{}/collections.json",
+            self.url.trim_end_matches("/catalog.json")
+        );
+        let (catalog, collections) = tokio::join!(
+            self.fetch_asset(&self.url),
+            self.fetch_asset(&collections_url)
+        );
+        let catalog = catalog?;
+        tokio::task::spawn_blocking(move || release::hosted(catalog, collections))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    async fn fetch_asset(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        let mut response = self.http.get(url).send().await?;
         if !response.status().is_success() {
             return Err(FetchError::Status(response.status()));
         }
@@ -487,9 +489,7 @@ impl RadioCatalog {
             }
             body.extend_from_slice(&chunk);
         }
-        tokio::task::spawn_blocking(move || release::catalog(body, None))
-            .await
-            .map_err(std::io::Error::other)?
+        Ok(body)
     }
 }
 

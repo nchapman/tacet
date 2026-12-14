@@ -2,7 +2,7 @@
 
 The Radio screen plays live broadcasts. This is separate from [track, artist and album radio](recommendations-and-radio.md), which build queues of songs.
 
-## Local catalog releases
+## Catalog releases
 
 Set `TACET_RADIO_CATALOG` to the path of a staged release directory or its stored `.v1.zip` archive before starting the server. For example, from a checkout next to `tacet-radio`:
 
@@ -10,17 +10,19 @@ Set `TACET_RADIO_CATALOG` to the path of a staged release directory or its store
 TACET_RADIO_CATALOG=../tacet-radio/data/release-candidate.v1.zip ./tacet
 ```
 
-The server reads the release in place without extracting it or falling back to the hosted catalog on errors. Use a read-only mount in Docker. Restart after switching releases to bypass the one-hour catalog cache. Unset the variable to resume the default hosted `catalog.json` source. This setting only changes the catalog source, not live directory searches or playback.
+The server reads the release in place without extracting it or falling back to the hosted catalog on errors. Use a read-only mount in Docker. Restart after switching releases to bypass the one-hour catalog cache. Unset the variable to resume the default hosted release. This setting only changes the catalog source, not live directory searches or playback.
 
-`GET /api/v1/radio/catalog` preserves schema 3. Schema 4 uses multiple genres and Radio Browser claims; a staged release adds the ordered lists from `collections.json` (schema 1). Only a local release supplies bundled artwork and collections. The server checks each requested PNG against its SHA-256 name. Missing artwork falls back to a generated station cover. When testing a release, use a separate `--data-dir` if you don't want the normal favorite and recent station ID reconciliation to apply to your library.
+Tacet accepts only `catalog.json` schema 4. `GET /api/v1/radio/catalog` combines the stations with the ordered lists from `collections.json` (its own schema 1). The hosted catalog remains playable if the companion file is unavailable or invalid; the collections list will be empty. Local releases require both files. Playback respects the published stream order, skipping unsupported formats.
+
+Only local releases include station artwork. The server checks each requested PNG against its SHA-256 name. Hosted stations and missing images use generated covers. When testing a release, use a separate `--data-dir` if you don't want the normal favorite and recent station ID reconciliation to apply to your library.
 
 ## Discovery and privacy
 
-The editorial shelves and collections use [tacet-radio](https://github.com/nchapman/tacet-radio). Searching the full station list shows local matches immediately. After a 300 ms pause, queries of 2–120 characters also go through Tacet to [Radio Browser](https://www.radio-browser.info/). Collection filters stay local. Curated matches come first; a shared Radio Browser UUID identifies the same station. Names alone don't identify a channel.
+The editorial shelves and collections use [tacet-radio](https://github.com/nchapman/tacet-radio). Searching the full station list shows local matches immediately. After a 300 ms pause, queries of 2–120 characters also go through Tacet to [Radio Browser](https://www.radio-browser.info/). Collection filters stay local. Catalog matches come first; only unambiguous Radio Browser UUIDs link directory results to catalog stations. Names alone don't identify a channel.
 
 **Find local stations** offers manual selection or an opt-in GeoIP estimate. Only the latter contacts `icanhazgeoip.com` from the browser. The app discards the IP and postal code. The tab remembers the estimate for up to 12 hours; a manual selection stays on that device until changed or cleared. Tacet sends the chosen area, including coordinates as supplied when available, to Radio Browser. Directory queries are cached briefly in server memory, not written to the library. Reverse proxies should avoid logging query strings.
 
-Nearby means within 80 km of the selected point. Studio towns take precedence over directory pins. Distance comes first, then votes and clicks for ties. Locations are approximate and directory pins can be wrong. Even one nearby result is sufficient. If there are none, a broader shelf is labeled by region or country. Search and nearby are bounded samples, not exhaustive listings.
+Nearby means within 80 km of the selected point. Consistent catalog coordinates take precedence over live directory pins. Distance comes first, then votes and clicks for ties. Locations are approximate and directory pins can be wrong. Even one nearby result is sufficient. If there are none, a broader shelf is labeled by region or country. Search and nearby are bounded samples, not exhaustive listings.
 
 ## API and playback
 

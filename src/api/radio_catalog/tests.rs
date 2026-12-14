@@ -15,11 +15,11 @@ use crate::library::Catalog;
 use crate::queue::{Manager as QueueManager, StreamMode};
 
 const FIXTURE: &str = r#"{
-  "schema_version": 3,
+  "schema_version": 4,
   "generated_at": "2026-01-01T00:00:00+00:00",
-  "sources": [{ "name": "Test source", "repo": "https://example.invalid/repo", "license": "CC0-1.0", "commit": "abc123" }],
+  "featured": [],
   "station_count": 1,
-  "stations": [{ "id": "test-fm", "name": "Test FM", "streams": [{ "url": "UPSTREAM/stream", "format": "audio", "content_type": "audio/mpeg", "codec": "mp3" }], "radiobrowser": null }],
+  "stations": [{ "id": "test-fm", "name": "Test FM", "streams": [{ "url": "UPSTREAM/stream", "format": "audio", "content_type": "audio/mpeg", "codec": "mp3" }], "radiobrowser": [], "genres": ["jazz"] }],
   "extra": "preserved"
 }"#;
 
@@ -106,6 +106,9 @@ async fn follows_release_redirect_and_coalesces_concurrent_requests() {
                 move || async { fixture }
             }),
         )
+        .route("/collections.json", get(|| async {
+            r#"{"schema_version":1,"collections":[{"id":"jazz","name":"Jazz","description":"Jazz picks","station_ids":["test-fm"]}]}"#
+        }))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(axum::middleware::from_fn({
             let hits = Arc::clone(&hits);
@@ -122,17 +125,23 @@ async fn follows_release_redirect_and_coalesces_concurrent_requests() {
         let body = to_bytes(response.into_body(), MAX_CATALOG_BYTES)
             .await
             .unwrap();
-        assert_eq!(body.as_ref(), fixture.as_bytes());
+        let catalog: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(catalog["collections"][0]["station_ids"][0], "test-fm");
+        assert_eq!(catalog["extra"], "preserved");
     }
-    // Exactly one release request and one redirect; no station URLs were fetched.
-    assert_eq!(hits.load(Ordering::Relaxed), 2);
+    // Two release assets and one redirect; no station URLs were fetched.
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]
-async fn rejects_v1_and_v2_catalogs() {
-    for version in [1, 2] {
+async fn rejects_all_catalog_versions_except_four() {
+    for version in [1, 2, 3, 5] {
         let mut fixture = base_fixture();
         fixture["schema_version"] = version.into();
+        if version == 3 {
+            fixture["sources"] = serde_json::json!([]);
+            fixture["stations"][0]["radiobrowser"] = serde_json::Value::Null;
+        }
         let body = fixture.to_string();
         let upstream = Router::new().route("/catalog.json", get(move || async { body }));
         let app = mock_app(upstream, listener().await, FETCH_TIMEOUT).await;
@@ -149,15 +158,34 @@ async fn rejects_v1_and_v2_catalogs() {
 async fn rejects_malformed_json_and_incompatible_catalogs() {
     for body in [
         "{not json}".to_owned(),
-        r#"[3, "2026-01-01T00:00:00Z", [], 0, []]"#.to_owned(),
-        FIXTURE.replace("\"schema_version\": 3", "\"schema_version\": 4"),
+        r#"[4, "2026-01-01T00:00:00Z", [], 0, []]"#.to_owned(),
+        FIXTURE.replace("\"radiobrowser\": []", "\"radiobrowser\": {}"),
+        FIXTURE.replace("\"genres\": [\"jazz\"]", "\"genre\": \"jazz\""),
         FIXTURE.replace("\"stations\": [", "\"not_stations\": ["),
-        r#"{"schema_version":3,"generated_at":"2026-01-01T00:00:00Z","sources":[],"station_count":0,"stations":{}}"#.to_owned(),
+        r#"{"schema_version":4,"generated_at":"2026-01-01T00:00:00Z","station_count":0,"stations":{}}"#.to_owned(),
     ] {
         let upstream = Router::new().route("/catalog.json", get(move || async { body }));
         let app = mock_app(upstream, listener().await, FETCH_TIMEOUT).await;
         assert_error(request(&app).await, StatusCode::BAD_GATEWAY, "RADIO_CATALOG_UNAVAILABLE").await;
     }
+}
+
+#[test]
+fn hosted_catalog_drops_unavailable_art_and_mismatched_collections() {
+    let mut fixture = base_fixture();
+    fixture["stations"][0]["artwork"] = format!("artwork/{}.png", "a".repeat(64)).into();
+    let lineup = serde_json::json!({"schema_version":1,"collections":[
+        {"id":"new","name":"New","description":"New picks","station_ids":["unknown"]}
+    ]});
+    let bytes = release::hosted(
+        fixture.to_string().into_bytes(),
+        Ok(lineup.to_string().into_bytes()),
+    )
+    .unwrap();
+    let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(catalog["collections"], serde_json::json!([]));
+    assert_eq!(catalog["stations"][0]["id"], "test-fm");
+    assert!(catalog["stations"][0]["artwork"].is_null());
 }
 
 #[tokio::test]
@@ -297,11 +325,11 @@ fn mixed_stream_fixture() -> serde_json::Value {
 
     let mut fixture = base_fixture();
     fixture["stations"][0]["streams"] = json!([
-        {"url":"https://radio.example.com/hls", "format":"hls", "content_type":"audio/x-mpegurl"},
         {"url":"https://radio.example.com/playlist.ogg", "format":"playlist", "content_type":"audio/ogg"},
         {"url":"https://radio.example.com/unknown.ogg", "format":"unknown", "content_type":"audio/ogg"},
         {"url":"https://radio.example.com/wrapper.ogg", "format":"audio", "content_type":"audio/x-scpls"},
-        {"url":"https://radio.example.com/primary.ogg", "format":"audio", "content_type":"audio/aacp"},
+        {"url":"https://radio.example.com/primary.ogg", "format":"audio", "content_type":"audio/aacp", "codec":"aac"},
+        {"url":"https://radio.example.com/hls", "format":"hls", "content_type":"audio/x-mpegurl", "codec":"aac", "profile":"AAC-LC"},
         {"url":"http://127.0.0.1/unsafe", "format":"audio", "content_type":"audio/ogg"},
         {"url":"http://radio.example.com/alternate", "format":"audio", "content_type":"Application/Ogg; charset=UTF-8"}
     ]);
@@ -326,7 +354,10 @@ async fn queue_binds_the_zone_compatible_output_mime() {
     let body = to_bytes(response.into_body(), MAX_CATALOG_BYTES)
         .await
         .unwrap();
-    assert_eq!(body.as_ref(), fixture.as_bytes());
+    let mut expected: Value = serde_json::from_str(&fixture).unwrap();
+    expected["collections"] = json!([]);
+    expected["stations"][0]["artwork"] = Value::Null;
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
 
     let (zone, token, ack) = super::super::tests::register_ack_player(
         &app,
@@ -423,10 +454,11 @@ fn assert_live_headers(response: &Response, mime: &str) {
 #[tokio::test]
 async fn radio_head_validates_without_opening_station_and_get_falls_back_only_within_mime() {
     let mut fixture = mixed_stream_fixture();
+    fixture["station_count"] = 2.into();
     fixture["stations"].as_array_mut().unwrap().push(serde_json::json!({
-        "id": "wrapper-only",
-        "radiobrowser": {"codec": "MP3"},
-        "streams": [{"url": "https://radio.example.com/listen.pls", "format": "playlist", "content_type": "audio/x-scpls"}]
+        "id": "wrapper-only", "name": "Wrapper", "genres": [], "radiobrowser": [],
+        "streams": [{"url": "https://radio.example.com/listen.pls", "format": "playlist", "content_type": "audio/x-scpls",
+            "target_format":"audio", "target_content_type":"audio/mpeg", "codec":"mp3"}]
     }));
     let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
     let app = media_app(
@@ -605,9 +637,10 @@ async fn radio_get_times_out_a_stalled_candidate_and_tries_the_next() {
 #[tokio::test]
 async fn missing_ffmpeg_disables_only_hls_candidates() {
     let mut fixture = mixed_stream_fixture();
+    fixture["station_count"] = 2.into();
     fixture["stations"].as_array_mut().unwrap().push(serde_json::json!({
-        "id": "hls-only",
-        "streams": [{"url": "https://radio.example.com/hls", "format": "hls", "content_type": "application/vnd.apple.mpegurl"}]
+        "id": "hls-only", "name":"HLS", "genres":[], "radiobrowser":[],
+        "streams": [{"url": "https://radio.example.com/hls", "format": "hls", "codec":"aac", "profile":"AAC-LC", "content_type": "application/vnd.apple.mpegurl"}]
     }));
     let fixture = fixture.to_string();
     let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
@@ -675,7 +708,8 @@ async fn radio_resolution_probes_only_one_eligible_source_and_ignores_station_bi
         {"url":"https://radio.example.com/mirror.aac", "format":"audio", "content_type":"audio/aac", "codec":"aac"},
         {"url":"https://radio.example.com/live.wav", "format":"audio", "content_type":"audio/wav", "codec":"pcm_s16le"}
     ]);
-    fixture["stations"][0]["radiobrowser"] = serde_json::json!({"codec":"MP3", "bitrate":320});
+    fixture["stations"][0]["radiobrowser"] =
+        serde_json::json!([{"stationuuid":"test","codec":"MP3", "bitrate":320}]);
     let fixture = fixture.to_string();
     let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
     let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
@@ -761,10 +795,11 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
         {"url":"https://radio.example.com/changed.mp3", "format":"audio", "content_type":"audio/mpeg", "codec":"mp3"},
         {"url":"https://radio.example.com/fallback.mp3", "format":"audio", "content_type":"audio/mpeg", "codec":"mp3"},
         {"url":"https://radio.example.com/other.aac", "format":"audio", "content_type":"audio/aac", "codec":"aac"},
-        {"url":"https://radio.example.com/listen.m3u", "format":"playlist", "content_type":"audio/x-mpegurl"},
-        {"url":"https://radio.example.com/live.m3u8", "format":"hls", "content_type":"application/vnd.apple.mpegurl"}
+        {"url":"https://radio.example.com/listen.m3u", "format":"playlist", "content_type":"audio/x-mpegurl", "target_format":"audio", "target_content_type":"audio/mpeg", "codec":"mp3"},
+        {"url":"https://radio.example.com/live.m3u8", "format":"hls", "content_type":"application/vnd.apple.mpegurl", "codec":"aac", "profile":"AAC-LC"}
     ]);
-    fixture["stations"][0]["radiobrowser"] = serde_json::json!({"codec":"MP3", "bitrate":320});
+    fixture["stations"][0]["radiobrowser"] =
+        serde_json::json!([{"stationuuid":"test","codec":"MP3", "bitrate":320}]);
     let fixture = fixture.to_string();
     let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
     let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
@@ -861,27 +896,25 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
 // FIP's 195 kbps HLS rendition and 192 kbps direct feed are a near tie.
 // Lowering the direct rate makes it a fallback behind all the sampled children.
 #[tokio::test]
-async fn v3_queue_and_media_share_the_best_playable_candidate() {
+async fn queue_and_media_share_the_first_supported_catalog_candidate() {
     use serde_json::json;
 
-    for (direct_rate, hls_available, expected) in [
-        (192, true, "direct.aac"),
-        (64, true, "195.m3u8"),
-        (64, false, "direct.aac"),
+    for (hls_first, hls_available, expected) in [
+        (false, true, "direct.aac"),
+        (true, true, "master"),
+        (true, false, "direct.aac"),
     ] {
         let mut fixture = base_fixture();
-        let children = [99, 160, 195].map(|rate| {
-            json!({
-                "url":format!("https://radio.example.com/{rate}.m3u8"), "codec":"aac",
-                "profile":"AAC-LC", "bitrate":rate, "bitrate_source":"measured"
-            })
-        });
-        fixture["stations"][0]["streams"] = json!([
-            {"format":"audio", "url":"https://radio.example.com/wrong.aac", "content_type":"audio/aac", "codec":"mp3", "bitrate":320, "bitrate_source":"icy-br"},
-            {"format":"audio", "url":"https://radio.example.com/low.mp3", "content_type":"audio/mpeg", "codec":"mp3", "bitrate":32, "bitrate_source":"icy-br"},
-            {"format":"hls", "url":"https://radio.example.com/master", "content_type":"application/vnd.apple.mpegurl", "renditions":children},
-            {"format":"audio", "url":"https://radio.example.com/direct.aac", "content_type":"audio/aac", "codec":"aac", "bitrate":direct_rate, "bitrate_source":"icy-br"}
+        let mut streams = json!([
+            {"format":"audio", "url":"https://radio.example.com/wrong.aac", "content_type":"audio/aac", "codec":"mp3"},
+            {"format":"hls", "url":"https://radio.example.com/master", "codec":"aac", "profile":"AAC-LC", "bitrate":195, "bitrate_source":"measured"},
+            {"format":"audio", "url":"https://radio.example.com/direct.aac", "content_type":"audio/aac", "codec":"aac", "bitrate":64, "bitrate_source":"icy-br"},
+            {"format":"audio", "url":"https://radio.example.com/low.mp3", "content_type":"audio/mpeg", "codec":"mp3"}
         ]);
+        if !hls_first {
+            streams.as_array_mut().unwrap().swap(1, 2);
+        }
+        fixture["stations"][0]["streams"] = streams;
         let fixture = fixture.to_string();
         let upstream = Router::new().route("/catalog.json", get(move || async { fixture }));
         let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
@@ -898,7 +931,7 @@ async fn v3_queue_and_media_share_the_best_playable_candidate() {
             &app,
             &state.players,
             "Station player",
-            "station_v3",
+            "station_v4",
         )
         .await;
         let response = super::super::tests::send_owner(
@@ -926,7 +959,7 @@ async fn v3_queue_and_media_share_the_best_playable_candidate() {
 }
 
 #[tokio::test]
-async fn v3_catalog_measurement_does_not_authorize_encoding() {
+async fn catalog_measurement_does_not_authorize_encoding() {
     let mut fixture = base_fixture();
     fixture["stations"][0]["streams"] = serde_json::json!([{
         "format":"audio", "content_type":"audio/mpeg", "codec":"mp3",

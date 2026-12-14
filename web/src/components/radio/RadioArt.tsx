@@ -1,7 +1,8 @@
 import { useId } from "react";
-import { stationFamily } from "@/lib/radio/discovery";
-import { features, type Motif } from "@/lib/radio/editorial";
 import "./radio.css";
+
+export const motifs = ["groove", "orbit", "tower", "dawn", "keys", "tide"] as const;
+export type Motif = typeof motifs[number];
 
 const stripes = ["#ea4726", "#ff9351", "#ffd382", "#fde1b0", "#ee4d41", "#ca1b53", "#651c40"];
 const repeat = (n: number, draw: (i: number) => React.ReactNode) => Array.from({ length: n }, (_, i) => draw(i));
@@ -85,19 +86,6 @@ const palettes = [
   ["#225f43", "#e2ff99"], ["#ffc12f", "#14314f"], ["#075659", "#b8f9e0"], ["#e36376", "#391231"],
   ["#b13530", "#fff5dd"], ["#142e53", "#ffe0cd"], ["#fbabb9", "#461836"], ["#48337b", "#ffccb9"],
 ];
-// A network can share a wordmark without giving every channel the same color.
-const identities = new Map<string, [string, number?]>([
-  ["kexp", ["KEXP", 0]], ["nts", ["NTS"]], ["nts-1-london", ["NTS", 1]], ["jazz24", ["Jazz24", 2]], ["kcrw-eclectic24", ["KCRW", 3]],
-  ["somafm-groove-salad", ["groove", 4]], ["kalx", ["KALX", 5]], ["kusf", ["KUSF", 6]], ["kfjc-89-7", ["KFJC", 1]],
-  ["fip", ["fip"]], ["kzsu-stanford-90-1", ["KZSU", 8]], ["kcsm-jazz-91-1", ["JAZZ", 9]], ["bff-fm", ["BFF.fm", 10]],
-  ["radio-paradise", ["R·P", 9]], ["bbc", ["BBC"]], ["wfmu", ["WFMU"]], ["somafm", ["Soma"]],
-]);
-
-function stationColor(id: string, mark: string) {
-  if (mark === "CBC") return 8;
-  if (id === "fip") return 7;
-  return [...id].reduce((h, c) => (31 * h + c.charCodeAt(0)) % palettes.length, 0);
-}
 
 function monogram(name: string) {
   const tokens = name.normalize().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu) ?? [];
@@ -130,15 +118,11 @@ function fitMark(text: SVGTextElement | null) {
 }
 
 export function StationMark({ id, name, wide = false }: { id: string; name: string; wide?: boolean }) {
-  const family = stationFamily(id);
-  const identity = identities.get(id) ?? identities.get(family);
-  const mark = identity?.[0] ?? monogram(features.get(id)?.title ?? name);
-  const tone = identity?.[1] ?? stationColor(id, mark);
+  const mark = monogram(name);
+  const tone = [...id].reduce((h, c) => (31 * h + c.charCodeAt(0)) % palettes.length, 0);
   const [background, color] = palettes[tone];
-  const sleeve = family === "radio-paradise"
-    ? "linear-gradient(155deg,#07172e,#305780 64%,#ffb271 64.5%,#842844)" : background;
   return (
-    <span className="radio-mark" aria-hidden="true" style={{ color, background: sleeve }}>
+    <span className="radio-mark" aria-hidden="true" style={{ color, background }}>
       <svg viewBox={wide ? "-100 -50 200 100" : "-50 -50 100 100"} className="relative size-full" fill="currentColor">
         <text ref={fitMark} textAnchor="middle" x="-.025em" y=".35em" fontSize="40" fontWeight="850" letterSpacing="-.05em">{mark}</text>
       </svg>

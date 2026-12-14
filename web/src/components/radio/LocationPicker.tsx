@@ -61,7 +61,7 @@ export function LocationPicker({ stations, area, onChange }: {
       <DialogContent className="flex max-h-[85dvh] flex-col gap-4 overflow-y-auto">
         <div className="space-y-1 pr-6">
           <DialogTitle>Explore by location</DialogTitle>
-          <DialogDescription>Choose a station’s home town, region or country. If there are no nearby stations, we’ll look farther afield.</DialogDescription>
+          <DialogDescription>Choose a town, region or country. If there are no nearby stations, we’ll look farther afield.</DialogDescription>
         </div>
         {area && <div className="flex items-center justify-between gap-2 text-sm"><span>{areaName(area)}</span>
           <Button variant="secondary" size="sm" onClick={() => choose(null)}>Clear location</Button></div>}
@@ -78,7 +78,7 @@ export function LocationPicker({ stations, area, onChange }: {
             className="flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-md p-2 text-left text-sm hover:bg-white/10 focus-visible:bg-white/10">
             <MapPin className="size-4 shrink-0 text-emerald-400" />{name}
           </button>)}
-          {!matches.length && <p className="p-2 text-sm text-muted-foreground">No station towns match. Try a region or country instead.</p>}
+          {!matches.length && <p className="p-2 text-sm text-muted-foreground">No towns match. Try a region or country instead.</p>}
         </div>
       </DialogContent>
     </Dialog>
