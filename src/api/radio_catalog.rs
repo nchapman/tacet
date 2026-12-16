@@ -5,6 +5,7 @@ mod index;
 mod inspect;
 pub(super) mod library;
 pub(super) mod nearby;
+mod refresh;
 mod release;
 mod stations;
 mod streams;
@@ -12,7 +13,8 @@ mod streams;
 use streams::{OpenStreams, Trace};
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State, rejection::QueryRejection};
@@ -38,7 +40,7 @@ const CATALOG_URL: &str =
     "https://github.com/nchapman/tacet-radio/releases/latest/download/catalog.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
-const CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
+const CATALOG_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_TTL: Duration = Duration::from_secs(15);
 const RADIO_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const RADIO_TRANSCODE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,7 +78,11 @@ pub(super) struct RadioCatalog {
     http: reqwest::Client,
     url: String,
     local: Option<std::path::PathBuf>,
-    cache: Mutex<Option<CachedCatalog>>,
+    cache: Arc<Mutex<Option<CachedCatalog>>>,
+    refreshing: Arc<Mutex<()>>,
+    pub(super) store: std::sync::RwLock<Option<Arc<crate::cache::Cache>>>,
+    #[cfg(test)]
+    test_skip_baked: bool,
     streams: Arc<OpenStreams>,
     #[cfg(test)]
     test_relay: Option<TestRelay>,
@@ -152,7 +158,11 @@ impl RadioCatalog {
             http,
             url,
             local: None,
-            cache: Mutex::new(None),
+            cache: Arc::default(),
+            refreshing: Arc::default(),
+            store: Default::default(),
+            #[cfg(test)]
+            test_skip_baked: false,
             streams: Arc::default(),
             #[cfg(test)]
             test_relay: None,
@@ -436,81 +446,6 @@ impl RadioCatalog {
                 true,
             )
         })
-    }
-
-    async fn load(&self) -> Result<Arc<index::Index>, StatusCode> {
-        // One refresh at a time. Other requests await the async mutex without
-        // blocking a runtime thread; briefly caching errors also prevents retry storms.
-        let mut cache = self.cache.lock().await;
-        if let Some(entry) = cache.as_ref().filter(|e| e.expires_at > Instant::now()) {
-            return entry.result.clone();
-        }
-
-        let result = self.fetch().await.map_err(|error| {
-            tracing::warn!(%error, "could not refresh radio catalog");
-            match error {
-                FetchError::Http(ref error) if error.is_timeout() => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::BAD_GATEWAY,
-            }
-        });
-        let ttl = if result.is_ok() {
-            CATALOG_TTL
-        } else {
-            FAILURE_TTL
-        };
-        *cache = Some(CachedCatalog {
-            result: result.clone(),
-            expires_at: Instant::now() + ttl,
-        });
-        result
-    }
-
-    async fn fetch(&self) -> Result<Arc<index::Index>, FetchError> {
-        if let Some(root) = self.local.clone() {
-            return tokio::task::spawn_blocking(move || {
-                release::local(&root).map(index::Index::build).map(Arc::new)
-            })
-            .await
-            .map_err(std::io::Error::other)?;
-        }
-        let collections_url = format!(
-            "{}/collections.json",
-            self.url.trim_end_matches("/catalog.json")
-        );
-        let (catalog, collections) = tokio::join!(
-            self.fetch_asset(&self.url),
-            self.fetch_asset(&collections_url)
-        );
-        let catalog = catalog?;
-        tokio::task::spawn_blocking(move || {
-            release::hosted(catalog, collections)
-                .map(index::Index::build)
-                .map(Arc::new)
-        })
-        .await
-        .map_err(std::io::Error::other)?
-    }
-
-    async fn fetch_asset(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        let mut response = self.http.get(url).send().await?;
-        if !response.status().is_success() {
-            return Err(FetchError::Status(response.status()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_CATALOG_BYTES as u64)
-        {
-            return Err(FetchError::TooLarge);
-        }
-
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_CATALOG_BYTES - body.len() {
-                return Err(FetchError::TooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
     }
 }
 

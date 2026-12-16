@@ -57,6 +57,8 @@ async fn mock_app_with_state(
             .trim_end_matches("/catalog.json")
             .to_owned(),
     );
+    // Exercise HTTP validation and cold-fetch errors without a bundled fallback.
+    radio_catalog.test_skip_baked = true;
     radio_catalog.test_hls_available = Some(true);
     Arc::get_mut(&mut state).unwrap().radio_catalog = radio_catalog;
     (build_router(Arc::clone(&state)), state)
@@ -179,8 +181,9 @@ fn hosted_catalog_drops_unavailable_art_and_mismatched_collections() {
         {"id":"new","name":"New","description":"New picks","station_ids":["unknown"]}
     ]});
     let catalog = release::hosted(
-        fixture.to_string().into_bytes(),
-        Ok(lineup.to_string().into_bytes()),
+        fixture.to_string().as_bytes(),
+        Ok(lineup.to_string().as_bytes()),
+        false,
     )
     .unwrap();
     assert_eq!(catalog["collections"], serde_json::json!([]));
@@ -1072,6 +1075,7 @@ async fn catalog_measurement_does_not_authorize_encoding() {
 }
 
 mod opened;
+mod refresh;
 
 mod directory_integration;
 mod discovery;
@@ -1158,4 +1162,15 @@ async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates(
     groups["collections"][0]["station_ids"] = json!(["unknown"]);
     fs::write(root.join("collections.json"), groups.to_string()).unwrap();
     assert!(release::local(root).is_err());
+    state
+        .radio_catalog
+        .cache
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .expires_at = Instant::now();
+    let reloaded = state.radio_catalog.load().await.unwrap();
+    assert_eq!(reloaded.collections[0].id, "test");
+    assert_eq!(reloaded.station("tacet-fm").unwrap().name, "FM");
 }

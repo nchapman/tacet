@@ -190,6 +190,11 @@ impl AppState {
     }
 
     pub fn set_cache(&self, cache: Arc<Cache>) {
+        *self
+            .radio_catalog
+            .store
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cache));
         *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
         self.rebuild_radio_engine();
     }

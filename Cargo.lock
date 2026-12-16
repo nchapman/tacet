@@ -3123,6 +3123,7 @@ dependencies = [
  "clap",
  "dirs",
  "fast_image_resize",
+ "flate2",
  "futures-util",
  "hex",
  "http",

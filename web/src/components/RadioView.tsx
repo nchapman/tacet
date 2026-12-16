@@ -129,8 +129,14 @@ export function RadioView({ activeZone, onPlay }: {
           {browsing ? !waitingForCollection && <StationDirectory key={scope || "all"} filters={home.data?.filters} collection={group} controls={controls} scope={scope} filter={filter} genre={genre}
             setGenre={value => navigate(scope || "all", value, true, filter)} clear={() => navigate(scope || "all", "", true)} />
             : <RadioHome home={home.data} controls={controls} browse={navigate} />}
-          <div className="mt-10 flex items-center justify-between border-t border-white/[.07] pt-5 text-xs text-muted-foreground">
-            <a href="https://github.com/nchapman/tacet-radio" target="_blank" rel="noopener noreferrer" className="hover:text-white">Catalog by tacet-radio</a>
+          <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-white/[.07] pt-5 text-xs text-muted-foreground">
+            <p>
+              <a href="https://github.com/nchapman/tacet-radio" target="_blank" rel="noopener noreferrer" className="hover:text-white">Tacet Radio</a>
+              {" © 2026 Nick Chapman · "}
+              <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer" className="hover:text-white">CC BY 4.0</a>
+              {" · Station data from "}
+              <a href="https://www.radio-browser.info/" target="_blank" rel="noopener noreferrer" className="hover:text-white">Radio Browser</a>
+            </p>
             {!browsing && total > 0 && <button className="cursor-pointer hover:text-white" onClick={() => navigate("all")}>Browse {total} stations</button>}
           </div>
         </div>

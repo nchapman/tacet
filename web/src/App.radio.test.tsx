@@ -300,7 +300,10 @@ describe("Radio route", () => {
     await waitForText("2 stations");
     expect(stage().textContent).toContain("Jazz · France");
     const links = [...stage().querySelectorAll("a")];
-    expect(links.map((link) => link.href)).toEqual(["https://example.com/jazz", "https://github.com/nchapman/tacet-radio"]);
+    expect(links.map((link) => link.href)).toEqual([
+      "https://example.com/jazz", "https://github.com/nchapman/tacet-radio",
+      "https://creativecommons.org/licenses/by/4.0/", "https://www.radio-browser.info/",
+    ]);
     expect(links[0].rel).toBe("noopener noreferrer");
     expect(stage().textContent).toContain("Choose a playback device in the player bar");
     expect(stationButton("Play Jazz FM").disabled).toBe(true);

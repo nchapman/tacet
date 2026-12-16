@@ -4,17 +4,37 @@ The Radio screen plays live broadcasts. This is separate from [track, artist and
 
 ## Catalog releases
 
+Every server binary, including the Docker image, embeds a compressed copy of the [Tacet Radio](https://github.com/nchapman/tacet-radio) station catalog (schema 4) and collections (schema 1). Builds do not download radio assets, and browsing the catalog does not require GitHub access. Playing a broadcast still requires access to the station.
+
+On first use, Tacet serves the last good download from the server cache, or the embedded edition if that cache is empty, evicted or invalid. It checks GitHub's latest release in the background on first use of the embedded edition and when the cached download reaches 24 hours old. Concurrent requests share one check, and Tacet resolves the release tag once so both files come from the same edition. If a download fails or either file is invalid, the current edition stays available and the running server waits another 24 hours before checking again. No checks run while Radio is idle.
+
+A successful refresh replaces the in-memory index and saves both files together in `cache/cache.db` for the next launch. This cache entry only contains public release metadata and its download time. The web client refreshes home shelves separately and may show the previous edition until its next request.
+
+### Local override
+
 Set `TACET_RADIO_CATALOG` to the path of a staged release directory or its stored `.v1.zip` archive before starting the server. For example, from a checkout next to `tacet-radio`:
 
 ```sh
 TACET_RADIO_CATALOG=../tacet-radio/data/release-candidate.v1.zip ./tacet
 ```
 
-The server reads the release in place without extracting it or falling back to the hosted catalog on errors. Use a read-only mount in Docker. Restart after switching releases to bypass the one-hour catalog cache. Unset the variable to resume the default hosted release. This setting only changes the catalog source, not live directory searches or playback.
-
-The server loads and indexes the [tacet-radio](https://github.com/nchapman/tacet-radio) JSON files in memory for one hour: `catalog.json` (schema 4) and ordered lists from `collections.json` (schema 1). The hosted catalog remains playable if the companion file is unavailable or invalid; the collections list will be empty. Local releases require both files. Playback respects the published stream order, skipping unsupported formats.
+The server reads both files in place, without extracting the archive or using the embedded or downloaded editions. Use a read-only mount in Docker. Restart after switching releases to bypass the 24-hour in-memory cache. If a reload fails, Tacet retains the last working local index in memory. Unset the variable and restart to resume automatic updates. This setting only changes the catalog source, not live directory searches or playback.
 
 Only local releases include station artwork. The server checks each requested PNG against its SHA-256 name. Hosted stations and missing images use generated covers. Station and track responses can carry `artworkColors` (up to three `#RRGGBB` swatches in order of coverage), even without an `artworkUrl`. The web player uses these for generated covers and ambient backdrops without fetching third-party logos. When testing a release, use a separate `--data-dir` if you don't want the normal favorite and recent station ID reconciliation to apply to your library.
+
+### Updating the embedded edition
+
+The checked-in assets under `src/api/radio_catalog/baked/` come from [v0.5.0](https://github.com/nchapman/tacet-radio/releases/tag/v0.5.0). To update the pin, download `catalog.json` and `collections.json` from the same tagged release, verify their SHA-256 digests against GitHub's release asset metadata, then run the following from the repo root with `RELEASE` pointing to the verified directory:
+
+```sh
+for f in catalog.json collections.json; do
+  gzip -n -9 -c "$RELEASE/$f" > "src/api/radio_catalog/baked/$f.gz"
+done
+```
+
+Update the tag here, the pinned digests and edition checks in `src/api/radio_catalog/tests/refresh.rs`, and run `cargo test --locked --lib radio_catalog::tests::refresh`. Rust embeds the files directly; no extra Docker layer or build-time download is needed.
+
+[Tacet Radio](https://github.com/nchapman/tacet-radio) © 2026 Nick Chapman. Original catalog work is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The bundled JSON is compressed without editorial changes. Station data from [Radio Browser](https://www.radio-browser.info/); see [third-party credits](https://github.com/nchapman/tacet-radio/blob/main/src/tacet_radio/THIRD_PARTY.md). No artwork or broadcasts are included.
 
 ## Discovery and privacy
 
@@ -30,7 +50,7 @@ The web app requests local matches immediately. After **300 ms** without typing,
 
 The server ranks stations within 80 km, preferring consistent catalog coordinates over directory pins. Distance comes first, then votes and clicks for ties. Even one match is enough. Otherwise the server tries the supplied region, then country. Label the shelf using the returned `level` (`nearby`, `region`, `country` or `none`) and optional `maxDistanceKm`. Locations are approximate.
 
-Both `/stations` and `/nearby` default to `includeDirectory=false`, `offset=0` and `limit=36` (1–100). Advance `offset` by the number of stations returned until reaching `total`, the matching count before pagination. If `directoryUnavailable` or the nearby `level` changes between pages, restart from offset zero to avoid skipping or repeating stations. Live results are bounded samples. If a live lookup fails, `directoryUnavailable` flags the partial result. If the catalog is down, `/home` returns 502 or 504, but saved and opt-in live results remain available.
+Both `/stations` and `/nearby` default to `includeDirectory=false`, `offset=0` and `limit=36` (1–100). Advance `offset` by the number of stations returned until reaching `total`, the matching count before pagination. If `directoryUnavailable` or the nearby `level` changes between pages, restart from offset zero to avoid skipping or repeating stations. Live results are bounded samples. If a live lookup fails, `directoryUnavailable` flags the partial result. If no usable catalog is available (for example, a missing local override), `/home` returns 502 or 504, but saved and opt-in live results remain available.
 
 Do not persist search queries or nearby coordinates. The server caches directory requests in memory for up to five minutes and clears expired entries every five seconds, even when idle. Reverse proxies should avoid logging query strings.
 

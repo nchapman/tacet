@@ -1,4 +1,4 @@
-//! Read a staged release in place. Never extract archive paths or fetch artwork URLs.
+//! Validate hosted and embedded metadata or read a staged release in place.
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -38,6 +38,14 @@ fn read(root: &Path, name: &str, limit: usize) -> io::Result<Vec<u8>> {
     bounded(entry, limit)
 }
 
+pub(super) fn baked() -> Result<Value, FetchError> {
+    use flate2::read::GzDecoder;
+    let unpack = |bytes: &[u8]| bounded(GzDecoder::new(bytes), MAX_CATALOG_BYTES);
+    let catalog = unpack(include_bytes!("baked/catalog.json.gz"))?;
+    let collections = unpack(include_bytes!("baked/collections.json.gz"))?;
+    hosted(&catalog, Ok(&collections), true)
+}
+
 pub(super) fn local(root: &Path) -> Result<Value, FetchError> {
     let mut catalog: Value =
         serde_json::from_slice(&read(root, "catalog.json", MAX_CATALOG_BYTES)?)?;
@@ -48,18 +56,22 @@ pub(super) fn local(root: &Path) -> Result<Value, FetchError> {
 }
 
 pub(super) fn hosted(
-    bytes: Vec<u8>,
-    collections: Result<Vec<u8>, FetchError>,
+    bytes: &[u8],
+    collections: Result<&[u8], FetchError>,
+    require_complete: bool,
 ) -> Result<Value, FetchError> {
-    let mut catalog: Value = serde_json::from_slice(&bytes)?;
+    let mut catalog: Value = serde_json::from_slice(bytes)?;
     let ids = validate(&catalog)?;
-    // A missing or mismatched companion asset shouldn't disable station playback.
-    catalog["collections"] = collections
-        .and_then(|bytes| parse_collections(&ids, &bytes))
-        .unwrap_or_else(|error| {
+    // Never replace a working release with a partial update. With no other
+    // source at all the station catalog can still be used by itself.
+    catalog["collections"] = match collections.and_then(|bytes| parse_collections(&ids, bytes)) {
+        Ok(groups) => groups,
+        Err(error) if require_complete => return Err(error),
+        Err(error) => {
             tracing::warn!(%error, "radio collections unavailable");
             Value::Array(Vec::new())
-        });
+        }
+    };
     // Only the local bundle contains the PNGs. Don't advertise broken artwork URLs.
     for row in catalog["stations"]
         .as_array_mut()
