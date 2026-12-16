@@ -65,14 +65,23 @@ export function PlaybackDevicesSection({
   }, [visibleCount]);
 
   // Hide straight from the row — no edit dialog. The server re-emits zones.updated,
-  // so the row leaves the list on the next SSE frame and the recovery-list refetch
-  // (keyed off the zone count) picks it up.
+  // so the row leaves the list on the next SSE frame; the explicit refetch below
+  // keeps the recovery list current even if that frame is missed or delayed.
   const hide = async (zone: ZoneSnapshot) => {
     setActionError(null);
     try {
       await tacetClient.updateDevice(deviceKeyForZone(zone), { hidden: true });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to hide device");
+      return;
+    }
+    // Mirror unhide()'s optimistic update: without it, a missed zones.updated
+    // frame would leave the just-hidden device absent from both lists until
+    // something else changes the zone count.
+    try {
+      setHidden(await tacetClient.listHiddenDevices());
+    } catch {
+      /* offline: the zones.updated-driven refetch still has it covered */
     }
   };
 

@@ -235,6 +235,30 @@ describe("PlaybackDevicesSection", () => {
     expect(document.body.textContent).not.toContain("Edit device");
   });
 
+  it("refetches the recovery list after a successful hide", async () => {
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("uuid:spk", "Living Room")]}
+        discovering={false}
+        transcodeAvailable
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    // The recovery list normally refreshes when zones.updated changes the zone
+    // count; if that SSE frame is missed or delayed, the just-hidden device
+    // would be absent from both lists, so a successful hide refetches explicitly.
+    const before = listHiddenDevices.mock.calls.length;
+    const hide = container.querySelector<HTMLButtonElement>('[aria-label="Hide Living Room"]')!;
+    await act(async () => {
+      hide.click();
+      await flush();
+    });
+    expect(updateDevice).toHaveBeenCalledWith("uuid:spk", { hidden: true });
+    expect(listHiddenDevices.mock.calls.length).toBe(before + 1);
+  });
+
   it("reports a failed hide instead of silently dropping the row", async () => {
     updateDevice.mockRejectedValueOnce(new Error("server unavailable"));
     await render(
