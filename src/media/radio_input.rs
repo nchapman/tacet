@@ -84,8 +84,8 @@ async fn open_passthrough(
     let (input, reopen) = match kind {
         RadioInputKind::Audio => {
             let response = initial(url).await?;
-            let resolved = response.url().clone();
-            (audio::open(response, expected).await?, Some(resolved))
+            let reopen = can_splice(&response, expected).then(|| response.url().clone());
+            (audio::open(response, expected).await?, reopen)
         }
         RadioInputKind::Playlist => playlist::open(url, expected, initial).await?,
         RadioInputKind::Hls => unreachable!(),
@@ -491,6 +491,13 @@ async fn get_hop(url: &Url) -> io::Result<Response> {
 
 // --- Bounded mid-stream recovery for direct radio audio ---------------------
 
+// Only splice live, self-synchronizing frames. Replaying a file or appending
+// a second container header can corrupt the response.
+fn can_splice(response: &Response, format: audio::Format) -> bool {
+    matches!(format, audio::Format::Mpeg | audio::Format::Aac)
+        && !response.headers().contains_key(header::CONTENT_LENGTH)
+}
+
 /// A guarded fetch used to reopen a direct audio stream. Type-erased so the
 /// recovery stream stays a plain `RadioInput`; production wires it to `get`.
 type ReopenFetch =
@@ -585,6 +592,11 @@ impl RecoveringAudio {
                 sleep(delay).await;
             }
             let response = fetch(url).await?;
+            if !can_splice(&response, format) {
+                return Err(invalid(
+                    "radio continuation is not a spliceable live stream",
+                ));
+            }
             audio::open(response, format).await
         }));
         true

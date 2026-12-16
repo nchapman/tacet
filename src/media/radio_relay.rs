@@ -3,7 +3,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -116,46 +115,26 @@ fn hls_reopen(url: &str, mime: &str) -> HlsReopen {
     }
 }
 
-/// Records when a relay attempt first delivers audio to the client, so the HLS
-/// reopen loop can tell startup failures (no audio yet) from mid-stream ones
-/// and measure how long a reconnect took to resume audio. Fields are atomics
-/// only so the struct is `Sync` across the relay's `tokio::spawn`; access is
-/// still single-task, so no cross-thread contention exists.
-struct AudioStart {
-    /// True once any attempt has delivered audio; never cleared.
-    started: AtomicBool,
-    /// Nanos since `epoch` of the current attempt's first audio; 0 before it.
-    first_at: AtomicU64,
-    epoch: Instant,
+/// Session startup survives restarts, but only output from the current attempt
+/// counts toward a healthy run. HLS segments can arrive in spaced bursts;
+/// measure through the last delivery, never through a trailing stall or cleanup.
+#[derive(Default)]
+struct AudioProgress {
+    started: bool,
+    first: Option<Instant>,
+    span: Duration,
 }
 
-impl AudioStart {
-    fn new() -> Self {
-        Self {
-            started: AtomicBool::new(false),
-            first_at: AtomicU64::new(0),
-            epoch: Instant::now(),
-        }
+impl AudioProgress {
+    fn begin_attempt(&mut self) {
+        self.first = None;
+        self.span = Duration::ZERO;
     }
 
-    fn begin_attempt(&self) {
-        self.first_at.store(0, Ordering::Release);
-    }
-
-    fn mark(&self) {
-        self.started.store(true, Ordering::Release);
-        self.first_at
-            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Release);
-    }
-
-    fn started(&self) -> bool {
-        self.started.load(Ordering::Acquire)
-    }
-
-    /// When the current attempt first delivered audio, if it did.
-    fn first_audio(&self) -> Option<Instant> {
-        let nanos = self.first_at.load(Ordering::Acquire);
-        (nanos != 0).then(|| self.epoch + Duration::from_nanos(nanos))
+    fn mark(&mut self) {
+        self.started = true;
+        let now = Instant::now();
+        self.span = now.duration_since(*self.first.get_or_insert(now));
     }
 }
 
@@ -294,7 +273,7 @@ async fn start_relay(
     let (tx, mut rx) = mpsc::channel(BUFFER_SLOTS);
     let (finished, result) = oneshot::channel();
     tokio::spawn(async move {
-        let audio_start = AudioStart::new();
+        let mut progress = AudioProgress::default();
         let end = match reopen {
             Some(reopen) => {
                 let cmd = cmd.expect("HLS relay always carries a command");
@@ -305,18 +284,18 @@ async fn start_relay(
                     &tx,
                     deadline,
                     idle_timeout,
-                    &audio_start,
+                    &mut progress,
                 )
                 .await
             }
             None => match cmd {
                 Some(cmd) => {
-                    relay_ffmpeg(cmd, input, &tx, deadline, idle_timeout, &audio_start).await
+                    relay_ffmpeg(cmd, input, &tx, deadline, idle_timeout, &mut progress).await
                 }
                 None => tokio::select! {
                     biased;
                     _ = tx.closed() => Ok(()),
-                    end = relay_output(input, &tx, deadline, idle_timeout, &audio_start) => end,
+                    end = relay_output(input, &tx, deadline, idle_timeout, &mut progress) => end,
                 },
             },
         };
@@ -352,7 +331,7 @@ async fn hls_session(
     tx: &mpsc::Sender<Bytes>,
     startup: Instant,
     idle_timeout: Duration,
-    audio_start: &AudioStart,
+    progress: &mut AudioProgress,
 ) -> io::Result<()> {
     let mut cmd = Some(cmd);
     let mut deadline = startup;
@@ -364,18 +343,18 @@ async fn hls_session(
     // first-audio reservation stays charged until the attempt settles.
     let mut reopen_start: Option<Instant> = None;
     loop {
-        audio_start.begin_attempt();
+        progress.begin_attempt();
         let end = relay_ffmpeg(
             cmd.take().expect("HLS relay command"),
             input,
             tx,
             deadline,
             idle_timeout,
-            audio_start,
+            progress,
         )
         .await;
         let now = Instant::now();
-        let audio = audio_start.first_audio();
+        let audio = progress.first;
         if let Some(start) = reopen_start.take() {
             // A reconnect ends when audio resumes (or the attempt fails);
             // refund the reservation for the time actually used.
@@ -389,7 +368,7 @@ async fn hls_session(
             // Client disconnect or a clean end of stream: the body simply ends.
             Ok(()) => return Ok(()),
             Err(err) => {
-                if !audio_start.started() {
+                if !progress.started {
                     // Nothing was ever delivered: a startup failure for HTTP.
                     return Err(err);
                 }
@@ -403,7 +382,7 @@ async fn hls_session(
                 // Only the attempt that just failed can earn a reset, and only
                 // if it delivered audio for a sustained healthy run. A reopen
                 // that dies without audio must not reuse an older run's reset.
-                if audio.is_some_and(|at| now.duration_since(at) >= reopen.good_audio_reset) {
+                if progress.span >= reopen.good_audio_reset {
                     spent = Duration::ZERO;
                     attempts = 0;
                 }
@@ -455,7 +434,7 @@ async fn relay_ffmpeg(
     tx: &mpsc::Sender<Bytes>,
     deadline: Instant,
     idle_timeout: Duration,
-    audio_start: &AudioStart,
+    progress: &mut AudioProgress,
 ) -> io::Result<()> {
     let mut child = cmd.spawn()?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -468,7 +447,7 @@ async fn relay_ffmpeg(
         biased;
         _ = tx.closed() => Ok(()),
         end = async {
-            relay_output(output, tx, deadline, idle_timeout, audio_start).await?;
+            relay_output(output, tx, deadline, idle_timeout, progress).await?;
             let status = timeout(IDLE_TIMEOUT, child.wait())
                 .await
                 .map_err(|_| timed_out("radio relay FFmpeg did not exit after closing its output"))??;
@@ -508,14 +487,13 @@ async fn relay_output(
     tx: &mpsc::Sender<Bytes>,
     deadline: Instant,
     idle_timeout: Duration,
-    audio_start: &AudioStart,
+    progress: &mut AudioProgress,
 ) -> io::Result<()> {
     let mut input = input.filter(|chunk| future::ready(!matches!(chunk, Ok(b) if b.is_empty())));
     let mut pending = timeout_at(deadline, input.next())
         .await
         .map_err(|_| timed_out("radio relay timed out before producing audio"))?
         .ok_or_else(|| io::Error::other("radio relay ended before producing audio"))??;
-    let mut first = true;
     loop {
         // Reserve before reading more. Backpressure is a listener stall,
         // not a station failure, including across an HLS restart.
@@ -541,10 +519,7 @@ async fn relay_output(
         // only the bytes charged to this slot, even for large HTTP chunks.
         let part = pending.split_to(pending.len().min(OUTPUT_CHUNK));
         slot.send(Bytes::copy_from_slice(&part));
-        if first {
-            audio_start.mark();
-            first = false;
-        }
+        progress.mark();
     }
 }
 

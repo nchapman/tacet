@@ -493,7 +493,7 @@ async fn assert_released(slots: Arc<Semaphore>) {
 #[cfg(unix)]
 mod lifecycle {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Short healthy-run reset so reopen tests need not wait the production 30s.
     const TEST_GOOD_AUDIO_RESET: Duration = Duration::from_millis(50);
@@ -997,22 +997,53 @@ mod lifecycle {
     }
 
     #[tokio::test]
-    async fn hls_reopen_budget_is_not_reset_by_audioless_attempts() {
+    async fn hls_reopen_budget_is_not_reset_by_one_burst_then_a_stall() {
         let dir = tempfile::tempdir().unwrap();
-        // The first child delivers audio and lives past the healthy-run reset
-        // threshold; every reopened child then dies instantly without audio.
-        // Only the healthy first attempt may reset the budget. Audio-less
-        // reopens must not reuse its reset, or restarts would be unbounded.
         let (reopen, spawns, opens) = counted_reopen(
             dir.path(),
-            |_| "echo $$ > pid; exit 7",
+            |_| "printf AAAA; sleep 0.1; exit 7",
+            |_| Ok(pending_input()),
+        );
+        let slots = slots();
+        let body = start_relay(
+            Some(fake_ffmpeg(dir.path(), "printf AAAA; exit 7")),
+            pending_input(),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now() + STARTUP_TIMEOUT,
+            IDLE_TIMEOUT,
+            Some(reopen),
+        )
+        .await
+        .unwrap();
+        let mut chunks = body.into_data_stream();
+        for _ in 0..=HLS_MAX_RECONNECTS {
+            assert_eq!(next_chunk(&mut chunks).await.unwrap(), "AAAA");
+        }
+        assert!(next_chunk(&mut chunks).await.is_err());
+        assert!(chunks.next().await.is_none());
+        assert_eq!(opens.load(Ordering::SeqCst), HLS_MAX_RECONNECTS);
+        assert_eq!(spawns.load(Ordering::SeqCst), HLS_MAX_RECONNECTS);
+        assert_released(slots).await;
+    }
+
+    #[tokio::test]
+    async fn hls_reopen_budget_is_not_reset_by_audioless_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        // A paced first reopen earns a fresh budget. Subsequent audio-less
+        // attempts must not reuse that reset.
+        let (reopen, spawns, opens) = counted_reopen(
+            dir.path(),
+            |n| match n {
+                0 => "printf BBBB; sleep 0.1; printf CCCC; exit 7",
+                _ => "echo $$ > pid; exit 7",
+            },
             |_| Ok(pending_input()),
         );
         let slots = slots();
         let body = start_relay(
             Some(fake_ffmpeg(
                 dir.path(),
-                "echo $$ > pid1; printf AAAA; sleep 0.1; exit 7",
+                "echo $$ > pid1; printf AAAA; exit 7",
             )),
             pending_input(),
             slots.clone().try_acquire_owned().unwrap(),
@@ -1024,6 +1055,8 @@ mod lifecycle {
         .unwrap();
         let mut chunks = body.into_data_stream();
         assert_eq!(next_chunk(&mut chunks).await.unwrap(), "AAAA");
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "BBBB");
+        assert_eq!(next_chunk(&mut chunks).await.unwrap(), "CCCC");
         // The body must end once the bounded attempts are spent, not loop.
         let err = timeout(Duration::from_secs(5), chunks.next())
             .await
@@ -1032,8 +1065,8 @@ mod lifecycle {
             .unwrap_err();
         assert!(err.to_string().contains("before producing audio"));
         assert!(chunks.next().await.is_none());
-        assert_eq!(opens.load(Ordering::SeqCst), HLS_MAX_RECONNECTS);
-        assert_eq!(spawns.load(Ordering::SeqCst), HLS_MAX_RECONNECTS);
+        assert_eq!(opens.load(Ordering::SeqCst), 1 + HLS_MAX_RECONNECTS);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1 + HLS_MAX_RECONNECTS);
         assert_released(slots).await;
         let pid = read_pid(&dir, "pid").await;
         let pid1 = read_pid(&dir, "pid1").await;

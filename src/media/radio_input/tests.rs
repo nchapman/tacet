@@ -478,11 +478,21 @@ fn scripted_fetch(responses: Vec<io::Result<Response>>) -> (ReopenFetch, Arc<Mut
 }
 
 #[tokio::test]
-async fn playlist_rejoins_live_aac_but_never_appends_a_new_container_or_replays_a_file() {
+async fn direct_rejoins_only_live_framed_audio() {
+    check_passthrough_recovery(RadioInputKind::Audio).await;
+}
+
+#[tokio::test]
+async fn playlist_rejoins_only_live_framed_audio() {
+    check_passthrough_recovery(RadioInputKind::Playlist).await;
+}
+
+async fn check_passthrough_recovery(kind: RadioInputKind) {
     let wrapper = Url::parse("https://radio.example.com/listen.m3u").unwrap();
     let target = wrapper.join("audio").unwrap();
     let endpoint = Url::parse("https://cdn.example.com/final").unwrap();
     for (format, prefix, finite) in [
+        (audio::Format::Mpeg, &b"\xff\xfb\x90\x64"[..], false),
         (audio::Format::Aac, ADTS, false),
         (audio::Format::Aac, ADTS, true),
         (audio::Format::Wav, b"RIFF\0\0\0\0WAVE", false),
@@ -505,10 +515,16 @@ async fn playlist_rejoins_live_aac_but_never_appends_a_new_container_or_replays_
             Some("audio/x-mpegurl"),
             vec![Bytes::from_static(b"#EXTM3U\naudio\n")],
         );
-        let (fetch, seen) = scripted_fetch(vec![Ok(list), Ok(first), Ok(audio())]);
+        let mut responses = vec![Ok(first), Ok(audio())];
+        let mut expected = vec![target.clone()];
+        if kind == RadioInputKind::Playlist {
+            responses.insert(0, Ok(list));
+            expected.insert(0, wrapper.clone());
+        }
+        let (fetch, seen) = scripted_fetch(responses);
         let mut stream = open_passthrough(
-            wrapper.clone(),
-            RadioInputKind::Playlist,
+            expected[0].clone(),
+            kind,
             format,
             |url| fetch(url),
             fetch.clone(),
@@ -516,8 +532,7 @@ async fn playlist_rejoins_live_aac_but_never_appends_a_new_container_or_replays_
         .await
         .unwrap();
         assert_eq!(stream.next().await.unwrap().unwrap(), prefix);
-        let mut expected = vec![wrapper.clone(), target.clone()];
-        if format == audio::Format::Aac && !finite {
+        if format != audio::Format::Wav && !finite {
             assert_eq!(stream.next().await.unwrap().unwrap(), prefix);
             expected.push(endpoint.clone());
         } else {
@@ -528,6 +543,28 @@ async fn playlist_rejoins_live_aac_but_never_appends_a_new_container_or_replays_
         }
         assert_eq!(*seen.lock().unwrap(), expected);
     }
+}
+
+#[tokio::test]
+async fn reopen_rejects_a_newly_finite_response_before_splicing() {
+    let url = Url::parse("https://radio.example.com/live").unwrap();
+    let mut file = response(
+        url.clone(),
+        Some("audio/aac"),
+        vec![Bytes::from_static(ADTS)],
+    );
+    file.headers_mut()
+        .insert(header::CONTENT_LENGTH, ADTS.len().into());
+    let (fetch, seen) = scripted_fetch(vec![Ok(file)]);
+    let mut input = recoverable(
+        Box::pin(stream::empty()),
+        url.clone(),
+        audio::Format::Aac,
+        fetch,
+    );
+    let err = input.next().await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(*seen.lock().unwrap(), [url]);
 }
 
 #[tokio::test]

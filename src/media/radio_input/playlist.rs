@@ -67,13 +67,9 @@ async fn resolve(
             if mime.is_some_and(|value| value.parse::<mime_guess::Mime>().is_err()) {
                 return Err(invalid("invalid radio content type"));
             }
-            // Only splice live, self-synchronizing frames. Replaying a file or
-            // appending a second container header can corrupt the response.
-            let reopen = (matches!(expected, Some(audio::Format::Mpeg | audio::Format::Aac))
-                && !response
-                    .headers()
-                    .contains_key(reqwest::header::CONTENT_LENGTH))
-            .then(|| response.url().clone());
+            let reopen = expected
+                .filter(|&format| super::can_splice(&response, format))
+                .map(|_| response.url().clone());
             let audio_target = |format: audio::Format, input, bitrate_kbps| {
                 if expected.is_some_and(|wanted| wanted != format) {
                     return Err(invalid("radio playlist target format mismatch"));
