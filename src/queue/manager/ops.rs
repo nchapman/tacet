@@ -1807,14 +1807,20 @@ impl Manager {
         };
         // Persist per-device quality (keyed by stable identity, not zone id) so it
         // survives a UPnP->OpenHome / protocol-projection swap and reboots. Read the
-        // existing row first to preserve hidden/private/name/icon.
-        let mut settings = self
-            .get_device_settings(&device_id)
-            .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
-        settings.audio_quality = Some(quality.as_str().to_string());
-        if let Err(e) = self.upsert_device_settings(&settings) {
-            // Live quality is already applied; only persistence failed (surfaces on restart).
-            tracing::warn!(zone_id, %device_id, error = %e, "failed to persist device audio quality");
+        // existing row first to preserve hidden/private/name/icon — and hold the
+        // settings write lock across the whole read-modify-write, so a concurrent
+        // writer (device PATCH) can't have its flags reverted by this stale full-row
+        // upsert. The lock is released before any await below.
+        {
+            let _settings_guard = self.settings_write_lock();
+            let mut settings = self
+                .get_device_settings(&device_id)
+                .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
+            settings.audio_quality = Some(quality.as_str().to_string());
+            if let Err(e) = self.upsert_device_settings(&settings) {
+                // Live quality is already applied; only persistence failed (surfaces on restart).
+                tracing::warn!(zone_id, %device_id, error = %e, "failed to persist device audio quality");
+            }
         }
         if need_reload && ctrl.as_queue_controller().is_some() {
             let _ = self.start_current_locked(zone_id, &z, &ctrl, true).await;

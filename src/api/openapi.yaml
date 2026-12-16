@@ -216,6 +216,12 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/ZoneSnapshot" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+        "404":
+          description: >
+            The renderer is a hidden device and the peer is not the host machine
+            (hidden devices are unreachable to non-local peers, mirroring the
+            zone guard; the host may connect hidden devices)
+          $ref: "#/components/responses/ErrorResponse"
         "502": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/zones/{zoneId}:
     get:

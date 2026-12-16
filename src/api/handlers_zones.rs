@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, Track};
 use crate::linkplay;
 use crate::player::{RegisterRequest, StateReport, UpdateRequest};
-use crate::queue::{AudioQuality, PlaybackState, RepeatMode};
+use crate::queue::{AudioQuality, Manager as QueueManager, PlaybackState, RepeatMode};
 use crate::upnp::{self, Controller};
 
 use super::AppState;
@@ -98,12 +98,20 @@ pub async fn connect_zone(
     } else {
         info.location.clone()
     };
-    st.manager.register_renderer(ctrl);
-    remember_manual_renderer(&st, &loc)?;
-    let zone = st.manager.zone_snapshot(&info.id)?;
     // The saved-renderers list is host-only (see `list_saved_renderers`); this
     // route is reachable by any peer, so include it only for the host.
     let local = super::peer_is_local(connect.0.ip(), &headers);
+    // POST /zones/connect sits outside the zone guard (the device id only exists
+    // after the connection attempt), so apply the hidden rule here: a remote peer
+    // connecting a hidden device gets 404 — no snapshot leak of name, queue, or
+    // flags. Check BEFORE any mutation, so a denied connection neither re-registers
+    // the renderer nor persists the URL into the host's manual-renderers list.
+    // Resolving the identity directly (not via a live zone) also catches devices
+    // hidden before a restart, whose settings row outlives the zone.
+    connect_hidden_gate(&st.manager, &QueueManager::device_identity(&info), local)?;
+    st.manager.register_renderer(ctrl);
+    remember_manual_renderer(&st, &loc)?;
+    let zone = st.manager.zone_snapshot(&info.id)?;
     let mut body = serde_json::json!({
         "zone": zone,
         "zones": st.manager.list_zones(),
@@ -334,88 +342,97 @@ pub async fn update_device(
     let quality_changed = req.audio_quality.is_some();
     let local = super::peer_is_local(connect.0.ip(), &headers);
 
-    // Current settings first: the gates below need to know whether the device is
-    // already private/hidden, and the patch below needs the row to modify.
-    let mut settings = st
-        .manager
-        .get_device_settings(&device_id)
-        .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
+    // Settings writes are read-modify-write full-row upserts: serialize them so a
+    // concurrent writer (a LAN name/quality PATCH, browser privacy seeding) can't
+    // upsert a stale row and silently revert fields like `private` or `hidden`.
+    // The lock spans read→gates→mutate→upsert and is released BEFORE the live
+    // quality loop below, which takes per-zone locks (never nest the other way).
+    let saved = {
+        let _settings_guard = st.manager.settings_write_lock();
 
-    // `hidden` is NOT a control boundary for ordinary devices — it is a shared,
-    // recoverable visibility toggle: hidden devices reject control for everyone
-    // until unhidden, but hiding never changes who may command a non-private
-    // device once visible — so it is LAN-writable list hygiene (hide from any
-    // viewer, unhide from the recovery list).
-    device_flag_gates(&req, &settings, local)?;
+        // Current settings first: the gates below need to know whether the device is
+        // already private/hidden, and the patch below needs the row to modify.
+        let mut settings = st
+            .manager
+            .get_device_settings(&device_id)
+            .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
 
-    // Hidden devices are unreachable to non-local peers everywhere else (the zone
-    // guard 404s them); this endpoint sits outside that guard, so mirror it — with
-    // one exception: the hide toggle itself is LAN-writable (for non-private
-    // devices), so a remote peer may PATCH a hidden device only when `hidden` is
-    // the SOLE field (the recovery list's Unhide action). Everything else about a
-    // hidden device stays host-only, so remote peers still cannot mutate or probe
-    // its settings by identity.
-    if !local && settings.hidden {
-        let hidden_only = req.hidden.is_some()
-            && req.private.is_none()
-            && req.name.is_none()
-            && req.icon.is_none()
-            && req.audio_quality.is_none();
-        if !hidden_only {
-            return Err(ApiError::not_found(
-                "DEVICE_NOT_FOUND",
-                format!("device {device_id:?} not found"),
-            ));
+        // `hidden` is NOT a control boundary for ordinary devices — it is a shared,
+        // recoverable visibility toggle: hidden devices reject control for everyone
+        // until unhidden, but hiding never changes who may command a non-private
+        // device once visible — so it is LAN-writable list hygiene (hide from any
+        // viewer, unhide from the recovery list).
+        device_flag_gates(&req, &settings, local)?;
+
+        // Hidden devices are unreachable to non-local peers everywhere else (the zone
+        // guard 404s them); this endpoint sits outside that guard, so mirror it — with
+        // one exception: the hide toggle itself is LAN-writable (for non-private
+        // devices), so a remote peer may PATCH a hidden device only when `hidden` is
+        // the SOLE field (the recovery list's Unhide action). Everything else about a
+        // hidden device stays host-only, so remote peers still cannot mutate or probe
+        // its settings by identity.
+        if !local && settings.hidden {
+            let hidden_only = req.hidden.is_some()
+                && req.private.is_none()
+                && req.name.is_none()
+                && req.icon.is_none()
+                && req.audio_quality.is_none();
+            if !hidden_only {
+                return Err(ApiError::not_found(
+                    "DEVICE_NOT_FOUND",
+                    format!("device {device_id:?} not found"),
+                ));
+            }
         }
-    }
 
-    if let Some(hidden) = req.hidden {
-        if hidden && let Some(name) = st.manager.live_device_names().remove(&device_id) {
-            settings.last_known_name = Some(name);
+        if let Some(hidden) = req.hidden {
+            if hidden && let Some(name) = st.manager.live_device_names().remove(&device_id) {
+                settings.last_known_name = Some(name);
+            }
+            settings.hidden = hidden;
         }
-        settings.hidden = hidden;
-    }
-    if let Some(private) = req.private {
-        settings.private = private;
-    }
-    if let Some(name) = req.name {
-        settings.name = name.and_then(|n| {
-            let t = n.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.chars().take(MAX_DEVICE_NAME_LEN).collect())
-            }
-        });
-    }
-    if let Some(icon) = req.icon {
-        settings.icon = match icon {
-            Some(key) => {
-                if DEVICE_ICONS.contains(&key.as_str()) {
-                    Some(key)
+        if let Some(private) = req.private {
+            settings.private = private;
+        }
+        if let Some(name) = req.name {
+            settings.name = name.and_then(|n| {
+                let t = n.trim();
+                if t.is_empty() {
+                    None
                 } else {
-                    return Err(ApiError::bad_request(format!(
-                        "invalid icon; expected one of {DEVICE_ICONS:?}"
-                    )));
+                    Some(t.chars().take(MAX_DEVICE_NAME_LEN).collect())
                 }
-            }
-            None => None,
-        };
-    }
-    if let Some(quality) = req.audio_quality {
-        settings.audio_quality = match quality {
-            Some(q) => {
-                if AudioQuality::parse(&q).is_some() {
-                    Some(q)
-                } else {
-                    return Err(ApiError::bad_request(format!("invalid quality {q:?}")));
+            });
+        }
+        if let Some(icon) = req.icon {
+            settings.icon = match icon {
+                Some(key) => {
+                    if DEVICE_ICONS.contains(&key.as_str()) {
+                        Some(key)
+                    } else {
+                        return Err(ApiError::bad_request(format!(
+                            "invalid icon; expected one of {DEVICE_ICONS:?}"
+                        )));
+                    }
                 }
-            }
-            None => None,
-        };
-    }
+                None => None,
+            };
+        }
+        if let Some(quality) = req.audio_quality {
+            settings.audio_quality = match quality {
+                Some(q) => {
+                    if AudioQuality::parse(&q).is_some() {
+                        Some(q)
+                    } else {
+                        return Err(ApiError::bad_request(format!("invalid quality {q:?}")));
+                    }
+                }
+                None => None,
+            };
+        }
 
-    let saved = st.manager.upsert_device_settings(&settings)?;
+        st.manager.upsert_device_settings(&settings)?
+    };
     // Apply a changed preferred quality to every live projection of this identity so
     // the panel behaves like the picker's PUT /zones/{id}/quality instead of only
     // taking effect on the device's next registration. Null clears the override,
@@ -455,6 +472,27 @@ pub struct HiddenDevice {
     #[serde(flatten)]
     settings: DeviceSettings,
     display_name: String,
+}
+
+/// Hidden-device gate for `POST /zones/connect`: mirrors the zone guard's
+/// "hidden means unreachable" rule for the one zone route the guard cannot cover
+/// (the device id is only known after the connection attempt). Keyed by stable
+/// device identity — not the zone id — so a device hidden before a restart
+/// (settings row persisted, zone not yet re-registered) is still caught.
+/// Non-local peers get 404 for a hidden device; the host is unaffected — it
+/// manages hidden devices end to end and unhides via the recovery list.
+pub(crate) fn connect_hidden_gate(
+    mgr: &QueueManager,
+    identity: &str,
+    local: bool,
+) -> Result<(), ApiError> {
+    if !local && mgr.get_device_settings(identity).is_some_and(|s| s.hidden) {
+        return Err(ApiError::not_found(
+            "DEVICE_NOT_FOUND",
+            format!("device {identity:?} not found"),
+        ));
+    }
+    Ok(())
 }
 
 /// Recovery list of hidden devices so they can be un-hidden from the UI. Hidden

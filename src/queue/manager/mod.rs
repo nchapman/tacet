@@ -110,7 +110,10 @@ pub struct Manager {
     pub(super) zones: RwLock<HashMap<String, Arc<Zone>>>,
     saved_queues: RwLock<HashMap<String, PersistedZoneQueue>>,
     device_settings: RwLock<HashMap<String, DeviceSettings>>,
+    /// See [`QueueManager::settings_write_lock`].
+    settings_mu: Mutex<()>,
     gena: RwLock<Option<Arc<GenaClient>>>,
+
     item_seq: AtomicU64,
     event_seq: AtomicU64,
     err_seq: AtomicU64,
@@ -140,6 +143,7 @@ impl Manager {
             zones: RwLock::new(HashMap::new()),
             saved_queues: RwLock::new(HashMap::new()),
             device_settings: RwLock::new(HashMap::new()),
+            settings_mu: Mutex::new(()),
             gena: RwLock::new(None),
             item_seq: AtomicU64::new(0),
             event_seq: AtomicU64::new(0),
@@ -256,6 +260,17 @@ impl Manager {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
+    }
+
+    /// Serializes read-modify-write cycles of `device_settings` rows. Every
+    /// writer (PATCH /devices, quality PUT, browser privacy seeding) must hold
+    /// this across read→mutate→upsert: the upsert overwrites the WHOLE row, so
+    /// an interleaved writer working from a stale read would silently revert
+    /// fields like `private` or `hidden`. Critical sections are short and
+    /// synchronous (no awaits inside), so a std mutex is the right tool; never
+    /// acquire another lock (zone op locks, etc.) while holding it.
+    pub fn settings_write_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.settings_mu.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Persist a full device-settings row and refresh the cache.
@@ -669,6 +684,10 @@ impl Manager {
             // an explicit opt-out (a later `private=false`) survives reloads.
             if info.kind == "player" {
                 let identity = Self::device_identity(&info);
+                // Hold the settings write lock across the check-then-seed so a
+                // concurrent PATCH (which would create the row) can't be clobbered
+                // by this stale-read insert.
+                let _settings_guard = self.settings_write_lock();
                 if self.get_device_settings(&identity).is_none() {
                     let mut s = DeviceSettings::new(identity);
                     s.private = true;

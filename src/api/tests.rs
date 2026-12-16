@@ -779,6 +779,174 @@ async fn private_device_rules_stay_host_only() {
     );
 }
 
+/// Lost-update regression: device-settings writes are read-modify-write
+/// full-row upserts, so a LAN peer's name/quality PATCH interleaving with the
+/// host's `private:true` PATCH could silently revert the private flag (the
+/// stale full row overwrites it) and reopen a locked-down device. The
+/// settings write lock must serialize every writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_settings_writes_do_not_clobber_flags() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(
+        cat,
+        None,
+        Arc::clone(&mgr),
+        None,
+        String::new(),
+    ));
+    let (zone_id, dev, _token) = register_device(&app, "Race Dev", "race_1").await;
+    let dev_uri = format!("/api/v1/devices/{dev}");
+    let quality_uri = format!("/api/v1/zones/{zone_id}/quality");
+    // Public device: LAN peers may write name/quality on it concurrently.
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
+
+    let rounds = 60;
+    for round in 0..rounds {
+        // Start each round public so the LAN writers pass the zone guard and
+        // exercise the settings read-modify-write concurrently with the host.
+        send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
+        let (app_host, uri_host) = (app.clone(), dev_uri.clone());
+        let host = tokio::spawn(async move {
+            send_loopback(&app_host, Method::PATCH, &uri_host, r#"{"private":true}"#).await
+        });
+        let (app_name, uri_name) = (app.clone(), dev_uri.clone());
+        let name = tokio::spawn(async move {
+            send(
+                &app_name,
+                Method::PATCH,
+                &uri_name,
+                &format!(r#"{{"name":"Race {round}"}}"#),
+            )
+            .await
+        });
+        let (app_q, uri_q) = (app.clone(), quality_uri.clone());
+        let quality =
+            tokio::spawn(
+                async move { send(&app_q, Method::PUT, &uri_q, r#"{"quality":"wav"}"#).await },
+            );
+        assert_eq!(host.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(name.await.unwrap().status(), StatusCode::OK);
+        // The quality PUT races the host's private write: if the guard sees the
+        // device already private, 403 is correct — either way the write must not
+        // revert the host's flags.
+        let q_status = quality.await.unwrap().status();
+        assert!(
+            matches!(q_status, StatusCode::OK | StatusCode::FORBIDDEN),
+            "round {round}: quality write rejected unexpectedly ({q_status})"
+        );
+        let s = mgr.get_device_settings(&dev).unwrap();
+        assert!(
+            s.private,
+            "round {round}: host-set private must survive concurrent LAN writes"
+        );
+    }
+    let s = mgr.get_device_settings(&dev).unwrap();
+    let expected_name = format!("Race {}", rounds - 1);
+    assert_eq!(
+        s.name.as_deref(),
+        Some(expected_name.as_str()),
+        "the last remote rename must land"
+    );
+}
+
+/// Wiring guard for the settings write lock: BOTH settings writers (the device
+/// PATCH and the quality PUT) must take `settings_write_lock` around their
+/// read-modify-write, so neither can upsert a stale row while another write is
+/// in flight. If a writer stops taking the lock, its write completes while the
+/// lock is held and this test fails.
+///
+/// Needs ≥3 workers: the two spawned writes each block a worker on the std
+/// mutex while the lock is held, and the test body needs a free worker to
+/// resume after its sleep (fewer workers deadlock the runtime).
+// Holding the guard across the sleep is the point of the test: it proves the
+// spawned writers block on the lock instead of completing underneath it.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_settings_writes_serialize_under_the_lock() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(
+        cat,
+        None,
+        Arc::clone(&mgr),
+        None,
+        String::new(),
+    ));
+    let (zone_id, dev, _token) = register_device(&app, "Lock Dev", "lock_1").await;
+    let dev_uri = format!("/api/v1/devices/{dev}");
+    let quality_uri = format!("/api/v1/zones/{zone_id}/quality");
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
+
+    // Hold the lock (as an in-flight write would) …
+    let guard = mgr.settings_write_lock();
+    let (app_patch, uri_patch) = (app.clone(), dev_uri.clone());
+    let patch = tokio::spawn(async move {
+        send(
+            &app_patch,
+            Method::PATCH,
+            &uri_patch,
+            r#"{"name":"Blocked"}"#,
+        )
+        .await
+    });
+    let (app_q, uri_q) = (app.clone(), quality_uri.clone());
+    let quality =
+        tokio::spawn(
+            async move { send(&app_q, Method::PUT, &uri_q, r#"{"quality":"wav"}"#).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    assert!(
+        !patch.is_finished(),
+        "device PATCH must block while the settings lock is held"
+    );
+    assert!(
+        !quality.is_finished(),
+        "quality PUT must block while the settings lock is held"
+    );
+
+    // … release, and both writes complete and persist.
+    drop(guard);
+    assert_eq!(patch.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(quality.await.unwrap().status(), StatusCode::OK);
+    let s = mgr.get_device_settings(&dev).unwrap();
+    assert_eq!(s.name.as_deref(), Some("Blocked"));
+    assert_eq!(s.audio_quality.as_deref(), Some("wav"));
+}
+
+/// `POST /zones/connect` sits outside the zone guard (the device id only exists
+/// after the connection attempt), so its handler applies the hidden rule itself,
+/// keyed by stable device identity: a remote peer connecting a hidden device gets
+/// 404 — no snapshot leak of name, queue, or flags — BEFORE any registration or
+/// manual-renderer persistence side effect. Identity keying also catches devices
+/// hidden before a restart (settings row persisted, zone not yet re-registered).
+/// The host may connect hidden devices (it manages them end to end).
+#[tokio::test]
+async fn connecting_a_hidden_device_from_a_remote_peer_is_404() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+
+    // A hidden device row, as persisted across a restart before its zone is
+    // re-registered.
+    let mut hidden = crate::library::DeviceSettings::new("gh_1".to_string());
+    hidden.hidden = true;
+    mgr.upsert_device_settings(&hidden).unwrap();
+
+    // Remote peer: the connection must not hand back the hidden device's snapshot.
+    let err = handlers_zones::connect_hidden_gate(&mgr, "gh_1", false).unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert_eq!(err.code, "DEVICE_NOT_FOUND");
+
+    // The host may still connect (and later unhide) hidden devices.
+    assert!(handlers_zones::connect_hidden_gate(&mgr, "gh_1", true).is_ok());
+
+    // Visible and unknown devices connect from anywhere, as before.
+    mgr.upsert_device_settings(&crate::library::DeviceSettings::new("vis_1".to_string()))
+        .unwrap();
+    assert!(handlers_zones::connect_hidden_gate(&mgr, "vis_1", false).is_ok());
+    assert!(handlers_zones::connect_hidden_gate(&mgr, "unknown_dev", false).is_ok());
+}
+
 #[tokio::test]
 async fn loopback_behind_forwarding_proxy_counts_as_remote() {
     let cat = Catalog::new_in_memory(vec![]);

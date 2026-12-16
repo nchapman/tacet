@@ -83,7 +83,10 @@ survive protocol-projection swaps and reboots.
 ## 4. Hide
 
 - **Hard, not cosmetic:** hidden devices are dropped from `list_zones` /
-  snapshots **and** control routes reject them (404). If it can still be
+  snapshots **and** control routes reject them (404). `POST /zones/connect`
+  sits outside the router guard (the device id only exists after the
+  connection attempt), so its handler applies the same rule: a non-host peer
+  connecting a hidden device gets 404, never a snapshot. If it can still be
   addressed, it isn't really hidden.
 - **Events are gated too:** the SSE stream drops every per-zone event whose zone
   resolves to a hidden device (the initial snapshot and `zones.updated` already
