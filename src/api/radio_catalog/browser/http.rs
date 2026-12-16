@@ -55,18 +55,12 @@ impl Mirrors {
             .client
             .get(format!("{ALL}/json/servers"))
             .timeout(Duration::from_secs(2));
-        let mut list = match body(request, 32 * 1024).await {
+        let list = match body(request, 32 * 1024).await {
             Ok(bytes) => mirror_list(&bytes),
             Err(_) => Vec::new(),
         };
         let ttl = if list.is_empty() { 60 } else { 3600 };
-        list.shuffle(&mut rand::rng());
-        for host in [FALLBACK, ALL] {
-            if !list.iter().any(|s| s == host) {
-                list.push(host.to_owned());
-            }
-        }
-        list.truncate(3);
+        let list = rotation(list);
         *hosts = Some((Instant::now() + Duration::from_secs(ttl), list.clone()));
         list
     }
@@ -110,6 +104,15 @@ impl Mirrors {
     }
 }
 
+fn rotation(mut list: Vec<String>) -> Vec<String> {
+    // Keep requests bounded to three attempts, including both known mirrors.
+    list.retain(|host| host != FALLBACK && host != ALL);
+    list.shuffle(&mut rand::rng());
+    list.truncate(1);
+    list.extend([FALLBACK.to_owned(), ALL.to_owned()]);
+    list
+}
+
 fn client(https: bool) -> Client {
     Client::builder()
         .https_only(https)
@@ -135,7 +138,7 @@ fn mirror_list(bytes: &[u8]) -> Vec<String> {
         if !(1..=63).contains(&label.len()) || !label.bytes().all(|b| b.is_ascii_alphanumeric()) {
             continue;
         }
-        let host = format!("https://{}", server.name);
+        let host = format!("https://{}", server.name.to_ascii_lowercase());
         if !hosts.contains(&host) {
             hosts.push(host);
         }
@@ -168,6 +171,17 @@ fn network_error(error: reqwest::Error) -> StatusCode {
     } else {
         StatusCode::BAD_GATEWAY
     }
+}
+
+#[test]
+fn rotation_reserves_both_fallbacks_even_for_large_server_lists() {
+    let hosts = (1..=4)
+        .map(|i| format!("https://at{i}.api.radio-browser.info"))
+        .collect();
+    let list = rotation(hosts);
+    assert_eq!(list.len(), 3);
+    assert_eq!(&list[1..], [FALLBACK, ALL]);
+    assert_eq!(rotation(vec![ALL.into(), FALLBACK.into()]), [FALLBACK, ALL]);
 }
 
 #[test]

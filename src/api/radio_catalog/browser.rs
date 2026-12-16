@@ -63,7 +63,7 @@ type Slot = Arc<Mutex<Option<Cached>>>;
 
 pub(super) struct RadioBrowser {
     mirrors: Mirrors,
-    cache: Mutex<VecDeque<(Query, Slot)>>,
+    cache: Arc<Mutex<VecDeque<(Query, Slot)>>>,
     requests: Semaphore,
 }
 
@@ -80,9 +80,33 @@ impl RadioBrowser {
     fn with_mirrors(mirrors: Mirrors) -> Self {
         Self {
             mirrors,
-            cache: Mutex::default(),
+            cache: Arc::default(),
             requests: Semaphore::new(4),
         }
+    }
+
+    // Run one sweeper while the cache is populated. Expiry on lookup alone
+    // leaves private search terms and coordinates behind on an idle server.
+    fn start_cache_cleanup(&self) {
+        let cache = Arc::downgrade(&self.cache);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Some(cache) = cache.upgrade() else { break };
+                let mut entries = cache.lock().await;
+                let now = Instant::now();
+                entries.retain(|(_, slot)| {
+                    // A caller may have acquired the slot but not locked it yet.
+                    Arc::strong_count(slot) > 1
+                        || slot
+                            .try_lock()
+                            .is_ok_and(|hit| hit.as_ref().is_some_and(|c| c.expires > now))
+                });
+                if entries.is_empty() {
+                    break;
+                }
+            }
+        });
     }
 
     // Coalesce identical misses, without blocking unrelated hits behind network I/O.
@@ -102,6 +126,9 @@ impl RadioBrowser {
                         .position(|(_, slot)| Arc::strong_count(slot) == 1)
                         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
                     cache.remove(idle);
+                }
+                if cache.is_empty() {
+                    self.start_cache_cleanup();
                 }
                 let slot = Slot::default();
                 cache.push_back((query, Arc::clone(&slot)));

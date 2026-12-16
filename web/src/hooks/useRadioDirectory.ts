@@ -1,4 +1,7 @@
-import { skipToken, useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  skipToken, useInfiniteQuery, useQueryClient,
+  type InfiniteData, type QueryKey, type UseInfiniteQueryResult,
+} from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { tacetClient } from "@/api/client";
 import type { RadioNearbyQuery, RadioPage, RadioStationsQuery } from "@/api/types";
@@ -16,13 +19,30 @@ const pageOptions = {
   },
 };
 
+// Both directory availability and the nearby shelf affect ordering. Hide
+// incompatible pages until a fresh request starts at offset zero.
+function useConsistentPages<T extends RadioPage & { level?: string }>(
+  queryKey: QueryKey, result: UseInfiniteQueryResult<InfiniteData<T>>,
+) {
+  const client = useQueryClient();
+  const pages = result.data?.pages;
+  const changed = pages?.some(page => page.directoryUnavailable !== pages[0].directoryUnavailable
+    || page.level !== pages[0].level);
+  useEffect(() => {
+    if (changed) void client.resetQueries({ queryKey, exact: true });
+  }, [changed, client, queryKey]);
+  return changed ? { ...result, data: undefined, hasNextPage: false } : result;
+}
+
 function useStations(params: RadioStationsQuery, enabled: boolean) {
-  return useInfiniteQuery({
+  const queryKey = queryKeys.radio.stations(params);
+  const stations = useInfiniteQuery({
     ...pageOptions,
-    queryKey: queryKeys.radio.stations(params),
+    queryKey,
     queryFn: ({ pageParam, signal }) => tacetClient.getRadioStations({ ...params, offset: pageParam, limit: 36 }, { signal }),
     enabled,
   });
+  return useConsistentPages(queryKey, stations);
 }
 
 export function useRadioDirectory(params: RadioStationsQuery) {
@@ -57,21 +77,14 @@ function nearbyParams({ center, countryCode, region }: Area): RadioNearbyQuery {
 }
 
 export function useRadioNearby(area: Area | null) {
-  const client = useQueryClient();
   const params = area && nearbyParams(area);
+  const queryKey = queryKeys.radio.nearby(params);
   const regional = useInfiniteQuery({
     ...pageOptions,
-    queryKey: queryKeys.radio.nearby(params),
+    queryKey,
     queryFn: params ? ({ pageParam, signal }) => tacetClient.getRadioNearby({
       ...params, offset: pageParam, limit: pageParam === 0 ? 6 : 36,
     }, { signal }) : skipToken,
   });
-  // A recovered live lookup may select a narrower shelf on a later page.
-  // Its offset is no longer meaningful: never append it or relabel older rows.
-  const pages = regional.data?.pages;
-  const changed = pages?.some(page => page.level !== pages[0].level);
-  useEffect(() => {
-    if (changed && area) void client.resetQueries({ queryKey: queryKeys.radio.nearby(nearbyParams(area)), exact: true });
-  }, [area, changed, client]);
-  return changed ? { ...regional, data: undefined, hasNextPage: false } : regional;
+  return useConsistentPages(queryKey, regional);
 }

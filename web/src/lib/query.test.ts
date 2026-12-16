@@ -10,14 +10,14 @@ import {
   QOBUZ_ALBUM_GC_TIME_MS,
   QOBUZ_ARTIST_GC_TIME_MS,
   QOBUZ_SEARCH_GC_TIME_MS,
-  QUERY_PERSIST_BUSTER,
+  QUERY_PERSIST_STORAGE_KEY,
   QUERY_PERSIST_MAX_AGE_MS,
   createQueryClient,
   createQueryPersister,
   invalidateLibraryQueries,
   invalidateQobuzLogout,
   queryKeys,
-  shouldPersistQuery,
+  queryPersistOptions,
   shouldRetryQuery,
 } from "./query";
 
@@ -88,7 +88,7 @@ describe("query config and helpers", () => {
     expect(QOBUZ_SEARCH_GC_TIME_MS).toBeGreaterThanOrEqual(QUERY_PERSIST_MAX_AGE_MS);
   });
 
-  it("persists and restores cached feeds across QueryClient instances while preserving dataUpdatedAt", async () => {
+  function memoryCache() {
     const map = new Map<string, string>();
     const storage: AsyncStorage<string> = {
       getItem: (key) => map.get(key) ?? null,
@@ -100,15 +100,35 @@ describe("query config and helpers", () => {
       },
     };
     const persister = createQueryPersister(storage);
-    const persistOpts = {
-      persister,
-      maxAge: QUERY_PERSIST_MAX_AGE_MS,
-      buster: QUERY_PERSIST_BUSTER,
-      dehydrateOptions: {
-        shouldDehydrateQuery: shouldPersistQuery,
-      },
-    };
+    return { map, persistOpts: { ...queryPersistOptions, persister } };
+  }
 
+  it.each([false, true])("keeps paused radio favorites out of restored sessions (legacy cache: %s)", async legacy => {
+    const { map, persistOpts } = memoryCache();
+    const writer = createQueryClient();
+    writer.getMutationCache().build(writer, { mutationKey: queryKeys.radio.favorite }, {
+      status: "pending", isPaused: true, submittedAt: Date.now(),
+      variables: { stationId: "private-station", favorite: true },
+      context: { favorites: [], recent: ["private-history"] },
+      data: undefined, error: null, failureCount: 0, failureReason: null,
+    });
+    expect(writer.isMutating({ mutationKey: queryKeys.radio.favorite })).toBe(1);
+    await persistQueryClientSave({
+      ...persistOpts, queryClient: writer,
+      ...(legacy ? { buster: "v1", dehydrateOptions: undefined } : {}),
+    });
+    const saved = map.get(QUERY_PERSIST_STORAGE_KEY)!;
+    expect(saved.includes("private-station")).toBe(legacy);
+    expect(saved.includes("private-history")).toBe(legacy);
+
+    const reader = createQueryClient();
+    await persistQueryClientRestore({ ...persistOpts, queryClient: reader });
+    expect(reader.isMutating({ mutationKey: queryKeys.radio.favorite })).toBe(0);
+    if (legacy) expect(map.has(QUERY_PERSIST_STORAGE_KEY)).toBe(false);
+  });
+
+  it("persists and restores cached feeds across QueryClient instances while preserving dataUpdatedAt", async () => {
+    const { persistOpts } = memoryCache();
     const updatedAt = Date.now() - 60_000;
     const writer = createQueryClient();
     writer.setQueryData(queryKeys.discover.feed([]), { connected: true, genres: [], shelves: [] }, { updatedAt });
@@ -142,7 +162,7 @@ describe("query config and helpers", () => {
 
     // Mismatched buster discards stale schema cleanly.
     const bumped = createQueryClient();
-    await persistQueryClientRestore({ ...persistOpts, buster: "v2", queryClient: bumped });
+    await persistQueryClientRestore({ ...persistOpts, buster: "different-version", queryClient: bumped });
     expect(bumped.getQueryData(queryKeys.discover.feed([]))).toBeUndefined();
   });
 });

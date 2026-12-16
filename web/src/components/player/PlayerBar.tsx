@@ -18,7 +18,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Slider } from "@/components/ui/slider";
 import type { BrowserPlayerController } from "@/hooks/useBrowserPlayer";
 import { usePlaybackClock } from "@/hooks/usePlaybackClock";
-import { radioStreamFormat } from "@/lib/internetRadio";
+import { radioStationId, radioStreamFormat } from "@/lib/internetRadio";
 import { getNowPlayingMetadata } from "@/lib/nowPlaying";
 import { localPlayerLabel } from "@/lib/platform";
 import { useAlbumHoverPrefetch, useArtistHoverPrefetch } from "@/lib/prefetch";
@@ -141,7 +141,7 @@ export const PlayerBar = memo(function PlayerBar({
   const positionSec = usePlaybackClock(activeZone, getClockOffsetMs);
   const { track, playing, buffering, hasZone, hasPlayable, shuffle, repeat } = getZonePlaybackFlags(activeZone);
   const { isRadio, artist, album, subtitle } = getNowPlayingMetadata(track);
-  const stationId = isRadio && track ? track.externalId || track.id.replace(/^radio:/, "") : null;
+  const stationId = radioStationId(track);
   const radioHeart = stationId && track ? <RadioHeart key={stationId} stationId={stationId} name={track.title} /> : null;
 
   const trackAlbumPrefetch = useAlbumHoverPrefetch(track?.albumId);

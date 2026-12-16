@@ -205,6 +205,24 @@ async fn oversized_lookup_is_rejected_even_if_json_is_valid() {
     calls.try_recv().unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_cache_releases_private_queries_including_abandoned_misses() {
+    let browser = RadioBrowser::for_test(String::new());
+    let nearby = Query::Nearby(12.34, -45.67, 50);
+    browser.cached(nearby, async { Ok(vec![]) }).await.unwrap();
+    let permits = browser.requests.acquire_many(4).await.unwrap();
+    assert_eq!(
+        browser
+            .cached(Query::Search("private".into()), async { Ok(vec![]) })
+            .await
+            .unwrap_err(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(permits);
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(browser.cache.lock().await.is_empty());
+}
+
 #[tokio::test]
 async fn errors_are_cached_briefly_not_treated_as_empty_results() {
     let (base, mut calls) = stub(|_| StatusCode::BAD_GATEWAY.into_response()).await;

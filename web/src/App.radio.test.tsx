@@ -356,7 +356,7 @@ describe("Radio route", () => {
 
   it("replaces the selected zone's queue with a station only when Play is pressed", async () => {
     const track: Track = {
-      id: "radio:jazz-fm", source: "radio", title: "Jazz FM", artist: "", album: "", durationSec: 0,
+      id: "legacy-id", externalId: "jazz-fm", source: "radio", title: "Jazz FM", artist: "", album: "", durationSec: 0,
       mime: "audio/mpeg", ext: ".mp3",
     };
     const kitchen: ZoneSnapshot = { ...makeZone("uuid:kitchen", "Kitchen"), state: "playing", currentTrack: track };
@@ -688,6 +688,40 @@ describe("Radio Browser", () => {
     await waitForText("Saved station");
     await act(() => stationButton("Remove Saved station from favorites").click());
     await waitForText("No stations match");
+  });
+
+  it.each([true, false])("restarts live search pagination when directoryUnavailable becomes %s", async directoryUnavailable => {
+    vi.spyOn(tacetClient, "getRadioHome").mockResolvedValue(home);
+    const rows = Array.from({ length: 36 }, (_, i) => directoryStation(i, `Station ${i}`));
+    const request = vi.spyOn(tacetClient, "getRadioStations")
+      .mockResolvedValueOnce(page([folk])) // local search before debounce
+      .mockResolvedValueOnce(page(rows, { total: 37, directoryUnavailable: !directoryUnavailable }))
+      .mockResolvedValueOnce(page([rows[35]], { offset: 36, total: 37, directoryUnavailable }))
+      .mockResolvedValue(page([jazz, rows[35]], { directoryUnavailable }));
+    await render("/radio");
+    await waitForText("Jazz FM");
+    await act(() => setFilter("Station"));
+    await waitForText("36 of 37 stations");
+    await act(() => button("Show more stations").click());
+    await vi.waitFor(() => expect(plays()).toEqual(["Play Jazz FM", "Play Station 35"]));
+    expect(request.mock.calls.filter(([p]) => p?.includeDirectory).map(([p]) => p?.offset)).toEqual([0, 36, 0]);
+    expect(stage().textContent?.includes("Radio Browser is unavailable")).toBe(directoryUnavailable);
+  });
+
+  it.each([true, false])("restarts same-level nearby pagination when directoryUnavailable becomes %s", async directoryUnavailable => {
+    saveArea(readGeoIp({ country_code: "CA" }));
+    vi.spyOn(tacetClient, "getRadioHome").mockResolvedValue(home);
+    const rows = Array.from({ length: 6 }, (_, i) => directoryStation(i, `Station ${i}`));
+    const request = vi.spyOn(tacetClient, "getRadioNearby")
+      .mockResolvedValueOnce({ ...page(rows, { limit: 6, total: 7, directoryUnavailable: !directoryUnavailable }), level: "country" })
+      .mockResolvedValueOnce({ ...page([rows[5]], { offset: 6, total: 7, directoryUnavailable }), level: "country" })
+      .mockResolvedValue({ ...page([jazz, rows[5]], { limit: 6, directoryUnavailable }), level: "country" });
+    await render("/radio");
+    await waitForText("Station 0");
+    await act(() => button("See more").click());
+    await vi.waitFor(() => expect(plays()).toEqual(["Play Jazz FM", "Play Station 5"]));
+    expect(request.mock.calls.map(([params]) => params.offset)).toEqual([0, 6, 0]);
+    expect(stage().textContent?.includes("Radio Browser is unavailable")).toBe(directoryUnavailable);
   });
 
   it("restarts nearby pagination when the directory recovers with a different shelf", async () => {

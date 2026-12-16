@@ -30,9 +30,9 @@ The web app requests local matches immediately. After **300 ms** without typing,
 
 The server ranks stations within 80 km, preferring consistent catalog coordinates over directory pins. Distance comes first, then votes and clicks for ties. Even one match is enough. Otherwise the server tries the supplied region, then country. Label the shelf using the returned `level` (`nearby`, `region`, `country` or `none`) and optional `maxDistanceKm`. Locations are approximate.
 
-Both `/stations` and `/nearby` default to `includeDirectory=false`, `offset=0` and `limit=36` (1–100). Advance `offset` by the number of stations returned until reaching `total`, the matching count before pagination. If the nearby `level` changes between pages, restart from offset zero instead of mixing areas. Live results are bounded samples. If a live lookup fails, `directoryUnavailable` flags the partial result. If the catalog is down, `/home` returns 502 or 504, but saved and opt-in live results remain available.
+Both `/stations` and `/nearby` default to `includeDirectory=false`, `offset=0` and `limit=36` (1–100). Advance `offset` by the number of stations returned until reaching `total`, the matching count before pagination. If `directoryUnavailable` or the nearby `level` changes between pages, restart from offset zero to avoid skipping or repeating stations. Live results are bounded samples. If a live lookup fails, `directoryUnavailable` flags the partial result. If the catalog is down, `/home` returns 502 or 504, but saved and opt-in live results remain available.
 
-Do not persist search queries or nearby coordinates. Directory requests are cached briefly in server memory. Reverse proxies should avoid logging query strings.
+Do not persist search queries or nearby coordinates. The server caches directory requests in memory for up to five minutes and clears expired entries every five seconds, even when idle. Reverse proxies should avoid logging query strings.
 
 ## Library and playback
 

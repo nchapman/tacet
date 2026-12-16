@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { useRadioLibrary } from "@/hooks/useRadioLibrary";
+import { radioStationId } from "@/lib/internetRadio";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 
 function useEditionDay() {
@@ -82,8 +83,7 @@ export function RadioView({ activeZone, onPlay }: {
   const buffering = activeZone?.state === "buffering";
   const controls: StationControls = {
     library, disabled: !activeZone || pendingId !== null, pendingId, buffering,
-    playingId: (buffering || activeZone?.state === "playing") && activeZone?.currentTrack?.id.startsWith("radio:")
-      ? activeZone.currentTrack.id.slice(6) : undefined,
+    playingId: buffering || activeZone?.state === "playing" ? radioStationId(activeZone?.currentTrack) : undefined,
     async play(stationId) {
       setPendingId(stationId);
       try { await onPlay({ type: "radio", stationId }); }

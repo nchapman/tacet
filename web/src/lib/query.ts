@@ -6,6 +6,7 @@ import {
   type PersistQueryClientOptions,
 } from "@tanstack/react-query-persist-client";
 import {
+  defaultShouldDehydrateMutation,
   defaultShouldDehydrateQuery,
   QueryClient,
   type Query,
@@ -15,7 +16,8 @@ import type { QobuzStatus, RadioNearbyQuery, RadioStationsQuery } from "@/api/ty
 import { TacetAPIError } from "@/api/client";
 
 export const QUERY_PERSIST_STORAGE_KEY = "tacet.queryCache";
-export const QUERY_PERSIST_BUSTER = "v1";
+// Discard v1 snapshots that may contain paused favorites and their private library context.
+export const QUERY_PERSIST_BUSTER = "v2";
 export const QUERY_PERSIST_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export const DEFAULT_STALE_TIME_MS = 30_000;
@@ -85,6 +87,8 @@ export const queryPersistOptions: Omit<PersistQueryClientOptions, "queryClient">
   buster: QUERY_PERSIST_BUSTER,
   dehydrateOptions: {
     shouldDehydrateQuery: shouldPersistQuery,
+    shouldDehydrateMutation: mutation =>
+      mutation.options.mutationKey?.[0] !== "radio" && defaultShouldDehydrateMutation(mutation),
   },
 };
 

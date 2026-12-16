@@ -10,6 +10,11 @@ export function isInternetRadio(track?: Track | null): boolean {
   return track?.source?.toLowerCase() === "radio" || track?.provider?.toLowerCase() === "radio";
 }
 
+export function radioStationId(track?: Track | null): string | undefined {
+  if (!track || !isInternetRadio(track)) return undefined;
+  return track.externalId || track.id.replace(/^radio:/, "");
+}
+
 /** The API exposes the selected relay MIME, not a probed codec or bitrate. */
 export function radioStreamFormat(track: Track): string {
   switch (track.mime?.split(";", 1)[0].trim().toLowerCase()) {
