@@ -4,18 +4,18 @@ use crate::cache::{Cache, CacheOptions, Ttl};
 const COLLECTIONS: &str = r#"{"schema_version":1,"collections":[{"id":"jazz","name":"Jazz","description":"Jazz picks","station_ids":["test-fm"]}]}"#;
 
 #[test]
-fn embedded_metadata_matches_the_published_v0_5_0_assets() {
+fn embedded_metadata_matches_the_published_20261216_0_assets() {
     use flate2::read::GzDecoder;
     use sha2::{Digest, Sha256};
     use std::io::Read;
     for (gzip, expected) in [
         (
             include_bytes!("../baked/catalog.json.gz").as_slice(),
-            "9a6dc990c7d722c22f7045b9c9079b2194b034738bb5cb1fcbb28c924f65d67d",
+            "322c93ae9ddcdeb2bd45163eda603fc6fa6ae5beb6671339bdedec5e4facdf6d",
         ),
         (
             include_bytes!("../baked/collections.json.gz").as_slice(),
-            "f309139a50be7957a5c766c0586c3dd8efdda3849b0ee8c915ec7efb859906a4",
+            "c81d81ed157a2d36a7f714137616561df87f67b05c0c0ab20f9918460795b599",
         ),
     ] {
         let mut bytes = Vec::new();
@@ -86,7 +86,7 @@ async fn first_launch_serves_baked_stations_and_collections_without_github() {
     let state = seeded(Router::new(), &store).await;
     let radio = &state.radio_catalog;
     let index = radio.load().await.unwrap();
-    assert_eq!(index.records.len(), 4063);
+    assert_eq!(index.records.len(), 4058);
     assert_eq!(index.collections.len(), 22);
     let station = radio.resolve_station("cbc-music-atlantic").await.unwrap();
     assert!(station.track.artwork_url.is_empty());

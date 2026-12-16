@@ -24,7 +24,7 @@ Only local releases include station artwork. The server checks each requested PN
 
 ### Updating the embedded edition
 
-The checked-in assets under `src/api/radio_catalog/baked/` come from [v0.5.0](https://github.com/nchapman/tacet-radio/releases/tag/v0.5.0). To update the pin, download `catalog.json` and `collections.json` from the same tagged release, verify their SHA-256 digests against GitHub's release asset metadata, then run the following from the repo root with `RELEASE` pointing to the verified directory:
+The checked-in assets under `src/api/radio_catalog/baked/` come from [20261216.0](https://github.com/nchapman/tacet-radio/releases/tag/20261216.0). To update the pin, download `catalog.json` and `collections.json` from the same tagged release, verify their SHA-256 digests against GitHub's release asset metadata, then run the following from the repo root with `RELEASE` pointing to the verified directory:
 
 ```sh
 for f in catalog.json collections.json; do
