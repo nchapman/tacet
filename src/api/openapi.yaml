@@ -74,11 +74,14 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/devices/hidden:
     get:
-      summary: List hidden devices (host-only recovery)
+      summary: List hidden devices (recovery)
       description: >
-        Returns device settings for every device flagged hidden, so the host UI can
-        un-hide a device it filtered out of the zone listings. Rejected (403) for
-        non-loopback peers so a remote client cannot enumerate hidden devices.
+        Returns device settings for every device flagged hidden, so any viewer's UI can
+        un-hide a device it filtered out of the zone listings. Hiding is LAN-writable
+        (any peer may hide a device), so this recovery list is readable by every peer;
+        hidden devices stay absent from the zone listings and reject control either way.
+        Hidden private devices are withheld from non-host peers (private devices are
+        host-managed end to end), so the host always sees more rows than a remote viewer.
       responses:
         "200":
           description: Hidden device settings
@@ -87,7 +90,6 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/HiddenDevice" }
-        "403": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/devices/{id}:
     patch:
       summary: Update a device's management settings by stable device identity
@@ -95,9 +97,15 @@ paths:
         Partial update of per-device settings (hide, private, name/icon overrides,
         preferred quality). `{id}` is the snapshot `deviceIdentity`, which is stable
         across zone-projection swaps. Name/icon/quality use `null` to clear an override.
-        The `hidden` and `private` flags are host-only: they may be changed only from a
-        loopback peer (the desktop webview or the host's own browser); a same-host reverse
-        proxy must not forward them (a forwarding header marks the peer as remote). A
+        `hidden` is LAN-writable list hygiene (hide from any viewer, unhide from the
+        recovery list). `private` is the one real access-control boundary and stays
+        host-only: it may be changed only from a loopback peer (the desktop webview or
+        the host's own browser); a same-host reverse proxy must not forward it (a
+        forwarding header marks the peer as remote), and a patch bundling `private`
+        with any other field is rejected whole. A private device is host-managed end
+        to end: a remote peer may not toggle `hidden` on it either. A remote peer may
+        PATCH a hidden (non-private) device only when `hidden` is the sole field (the
+        Unhide action); every other field of a hidden device remains host-only. A
         changed preferred quality is applied to every live projection of the device
         immediately, and `null` reverts live zones to the default (`original`).
       parameters:
@@ -118,10 +126,14 @@ paths:
               schema: { $ref: "#/components/schemas/DeviceSettings" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "403":
-          description: Hide/private flag change attempted from a non-host peer
+          description: >
+            Private flag change, or visibility change on a private device, attempted
+            from a non-host peer
           $ref: "#/components/responses/ErrorResponse"
         "404":
-          description: Target device is hidden and the peer is not the host
+          description: >
+            Target device is hidden and the request is from a non-host peer and touches
+            more than the `hidden` flag
           $ref: "#/components/responses/ErrorResponse"
         "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/events:
@@ -2228,8 +2240,8 @@ components:
       additionalProperties: false
       description: Partial device-settings update. Omit a field to leave it; `null` clears name/icon/quality.
       properties:
-        hidden: { type: boolean }
-        private: { type: boolean }
+        hidden: { type: boolean, description: "LAN-writable list hygiene (hide/unhide)" }
+        private: { type: boolean, description: "Host-only — the control boundary" }
         name: { type: [string, "null"] }
         icon:
           type: [string, "null"]

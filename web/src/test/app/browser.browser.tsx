@@ -208,3 +208,39 @@ describe("responsive layouts", () => {
     await page.viewport(1280, 800);
   });
 });
+
+describe("device visibility", () => {
+  it("hides and unhides a speaker straight from the device list", async () => {
+    const kitchen = zone({
+      zoneId: "uuid:kitchen",
+      deviceIdentity: "uuid:kitchen",
+      private: false,
+      renderer: {
+        id: "uuid:kitchen", kind: "cast", name: "Kitchen Cast", location: "", host: "",
+        hasVolume: true, supportsSetNext: false, supportsSeek: true, supportsEvents: true, sinkProtocols: [],
+      },
+    });
+    const app = await mountApp("/settings", { zones: [zone(), kitchen] });
+
+    // The row carries a direct hide action — no edit dialog needed.
+    const hideButton = page.getByRole("button", { name: "Hide Kitchen Cast" });
+    await expect.element(hideButton).toBeVisible();
+    await userEvent.click(hideButton);
+
+    // The server re-emits zones.updated: the row leaves the list and the
+    // recovery list picks the device up.
+    await app.vi.waitFor(() => {
+      expect(page.getByRole("button", { name: "Hide Kitchen Cast" }).elements()).toHaveLength(0);
+    });
+    await expect.element(page.getByText("Hidden devices (1)")).toBeVisible();
+
+    // Unhide brings the speaker back to the list.
+    await userEvent.click(page.getByRole("button", { name: "Unhide" }));
+    await app.vi.waitFor(() => {
+      expect(page.getByRole("button", { name: "Edit Kitchen Cast" }).elements()).toHaveLength(1);
+    });
+    await app.vi.waitFor(() => {
+      expect(page.getByText("Hidden devices (1)").elements()).toHaveLength(0);
+    });
+  });
+});

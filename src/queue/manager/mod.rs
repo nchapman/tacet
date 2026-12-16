@@ -297,8 +297,8 @@ impl Manager {
     }
 
     /// All devices flagged hidden, from the authoritative settings cache. Used by the
-    /// host-only recovery endpoint so a device can be un-hidden from the UI (hidden
-    /// devices are otherwise filtered out of every zone listing).
+    /// recovery endpoint so a device can be un-hidden from the UI (hidden devices are
+    /// otherwise filtered out of every zone listing).
     pub fn list_hidden_device_settings(&self) -> Vec<DeviceSettings> {
         self.device_settings
             .read()

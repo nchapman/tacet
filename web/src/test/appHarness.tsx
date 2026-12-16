@@ -106,6 +106,15 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
   let activeZone = initialZone;
   let revision = initialZone.revision;
   let connectedZone = activeZone;
+  // Device-list fixture: every known zone stays in `fixtureZones`; hidden device
+  // ids are filtered out of the visible list (mirroring the server's visibility
+  // filtering), and hide/unhide patches re-emit zones.updated. Without explicit
+  // fixture zones the live player zone is the only entry.
+  let fixtureZones: ZoneSnapshot[] | null = options.zones ? options.zones.map((z) => ({ ...z })) : null;
+  const deviceKey = (z: ZoneSnapshot) => z.deviceIdentity ?? z.zoneId;
+  const hiddenDeviceIds = new Set<string>();
+  const hiddenDevices: Array<{ id: string; name: string | null; displayName: string; hidden: boolean; private: boolean }> = [];
+  const currentZones = () => (fixtureZones ?? [connectedZone]).filter((z) => !hiddenDeviceIds.has(deviceKey(z)));
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];
   let failNextRequest: ((body: unknown) => unknown) | null = null;
   const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -133,9 +142,41 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
       failNextRequest = null;
       return response(failure(body), 503);
     }
-    if (method === "GET" && path === "/api/v1/zones") return response({ zones: options.zones ?? [connectedZone] });
+    if (method === "GET" && path === "/api/v1/zones") return response({ zones: currentZones() });
     if (method === "GET" && path === "/api/v1/zones/connect") return response({ savedRenderers: [] });
-    if (method === "GET" && path === "/api/v1/devices/hidden") return response([]);
+    if (method === "GET" && path === "/api/v1/devices/hidden") return response(hiddenDevices);
+    if (method === "PATCH" && /^\/api\/v1\/devices\/[^/]+$/.test(path)) {
+      const id = decodeURIComponent(path.slice("/api/v1/devices/".length));
+      const all = fixtureZones ?? [connectedZone];
+      const target = id === "hidden" ? undefined : all.find((z) => deviceKey(z) === id);
+      if (!target) throw new Error(`Unknown device ${id}`);
+      if (body.hidden === true) {
+        hiddenDeviceIds.add(id);
+        hiddenDevices.push({
+          id,
+          name: target.nameOverride ?? null,
+          displayName: target.nameOverride ?? target.renderer.name ?? id,
+          hidden: true,
+          private: target.private ?? false,
+        });
+      } else if (body.hidden === false) {
+        if (!hiddenDeviceIds.delete(id)) throw new Error(`Device ${id} is not hidden`);
+        const at = hiddenDevices.findIndex((d) => d.id === id);
+        if (at >= 0) hiddenDevices.splice(at, 1);
+      } else {
+        throw new Error(`Unhandled device patch ${JSON.stringify(body)}`);
+      }
+      // The real server re-emits the visibility-filtered zone list after a flag change.
+      stream().emit("zones.updated", { zones: currentZones() });
+      return response({
+        id,
+        hidden: body.hidden === true,
+        private: target.private ?? false,
+        name: target.nameOverride ?? null,
+        lastSeen: 0,
+        updatedAt: 0,
+      });
+    }
     if (method === "GET" && path === "/api/v1/info") return response({ name: "Test server", version: "test",
       apiVersion: 1, capabilities: { localLibrary: true, qobuz: true, gena: false } });
     if (method === "GET" && path === "/api/v1/settings") return response(settings);
@@ -359,7 +400,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
   await vi.waitFor(() => {
     const stream = FakeEventSource.streams.find(item => item.url.includes("/api/v1/events") && !item.closed);
     if (!stream) throw new Error("Server connection not established");
-    stream.emit("snapshot", { zones: options.zones ?? [connectedZone], settings, qobuz, library,
+    stream.emit("snapshot", { zones: currentZones(), settings, qobuz, library,
       serverTime: new Date().toISOString(), groups: [] });
     stream.open();
   });

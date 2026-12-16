@@ -286,6 +286,38 @@ fn null_clears<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>
     Option::<String>::deserialize(d).map(Some)
 }
 
+/// Host-only gates for device-settings writes, evaluated before any mutation:
+/// - `private` changes are host-only (the access-control boundary); a patch
+///   bundling private with anything else is rejected whole (fail closed) rather
+///   than half-applied — a remote peer that could flip it would defeat private
+///   by simply un-privating a device first.
+/// - visibility toggles on a PRIVATE device are host-only too: private devices
+///   are host-managed end to end, and hiding one would deny control even to the
+///   host, undermining what `private` protects.
+fn device_flag_gates(
+    req: &UpdateDeviceRequest,
+    settings: &DeviceSettings,
+    local: bool,
+) -> Result<(), ApiError> {
+    if req.private.is_some() && !local {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DEVICE_FLAGS_LOCAL_ONLY",
+            "private can only be changed from the host machine".to_string(),
+            false,
+        ));
+    }
+    if req.hidden.is_some() && settings.private && !local {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DEVICE_FLAGS_LOCAL_ONLY",
+            "this device is private; only the host machine can change its visibility".to_string(),
+            false,
+        ));
+    }
+    Ok(())
+}
+
 /// Update a device's management settings by stable device identity. All fields are
 /// optional (partial update). Persists to `device_settings` and refreshes zone lists.
 pub async fn update_device(
@@ -302,36 +334,38 @@ pub async fn update_device(
     let quality_changed = req.audio_quality.is_some();
     let local = super::peer_is_local(connect.0.ip(), &headers);
 
-    // Hidden devices are unreachable to non-local peers everywhere else (the zone
-    // guard 404s them); this endpoint sits outside that guard, so mirror it —
-    // otherwise a remote peer could mutate or probe a hidden device's settings by
-    // identity even though it cannot see or control the zone. The host keeps access
-    // so it can un-hide (via the recovery list).
-    if !local && st.manager.device_hidden(&device_id) {
-        return Err(ApiError::not_found(
-            "DEVICE_NOT_FOUND",
-            format!("device {device_id:?} not found"),
-        ));
-    }
-
-    // Visibility/privacy flags are the mechanism that hides a device or locks control
-    // to its host, so only the host itself may toggle them; a remote peer that could
-    // write them would defeat `private` by simply un-privating the device first. Name,
-    // icon and quality stay LAN-writable (they carry no security meaning).
-    let touches_flags = req.hidden.is_some() || req.private.is_some();
-    if touches_flags && !local {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "DEVICE_FLAGS_LOCAL_ONLY",
-            "hide/private can only be changed from the host machine".to_string(),
-            false,
-        ));
-    }
-
+    // Current settings first: the gates below need to know whether the device is
+    // already private/hidden, and the patch below needs the row to modify.
     let mut settings = st
         .manager
         .get_device_settings(&device_id)
         .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
+
+    // `hidden` is NOT a control boundary for ordinary devices — hiding never grants
+    // or revokes control of a non-private device — so it is LAN-writable list
+    // hygiene (hide from any viewer, unhide from the recovery list).
+    device_flag_gates(&req, &settings, local)?;
+
+    // Hidden devices are unreachable to non-local peers everywhere else (the zone
+    // guard 404s them); this endpoint sits outside that guard, so mirror it — with
+    // one exception: the hide toggle itself is LAN-writable (for non-private
+    // devices), so a remote peer may PATCH a hidden device only when `hidden` is
+    // the SOLE field (the recovery list's Unhide action). Everything else about a
+    // hidden device stays host-only, so remote peers still cannot mutate or probe
+    // its settings by identity.
+    if !local && settings.hidden {
+        let hidden_only = req.hidden.is_some()
+            && req.private.is_none()
+            && req.name.is_none()
+            && req.icon.is_none()
+            && req.audio_quality.is_none();
+        if !hidden_only {
+            return Err(ApiError::not_found(
+                "DEVICE_NOT_FOUND",
+                format!("device {device_id:?} not found"),
+            ));
+        }
+    }
 
     if let Some(hidden) = req.hidden {
         if hidden && let Some(name) = st.manager.live_device_names().remove(&device_id) {
@@ -421,28 +455,27 @@ pub struct HiddenDevice {
     display_name: String,
 }
 
-/// Host-only recovery list of hidden devices so they can be un-hidden from the UI.
-/// Hidden devices are deliberately absent from every zone listing, so without this
-/// the only escape is a raw API call. Returns 403 to non-local peers, which also
-/// avoids confirming the existence of hidden devices to remote clients.
+/// Recovery list of hidden devices so they can be un-hidden from the UI. Hidden
+/// devices are deliberately absent from every zone listing, so without this the
+/// only escape is a raw API call. LAN-readable like the rest of list hygiene:
+/// hiding is LAN-writable (any peer can hide a device), so the set of hidden
+/// devices is no longer a secret, and every viewer must be able to unhide what
+/// they see here. Hidden PRIVATE devices are the exception — private devices are
+/// host-managed end to end (their visibility toggle is host-only too), so those
+/// rows are withheld from non-local peers: hiding a private device fully removes
+/// it from every remote view, zone listings included.
 pub async fn list_hidden_devices(
     State(st): State<Arc<AppState>>,
     connect: axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<HiddenDevice>>> {
-    if !super::peer_is_local(connect.0.ip(), &headers) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "DEVICE_FLAGS_LOCAL_ONLY",
-            "hidden devices are listed only to the host machine".to_string(),
-            false,
-        ));
-    }
+    let local = super::peer_is_local(connect.0.ip(), &headers);
     let live = st.manager.live_device_names();
     Ok(Json(
         st.manager
             .list_hidden_device_settings()
             .into_iter()
+            .filter(|s| local || !s.private)
             .map(|settings| {
                 let derived = live.get(&settings.id).or(settings.last_known_name.as_ref());
                 let display_name = crate::device_naming::effective_name(

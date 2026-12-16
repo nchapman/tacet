@@ -6,7 +6,7 @@ import type { HiddenDevice, ZoneSnapshot } from "@/api/types";
 import { DeviceEditDialog } from "@/components/settings/DeviceEditDialog";
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
-import { deviceIconComponent } from "@/lib/deviceIcons";
+import { deviceIconComponent, deviceKeyForZone } from "@/lib/deviceIcons";
 import { groupZonesByProtocol, type ProtocolGroup } from "@/lib/protocols";
 import { cn } from "@/lib/utils";
 
@@ -44,12 +44,12 @@ export function PlaybackDevicesSection({
   const [editing, setEditing] = useState<ZoneSnapshot | null>(null);
   const localSet = new Set(localZoneIds);
 
-  // Host-only recovery list: hidden devices are absent from `zones`, so fetch them
-  // separately and allow unhiding. Empty for non-host viewers (endpoint 403s).
-  // Re-fetch when the visible zone count changes so a device hidden during the
-  // session (not just before mount) surfaces here for recovery.
+  // Recovery list: hidden devices are absent from `zones`, so fetch them separately
+  // and allow unhiding — any viewer can hide or unhide (list hygiene, not a control
+  // boundary). Re-fetch when the visible zone count changes so a device hidden during
+  // the session (not just before mount) surfaces here for recovery.
   const [hidden, setHidden] = useState<HiddenDevice[]>([]);
-  const [hiddenError, setHiddenError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const visibleCount = zones.length;
   useEffect(() => {
     let alive = true;
@@ -57,20 +57,32 @@ export function PlaybackDevicesSection({
       .listHiddenDevices()
       .then((d) => alive && setHidden(d))
       .catch(() => {
-        /* non-host or offline: nothing to recover here */
+        /* offline: nothing to recover here */
       });
     return () => {
       alive = false;
     };
   }, [visibleCount]);
 
+  // Hide straight from the row — no edit dialog. The server re-emits zones.updated,
+  // so the row leaves the list on the next SSE frame and the recovery-list refetch
+  // (keyed off the zone count) picks it up.
+  const hide = async (zone: ZoneSnapshot) => {
+    setActionError(null);
+    try {
+      await tacetClient.updateDevice(deviceKeyForZone(zone), { hidden: true });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to hide device");
+    }
+  };
+
   const unhide = async (id: string) => {
-    setHiddenError(null);
+    setActionError(null);
     try {
       await tacetClient.updateDevice(id, { hidden: false });
       setHidden((prev) => prev.filter((d) => d.id !== id));
     } catch (err) {
-      setHiddenError(err instanceof Error ? err.message : "Failed to unhide device");
+      setActionError(err instanceof Error ? err.message : "Failed to unhide device");
     }
   };
   return (
@@ -152,7 +164,7 @@ export function PlaybackDevicesSection({
                                 {z.private ? (
                                   <span
                                     className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.05] px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground"
-                                    title="Private — control only from this machine (reads stay open)"
+                                    title="Private — control only from the host machine (reads stay open)"
                                   >
                                     <Lock className="h-2.5 w-2.5" />
                                     Private
@@ -176,6 +188,15 @@ export function PlaybackDevicesSection({
                             </span>
                             <button
                               type="button"
+                              onClick={() => hide(z)}
+                              aria-label={`Hide ${z.renderer.name}`}
+                              title="Hide from device lists"
+                              className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground cursor-pointer"
+                            >
+                              <EyeOff className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => setEditing(z)}
                               aria-label={`Edit ${z.renderer.name}`}
                               className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-white/10 hover:text-foreground cursor-pointer"
@@ -193,6 +214,11 @@ export function PlaybackDevicesSection({
           </div>
         )}
       </div>
+      {actionError ? (
+        <p className="mt-2 text-[11px] text-red-400" role="alert">
+          {actionError}
+        </p>
+      ) : null}
       {hidden.length > 0 ? (
         <div className="mt-3 border-t border-white/[0.06] pt-3">
           <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-white/60">
@@ -224,11 +250,6 @@ export function PlaybackDevicesSection({
               );
             })}
           </ul>
-          {hiddenError ? (
-            <p className="mt-1 text-[11px] text-red-400" role="alert">
-              {hiddenError}
-            </p>
-          ) : null}
         </div>
       ) : null}
       {editing ? (

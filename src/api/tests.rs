@@ -42,8 +42,9 @@ fn loopback_info() -> ConnectInfo<std::net::SocketAddr> {
     ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 51_001)))
 }
 
-/// Send from loopback. Device hide/private flags are host-only, so tests that set
-/// them must originate from the host peer just like the desktop webview does.
+/// Send from loopback. The `private` flag is host-only, so tests that set it must
+/// originate from the host peer just like the desktop webview does (`hidden` is
+/// LAN-writable, but loopback keeps host-side assertions unambiguous).
 pub(super) async fn send_loopback(app: &Router, method: Method, uri: &str, body: &str) -> Response {
     send_from(app, method, uri, body, loopback_info()).await
 }
@@ -624,56 +625,116 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
 }
 
 #[tokio::test]
-async fn remote_peer_cannot_change_device_flags() {
+async fn lan_peers_can_hide_and_unhide_ordinary_devices() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev, _token) = register_device(&app, "Flag Dev", "flag_1").await;
     let play = format!("/api/v1/zones/{zone_id}/transport/play");
+    let dev_uri = format!("/api/v1/devices/{dev}");
+    // Browsers are private by default; hide/unhide hygiene is exercised on the
+    // ordinary (non-private) path — private devices get their own test below.
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
 
-    // A remote peer cannot opt a device INTO private.
+    // Hide/unhide is list hygiene, writable from the LAN: a peer on any device can
+    // hide a speaker it doesn't want to see — and undo it.
     assert_eq!(
-        send(
-            &app,
-            Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
-            r#"{"private":true}"#
-        )
-        .await
-        .status(),
+        send(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#)
+            .await
+            .status(),
+        StatusCode::OK,
+        "a LAN peer must be able to hide a device"
+    );
+    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    assert!(
+        !listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["zoneId"] == zone_id),
+        "a remotely hidden zone must leave the list"
+    );
+    assert_eq!(
+        send(&app, Method::POST, &play, "").await.status(),
+        StatusCode::NOT_FOUND,
+        "hidden zones reject control for everyone"
+    );
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"hidden":false}"#)
+            .await
+            .status(),
+        StatusCode::OK,
+        "a LAN peer must be able to unhide a device"
+    );
+    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    assert!(
+        listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["zoneId"] == zone_id),
+        "unhiding must restore the zone"
+    );
+}
+
+#[tokio::test]
+async fn private_device_rules_stay_host_only() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev, _token) = register_device(&app, "Private Dev", "priv_1").await;
+    let play = format!("/api/v1/zones/{zone_id}/transport/play");
+    let dev_uri = format!("/api/v1/devices/{dev}");
+
+    // `private` is the one real access-control boundary, so it stays host-only:
+    // a remote peer can neither opt a device into it nor defeat it by opting out.
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"private":true}"#)
+            .await
+            .status(),
         StatusCode::FORBIDDEN,
         "remote must not set the private flag"
     );
-
-    // Host opts in; control is then remote-blocked.
     assert_eq!(
-        send_loopback(
-            &app,
-            Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
-            r#"{"private":true}"#,
-        )
-        .await
-        .status(),
+        send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":true}"#)
+            .await
+            .status(),
         StatusCode::OK,
     );
     assert_eq!(
         send(&app, Method::POST, &play, "").await.status(),
         StatusCode::FORBIDDEN,
     );
-
-    // The crux: a remote peer cannot DEFEAT private by opting back out.
+    // A private device is host-managed end to end: a remote peer cannot hide it
+    // either — hiding would deny control even to the host until someone unhides.
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "remote must not hide a private device"
+    );
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "remote must not clear the private flag"
+    );
+    // Bundling private with a LAN-writable field must not smuggle it through.
     assert_eq!(
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
-            r#"{"private":false}"#
+            &dev_uri,
+            r#"{"hidden":false,"private":false}"#
         )
         .await
         .status(),
         StatusCode::FORBIDDEN,
+        "a patch touching private is rejected whole for remote peers"
     );
     assert_eq!(
         send(&app, Method::POST, &play, "").await.status(),
@@ -681,12 +742,35 @@ async fn remote_peer_cannot_change_device_flags() {
         "private must survive a remote opt-out attempt"
     );
 
+    // Host hides its private device; only the host can bring it back.
+    assert_eq!(
+        send_loopback(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#)
+            .await
+            .status(),
+        StatusCode::OK,
+        "host may hide its own private device"
+    );
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"hidden":false}"#)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "remote must not unhide a private device"
+    );
+    assert_eq!(
+        send_loopback(&app, Method::PATCH, &dev_uri, r#"{"hidden":false}"#)
+            .await
+            .status(),
+        StatusCode::OK,
+        "host unhides its own private device"
+    );
+
     // Name/icon/quality carry no security meaning and stay LAN-writable.
     assert_eq!(
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &dev_uri,
             r#"{"name":"Renamed","icon":"tv"}"#,
         )
         .await
@@ -702,13 +786,6 @@ async fn loopback_behind_forwarding_proxy_counts_as_remote() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev, _token) = register_device(&app, "Proxy Dev", "proxy_1").await;
-    send_loopback(
-        &app,
-        Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
-        r#"{"private":true}"#,
-    )
-    .await;
 
     // A same-host reverse proxy (tailscale serve / nginx) reaches the backend from
     // 127.0.0.1, so loopback alone would wrongly treat its clients as local. The
@@ -730,6 +807,62 @@ async fn loopback_behind_forwarding_proxy_counts_as_remote() {
         resp.status(),
         StatusCode::FORBIDDEN,
         "proxied (X-Forwarded-For) loopback control of a private zone must be blocked"
+    );
+
+    // The same rule applies to flags: the proxied peer counts as remote, so
+    // `hidden` stays writable (list hygiene) while `private` does not. Run this
+    // on the ordinary (non-private) path — browsers are private by default, and
+    // hiding a private device is host-only by design.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":false}"#,
+    )
+    .await;
+    let proxied_patch = |body: String| {
+        let app = app.clone();
+        let uri = format!("/api/v1/devices/{dev}");
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "100.64.0.1")
+                    .extension(loopback_info())
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    assert_eq!(
+        proxied_patch(r#"{"hidden":true}"#.to_string()).await,
+        StatusCode::OK,
+        "a proxied peer is remote: hiding is still LAN-writable"
+    );
+    assert_eq!(
+        proxied_patch(r#"{"private":false}"#.to_string()).await,
+        StatusCode::FORBIDDEN,
+        "a proxied peer is remote: private stays host-only"
+    );
+
+    // With the device private again, the proxied (remote) peer also loses the
+    // visibility toggle: private devices are host-managed end to end.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":true}"#,
+    )
+    .await;
+    assert_eq!(
+        proxied_patch(r#"{"hidden":true}"#.to_string()).await,
+        StatusCode::FORBIDDEN,
+        "a proxied peer is remote: hiding a private device is host-only"
     );
 }
 
@@ -767,31 +900,21 @@ async fn panel_quality_change_applies_to_live_zone() {
 }
 
 #[tokio::test]
-async fn hidden_devices_are_listable_only_from_the_host() {
+async fn hidden_devices_are_listable_and_unhidable_from_any_lan_peer() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (_, dev, _) = register_device(&app, "Ghost", "ghost_1").await;
-    send_loopback(
-        &app,
-        Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
-        r#"{"hidden":true}"#,
-    )
-    .await;
+    let dev_uri = format!("/api/v1/devices/{dev}");
+    // Browsers are private by default; recovery-list unhiding is exercised on the
+    // ordinary (non-private) path.
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#).await;
 
-    // Remote peers cannot enumerate hidden devices (would confirm their existence).
-    assert_eq!(
-        send(&app, Method::GET, "/api/v1/devices/hidden", "")
-            .await
-            .status(),
-        StatusCode::FORBIDDEN,
-    );
-
-    // The host can, so it can recover from an accidental hide.
-    let hidden =
-        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    // Hiding is LAN-manageable, so the recovery list is LAN-readable too: any
+    // viewer can see hidden devices and unhide them from the settings panel.
+    let hidden = json_body(send(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
     let ids: Vec<&str> = hidden
         .as_array()
         .unwrap()
@@ -800,25 +923,28 @@ async fn hidden_devices_are_listable_only_from_the_host() {
         .collect();
     assert!(
         ids.contains(&dev.as_str()),
-        "host must see its hidden devices"
+        "every peer must see the hidden-device recovery list"
     );
-
     assert_eq!(hidden[0]["displayName"], "Ghost");
 
-    // Unhide -> no longer listed.
-    send_loopback(
-        &app,
-        Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
-        r#"{"hidden":false}"#,
-    )
-    .await;
-    let hidden =
-        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    // A remote peer can unhide — this is what the recovery list's Unhide action does.
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"hidden":false}"#)
+            .await
+            .status(),
+        StatusCode::OK,
+        "a LAN peer must be able to unhide from the recovery list"
+    );
+    let hidden = json_body(send(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
     assert!(
         hidden.as_array().unwrap().iter().all(|d| d["id"] != dev),
         "unhidden device must leave the list"
     );
+
+    // The host sees the same list, so host-side recovery still works too.
+    let hidden =
+        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    assert!(hidden.as_array().unwrap().is_empty());
 }
 
 async fn hidden_list(app: &Router) -> serde_json::Value {
@@ -969,12 +1095,55 @@ async fn patch_name_and_quality_apply_together_on_public_zone() {
 }
 
 #[tokio::test]
+async fn hidden_private_devices_stay_off_the_lan_recovery_list() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    // Browsers are private by default: this is the host's own locked-down player.
+    let (_, dev, _) = register_device(&app, "Private Ghost", "pghost_1").await;
+    let dev_uri = format!("/api/v1/devices/{dev}");
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#).await;
+
+    // Remote peers get nothing: a hidden private device must not resurface
+    // (identity, name, flags) on a LAN-readable list, matching the zone guard.
+    let hidden = json_body(send(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    assert!(
+        hidden.as_array().unwrap().iter().all(|d| d["id"] != dev),
+        "hidden private devices must stay off the remote recovery list"
+    );
+
+    // The host still sees it, and can bring it back.
+    let host_view =
+        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    assert!(
+        host_view.as_array().unwrap().iter().any(|d| d["id"] == dev),
+        "host must see hidden private devices"
+    );
+    assert_eq!(
+        send_loopback(&app, Method::PATCH, &dev_uri, r#"{"hidden":false}"#)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn hidden_device_unreachable_via_patch_for_remote() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (_, dev, _) = register_device(&app, "Sneaky", "sneaky_1").await;
+    // Browsers are private by default; a hidden PRIVATE device is host-managed end
+    // to end (403, not the settings mirror), so exercise the ordinary path here.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"private":false}"#,
+    )
+    .await;
     send_loopback(
         &app,
         Method::PATCH,
@@ -983,8 +1152,8 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
     )
     .await;
 
-    // A remote peer cannot mutate (or thereby probe) a hidden device: same 404 the
-    // zone guard gives for a hidden zone's control routes.
+    // A remote peer cannot mutate (or thereby probe) a hidden device beyond the
+    // hide toggle itself: same 404 the zone guard gives for a hidden zone's routes.
     assert_eq!(
         send(
             &app,
@@ -997,8 +1166,42 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
         StatusCode::NOT_FOUND,
         "remote PATCH of a hidden device must 404"
     );
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"hidden":false,"name":"Sneaky"}"#
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "bundling another field with the hide toggle must 404 for remote peers"
+    );
 
-    // The host can still reach it, which is how it unhides.
+    // The one write a remote peer MAY make to a hidden device is the hide toggle
+    // itself (the recovery list's Unhide action).
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/devices/{dev}"),
+            r#"{"hidden":false}"#
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+        "remote peers must be able to unhide"
+    );
+
+    // The host can still reach it too, which is how it unhides from the host side.
+    send_loopback(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/devices/{dev}"),
+        r#"{"hidden":true}"#,
+    )
+    .await;
     let un = send_loopback(
         &app,
         Method::PATCH,

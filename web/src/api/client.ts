@@ -461,7 +461,7 @@ export class TacetClient {
     );
   }
 
-  /** Host-only: list devices flagged hidden so they can be un-hidden from the UI. */
+  /** List devices flagged hidden so they can be un-hidden from the UI (any viewer). */
   listHiddenDevices(opts?: RequestOptions): Promise<HiddenDevice[]> {
     return this.request("/api/v1/devices/hidden", { method: "GET" }, undefined, opts);
   }

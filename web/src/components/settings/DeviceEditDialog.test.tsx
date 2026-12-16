@@ -119,6 +119,16 @@ describe("DeviceEditDialog", () => {
     ).toBe("true");
   });
 
+  it("leaves hiding to the device list — no hide control in the panel", async () => {
+    // Hide/unhide is a direct list action (row eye-off button + recovery-list
+    // Unhide); the panel keeps only the host-only private boundary.
+    await render(<DeviceEditDialog zone={zone()} transcodeAvailable open onOpenChange={() => {}} />);
+    await act(flush);
+    expect(document.body.textContent).not.toContain("Hide this device");
+    expect(document.body.querySelector('[aria-label="Hide device"]')).toBeNull();
+    expect(document.body.querySelector('[aria-label="Private device"]')).toBeTruthy();
+  });
+
   it("sends ONLY the changed field: toggling private does not pin name or icon", async () => {
     let open = true;
     await render(

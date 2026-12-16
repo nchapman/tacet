@@ -43,8 +43,10 @@ interface DeviceEditDialogProps {
 
 /**
  * Single editor for a device's management settings: name, fixed icon picker,
- * hide, private, and per-device audio quality. Persists through
- * `PATCH /api/v1/devices/{id}` keyed by the stable device identity.
+ * private, and per-device audio quality. Persists through
+ * `PATCH /api/v1/devices/{id}` keyed by the stable device identity. Hiding is
+ * NOT here — it's a direct device-list action (row eye-off button + recovery
+ * list Unhide), so no dialog trip is needed to manage visibility.
  */
 export function DeviceEditDialog({
   zone,
@@ -65,7 +67,6 @@ export function DeviceEditDialog({
   const initialQuality = zone.audioQuality ?? "original";
   const [name, setName] = useState(initialName);
   const [icon, setIcon] = useState<string>(initialIcon);
-  const [hidden, setHidden] = useState(false);
   const [privateFlag, setPrivateFlag] = useState(initialPrivate);
   const [quality, setQuality] = useState<AudioQuality>(initialQuality);
   const [saving, setSaving] = useState(false);
@@ -96,7 +97,6 @@ export function DeviceEditDialog({
     if (!open) return;
     setName(zone.nameOverride ?? "");
     setIcon(zone.iconOverride ?? AUTO_ICON);
-    setHidden(false);
     setPrivateFlag(zone.private ?? false);
     setQuality(zone.audioQuality ?? "original");
     setError(null);
@@ -105,13 +105,13 @@ export function DeviceEditDialog({
   const save = async () => {
     // Send ONLY the fields the user actually changed: honors the partial-update
     // contract, never clobbers untouched settings, and only touches the host-only
-    // hide/private flags when the toggle was really flipped.
+    // private flag when the toggle was really flipped. Visibility (hidden) is a
+    // list-level action, never patched from here.
     const trimmed = name.trim();
     const patch: UpdateDeviceRequest = {};
     if (trimmed !== initialName.trim()) patch.name = trimmed || null;
     if (icon !== initialIcon) patch.icon = icon === AUTO_ICON ? null : icon;
     if (privateFlag !== initialPrivate) patch.private = privateFlag;
-    if (hidden) patch.hidden = true; // a listed zone is visible, so hiding is the only change
     if (quality !== initialQuality) patch.audioQuality = quality;
 
     if (Object.keys(patch).length === 0) {
@@ -261,19 +261,9 @@ export function DeviceEditDialog({
 
           <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2.5">
             <div className="min-w-0">
-              <div className="text-sm font-medium text-white">Hide this device</div>
-              <div className="text-xs text-muted-foreground">
-                Removed from every device list; hidden zones reject control.
-              </div>
-            </div>
-            <Switch checked={hidden} onCheckedChange={setHidden} aria-label="Hide device" />
-          </div>
-
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2.5">
-            <div className="min-w-0">
               <div className="text-sm font-medium text-white">Private</div>
               <div className="text-xs text-muted-foreground">
-                Allow control only from this machine (reads stay open).
+                Allow control only from the host machine (reads stay open).
               </div>
             </div>
             <Switch checked={privateFlag} onCheckedChange={setPrivateFlag} aria-label="Private device" />

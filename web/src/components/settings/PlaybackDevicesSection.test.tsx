@@ -213,7 +213,49 @@ describe("PlaybackDevicesSection", () => {
     expect(row?.textContent?.split(id)).toHaveLength(2); // ID appears once, as label or secondary text.
   });
 
-  it("lists host-hidden devices for recovery and unhides on demand", async () => {
+  it("hides a device straight from its row without opening the edit dialog", async () => {
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("uuid:spk", "Living Room")]}
+        discovering={false}
+        transcodeAvailable
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    const hide = container.querySelector<HTMLButtonElement>('[aria-label="Hide Living Room"]')!;
+    expect(hide).toBeTruthy();
+    await act(async () => {
+      hide.click();
+      await flush();
+    });
+    // Hiding is a direct list action — one PATCH, no dialog involved.
+    expect(updateDevice).toHaveBeenCalledWith("uuid:spk", { hidden: true });
+    expect(document.body.textContent).not.toContain("Edit device");
+  });
+
+  it("reports a failed hide instead of silently dropping the row", async () => {
+    updateDevice.mockRejectedValueOnce(new Error("server unavailable"));
+    await render(
+      <PlaybackDevicesSection
+        zones={[zone("uuid:spk", "Living Room")]}
+        discovering={false}
+        transcodeAvailable
+        onDiscover={() => {}}
+        onOpenConnect={() => {}}
+      />,
+    );
+    await act(flush);
+    const hide = container.querySelector<HTMLButtonElement>('[aria-label="Hide Living Room"]')!;
+    await act(async () => {
+      hide.click();
+      await flush();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("server unavailable");
+  });
+
+  it("lists hidden devices for recovery and unhides on demand", async () => {
     listHiddenDevices.mockResolvedValueOnce([{ id: "uuid:gone", name: "Garage", hidden: true }]);
     await render(
       <PlaybackDevicesSection

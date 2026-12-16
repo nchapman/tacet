@@ -92,11 +92,15 @@ survive protocol-projection swaps and reboots.
 - Discovery still runs (cheap, so it reappears if unhidden) but the zone is
   filtered at the snapshot boundary and gated at the control boundary by
   `device_settings(id).hidden`.
-- **Recovery is host-only:** since hidden devices vanish from every listing, a
+- **Recovery is LAN-visible:** since hidden devices vanish from every listing, a
   device could otherwise never be un-hidden from the UI. `GET
-  /api/v1/devices/hidden` returns the hidden rows **only to a loopback peer**
-  (403 otherwise, so it never confirms existence to remote clients); the
-  settings panel surfaces them with an **Unhide** action.
+  /api/v1/devices/hidden` returns the hidden rows **to every peer** — hiding is
+  LAN-writable (§5), so hidden devices are no longer a secret worth withholding,
+  and any viewer must be able to unhide what it sees. The settings panel
+  surfaces them with an **Unhide** action. (Hidden *private* devices are the
+  exception: private devices are host-managed (§5), so those rows are withheld
+  from non-host viewers entirely — hiding a private device removes it from
+  every remote view, and only the host can unhide it.)
 
 ## 5. Private
 
@@ -115,16 +119,27 @@ survive protocol-projection swaps and reboots.
   127.0.0.1, so raw loopback would wrongly treat its remote clients as local.
   The `peer_is_local` test therefore fails closed: a loopback peer carrying
   `X-Forwarded-For` / `Forwarded` is treated as **remote**.
-- **The flags protect themselves:** if any LAN peer could flip `private`/`hidden`
-  off, they could simply un-private a device and then control it — so changing
-  those two fields via `PATCH /api/v1/devices/{id}` is also restricted to the
-  host (`peer_is_local`), 403 otherwise. Name/icon/quality stay LAN-writable (no
-  security meaning). This is what makes `private` an actual boundary rather than
-  a hint for honest clients.
+- **The flags protect themselves — except `hidden`:** if any LAN peer could flip
+  `private` off, they could simply un-private a device and then control it, so
+  changing `private` via `PATCH /api/v1/devices/{id}` is restricted to the host
+  (`peer_is_local`), 403 otherwise — a patch bundling `private` with any other
+  field is rejected whole. This is what makes `private` an actual boundary
+  rather than a hint for honest clients. `hidden` is **not** a control boundary
+  for ordinary devices — hiding never grants or revokes control of a non-private
+  device (a non-private device is LAN-controllable regardless) — so hide/unhide
+  is LAN-writable list hygiene: any peer can hide a speaker it doesn't want to
+  see, and unhide it from the recovery list. A **private** device is the
+  exception: it is host-managed end to end, so a remote peer may not toggle its
+  visibility either — hiding it would deny control even to the host, which
+  would undermine what `private` protects. Name/icon/quality stay LAN-writable
+  too (no security meaning). A remote peer may PATCH a hidden (non-private)
+  device only when `hidden` is the sole field, so it still cannot mutate or
+  probe a hidden device's other settings.
 - **Caveat (accept for v1):** strict host-only also blocks your *own* phone/
-  laptop from managing or commanding that desktop player over Tailscale. That's
+  laptop from commanding that desktop player over Tailscale. That's
   correct per "same machine." A later "owner identity" concept could relax it;
   no such concept exists today (tacet is single-user LAN-trust — CORS/CSRF only).
+  Hiding is unaffected: it works from any viewer.
 
 ## 6. Naming (the actual network-ugly part)
 
@@ -180,17 +195,20 @@ startup restore resolve through the device id instead of zone id. The global
   directly: hidden targets are skipped and private targets only from the host,
   so the device endpoint cannot drive a private/hidden device's live state
   around the zone-route gate.
-  `hidden`/`private` are host-only (403 to remote peers, §5).
-- `GET /api/v1/devices/hidden` — host-only recovery list of hidden devices (§4).
+  `hidden` is LAN-writable (§5); `private` is host-only (403 to remote peers).
+- `GET /api/v1/devices/hidden` — recovery list of hidden devices, readable by
+  every peer (§4).
 
 ---
 
 ## 7b. Settings panel (unified UX)
 
-One **"Edit device"** panel per device (opened from the row's kebab/gear),
-holding all five together — name, icon, hide, private, quality. This is the
-single place `PATCH /api/v1/devices/{id}` is written from. Reuses the existing
-Settings section styling; not inline row editing.
+One **"Edit device"** panel per device (opened from the row's pencil button),
+holding name, icon, private and quality. Hiding is **not** in the panel: it's a
+direct row action (an eye-off button next to the pencil) so a device can be
+hidden — or unhidden from the recovery list — without opening anything. The
+panel and the row actions are the two writers of `PATCH
+/api/v1/devices/{id}`. Reuses the existing Settings section styling.
 
 ---
 
@@ -212,7 +230,8 @@ Settings section styling; not inline row editing.
 - **Private: opt-in**, default off — devices work as endpoints until the user
   marks a local player private.
 - **Icon: fixed picker** from the web icon lib (no uploads/custom assets).
-- **Rename/hide/private/quality: one "Edit device" panel**, not inline editing.
+- **Rename/private/quality: one "Edit device" panel**; hide/unhide is a direct
+  list action (row eye-off button + recovery-list Unhide), not panel-only.
 - **Quality: moves into `device_settings`** keyed by device identity (also fixes
   the zone-id keying bug); global `qobuz_max_quality` stays in `app_prefs`.
 - **Icon picker set:** `speaker / tv / desktop / laptop / phone / cast / home /
