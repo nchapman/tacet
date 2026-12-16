@@ -351,7 +351,10 @@ impl Manager {
             let had_external = zi.external_track.is_some();
             let prev_pos = zi.status.position;
             let prev_dur = zi.status.duration;
-            let device_idx = st.has_queue_index.then_some(st.queue_index);
+            let device_idx = st
+                .has_queue_index
+                .then_some(st.queue_index)
+                .and_then(|idx| server_queue_index(&zi, idx));
             let foreign = is_external_playback(
                 &zi,
                 &st.state,
@@ -815,6 +818,22 @@ fn sync_external_track(
     changed
 }
 
+// Ownership checks need the server item (notably for radio URLs without metadata).
+// Dirty-queue advance detection instead compares the raw device slot used at load time.
+fn server_queue_index(zi: &ZoneInner, device_index: i32) -> Option<i32> {
+    match zi.native_index_override {
+        None => Some(device_index),
+        Some(current) if device_index == current => Some(zi.current_index),
+        Some(_) => zi
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| zi.native_media.contains_key(&item.item_id))
+            .nth(usize::try_from(device_index).ok()?)
+            .map(|(i, _)| i as i32),
+    }
+}
+
 fn should_suppress_device_index(
     zi: &ZoneInner,
     st: &crate::upnp::TransportStatus,
@@ -834,7 +853,7 @@ fn is_manager_repeat_one(zi: &ZoneInner, ctrl: &Arc<dyn Controller>) -> bool {
 fn device_advanced_index(zi: &ZoneInner, st: &crate::upnp::TransportStatus) -> bool {
     st.has_queue_index
         && st.queue_index >= 0
-        && st.queue_index != zi.current_index
+        && st.queue_index != zi.native_index_override.unwrap_or(zi.current_index)
         && zi.last_command_at.elapsed() > Duration::from_secs(3)
 }
 
@@ -940,6 +959,7 @@ fn apply_poll_status(
 
 fn apply_reported_queue_index(zi: &mut ZoneInner, st: &crate::upnp::TransportStatus) -> bool {
     if zi.external_track.is_some()
+        || zi.native_queue_dirty
         || !st.has_queue_index
         || st.queue_index < 0
         || (st.queue_index as usize) >= zi.queue.len()
@@ -1124,6 +1144,7 @@ mod tests {
             next_preloaded: false,
             set_next_unsupported: false,
             native_queue_dirty: false,
+            native_index_override: None,
             native_quality_changed: false,
             native_media: Default::default(),
             user_stopped: false,

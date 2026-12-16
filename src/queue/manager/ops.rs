@@ -14,7 +14,7 @@ use super::shuffle::{FRESH_SHUFFLE_WINDOW_SECS, fresh_shuffle};
 use super::{Manager, Zone, current_item_pair, is_live_playback};
 use crate::queue::types::{
     AudioQuality, Item, PlaybackState, QueueError, RepeatMode, Result, VolumeEvent, ZoneSnapshot,
-    is_dsd_track, resolve_radio_quality,
+    check_radio_mime, is_dsd_track, normalize_mime, radio_lossy_container, resolve_radio_quality,
 };
 
 impl Manager {
@@ -75,6 +75,7 @@ impl Manager {
             zi.original_queue = items.clone();
             zi.queue = items;
             zi.native_media.clear();
+            zi.native_index_override = None;
             zi.current_index = start;
             zi.next_preloaded = false;
             zi.next_uri.clear();
@@ -611,6 +612,7 @@ impl Manager {
             zi.native_queue_dirty = false;
             zi.native_quality_changed = false;
             zi.native_media.clear();
+            zi.native_index_override = None;
             zi.status.state = "STOPPED".into();
             zi.status.position = Duration::ZERO;
             zi.status.duration = Duration::ZERO;
@@ -1191,6 +1193,16 @@ impl Manager {
         from_zone_id: &str,
         to_zone_id: &str,
     ) -> Result<(ZoneSnapshot, bool, bool)> {
+        self.transfer_with_radio_probe(from_zone_id, to_zone_id, |_, _| std::future::ready(None))
+            .await
+    }
+
+    pub(crate) async fn transfer_with_radio_probe<F: Future<Output = Option<u32>>>(
+        &self,
+        from_zone_id: &str,
+        to_zone_id: &str,
+        probe: impl Fn(String, String) -> F,
+    ) -> Result<(ZoneSnapshot, bool, bool)> {
         if from_zone_id == to_zone_id {
             return Err(QueueError::InvalidArgument(
                 "cannot transfer a zone to itself".into(),
@@ -1226,11 +1238,15 @@ impl Manager {
 
         // Capture the source state under its op lock; mutate nothing yet so a failure on the
         // target side leaves the source untouched.
-        let captured = {
+        let mut captured = {
             let _op = from.op_mu.lock().await;
             let zi = from.inner.lock().unwrap_or_else(|e| e.into_inner());
             Self::capture_transfer_source(&zi)
         }?;
+
+        // Only probe missing evidence if passthrough is impossible. Do network
+        // I/O outside both zone locks, then recheck the target under its lock.
+        captured.prepare_radio_transfer(&to, probe).await;
 
         // Install the copied queue on the target and start it. Never hold two zone op locks at
         // once so concurrent opposing transfers cannot deadlock.
@@ -1856,6 +1872,8 @@ impl Manager {
                 {
                     let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
                     zi.native_queue_dirty = installed.len() != queue_items.len();
+                    zi.native_index_override =
+                        zi.native_queue_dirty.then_some(native_cur_idx as i32);
                     zi.native_quality_changed = false;
                     zi.native_media = installed;
                 }
@@ -1874,6 +1892,7 @@ impl Manager {
         if ctrl.as_queue_controller().is_some() {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             zi.native_media.clear();
+            zi.native_index_override = Some(0);
             zi.native_queue_dirty = true;
         }
         self.finish_start_locked(zone_id, z, cur_item, &media_item, eff_q, true);
@@ -1949,6 +1968,37 @@ struct PrevTargetState {
     current_uri: String,
     status: crate::upnp::TransportStatus,
     position_updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl TransferCapture {
+    async fn prepare_radio_transfer<F: Future<Output = Option<u32>>>(
+        &mut self,
+        target: &Zone,
+        probe: impl Fn(String, String) -> F,
+    ) {
+        let (info, quality) = {
+            let zi = target.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (zi.ctrl.info(), zi.audio_quality)
+        };
+        for item in self.queue.iter_mut().filter(|item| item.track.is_live()) {
+            let track = &mut item.track;
+            if track.radio_bitrate_kbps.is_some()
+                || check_radio_mime(&info, &track.mime).is_ok()
+                || !radio_lossy_container(&info, quality).is_some_and(radio_transcode_available)
+            {
+                continue;
+            }
+            let rate = probe(track.external_id.clone(), normalize_mime(&track.mime)).await;
+            track.radio_bitrate_kbps = rate;
+            if let Some(original) = self
+                .original_queue
+                .iter_mut()
+                .find(|i| i.item_id == item.item_id)
+            {
+                original.track.radio_bitrate_kbps = rate;
+            }
+        }
+    }
 }
 
 fn check_transfer_radio(target: &Zone, queue: &[Item]) -> Result<()> {

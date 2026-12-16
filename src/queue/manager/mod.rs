@@ -26,8 +26,8 @@ use crate::upnp::{Controller, GenaClient, MediaItem, RendererInfo, TransportStat
 use super::types::{
     AudioQuality, Event, Item, ItemsEvent, PlaybackEvent, PlaybackState, QueueError, RepeatMode,
     Result, StreamMode, ZoneErrorEvent, ZoneErrorPayload, ZoneSnapshot, check_endpoint_mime,
-    desired_qobuz_format, is_dsd_track, resolve_radio_quality, resolve_track_quality,
-    transcoded_mime,
+    desired_qobuz_format, is_dsd_track, normalize_mime, resolve_radio_quality,
+    resolve_track_quality, transcoded_mime,
 };
 
 pub(super) struct ZoneInner {
@@ -48,6 +48,8 @@ pub(super) struct ZoneInner {
     pub(super) next_preloaded: bool,
     pub(super) set_next_unsupported: bool,
     pub(super) native_queue_dirty: bool,
+    // A partial native load or single-item fallback can start at a different device index.
+    pub(super) native_index_override: Option<i32>,
     // Rebuild on the next explicit load, without interrupting or overriding native playback.
     pub(super) native_quality_changed: bool,
     // Actual media installed on the native queue, keyed by the server's queue item ID.
@@ -629,6 +631,7 @@ impl Manager {
                         next_preloaded: false,
                         set_next_unsupported: !info.supports_set_next,
                         native_queue_dirty: false,
+                        native_index_override: None,
                         native_quality_changed: false,
                         native_media: HashMap::new(),
                         user_stopped: false,
@@ -1032,6 +1035,7 @@ impl Manager {
         &self,
         ctrl: &dyn Controller,
         track: &Track,
+        mime: &str,
         quality: AudioQuality,
         container: &str,
     ) -> String {
@@ -1043,7 +1047,7 @@ impl Manager {
             .remove(b'~');
         let id = percent_encoding::utf8_percent_encode(&track.external_id, PATH_SEGMENT);
         let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("mime", &track.mime);
+        query.append_pair("mime", mime);
         if quality.is_opus() {
             query
                 .append_pair("q", quality.as_str())
@@ -1074,11 +1078,12 @@ impl Manager {
                 requested_quality,
                 radio_transcode_available,
             )?;
+            let mime = normalize_mime(&track.mime);
             let transcoded = quality.is_opus();
             return Ok((
                 MediaItem {
                     id: track.id.clone(),
-                    url: self.radio_media_url(ctrl.as_ref(), track, quality, container),
+                    url: self.radio_media_url(ctrl.as_ref(), track, &mime, quality, container),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
@@ -1086,7 +1091,7 @@ impl Manager {
                     mime: if transcoded {
                         transcoded_mime(quality, container).into()
                     } else {
-                        track.mime.clone()
+                        mime
                     },
                     live: true,
                     transcoded,

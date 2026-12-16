@@ -191,6 +191,26 @@ impl RadioCatalog {
         probe_radio_bitrate(candidate.url.as_str(), candidate.mime).await
     }
 
+    async fn relay_candidates(&self, id: &str, mime: &str) -> ApiResult<Vec<stations::Candidate>> {
+        if directory::uuid(id).is_some() {
+            Ok(vec![self.directory.bound(id, mime).await?])
+        } else {
+            Ok(self.resolve_station(id).await?.candidates)
+        }
+    }
+
+    // A transfer keeps the queue's bound input format. Never use a published
+    // bitrate or probe a different format just to make the destination work.
+    pub(super) async fn transfer_bitrate(&self, id: String, mime: String) -> Option<u32> {
+        let candidate = self
+            .relay_candidates(&id, &mime)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|candidate| candidate.mime == mime && candidate.can_encode())?;
+        self.probe(&candidate).await
+    }
+
     pub(super) async fn queue_track(
         &self,
         station_id: &str,
@@ -236,11 +256,9 @@ impl RadioCatalog {
         {
             // A directory source has already been opened and inspected. Never
             // use a listed bitrate to trigger transcoding, even if ICY is absent.
-            track.radio_bitrate_kbps = if track.radio_directory_entry.is_some() {
-                candidate.facts.bitrate_kbps
-            } else {
-                self.probe(candidate).await
-            };
+            if track.radio_directory_entry.is_none() {
+                track.radio_bitrate_kbps = self.probe(candidate).await;
+            }
             if quality.lossy_bitrate_kbps().is_some_and(|target| {
                 track
                     .radio_bitrate_kbps
@@ -304,11 +322,7 @@ impl RadioCatalog {
         transcode: Option<RadioTranscode>,
         trace: Option<Trace>,
     ) -> ApiResult<Response> {
-        let candidates = if directory::uuid(station_id).is_some() {
-            vec![self.directory.bound(station_id, mime).await?]
-        } else {
-            self.resolve_station(station_id).await?.candidates
-        };
+        let candidates = self.relay_candidates(station_id, mime).await?;
         let mut matching = candidates
             .into_iter()
             .filter(|c| c.mime == mime && (transcode.is_none() || c.can_encode()))

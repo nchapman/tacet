@@ -284,6 +284,7 @@ pub fn sink_supports_mime(protocols: &[String], mime: &str) -> bool {
 }
 
 pub(crate) fn check_radio_mime(info: &RendererInfo, mime: &str) -> Result<()> {
+    let mime = normalize_mime(mime);
     if mime.starts_with("audio/")
         && (info.sink_protocols.is_empty()
             || info.sink_protocols.iter().any(|protocol| {
@@ -305,8 +306,12 @@ pub(crate) fn radio_lossy_container(
 ) -> Option<&'static str> {
     quality.lossy_bitrate_kbps()?;
     let container = lossy_container(info)?;
-    check_radio_mime(info, transcoded_mime(quality, container)).ok()?;
-    Some(container)
+    if check_radio_mime(info, transcoded_mime(quality, container)).is_ok() {
+        return Some(container);
+    }
+    // Song negotiation treats an AAC-only player as MP4-capable. Radio
+    // requires an exact output match; offer raw ADTS instead when advertised.
+    sink_supports_mime(&info.sink_protocols, "audio/aac").then_some("adts")
 }
 
 pub(crate) fn resolve_radio_quality(
@@ -316,7 +321,7 @@ pub(crate) fn resolve_radio_quality(
     available: impl FnOnce(&str) -> bool,
 ) -> Result<(AudioQuality, &'static str)> {
     if let Some(target) = requested.lossy_bitrate_kbps()
-        && track.mime != "audio/wav"
+        && normalize_mime(&track.mime) != "audio/wav"
         && track
             .radio_bitrate_kbps
             .is_some_and(|source| source > target)
@@ -533,6 +538,24 @@ pub struct Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_quality_normalizes_input_aliases_before_passthrough_or_encoding() {
+        let zone = RendererInfo {
+            sink_protocols: vec!["audio/mpeg".into(), "audio/aac".into(), "audio/wav".into()],
+            ..Default::default()
+        };
+        assert!(check_radio_mime(&zone, "Audio/MP3; charset=UTF-8").is_ok());
+        let track = Track {
+            mime: "audio/x-wav; rate=44100".into(),
+            radio_bitrate_kbps: Some(320),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_radio_quality(&track, &zone, AudioQuality::Opus96, |_| true).unwrap(),
+            (AudioQuality::Original, "")
+        );
+    }
 
     #[test]
     fn radio_quality_requires_strict_bitrate_and_exact_output_mime() {

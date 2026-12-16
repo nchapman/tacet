@@ -69,9 +69,13 @@ impl RadioCatalog {
                 mime: source.mime,
                 facts: inspected_facts(source),
             };
+            // Keep verified ICY evidence even at Original quality: a later
+            // transfer can require encoding on a different renderer.
+            let mut inspected = track.clone();
+            inspected.radio_bitrate_kbps = candidate.facts.bitrate_kbps;
             match self
                 .select_track(
-                    track.clone(),
+                    inspected,
                     std::slice::from_ref(&candidate),
                     renderer,
                     quality,

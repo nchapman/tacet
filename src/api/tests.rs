@@ -44,7 +44,7 @@ fn loopback_info() -> ConnectInfo<std::net::SocketAddr> {
 
 /// Send from loopback. Device hide/private flags are host-only, so tests that set
 /// them must originate from the host peer just like the desktop webview does.
-async fn send_loopback(app: &Router, method: Method, uri: &str, body: &str) -> Response {
+pub(super) async fn send_loopback(app: &Router, method: Method, uri: &str, body: &str) -> Response {
     send_from(app, method, uri, body, loopback_info()).await
 }
 

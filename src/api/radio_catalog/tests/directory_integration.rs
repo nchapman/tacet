@@ -127,6 +127,26 @@ async fn favorite_survives_a_cold_directory_and_listed_bitrate_never_authorizes_
 }
 
 #[tokio::test]
+async fn original_directory_playback_keeps_inspected_bitrate_for_later_transfer() {
+    let (app, mut state) = directory_app().await;
+    metadata(&app, Method::GET, "/api/v1/radio/directory?query=River").await;
+    drop(app);
+    let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
+    radio.test_inspect = Some(|_| {
+        Ok(RadioInspection {
+            kind: RadioRelayKind::Audio,
+            mime: "audio/mpeg",
+            bitrate_kbps: Some(160),
+        })
+    });
+    let track = radio
+        .queue_track(ID, &RendererInfo::default(), AudioQuality::Original)
+        .await
+        .unwrap();
+    assert_eq!(track.radio_bitrate_kbps, Some(160));
+}
+
+#[tokio::test]
 async fn inspection_reports_capacity_timeout_and_exhausted_sources_separately() {
     use std::io::{ErrorKind, Result};
     type Inspect = fn(&str) -> Result<RadioInspection>;

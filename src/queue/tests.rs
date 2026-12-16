@@ -308,6 +308,8 @@ impl crate::upnp::Controller for MockNative {
     }
     async fn status(&self) -> crate::upnp::Result<crate::upnp::TransportStatus> {
         Ok(crate::upnp::TransportStatus {
+            has_queue_index: true,
+            queue_index: 0,
             state: "PLAYING".into(),
             ..Default::default()
         })
@@ -383,12 +385,25 @@ async fn native_queue_controller_routing_and_fallback() {
     assert_eq!(mock.set_uri_calls.load(Ordering::SeqCst), 0);
 
     mock.fail_native.store(true, Ordering::SeqCst);
-    mgr.set_queue("upnp:mock_native", vec![tr], 0, true)
-        .await
-        .unwrap();
+    mgr.set_queue(
+        "upnp:mock_native",
+        vec![tr, test_track(2), test_track(3)],
+        1,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(mock.native_calls.load(Ordering::SeqCst), 2);
     assert_eq!(mock.set_uri_calls.load(Ordering::SeqCst), 1);
 
+    // Single-item fallback reports device index zero even when playing server item 1.
+    mgr.test_advance_listen("upnp:mock_native", std::time::Duration::from_secs(10));
+    mgr.test_poll_zone("upnp:mock_native").await;
+    assert_eq!(
+        mgr.zone_snapshot("upnp:mock_native").unwrap().current_index,
+        1
+    );
+    assert_eq!(mock.set_uri_calls.load(Ordering::SeqCst), 1);
     mgr.close();
 }
 
@@ -874,6 +889,65 @@ impl crate::upnp::QueueController for MockPollNative {
     async fn set_loop_mode(&self, _repeat: &str, _shuffle: bool) -> crate::upnp::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn native_queue_partial_load_advances_only_when_device_index_changes() {
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Direct,
+    );
+    let zone = "cast:partial";
+    let mock = Arc::new(MockPollNative {
+        info: crate::upnp::RendererInfo {
+            id: zone.into(),
+            kind: "cast".into(),
+            ..Default::default()
+        },
+        status: std::sync::Mutex::new(crate::upnp::TransportStatus {
+            state: "PLAYING".into(),
+            has_queue_index: true,
+            queue_index: 0,
+            ..Default::default()
+        }),
+    });
+    mgr.register_renderer(mock.clone());
+    let unresolved = Track {
+        id: "radio:missing".into(),
+        external_id: String::new(),
+        ..test_station()
+    };
+    let loaded = mgr
+        .set_queue(
+            zone,
+            vec![unresolved, test_track(2), test_station()],
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+    let z = mgr.get_zone(zone).unwrap();
+    let station_uri = {
+        let zi = z.inner.lock().unwrap();
+        assert!(zi.native_queue_dirty);
+        assert_eq!(zi.native_media.len(), 2);
+        zi.native_media[&loaded.queue[2].item_id].0.clone()
+    };
+    mgr.test_advance_listen(zone, std::time::Duration::from_secs(10));
+    mgr.test_poll_zone(zone).await;
+    assert_eq!(mgr.zone_snapshot(zone).unwrap().current_index, 1);
+
+    // Device index 1 now means the station, not the server's current item.
+    {
+        let mut status = mock.status.lock().unwrap();
+        status.queue_index = 1;
+        status.track_uri = station_uri;
+    }
+    mgr.test_poll_zone(zone).await;
+    assert_eq!(mgr.zone_snapshot(zone).unwrap().current_index, 2);
+    mgr.close();
 }
 
 #[tokio::test]
@@ -2324,8 +2398,12 @@ async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
     mgr.set_audio_quality(&r.zone_id, AudioQuality::Opus96)
         .await
         .unwrap();
+    let station = Track {
+        mime: "Audio/MP3; charset=UTF-8".into(),
+        ..test_station()
+    };
     let snap = mgr
-        .set_queue(&r.zone_id, vec![test_station()], 0, true)
+        .set_queue(&r.zone_id, vec![station], 0, true)
         .await
         .unwrap();
     assert_eq!(

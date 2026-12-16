@@ -699,6 +699,89 @@ async fn missing_ffmpeg_disables_only_hls_candidates() {
 }
 
 #[tokio::test]
+async fn original_radio_transfer_probes_the_bound_format_only_for_a_transcode_only_target() {
+    use crate::api::tests::{register_ack_player, send_loopback};
+    if !radio_transcode_available("adts") {
+        return;
+    }
+    let upstream = Router::new().route(
+        "/catalog.json",
+        get(|| async { FIXTURE.replace("UPSTREAM", "https://radio.example.com") }),
+    );
+    let (app, mut state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
+    drop(app);
+    let probes = Arc::new(AtomicUsize::new(0));
+    Arc::get_mut(&mut state).unwrap().radio_catalog.test_probe = Some(Box::new({
+        let probes = Arc::clone(&probes);
+        move |url, mime| {
+            assert_eq!(
+                (url, mime),
+                ("https://radio.example.com/stream", "audio/mpeg")
+            );
+            Some(if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                96
+            } else {
+                160
+            })
+        }
+    }));
+    let app = build_router(Arc::clone(&state));
+    let (src, _, source_ack) = register_ack_player(&app, &state.players, "Phone", "src").await;
+    let (dst, token, target_ack) = register_ack_player(&app, &state.players, "Desk", "dst").await;
+    state
+        .players
+        .update(
+            &dst,
+            &token,
+            crate::player::UpdateRequest {
+                codecs: Some(vec!["audio/aac".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .manager
+        .set_audio_quality(&dst, AudioQuality::Opus96)
+        .await
+        .unwrap();
+    let response = send_loopback(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/zones/{src}/queue"),
+        r#"{"source":{"type":"radio","stationId":"test-fm"}}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+    let source = state.manager.zone_snapshot(&src).unwrap();
+    assert_eq!(source.active_quality, Some(AudioQuality::Original));
+    assert_eq!(source.current_track.unwrap().radio_bitrate_kbps, None);
+    let path = format!("/api/v1/zones/{src}/transfer");
+    let body = format!(r#"{{"toZoneId":"{dst}"}}"#);
+    // Evidence at the ceiling cannot authorize encoding or mutate either zone.
+    let rejected = send_loopback(&app, Method::POST, &path, &body).await;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.manager.zone_snapshot(&src).unwrap().state,
+        crate::queue::PlaybackState::Playing
+    );
+    assert!(state.manager.zone_snapshot(&dst).unwrap().queue.is_empty());
+    let moved = send_loopback(&app, Method::POST, &path, &body).await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    let snapshot = state.manager.zone_snapshot(&dst).unwrap();
+    assert_eq!(snapshot.active_quality, Some(AudioQuality::Opus96));
+    assert_eq!(
+        snapshot.current_track.unwrap().radio_bitrate_kbps,
+        Some(160)
+    );
+    source_ack.abort();
+    target_ack.abort();
+}
+
+#[tokio::test]
 async fn radio_resolution_probes_only_one_eligible_source_and_ignores_station_bitrate() {
     let mut fixture = base_fixture();
     fixture["stations"][0]["streams"] = serde_json::json!([
