@@ -325,7 +325,7 @@ async fn start_background_workers(
     // build. Persisted same-day rows also survive restarts on their own.
     let warmups = Arc::new(tacet::warmup::WarmRegistry::new());
     tacet::home_warmup::register_home_shelves(&warmups, Arc::clone(state));
-    tacet::warmup::spawn(warmups);
+    tacet::warmup::spawn(warmups, state.shutdown.clone());
 
     // EXPERIMENT: TACET_PICK_LAB=1 compares daily-pick selection strategies offline.
     if std::env::var("TACET_PICK_LAB").as_deref() == Ok("1") {

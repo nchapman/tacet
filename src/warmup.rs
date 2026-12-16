@@ -16,6 +16,9 @@
 //! elapses the task warms anyway, so warm functions must be safe — and
 //! ideally idempotent — to run when their dependencies are not ready. Tasks
 //! run concurrently, one subtask each; register everything before [`spawn`].
+//! The runner stops when its shutdown token fires, and a panicking warm pass
+//! is contained and logged so one failure cannot silently end a task's
+//! schedule — the next trigger retries it.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -23,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Local;
+use tokio_util::sync::CancellationToken;
 
 /// Owned, spawnable future returned by a [`WarmTask`]'s warm function.
 pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -45,6 +49,9 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Cap on one sleep segment so system-clock adjustments (NTP, DST) correct
 /// themselves within the hour instead of drifting until the next trigger.
 const SLEEP_CHUNK: Duration = Duration::from_secs(3600);
+/// Floor on [`Schedule::Every`] intervals: a zero or tiny interval would
+/// busy-loop the runner, so clamp it to something sane.
+const MIN_EVERY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// One warmable data set: a name for logs, when it re-runs, the gate that
 /// says its dependencies are available, and the warm pass itself.
@@ -112,7 +119,11 @@ impl WarmRegistry {
 
 /// Spawn the runner: each registered task gets a subtask that warms at
 /// startup (after its ready gate, bounded) and then follows its schedule.
-pub fn spawn(registry: Arc<WarmRegistry>) -> tokio::task::JoinHandle<()> {
+/// Subtasks stop when `shutdown` fires.
+pub fn spawn(
+    registry: Arc<WarmRegistry>,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     let tasks: Vec<WarmTask> = registry
         .tasks
         .lock()
@@ -121,49 +132,87 @@ pub fn spawn(registry: Arc<WarmRegistry>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut running = Vec::with_capacity(tasks.len());
         for task in tasks {
-            running.push(tokio::spawn(run_task(task)));
+            running.push(tokio::spawn(run_task(task, shutdown.clone())));
         }
         for handle in running {
-            let _ = handle.await;
+            if let Err(err) = handle.await {
+                tracing::error!(error = %err, "warm-up subtask ended abnormally");
+            }
         }
     })
 }
 
-/// One task's lifecycle: startup pass, then its schedule loop.
-async fn run_task(task: WarmTask) {
-    wait_for_ready(&task).await;
+/// One task's lifecycle: startup pass, then its schedule loop until shutdown.
+async fn run_task(task: WarmTask, shutdown: CancellationToken) {
+    wait_for_ready(&task, &shutdown).await;
+    if shutdown.is_cancelled() {
+        return;
+    }
     run_pass(&task).await;
 
     match task.schedule {
         Schedule::Startup => {}
         Schedule::DailyLocalMidnight => loop {
-            sleep_until_next_midnight().await;
-            wait_for_ready(&task).await;
+            if !sleep_until_next_midnight(&shutdown).await {
+                return;
+            }
+            wait_for_ready(&task, &shutdown).await;
+            if shutdown.is_cancelled() {
+                return;
+            }
             run_pass(&task).await;
         },
-        Schedule::Every(d) => loop {
-            tokio::time::sleep(d).await;
-            wait_for_ready(&task).await;
-            run_pass(&task).await;
-        },
+        Schedule::Every(d) => {
+            let d = d.max(MIN_EVERY_INTERVAL);
+            loop {
+                if !sleep_or_cancel(d, &shutdown).await {
+                    return;
+                }
+                wait_for_ready(&task, &shutdown).await;
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                run_pass(&task).await;
+            }
+        }
     }
 }
 
+/// Run one warm pass in its own task so a panic degrades to a logged failure
+/// instead of killing this task's schedule loop; the next trigger retries.
 async fn run_pass(task: &WarmTask) {
     let started = std::time::Instant::now();
-    (task.warm)().await;
-    tracing::debug!(
-        task = task.name,
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "warm-up pass complete"
-    );
+    let pass = tokio::spawn((task.warm)());
+    match pass.await {
+        Ok(()) => tracing::debug!(
+            task = task.name,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "warm-up pass complete"
+        ),
+        Err(err) => tracing::error!(
+            task = task.name,
+            error = %err,
+            "warm-up pass panicked; retrying on the next trigger"
+        ),
+    }
+}
+
+/// Sleep for `d` unless `shutdown` fires first; `false` means cancelled.
+async fn sleep_or_cancel(d: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => true,
+        _ = shutdown.cancelled() => false,
+    }
 }
 
 /// Wait until the task's ready gate passes, at most `ready_wait`; warming
 /// proceeds regardless once the bound elapses.
-async fn wait_for_ready(task: &WarmTask) {
+async fn wait_for_ready(task: &WarmTask, shutdown: &CancellationToken) {
     let deadline = tokio::time::Instant::now() + task.ready_wait;
     while !(task.ready)() {
+        if shutdown.is_cancelled() {
+            return;
+        }
         if tokio::time::Instant::now() >= deadline {
             tracing::info!(
                 task = task.name,
@@ -171,19 +220,24 @@ async fn wait_for_ready(task: &WarmTask) {
             );
             return;
         }
-        tokio::time::sleep(READY_POLL_INTERVAL).await;
+        if !sleep_or_cancel(READY_POLL_INTERVAL, shutdown).await {
+            return;
+        }
     }
 }
 
 /// Sleep until the next local midnight, recomputing in chunks so clock jumps
-/// self-correct.
-async fn sleep_until_next_midnight() {
+/// self-correct. `false` means `shutdown` fired first.
+async fn sleep_until_next_midnight(shutdown: &CancellationToken) -> bool {
     loop {
         let remaining = secs_until_next_local_midnight(Local::now());
         if remaining == 0 {
-            return;
+            return true;
         }
-        tokio::time::sleep(Duration::from_secs(remaining.min(SLEEP_CHUNK.as_secs()))).await;
+        let chunk = Duration::from_secs(remaining.min(SLEEP_CHUNK.as_secs()));
+        if !sleep_or_cancel(chunk, shutdown).await {
+            return false;
+        }
     }
 }
 
@@ -240,7 +294,8 @@ mod tests {
         registry.add(counting_task("b", Schedule::Startup, &b));
         assert_eq!(registry.task_names(), vec!["a", "b"]);
 
-        let runner = spawn(Arc::clone(&registry));
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
         assert!(
             wait_until(Duration::from_secs(2), || a.load(Ordering::SeqCst) > 0
                 && b.load(Ordering::SeqCst) > 0)
@@ -280,7 +335,8 @@ mod tests {
                 .ready_wait(Duration::from_secs(30)),
         );
 
-        let runner = spawn(Arc::clone(&registry));
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(
             count.load(Ordering::SeqCst),
@@ -313,7 +369,8 @@ mod tests {
             .ready_wait(Duration::from_millis(40)),
         );
 
-        let runner = spawn(Arc::clone(&registry));
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
         assert!(
             wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) > 0).await,
             "an expired ready_wait must still run the pass"
@@ -331,12 +388,86 @@ mod tests {
             &count,
         ));
 
-        let runner = spawn(Arc::clone(&registry));
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
         assert!(
             wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) >= 3).await,
             "Every must re-warm on its interval"
         );
         runner.abort();
+    }
+
+    #[tokio::test]
+    async fn a_panicking_pass_does_not_kill_the_schedule() {
+        let registry = Arc::new(WarmRegistry::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&count);
+        registry.add(WarmTask::new(
+            "flaky",
+            Schedule::Every(Duration::from_millis(50)),
+            || true,
+            move || -> BoxFuture<'static> {
+                let c = Arc::clone(&c);
+                Box::pin(async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        panic!("boom");
+                    }
+                })
+            },
+        ));
+
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
+        assert!(
+            wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) >= 2).await,
+            "a panicking pass must be contained so the schedule keeps running"
+        );
+        runner.abort();
+    }
+
+    #[tokio::test]
+    async fn a_zero_interval_does_not_busy_loop() {
+        let registry = Arc::new(WarmRegistry::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        registry.add(counting_task(
+            "zero",
+            Schedule::Every(Duration::ZERO),
+            &count,
+        ));
+
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let passes = count.load(Ordering::SeqCst);
+        runner.abort();
+        assert!(
+            passes <= 6,
+            "Every(ZERO) must be clamped to a sane interval, got {passes} passes in 300ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_midnight_loop() {
+        let registry = Arc::new(WarmRegistry::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        registry.add(counting_task(
+            "nightly",
+            Schedule::DailyLocalMidnight,
+            &count,
+        ));
+
+        let shutdown = CancellationToken::new();
+        let runner = spawn(Arc::clone(&registry), shutdown.clone());
+        assert!(
+            wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) >= 1).await,
+            "the startup warm must run"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .expect("the runner must stop when shutdown fires")
+            .expect("the runner must not panic");
     }
 
     #[test]
