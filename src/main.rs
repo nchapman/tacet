@@ -320,6 +320,13 @@ async fn start_background_workers(
     state.set_recommend(Arc::clone(&recommend));
     recommend.start();
 
+    // Keep the home shelves warm: pre-warm at startup and rebuild daily picks
+    // and today's mixes at local midnight, so home loads never wait on a cold
+    // build. Persisted same-day rows also survive restarts on their own.
+    let warmups = Arc::new(tacet::warmup::WarmRegistry::new());
+    tacet::home_warmup::register_home_shelves(&warmups, Arc::clone(state));
+    tacet::warmup::spawn(warmups);
+
     // EXPERIMENT: TACET_PICK_LAB=1 compares daily-pick selection strategies offline.
     if std::env::var("TACET_PICK_LAB").as_deref() == Ok("1") {
         if let Err(e) = tacet::dailypicks::lab::run(catalog, Arc::clone(&recommend)).await {
