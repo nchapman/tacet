@@ -104,9 +104,9 @@ export function RadioIconButton({
   const revealClass = spinning
     ? "opacity-100 text-foreground"
     : hoverReveal === "sm"
-      ? "sm:opacity-0 sm:group-hover:opacity-100"
+      ? "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
       : hoverReveal === "md"
-        ? "md:opacity-0 md:group-hover:opacity-100"
+        ? "md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
         : "";
 
   return (

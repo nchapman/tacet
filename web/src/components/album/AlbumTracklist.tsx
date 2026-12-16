@@ -1,4 +1,4 @@
-import { Check, Clock3, FileText, Loader2, Pause, Play, Plus, Users } from "lucide-react";
+import { Check, Clock3, FileText, Loader2, Plus, Users } from "lucide-react";
 import { useState } from "react";
 import { fmtDuration, fmtQuality } from "@/api/format";
 import type { Album, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
@@ -6,7 +6,7 @@ import { sourceLabel } from "@/components/album/AlbumHero";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { ExplicitBadge } from "@/components/ui/ExplicitBadge";
-import { PlayingBars } from "@/components/ui/PlayingBars";
+import { TrackPlayback } from "@/components/TrackPlayback";
 import { Tip } from "@/components/ui/tooltip";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
@@ -96,6 +96,9 @@ export function AlbumTracklist({
 
         {tracks.map((tr, idx) => {
           const active = tr.id === currentTrackId;
+          const playOrToggle = active && onTogglePlayPause
+            ? onTogglePlayPause
+            : () => onPlay({ type: "album", albumId: album.id }, idx);
           const trackInLib =
             trackLibraryOverrides[tr.id] !== undefined ? trackLibraryOverrides[tr.id] : Boolean(tr.inLibrary);
           const trackBusy = Boolean(busyTrackIds[tr.id]);
@@ -109,43 +112,18 @@ export function AlbumTracklist({
                 active ? "bg-white/[0.08]" : "hover:bg-white/[0.06]",
               )}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  if (active && onTogglePlayPause) {
-                    onTogglePlayPause();
-                  } else {
-                    onPlay({ type: "album", albumId: album.id }, idx);
-                  }
-                }}
-                aria-label={active && isPlaying ? `Pause ${tr.title}` : `Play ${tr.title}`}
-                className="flex h-8 w-8 items-center justify-end pr-1 text-right cursor-pointer"
-              >
-                <span
-                  className={cn(
-                    "flex items-center justify-end font-mono text-xs tabular-nums group-hover:hidden",
-                    active ? "text-emerald-400 font-semibold" : "text-muted-foreground",
-                  )}
-                >
-                  {active && isPlaying ? <PlayingBars /> : tr.trackNumber || idx + 1}
-                </span>
-                {active && isPlaying ? (
-                  <Pause className="hidden h-3.5 w-3.5 fill-white text-white group-hover:block" />
-                ) : (
-                  <Play className="hidden h-3.5 w-3.5 fill-white text-white group-hover:block" />
-                )}
-              </button>
+              <TrackPlayback
+                title={tr.title}
+                number={tr.trackNumber || idx + 1}
+                current={active}
+                playing={active && Boolean(isPlaying)}
+                onClick={playOrToggle}
+              />
 
               <div className="min-w-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    if (active && onTogglePlayPause) {
-                      onTogglePlayPause();
-                    } else {
-                      onPlay({ type: "album", albumId: album.id }, idx);
-                    }
-                  }}
+                  onClick={playOrToggle}
                   className="flex max-w-full items-center gap-1.5 text-left cursor-pointer min-w-0"
                 >
                   <span
@@ -213,7 +191,7 @@ export function AlbumTracklist({
                         // Keep saved-track checkmarks subtly visible on unsaved albums; hover-reveal otherwise.
                         trackBusy || (trackInLib && !album.inLibrary)
                           ? "opacity-100"
-                          : "sm:opacity-0 sm:group-hover:opacity-100",
+                          : "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100",
                       )}
                     >
                       {trackBusy ? (

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtAlbumQuality } from "@/api/format";
 import type { Album, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
+import type { CollectionZone } from "@/components/TrackPlayback";
 import { AlbumHero } from "@/components/album/AlbumHero";
 import { AlbumTracklist } from "@/components/album/AlbumTracklist";
 import { SimilarAlbumsShelf } from "@/components/album/SimilarAlbumsShelf";
@@ -17,8 +18,7 @@ interface AlbumViewProps {
   backLabel: string;
   loadingTracks?: boolean;
   loadError?: string;
-  currentTrackId?: string;
-  isPlaying?: boolean;
+  activeZone: CollectionZone | null;
   onBack: () => void;
   onOpenAlbum: (albumId: string) => void;
   onOpenArtist?: (artist: string) => void;
@@ -36,8 +36,7 @@ export function AlbumView({
   backLabel,
   loadingTracks = false,
   loadError,
-  currentTrackId,
-  isPlaying,
+  activeZone,
   onBack,
   onOpenAlbum,
   onOpenArtist,
@@ -64,9 +63,6 @@ export function AlbumView({
     qLabel && qLabel.startsWith("DSD")
       ? qLabel
       : [album.primaryFormat, qLabel].filter(Boolean).join(" ");
-  const tracks = album.tracks ?? [];
-  const isAlbumActive = Boolean(currentTrackId && tracks.some((t) => t.id === currentTrackId));
-  const isAlbumPlaying = Boolean(isAlbumActive && isPlaying);
 
   const handleToggleLibrary = async () => {
     if (!isRemote || busyLibrary) return;
@@ -158,8 +154,7 @@ export function AlbumView({
           <AlbumHero
             album={album}
             isRemote={isRemote}
-            isAlbumActive={isAlbumActive}
-            isAlbumPlaying={isAlbumPlaying}
+            activeZone={activeZone}
             busyLibrary={busyLibrary}
             busyPrimary={busyPrimary}
             onOpenAlbum={onOpenAlbum}
@@ -177,8 +172,8 @@ export function AlbumView({
             album={album}
             isRemote={isRemote}
             loadingTracks={loadingTracks}
-            currentTrackId={currentTrackId}
-            isPlaying={isPlaying}
+            currentTrackId={activeZone?.currentTrack?.id}
+            isPlaying={activeZone?.state === "playing"}
             trackLibraryOverrides={trackLibraryOverrides}
             busyTrackIds={busyTrackIds}
             onOpenArtist={onOpenArtist}

@@ -176,8 +176,12 @@ Tagged releases (`v*`) automatically publish installers to GitHub Releases with 
 ### Development & Testing
 
 ```bash
-mise run check        # web typecheck + vitest + vite build, cargo fmt check, clippy, cargo test
+# Once per Playwright version (add --with-deps on Linux):
+(cd web && npx playwright install --only-shell chromium)
+mise run check        # web typecheck, unit tests, build, Chromium UI tests, Rust fmt, clippy and tests
 ```
+
+To run just the Chromium suite, use `npm --prefix web run test:ui`. It renders components with the app’s CSS and checks hover, focus and playback states without connecting to a music server. Both `mise run check` and CI include it; the browser-free `npm --prefix web run check` does not.
 
 To run the Vite dev server with hot reload against a running Rust server on `:4320`:
 

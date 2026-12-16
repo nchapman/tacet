@@ -41,6 +41,12 @@ jobs:
         working-directory: web
         run: npm run check
 
+      - name: Test UI interactions in Chromium
+        working-directory: web
+        run: |
+          npx playwright install --with-deps --only-shell chromium
+          npm run test:ui
+
       - name: Format check
         run: cargo fmt --all -- --check
 

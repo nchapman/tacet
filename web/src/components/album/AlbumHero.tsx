@@ -1,7 +1,8 @@
-import { Award, Check, Layers, ListMusic, ListPlus, Loader2, Pause, Play, Plus, SkipForward, Sparkles } from "lucide-react";
+import { Award, Check, Layers, ListMusic, ListPlus, Loader2, Plus, SkipForward, Sparkles } from "lucide-react";
 import { fmtCount } from "@/api/format";
 import type { Album, AlbumVersion, QueuePosition, QueueSource, RadioSeedKind } from "@/api/types";
 import { trackToPlaylistInput, useAddToPlaylist } from "@/components/playlists/AddToPlaylistContext";
+import { CollectionPlayButton, type CollectionZone } from "@/components/TrackPlayback";
 import { RadioIconButton } from "@/components/RadioButton";
 import { Tip } from "@/components/ui/tooltip";
 import { AlbumArt } from "@/components/ui/artwork";
@@ -40,8 +41,7 @@ function totalAlbumDuration(album: Album): string {
 interface AlbumHeroProps {
   album: Album;
   isRemote: boolean;
-  isAlbumActive: boolean;
-  isAlbumPlaying: boolean;
+  activeZone: CollectionZone | null;
   busyLibrary: boolean;
   busyPrimary: boolean;
   onOpenAlbum: (albumId: string) => void;
@@ -58,8 +58,7 @@ interface AlbumHeroProps {
 export function AlbumHero({
   album,
   isRemote,
-  isAlbumActive,
-  isAlbumPlaying,
+  activeZone,
   busyLibrary,
   busyPrimary,
   onOpenAlbum,
@@ -114,29 +113,12 @@ export function AlbumHero({
           </div>
 
           <div className="mt-5 flex flex-wrap items-center justify-center sm:justify-start gap-2">
-            <Button
-              type="button"
-              onClick={() => {
-                if (isAlbumActive && onTogglePlayPause) {
-                  onTogglePlayPause();
-                } else {
-                  onPlay({ type: "album", albumId: album.id }, 0);
-                }
-              }}
-              className="h-9 min-w-[96px] rounded-full bg-white px-4 text-sm font-semibold text-black hover:bg-white/90 shadow-lg"
-            >
-              {isAlbumPlaying ? (
-                <>
-                  <Pause className="h-3.5 w-3.5 fill-current" />
-                  Pause
-                </>
-              ) : (
-                <>
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  Play
-                </>
-              )}
-            </Button>
+            <CollectionPlayButton
+              tracks={tracks}
+              activeZone={activeZone}
+              onTogglePlayPause={onTogglePlayPause}
+              onPlay={() => onPlay({ type: "album", albumId: album.id }, 0)}
+            />
             <Tip label="Play Next">
               <Button
                 type="button"

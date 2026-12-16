@@ -57,10 +57,11 @@ run = "cargo build --release && cp target/release/tacet tacet"
 # `vite build`s would race on web/dist (the rust-embed source). One web build feeds
 # fmt/clippy/test, matching `make check` without the redundant rebuilds.
 [tasks.check]
-description = "Full verification gate: web check, Rust fmt, clippy, and tests"
+description = "Full verification gate: web check, Chromium UI tests, Rust fmt, clippy, and tests"
 run = '''
 set -e
 npm --prefix web run check
+npm --prefix web run test:ui
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked

@@ -1,5 +1,5 @@
 import { Volume2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentProps, useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
 import type { Album, QueueItem, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumsView } from "@/components/AlbumsView";
@@ -56,42 +56,9 @@ export interface AppProps {
 }
 
 /** Reads the mix route params (`/mixes/:artistSlug/:variation`) inside the router context. */
-function MixRouteElement({
-  currentTrackId,
-  onPlay,
-  onAdd,
-  onOpenAlbumId,
-  onOpenArtist,
-  onOpenPlaylist,
-  onStartRadio,
-  radioLoadingKey,
-  onBack,
-}: {
-  currentTrackId?: string;
-  onPlay: (source: QueueSource, startIndex?: number) => void;
-  onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onOpenAlbumId: (albumId: string) => void;
-  onOpenArtist: (artistName: string, qobuzArtistId?: number) => void;
-  onOpenPlaylist: (playlistId: string) => void;
-  onStartRadio?: (kind: RadioSeedKind, id: string, options?: RadioStartOptions) => void;
-  radioLoadingKey?: string | null;
-  onBack: () => void;
-}) {
+function MixRouteElement(props: Omit<ComponentProps<typeof MixView>, "mixId">) {
   const { artistSlug, variation } = useParams();
-  return (
-    <MixView
-      mixId={mixIdFromRoute(artistSlug ?? "", variation ?? "")}
-      currentTrackId={currentTrackId}
-      onPlay={onPlay}
-      onAdd={onAdd}
-      onOpenAlbumId={onOpenAlbumId}
-      onOpenArtist={onOpenArtist}
-      onOpenPlaylist={onOpenPlaylist}
-      onStartRadio={onStartRadio}
-      radioLoadingKey={radioLoadingKey}
-      onBack={onBack}
-    />
-  );
+  return <MixView {...props} mixId={mixIdFromRoute(artistSlug ?? "", variation ?? "")} />;
 }
 
 export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange }: AppProps) {
@@ -317,8 +284,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
   const albumRouteElement = (
     <AlbumRoute
       qobuzConnected={Boolean(tacet.qobuzStatus?.authenticated)}
-      currentTrackId={tacet.activeZone?.currentTrack?.id}
-      isPlaying={tacet.activeZone?.state === "playing"}
+      activeZone={tacet.activeZone}
       onAmbientArt={setAlbumAmbientArt}
       onOpenAlbum={handleOpenAlbumId}
       onOpenArtist={openArtist}
@@ -410,7 +376,8 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               path="/mixes/:artistSlug/:variation"
               element={
                 <MixRouteElement
-                  currentTrackId={tacet.activeZone?.currentTrack?.id}
+                  activeZone={tacet.activeZone}
+                  onTogglePlayPause={handleTogglePlayPause}
                   onPlay={handlePlay}
                   onAdd={handleAdd}
                   onOpenAlbumId={handleOpenAlbumId}

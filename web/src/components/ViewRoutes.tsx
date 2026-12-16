@@ -9,6 +9,7 @@ import type {
   RadioSeedKind,
   RadioStartOptions,
 } from "@/api/types";
+import type { CollectionZone } from "@/components/TrackPlayback";
 import { AlbumView } from "@/components/AlbumView";
 import { ArtistsView } from "@/components/ArtistsView";
 import { HomeView } from "@/components/HomeView";
@@ -163,8 +164,7 @@ export function ArtistsRoute({
 
 export function AlbumRoute({
   qobuzConnected,
-  currentTrackId,
-  isPlaying,
+  activeZone,
   onAmbientArt,
   onOpenAlbum,
   onOpenArtist,
@@ -176,8 +176,7 @@ export function AlbumRoute({
   radioLoadingKey,
 }: {
   qobuzConnected: boolean;
-  currentTrackId?: string;
-  isPlaying: boolean;
+  activeZone: CollectionZone | null;
   onAmbientArt?: (artworkUrl?: string) => void;
   onOpenAlbum: (albumId: string) => void;
   onOpenArtist: (artistName: string, qobuzArtistId?: number) => void;
@@ -266,8 +265,7 @@ export function AlbumRoute({
       backLabel={state?.backLabel ?? "Albums"}
       loadingTracks={albumQuery.isFetching && (album.tracks?.length ?? 0) === 0}
       loadError={errMsg}
-      currentTrackId={currentTrackId}
-      isPlaying={isPlaying}
+      activeZone={activeZone}
       onBack={handleBack}
       onOpenAlbum={onOpenAlbum}
       onOpenArtist={onOpenArtist}

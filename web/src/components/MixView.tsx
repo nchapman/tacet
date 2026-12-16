@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, BookmarkPlus, Cloud, Loader2, Play, SkipForward } from "lucide-react";
+import { ArrowLeft, BookmarkPlus, Cloud, Loader2, SkipForward } from "lucide-react";
 import { useMemo, useState } from "react";
 import { tacetClient } from "@/api/client";
 import { fmtCount, fmtDuration, fmtTotalDuration } from "@/api/format";
@@ -12,6 +12,7 @@ import type {
 import { mixLabel } from "@/components/MixCard";
 import { trackToPlaylistInput } from "@/components/playlists/AddToPlaylistContext";
 import { Tip } from "@/components/ui/tooltip";
+import { CollectionPlayButton, type CollectionZone, TrackPlayback } from "@/components/TrackPlayback";
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
@@ -21,7 +22,8 @@ import { cn } from "@/lib/utils";
 
 interface MixViewProps {
   mixId: string;
-  currentTrackId?: string;
+  activeZone?: CollectionZone | null;
+  onTogglePlayPause?: () => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
   onOpenAlbumId: (albumId: string) => void;
@@ -36,7 +38,8 @@ interface MixViewProps {
 /** One mix presented like a playlist: hero, action row, then the tracklist. */
 export function MixView({
   mixId,
-  currentTrackId,
+  activeZone,
+  onTogglePlayPause,
   onPlay,
   onAdd,
   onOpenAlbumId,
@@ -72,7 +75,13 @@ export function MixView({
     [mix],
   );
   const source: QueueSource = useMemo(() => ({ type: "tracks", trackIds }), [trackIds]);
-  const trackCount = mix?.tracks.length ?? 0;
+  const trackCount = trackIds.length;
+  const currentTrackId = activeZone?.currentTrack?.id;
+  const currentIndex = currentTrackId ? trackIds.indexOf(currentTrackId) : -1;
+  const playOrToggle = (index: number) => {
+    if (index === currentIndex && onTogglePlayPause) onTogglePlayPause();
+    else onPlay(source, index);
+  };
   const durationLabel = durationSec > 0 ? fmtTotalDuration(durationSec) : null;
 
   const saveAsPlaylist = async () => {
@@ -161,16 +170,13 @@ export function MixView({
             </div>
 
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
-              <Button
-                type="button"
-                size="sm"
+              <CollectionPlayButton
                 disabled={trackCount === 0}
-                className="h-9 rounded-full px-5 font-medium"
-                onClick={() => onPlay(source, 0)}
-              >
-                <Play className="h-4 w-4 fill-current" />
-                Play
-              </Button>
+                tracks={mix.tracks}
+                activeZone={activeZone}
+                onTogglePlayPause={onTogglePlayPause}
+                onPlay={() => onPlay(source, 0)}
+              />
 
               <Tip label="Play Next">
                 <Button
@@ -221,9 +227,9 @@ export function MixView({
                 key={`${track.id}:${idx}`}
                 track={track}
                 index={idx}
-                isCurrent={track.id === currentTrackId}
-                source={source}
-                onPlay={onPlay}
+                isCurrent={idx === currentIndex}
+                playing={activeZone?.state === "playing" && idx === currentIndex}
+                onPlay={() => playOrToggle(idx)}
                 onAdd={onAdd}
                 onOpenAlbumId={onOpenAlbumId}
                 onOpenArtist={onOpenArtist}
@@ -243,7 +249,7 @@ function MixTrackRow({
   track,
   index,
   isCurrent,
-  source,
+  playing,
   onPlay,
   onAdd,
   onOpenAlbumId,
@@ -254,8 +260,8 @@ function MixTrackRow({
   track: Track;
   index: number;
   isCurrent: boolean;
-  source: QueueSource;
-  onPlay: (source: QueueSource, startIndex?: number) => void;
+  playing: boolean;
+  onPlay: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
   onOpenAlbumId: (albumId: string) => void;
   onOpenArtist: (artistName: string) => void;
@@ -269,40 +275,23 @@ function MixTrackRow({
         isCurrent ? "bg-white/[0.06]" : "hover:bg-white/[0.04]",
       )}
     >
-      {/* Index / hover play */}
-      <div className="flex w-7 shrink-0 items-center justify-center text-xs font-mono text-muted-foreground/70">
-        <span className={cn("group-hover:hidden", isCurrent && "text-emerald-400 font-semibold")}>
-          {index + 1}
-        </span>
-        <button
-          type="button"
-          onClick={() => onPlay(source, index)}
-          aria-label={`Play ${track.title}`}
-          className="hidden group-hover:block cursor-pointer"
-        >
-          <Play className="h-3.5 w-3.5 fill-white text-white" />
-        </button>
-      </div>
-
-      {/* Cover + play on click */}
-      <button
-        type="button"
-        onClick={() => onPlay(source, index)}
-        className="relative h-10 w-10 shrink-0 overflow-hidden rounded-md ring-1 ring-white/10 cursor-pointer"
-        aria-label={`Play ${track.title}`}
-      >
-        <AlbumArt artworkUrl={track.artworkUrl} alt={track.title} className="h-full w-full" />
-        <span className="absolute inset-0 flex items-center justify-center bg-black/50 opacity-0 group-hover:opacity-100">
-          <Play className="h-4 w-4 fill-white text-white" />
-        </span>
-      </button>
+      <TrackPlayback
+        title={track.title}
+        number={index + 1}
+        current={isCurrent}
+        playing={playing}
+        onClick={onPlay}
+        artwork={
+          <AlbumArt artworkUrl={track.artworkUrl} alt="" className="h-10 w-10 rounded-md ring-1 ring-white/10" />
+        }
+      />
 
       {/* Title & artist */}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => onPlay(source, index)}
+            onClick={onPlay}
             className={cn(
               "truncate text-left text-sm font-medium cursor-pointer",
               isCurrent ? "text-emerald-400" : "text-foreground hover:text-white",

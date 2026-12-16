@@ -828,7 +828,7 @@ export function PlaylistView({
                           type="button"
                           disabled={anyBusy}
                           aria-label={`Remove ${item.track.title} from playlist`}
-                          className="inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 hover:bg-red-500/15 hover:text-red-300 disabled:pointer-events-none transition-colors cursor-pointer"
+                          className="inline-flex items-center justify-center rounded-full p-1.5 text-muted-foreground sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 hover:bg-red-500/15 hover:text-red-300 disabled:pointer-events-none transition-colors cursor-pointer"
                           onClick={() => void handleRemoveItem(item)}
                         >
                           {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <X className="h-3.5 w-3.5" />}
