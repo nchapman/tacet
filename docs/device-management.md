@@ -106,8 +106,11 @@ survive protocol-projection swaps and reboots.
 
 - **What it means:** control of a private zone is accepted **only from the host
   machine**. Read/visibility unchanged — others still see it but can't command it.
-- **Opt-in:** `private` defaults to **off** — every device just works as an
-  endpoint out of the box; the user turns it on per local player.
+- **Opt-in:** `private` defaults to **off** for discovered players
+  (Chromecast/UPnP/Linkplay) — they work as endpoints out of the box; the user
+  turns it on per device. Browser players are the exception: they seed
+  `private=true` on first registration (a tab's zone belongs to one browser
+  session, not the shared room), so a browser can only opt **out**.
 - **Why it's feasible now:** `ConnectInfo<SocketAddr>` gives the peer address.
   If a zone's device is `private` and the control source isn't the host → **403**.
   This is enforced at a single router chokepoint (`zone_visibility_guard`) that
@@ -125,10 +128,12 @@ survive protocol-projection swaps and reboots.
   (`peer_is_local`), 403 otherwise — a patch bundling `private` with any other
   field is rejected whole. This is what makes `private` an actual boundary
   rather than a hint for honest clients. `hidden` is **not** a control boundary
-  for ordinary devices — hiding never grants or revokes control of a non-private
-  device (a non-private device is LAN-controllable regardless) — so hide/unhide
-  is LAN-writable list hygiene: any peer can hide a speaker it doesn't want to
-  see, and unhide it from the recovery list. A **private** device is the
+  for ordinary devices — it is a shared, recoverable visibility toggle: while
+  hidden, the device leaves the listings and rejects control for **everyone**
+  (host included) until unhidden, but hiding never changes who may command it
+  once visible — a non-private device is LAN-controllable regardless. So
+  hide/unhide is LAN-writable list hygiene: any peer can hide a speaker it
+  doesn't want to see, and unhide it from the recovery list. A **private** device is the
   exception: it is host-managed end to end, so a remote peer may not toggle its
   visibility either — hiding it would deny control even to the host, which
   would undermine what `private` protects. Name/icon/quality stay LAN-writable
@@ -227,8 +232,8 @@ panel and the row actions are the two writers of `PATCH
 
 ## Decisions (settled)
 
-- **Private: opt-in**, default off — devices work as endpoints until the user
-  marks a local player private.
+- **Private: opt-in**, default off for discovered players; browser players seed
+  private by default (one browser profile = one row) and must opt out.
 - **Icon: fixed picker** from the web icon lib (no uploads/custom assets).
 - **Rename/private/quality: one "Edit device" panel**; hide/unhide is a direct
   list action (row eye-off button + recovery-list Unhide), not panel-only.

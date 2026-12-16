@@ -341,9 +341,11 @@ pub async fn update_device(
         .get_device_settings(&device_id)
         .unwrap_or_else(|| DeviceSettings::new(device_id.clone()));
 
-    // `hidden` is NOT a control boundary for ordinary devices — hiding never grants
-    // or revokes control of a non-private device — so it is LAN-writable list
-    // hygiene (hide from any viewer, unhide from the recovery list).
+    // `hidden` is NOT a control boundary for ordinary devices — it is a shared,
+    // recoverable visibility toggle: hidden devices reject control for everyone
+    // until unhidden, but hiding never changes who may command a non-private
+    // device once visible — so it is LAN-writable list hygiene (hide from any
+    // viewer, unhide from the recovery list).
     device_flag_gates(&req, &settings, local)?;
 
     // Hidden devices are unreachable to non-local peers everywhere else (the zone
