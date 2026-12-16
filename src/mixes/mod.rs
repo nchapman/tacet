@@ -24,10 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+use crate::cache::{Namespaced, Ttl};
 use crate::library::{FacetFilter, Track};
 use crate::radio::{RadioEngine, RadioError, RadioRequest, RadioScope, RadioSeed};
 use crate::recommend::RecommendService;
@@ -83,7 +84,7 @@ pub fn daily_variation(date: NaiveDate, position: usize) -> u64 {
     (days << 8) | (position as u64 & 0xFF)
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MixSummary {
     /// Stable mix id: `<artist-slug>:<variation>`.
@@ -96,12 +97,16 @@ pub struct MixSummary {
     pub artwork_url: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MixesResponse {
     pub date: String,
     pub mixes: Vec<MixSummary>,
 }
+
+/// Persistence lifetime for a day-scoped shelf. Shelves are only addressable on
+/// their build date; the TTL reclaims superseded days shortly after rollover.
+const MIX_PERSIST_TTL: Duration = Duration::from_secs(36 * 3600);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,6 +144,9 @@ pub struct MixService {
     /// Today's shelf, frozen once built. Rebuilds happen only on date rotation, so a
     /// mid-day engine readiness flip cannot reshuffle the day's mixes.
     daily_cache: Mutex<Option<CachedMixes>>,
+    /// SQLite-backed shelf store (`home:` namespace); survives restarts so today's
+    /// mixes are served without a rescan. `None` disables persistence.
+    persistent: Option<Namespaced>,
     /// Summary index (id -> summary) fed by every shelf build; used to enrich
     /// details with source/position/artwork when the shelf still knows the id.
     summaries: Mutex<HashMap<String, MixSummary>>,
@@ -204,15 +212,50 @@ struct CachedMixes {
 }
 
 impl MixService {
-    pub fn new(recommend: Arc<RecommendService>) -> Self {
+    pub fn new(recommend: Arc<RecommendService>, persistent: Option<Namespaced>) -> Self {
         Self {
             recommend,
             daily_cache: Mutex::new(None),
+            persistent,
             summaries: Mutex::new(HashMap::new()),
             artist_names: Mutex::new(HashMap::new()),
             artist_names_built: Mutex::new(false),
             details: DetailCache::default(),
             empty_build_at: Mutex::new(None),
+        }
+    }
+
+    /// Reads today's persisted shelf, when one exists and belongs to `date`.
+    fn persistent_shelf(&self, date: &str) -> Option<Vec<MixSummary>> {
+        let ns = self.persistent.as_ref()?;
+        let bytes = ns.get(&format!("mixes:{date}")).ok().flatten()?;
+        let shelf: MixesResponse = serde_json::from_slice(&bytes).ok()?;
+        if shelf.date != date {
+            return None;
+        }
+        Some(shelf.mixes)
+    }
+
+    /// Best-effort write of a built shelf; failures log and never block serving.
+    fn persist_shelf(&self, date: &str, mixes: &[MixSummary]) {
+        let Some(ns) = self.persistent.as_ref() else {
+            return;
+        };
+        let shelf = MixesResponse {
+            date: date.to_string(),
+            mixes: mixes.to_vec(),
+        };
+        match serde_json::to_vec(&shelf) {
+            Ok(bytes) => {
+                if let Err(e) = ns.set(
+                    &format!("mixes:{date}"),
+                    &bytes,
+                    Ttl::After(MIX_PERSIST_TTL),
+                ) {
+                    tracing::warn!(error = %e, "failed to persist today's mixes shelf");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to serialize mixes shelf"),
         }
     }
 
@@ -234,6 +277,17 @@ impl MixService {
                 date: date.clone(),
                 mixes: hit.mixes.clone(),
             });
+        }
+
+        // Persistent layer: today's shelf, built by any earlier process. A stored
+        // row implies an engine-ready build happened earlier today, so it is served
+        // even while this process is still waiting for its own engine.
+        if let Some(mixes) = self.persistent_shelf(&date) {
+            *cache = Some(CachedMixes {
+                date: date.clone(),
+                mixes: mixes.clone(),
+            });
+            return Arc::new(MixesResponse { date, mixes });
         }
 
         // A persistently empty pool (engine loaded, no album embeddings yet) makes
@@ -284,6 +338,7 @@ impl MixService {
             date: date.clone(),
             mixes: mixes.clone(),
         });
+        self.persist_shelf(&date, &mixes);
         Arc::new(MixesResponse { date, mixes })
     }
 
@@ -393,14 +448,130 @@ mod tests {
     #[tokio::test]
     async fn startup_without_engine_does_not_back_off() {
         let dir = tempfile::tempdir().unwrap();
-        let service = MixService::new(RecommendService::new(
-            crate::library::Catalog::new_in_memory(vec![]),
+        let service = MixService::new(
+            RecommendService::new(
+                crate::library::Catalog::new_in_memory(vec![]),
+                None,
+                dir.path().into(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
             None,
-            dir.path().into(),
-            tokio_util::sync::CancellationToken::new(),
-        ));
+        );
         assert!(service.list().await.mixes.is_empty());
         assert!(service.empty_build_at.lock().await.is_none());
+    }
+
+    fn mem_cache() -> Arc<crate::cache::Cache> {
+        crate::cache::Cache::open(":memory:", crate::cache::CacheOptions::default()).unwrap()
+    }
+
+    fn summary(id: &str) -> MixSummary {
+        MixSummary {
+            id: id.to_string(),
+            source: "daily".to_string(),
+            mix_number: 1,
+            artist_name: "Artist One".to_string(),
+            artwork_url: String::new(),
+        }
+    }
+
+    fn mix_service(dir: &std::path::Path, persistent: Option<Namespaced>) -> MixService {
+        MixService::new(
+            RecommendService::new(
+                crate::library::Catalog::new_in_memory(vec![]),
+                None,
+                dir.into(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
+            persistent,
+        )
+    }
+
+    #[tokio::test]
+    async fn persisted_shelf_is_served_without_a_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        home.set(
+            &format!("mixes:{today}"),
+            &serde_json::to_vec(&MixesResponse {
+                date: today.clone(),
+                mixes: vec![summary("artist-one:1")],
+            })
+            .unwrap(),
+            crate::cache::Ttl::Never,
+        )
+        .unwrap();
+
+        let service = mix_service(dir.path(), Some(home));
+        let got = service.list().await;
+        assert_eq!(got.mixes.len(), 1);
+        assert_eq!(
+            got.mixes[0].id, "artist-one:1",
+            "a persisted same-day shelf must be served without rescanning"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_shelf_from_another_day_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        home.set(
+            &format!("mixes:{today}"),
+            &serde_json::to_vec(&MixesResponse {
+                date: "2020-01-01".to_string(),
+                mixes: vec![summary("stale:1")],
+            })
+            .unwrap(),
+            crate::cache::Ttl::Never,
+        )
+        .unwrap();
+
+        let service = mix_service(dir.path(), Some(home));
+        let got = service.list().await;
+        assert!(
+            got.mixes.iter().all(|m| m.id != "stale:1"),
+            "a shelf whose stored date disagrees with its key must not be served"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_shelf_build_is_not_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+
+        // No engine: the shelf builds empty and nothing may be frozen or written.
+        let service = mix_service(dir.path(), Some(home.clone()));
+        assert!(service.list().await.mixes.is_empty());
+        assert!(home.get(&format!("mixes:{today}")).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn built_shelf_persistence_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+
+        let writer = mix_service(dir.path(), Some(home.clone()));
+        writer.persist_shelf(&today, &[summary("artist-one:1")]);
+
+        let bytes = home
+            .get(&format!("mixes:{today}"))
+            .unwrap()
+            .expect("persist_shelf must write the shelf row");
+        let back: MixesResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.date, today);
+        assert_eq!(back.mixes[0].id, "artist-one:1");
+
+        // A cold service (empty in-memory slot) reads the shelf from the store.
+        let reader = mix_service(dir.path(), Some(home));
+        assert_eq!(reader.list().await.mixes[0].id, "artist-one:1");
     }
 
     fn detail(id: &str) -> Arc<MixDetail> {

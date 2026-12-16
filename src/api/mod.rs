@@ -200,10 +200,19 @@ impl AppState {
     }
 
     pub fn set_recommend(&self, svc: Arc<RecommendService>) {
-        *self.daily_picks.write().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(DailyPicksService::new(Arc::clone(&svc))));
+        // Home shelves persist today's rows in the app's SQLite cache so a restart
+        // never forces a cold rebuild; `home_warmup` keeps them fresh daily.
+        let home = self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.namespace("home"));
+        *self.daily_picks.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
+            DailyPicksService::new(Arc::clone(&svc), home.clone()),
+        ));
         *self.mixes.write().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(MixService::new(Arc::clone(&svc))));
+            Some(Arc::new(MixService::new(Arc::clone(&svc), home)));
         *self.releases.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
             RecentReleasesService::new(Arc::clone(&svc), self.qobuz.clone()),
         ));

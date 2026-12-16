@@ -20,13 +20,14 @@ use std::time::Duration;
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use rand::RngExt;
 use rand::SeedableRng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions, ResolvedQuery, SeedSpec, SeedType};
 use tokio::sync::Mutex;
 
 pub mod lab;
 
+use crate::cache::{Namespaced, Ttl};
 use crate::library::normalize_isrc;
 use crate::library::{Album, Catalog, PlayOutcome, Track, TrackFilter};
 use crate::recommend::RecommendService;
@@ -76,7 +77,7 @@ const REDISCOVERY_SCAN_LIMIT: i32 = 5_000;
 /// Rank-decay temperature for sampling weights: pool position `i` gets weight `exp(-i/TAU)`.
 const SAMPLE_TAU: f64 = 6.0;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyPicksResponse {
     /// UTC date (YYYY-MM-DD) the picks were generated for.
@@ -1020,11 +1021,33 @@ fn library_rediscovery_fallback(
     }
 }
 
+/// Persistence lifetime for a day-scoped shelf row. Rows are only addressable on
+/// their build date, so the TTL exists to reclaim superseded days shortly after
+/// they roll over; a row is never served past its own date.
+const PERSIST_TTL: Duration = Duration::from_secs(36 * 3600);
+
+/// On-disk envelope for a persisted picks row. `engine_ready` records whether the
+/// recommender engine was loaded at build time; a row produced before the bundle
+/// finished loading must not be served once the engine is ready (same rule as the
+/// in-memory slot).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPicks {
+    engine_ready: bool,
+    resp: DailyPicksResponse,
+}
+
 /// Caches one build per `(date, catalog generation, limit)` so repeat requests are instant
-/// and the row stays stable within a UTC day.
+/// and the row stays stable within a UTC day. With a `persistent` store, the day's row
+/// also survives restarts: any process that built it today leaves a SQLite-backed copy
+/// that later processes serve without rebuilding. Shelves refresh on the daily cycle
+/// (see `home_warmup`), not on every library scan, so a generation bump mid-day does
+/// not force a rebuild.
 pub struct DailyPicksService {
     recommend: Arc<RecommendService>,
     cache: Mutex<Option<CachedPicks>>,
+    /// SQLite-backed shelf store (`home:` namespace); `None` disables persistence.
+    persistent: Option<Namespaced>,
 }
 
 struct CachedPicks {
@@ -1038,10 +1061,62 @@ struct CachedPicks {
 }
 
 impl DailyPicksService {
-    pub fn new(recommend: Arc<RecommendService>) -> Self {
+    pub fn new(recommend: Arc<RecommendService>, persistent: Option<Namespaced>) -> Self {
         Self {
             recommend,
             cache: Mutex::new(None),
+            persistent,
+        }
+    }
+
+    /// Key of the persisted row for `date` at `limit` inside the `home` namespace.
+    fn persistent_key(&self, date: &str, limit: usize) -> String {
+        format!("daily-picks:{limit}:{date}")
+    }
+
+    /// Reads the persisted row for `date`, but only when it was built under the
+    /// same engine-readiness state and genuinely belongs to `date`.
+    fn persistent_hit(
+        &self,
+        date: &str,
+        limit: usize,
+        engine_ready: bool,
+    ) -> Option<Arc<DailyPicksResponse>> {
+        let ns = self.persistent.as_ref()?;
+        let bytes = ns.get(&self.persistent_key(date, limit)).ok().flatten()?;
+        let row: PersistedPicks = serde_json::from_slice(&bytes).ok()?;
+        if row.engine_ready != engine_ready || row.resp.date != date {
+            return None;
+        }
+        Some(Arc::new(row.resp))
+    }
+
+    /// Best-effort write of a built row; failures log and never block serving.
+    fn persist_picks(
+        &self,
+        date: &str,
+        limit: usize,
+        engine_ready: bool,
+        resp: &DailyPicksResponse,
+    ) {
+        let Some(ns) = self.persistent.as_ref() else {
+            return;
+        };
+        let row = PersistedPicks {
+            engine_ready,
+            resp: resp.clone(),
+        };
+        match serde_json::to_vec(&row) {
+            Ok(bytes) => {
+                if let Err(e) = ns.set(
+                    &self.persistent_key(date, limit),
+                    &bytes,
+                    Ttl::After(PERSIST_TTL),
+                ) {
+                    tracing::warn!(error = %e, "failed to persist daily-picks row");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to serialize daily-picks row"),
         }
     }
 
@@ -1065,7 +1140,28 @@ impl DailyPicksService {
             return Arc::clone(&hit.resp);
         }
 
+        // Persistent layer: today's row, built by any earlier process, is served
+        // without a rebuild. Generation is deliberately not part of the match —
+        // shelves refresh on the daily cycle (see `home_warmup`), not on every
+        // scan — and the republished entry carries the current generation so the
+        // in-memory fast path stays pure.
+        if let Some(resp) = self.persistent_hit(&date, limit, engine_ready) {
+            *cache = Some(CachedPicks {
+                date,
+                generation,
+                limit,
+                engine_ready,
+                resp: Arc::clone(&resp),
+            });
+            return resp;
+        }
+
         let resp = Arc::new(build_daily_picks(&self.recommend, limit, today).await);
+        if engine_ready {
+            // A row produced before the bundle loaded must not outlive the process
+            // (same rule as the in-memory slot): only engine-ready rows persist.
+            self.persist_picks(&date, limit, engine_ready, &resp);
+        }
         *cache = Some(CachedPicks {
             date,
             generation,
@@ -1084,12 +1180,15 @@ mod tests {
     #[tokio::test]
     async fn simultaneous_cold_requests_share_one_daily_row() {
         let tmp = tempfile::tempdir().unwrap();
-        let svc = DailyPicksService::new(RecommendService::new(
-            Catalog::new_in_memory(vec![]),
+        let svc = DailyPicksService::new(
+            RecommendService::new(
+                Catalog::new_in_memory(vec![]),
+                None,
+                tmp.path().to_path_buf(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
             None,
-            tmp.path().to_path_buf(),
-            tokio_util::sync::CancellationToken::new(),
-        ));
+        );
         // Put both requests at the cache lookup before either can publish a row.
         let guard = svc.cache.lock().await;
         let mut first = Box::pin(svc.picks(6));
@@ -1099,6 +1198,173 @@ mod tests {
         drop(guard);
         let (a, b) = tokio::join!(first, second);
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    fn mem_cache() -> Arc<crate::cache::Cache> {
+        crate::cache::Cache::open(":memory:", crate::cache::CacheOptions::default()).unwrap()
+    }
+
+    fn seed_picks(
+        home: &Namespaced,
+        date: &str,
+        limit: usize,
+        engine_ready: bool,
+        resp: &DailyPicksResponse,
+    ) {
+        home.set(
+            &format!("daily-picks:{limit}:{date}"),
+            &serde_json::to_vec(&PersistedPicks {
+                engine_ready,
+                resp: resp.clone(),
+            })
+            .unwrap(),
+            crate::cache::Ttl::Never,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persisted_row_is_served_without_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        seed_picks(
+            &home,
+            &today,
+            6,
+            false,
+            &DailyPicksResponse {
+                date: today.clone(),
+                items: vec![mk_album("sentinel-album", "Sentinel Artist")],
+                signals: vec!["test".to_string()],
+            },
+        );
+
+        let svc = DailyPicksService::new(
+            RecommendService::new(
+                Catalog::new_in_memory(vec![]),
+                None,
+                tmp.path().to_path_buf(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
+            Some(home),
+        );
+        let got = svc.picks(6).await;
+        assert_eq!(
+            got.items.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["sentinel-album"],
+            "a persisted same-day row must be served without rebuilding"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_row_from_another_day_is_not_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        seed_picks(
+            &home,
+            &today,
+            6,
+            false,
+            &DailyPicksResponse {
+                date: "2020-01-01".to_string(),
+                items: vec![mk_album("stale-album", "Stale Artist")],
+                signals: vec![],
+            },
+        );
+
+        let svc = DailyPicksService::new(
+            RecommendService::new(
+                Catalog::new_in_memory(vec![]),
+                None,
+                tmp.path().to_path_buf(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
+            Some(home),
+        );
+        let got = svc.picks(6).await;
+        assert!(
+            got.items.iter().all(|a| a.id != "stale-album"),
+            "a row whose stored date disagrees with its key must not be served"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_row_engine_gate_blocks_a_readiness_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        seed_picks(
+            &home,
+            &today,
+            6,
+            true,
+            &DailyPicksResponse {
+                date: today.clone(),
+                items: vec![mk_album("engine-row", "Engine Artist")],
+                signals: vec![],
+            },
+        );
+
+        // No engine is loaded here, so a row built with the engine ready must not
+        // leak into this process (same rule as the in-memory slot).
+        let svc = DailyPicksService::new(
+            RecommendService::new(
+                Catalog::new_in_memory(vec![]),
+                None,
+                tmp.path().to_path_buf(),
+                tokio_util::sync::CancellationToken::new(),
+            ),
+            Some(home),
+        );
+        let got = svc.picks(6).await;
+        assert!(got.items.iter().all(|a| a.id != "engine-row"));
+    }
+
+    #[tokio::test]
+    async fn built_row_persistence_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let rec = || {
+            RecommendService::new(
+                Catalog::new_in_memory(vec![]),
+                None,
+                tmp.path().to_path_buf(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+        };
+
+        let writer = DailyPicksService::new(rec(), Some(home.clone()));
+        // Engine-less test environment: the read gate only serves rows whose
+        // engine-readiness matches, so the written row must carry `false`.
+        writer.persist_picks(
+            &today,
+            6,
+            false,
+            &DailyPicksResponse {
+                date: today.clone(),
+                items: vec![mk_album("written-album", "Written Artist")],
+                signals: vec!["library".to_string()],
+            },
+        );
+
+        let bytes = home
+            .get(&format!("daily-picks:6:{today}"))
+            .unwrap()
+            .expect("persist_picks must write the shelf row");
+        let back: PersistedPicks = serde_json::from_slice(&bytes).unwrap();
+        assert!(!back.engine_ready);
+        assert_eq!(back.resp.items[0].id, "written-album");
+
+        // A cold service (empty in-memory slot) picks the row up from the store.
+        let reader = DailyPicksService::new(rec(), Some(home));
+        assert_eq!(reader.picks(6).await.items[0].id, "written-album");
     }
 
     fn mk_album(id: &str, artist: &str) -> Album {
