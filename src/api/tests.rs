@@ -625,6 +625,65 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
 }
 
 #[tokio::test]
+async fn remote_cannot_bundle_hidden_with_other_fields() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(state);
+    let (zone_id, dev, _token) = register_device(&app, "Bundle Dev", "bundle_1").await;
+    let dev_uri = format!("/api/v1/devices/{dev}");
+    send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
+
+    // Hiding must stay a pure visibility toggle for remote peers: bundling
+    // `hidden` with a mutation would let a peer rename a device in the same
+    // request that hides it, so the whole patch is rejected.
+    assert_eq!(
+        send(
+            &app,
+            Method::PATCH,
+            &dev_uri,
+            r#"{"hidden":true,"name":"Renamed"}"#
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "a remote bundle of hidden + another field must be rejected"
+    );
+    // Rejection is atomic: the device is neither hidden nor renamed.
+    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    assert!(
+        listed["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["zoneId"] == zone_id),
+        "a rejected bundle must not hide the device"
+    );
+
+    // A pure hide (sole field) is still allowed from the LAN...
+    assert_eq!(
+        send(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#)
+            .await
+            .status(),
+        StatusCode::OK,
+        "a remote sole-field hide must still work"
+    );
+    // ...and the host may bundle freely.
+    assert_eq!(
+        send_loopback(
+            &app,
+            Method::PATCH,
+            &dev_uri,
+            r#"{"hidden":false,"name":"Host Renamed"}"#
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+        "the host may bundle hidden with other fields"
+    );
+}
+
+#[tokio::test]
 async fn lan_peers_can_hide_and_unhide_ordinary_devices() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);

@@ -141,8 +141,10 @@ survive protocol-projection swaps and reboots.
   visibility either — hiding it would deny control even to the host, which
   would undermine what `private` protects. Name/icon/quality stay LAN-writable
   too (no security meaning). A remote peer may PATCH a hidden (non-private)
-  device only when `hidden` is the sole field, so it still cannot mutate or
-  probe a hidden device's other settings.
+  device only when `hidden` is the sole field, and any remote patch that sets
+  `hidden` must carry no other field even while the device is still visible —
+  hiding is always a pure toggle — so it still cannot mutate or probe a
+  hidden device's other settings.
 - **Caveat (accept for v1):** strict host-only also blocks your *own* phone/
   laptop from commanding that desktop player over Tailscale. That's
   correct per "same machine." A later "owner identity" concept could relax it;

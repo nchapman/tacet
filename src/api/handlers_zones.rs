@@ -370,8 +370,11 @@ pub async fn update_device(
         // devices), so a remote peer may PATCH a hidden device only when `hidden` is
         // the SOLE field (the recovery list's Unhide action). Everything else about a
         // hidden device stays host-only, so remote peers still cannot mutate or probe
-        // its settings by identity.
-        if !local && settings.hidden {
+        // its settings by identity. The rule covers the transition too: any remote
+        // request that sets `hidden` must carry nothing else, so hiding is always a
+        // pure visibility toggle and can never bundle a mutation onto a row that is
+        // becoming hidden.
+        if !local && (settings.hidden || req.hidden.is_some()) {
             let hidden_only = req.hidden.is_some()
                 && req.private.is_none()
                 && req.name.is_none()

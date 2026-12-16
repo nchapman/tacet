@@ -105,7 +105,9 @@ paths:
         with any other field is rejected whole. A private device is host-managed end
         to end: a remote peer may not toggle `hidden` on it either. A remote peer may
         PATCH a hidden (non-private) device only when `hidden` is the sole field (the
-        Unhide action); every other field of a hidden device remains host-only. A
+        Unhide action), and any remote patch that sets `hidden` must carry no other
+        field even while the device is still visible — hiding is always a pure toggle;
+        every other field of a hidden device remains host-only. A
         changed preferred quality is applied to every live projection of the device
         immediately, and `null` reverts live zones to the default (`original`).
       parameters:
