@@ -19,6 +19,8 @@ desktop/src-tauri/target/
 # Local tooling / OS files
 .pi/
 .playwright-mcp/
+web/coverage/
+web/coverage-browser/
 .DS_Store
 .env
 .env.*

@@ -186,4 +186,25 @@ describe("responsive layouts", () => {
       expect(page.getByRole("navigation", { name: "Main navigation" }).elements().length).toBe(1);
     });
   });
+
+  it("opens the queue as a bottom sheet on small screens", async () => {
+    const app = await mountApp("/albums");
+    await page.viewport(390, 844);
+    await app.vi.waitFor(() => expect(page.getByRole("navigation", { name: "Mobile navigation" }).elements().length).toBe(1));
+    await userEvent.click(page.getByRole("button", { name: "Play Suite", exact: true }));
+    await app.vi.waitFor(() => expect(app.getZone().state).toBe("playing"));
+
+    // Mobile has no Toggle-queue button; the mini-player opens the full-screen
+    // player, whose "Open queue" action raises the queue sheet instead.
+    await userEvent.click(page.getByRole("button", { name: /^Overture/ }));
+    await userEvent.click(page.getByRole("button", { name: "Open queue" }));
+    // The mobile queue renders as a dialog sheet, not the desktop aside.
+    const sheet = page.getByRole("dialog", { name: "Playback Queue" });
+    await expect.element(sheet).toBeVisible();
+    await expect.element(sheet.getByRole("button", { name: "Play Finale" })).toBeVisible();
+
+    await userEvent.click(sheet.getByRole("button", { name: "Close queue" }));
+    await app.vi.waitFor(() => expect(sheet.elements()).toHaveLength(0));
+    await page.viewport(1280, 800);
+  });
 });

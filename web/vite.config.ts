@@ -31,5 +31,14 @@ export default defineConfig(({ mode }) => {
           },
         },
     build: { outDir, emptyOutDir: true },
+    test: {
+      coverage: {
+        provider: "v8",
+        reporter: ["text", "html"],
+        reportsDirectory: "coverage",
+        include: ["src/**/*.{ts,tsx}"],
+        exclude: ["src/test/**", "src/**/*.test.{ts,tsx}", "src/**/*.browser.{ts,tsx}", "src/main.tsx", "src/vite-env.d.ts"],
+      },
+    },
   };
 });

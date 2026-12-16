@@ -23,5 +23,12 @@ export default defineConfig({
       instances: [{ browser: "chromium", viewport: { width: 1280, height: 800 } }],
       screenshotFailures: false,
     },
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "html"],
+      reportsDirectory: "coverage-browser",
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: ["src/test/**", "src/**/*.test.{ts,tsx}", "src/**/*.browser.{ts,tsx}", "src/main.tsx", "src/vite-env.d.ts"],
+    },
   },
 });
