@@ -18,6 +18,7 @@ export interface AudioLike {
   play(): Promise<void>;
   pause(): void;
   load(): void;
+  removeAttribute?(name: string): void;
   canPlayType(mime: string): CanPlayTypeResult;
   addEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
   removeEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
@@ -99,7 +100,9 @@ export class BrowserAudioEngine {
   private volume = 100;
   private muted = false;
   private disposed = false;
-  private suppressPauseEvent = false;
+  private playbackGeneration = 0;
+  // paused is already false during startup and stalls; only playing permits progress reports.
+  private playback: "idle" | "pending" | "playing" | "stopped" = "idle";
   private progressTimer: ReturnType<typeof setInterval> | null = null;
   private activeCleanup: (() => void) | null = null;
 
@@ -117,7 +120,7 @@ export class BrowserAudioEngine {
     this.setupMediaSession();
 
     this.progressTimer = setInterval(() => {
-      if (!this.disposed && !this.active.paused && !this.active.ended && this.currentURI) {
+      if (this.playback === "playing" && !this.disposed && !this.active.paused && !this.active.ended && this.currentURI) {
         this.loadStandbyIfReady();
         this.emitState("playing");
       }
@@ -160,10 +163,16 @@ export class BrowserAudioEngine {
       this.unlock();
       return;
     }
+    this.playback = "pending";
+    const generation = this.playbackGeneration;
     try {
       await this.active.play();
+      if (generation !== this.playbackGeneration) return;
+      this.playback = "playing";
       this.emitState("playing");
     } catch {
+      if (generation !== this.playbackGeneration) return;
+      this.playback = "idle";
       this.callbacks.onAutoplayBlocked?.(true);
     }
   }
@@ -182,12 +191,8 @@ export class BrowserAudioEngine {
         }
         try {
           this.clearStandby();
-          this.suppressPauseEvent = true;
-          try {
-            this.active.pause();
-          } finally {
-            this.suppressPauseEvent = false;
-          }
+          this.invalidatePlayback();
+          this.active.pause();
           this.currentMedia = cmd.media;
           this.currentURI = cmd.media.url;
           this.active.src = this.resolve(cmd.media.url);
@@ -228,17 +233,22 @@ export class BrowserAudioEngine {
           this.ack(cmd.id, false, "NO_MEDIA", "no track loaded");
           return;
         }
+        this.playback = "pending";
+        const generation = this.playbackGeneration;
         try {
           await this.active.play();
+          if (generation !== this.playbackGeneration) return this.ack(cmd.id, true);
+          this.playback = "playing";
           this.callbacks.onAutoplayBlocked?.(false);
           this.ack(cmd.id, true, undefined, undefined, "playing");
         } catch (err) {
-          if (err instanceof Error && err.name === "AbortError") {
+          if (generation !== this.playbackGeneration || (err instanceof Error && err.name === "AbortError")) {
             // Superseded by a newer set_uri/pause/stop before play() resolved;
             // ack cleanly without clobbering the newer track's state.
             this.ack(cmd.id, true);
             return;
           }
+          this.playback = "idle";
           const isAutoplay = isNotAllowedError(err);
           if (isAutoplay) {
             this.callbacks.onAutoplayBlocked?.(true);
@@ -258,23 +268,32 @@ export class BrowserAudioEngine {
       }
 
       case "pause": {
+        this.invalidatePlayback();
         this.active.pause();
+        this.setMediaSessionPlaybackState("paused");
         this.ack(cmd.id, true, undefined, undefined, "paused");
         return;
       }
 
       case "stop": {
-        this.suppressPauseEvent = true;
-        try {
-          this.active.pause();
-        } finally {
-          this.suppressPauseEvent = false;
+        this.invalidatePlayback();
+        this.playback = "stopped";
+        this.active.pause();
+        if (this.currentMedia?.durationSec === 0 && this.currentMedia.seekable === false) {
+          // An indefinite relay keeps fetching while paused. Abort resource selection.
+          this.currentMedia = null;
+          this.currentURI = "";
+          if (this.active.removeAttribute) this.active.removeAttribute("src");
+          else this.active.src = "";
+          this.active.load();
+        } else {
+          try {
+            this.active.currentTime = 0;
+          } catch {
+            // Ignore seek reset if metadata is not yet loaded.
+          }
         }
-        try {
-          this.active.currentTime = 0;
-        } catch {
-          // Ignore seek reset if metadata is not yet loaded.
-        }
+        this.setMediaSessionPlaybackState("none");
         this.clearStandby();
         this.ack(cmd.id, true, undefined, undefined, "stopped");
         return;
@@ -292,7 +311,7 @@ export class BrowserAudioEngine {
           this.ack(cmd.id, false, "SEEK_ERROR", err instanceof Error ? err.message : "seek failed");
           return;
         }
-        const st = this.active.paused ? "paused" : "playing";
+        const st = this.active.paused ? "paused" : this.playback === "playing" ? "playing" : "buffering";
         this.ack(cmd.id, true, undefined, undefined, st);
         return;
       }
@@ -322,6 +341,7 @@ export class BrowserAudioEngine {
 
   dispose(): void {
     this.disposed = true;
+    this.invalidatePlayback();
     if (this.progressTimer !== null) {
       clearInterval(this.progressTimer);
       this.progressTimer = null;
@@ -333,6 +353,12 @@ export class BrowserAudioEngine {
     this.active.src = "";
     this.standby.src = "";
     this.clearMediaSession();
+  }
+
+  // A pending play() can settle after a pause, stop or replacement (even the same URI).
+  private invalidatePlayback(): void {
+    this.playbackGeneration++;
+    this.playback = "idle";
   }
 
   private resolve(url: string): string {
@@ -369,26 +395,32 @@ export class BrowserAudioEngine {
   private attachActiveListeners(el: AudioLike): void {
     this.activeCleanup?.();
 
+    const isCurrent = () => !this.disposed && this.playback !== "stopped" && el === this.active && !!this.currentURI;
     const onPlaying = () => {
-      if (this.disposed || el !== this.active || !this.currentURI) return;
+      if (!isCurrent() || el.paused || el.ended) return;
+      this.playback = "playing";
       this.setMediaSessionPlaybackState("playing");
       this.emitState("playing");
     };
     const onPause = () => {
-      if (this.disposed || this.suppressPauseEvent || el !== this.active || el.ended || !this.currentURI) return;
+      if (!isCurrent() || this.playback === "idle" || el.ended || !el.paused) return;
+      this.invalidatePlayback();
       this.setMediaSessionPlaybackState("paused");
       this.emitState("paused");
     };
     const onWaiting = () => {
-      if (this.disposed || el !== this.active || !this.currentURI) return;
+      if (!isCurrent()) return;
+      this.playback = el.paused ? "idle" : "pending";
       this.emitState("buffering");
     };
     const onEnded = () => {
-      if (this.disposed || el !== this.active) return;
+      if (!isCurrent()) return;
+      this.invalidatePlayback();
       void this.handleTrackEnded();
     };
     const onError = () => {
-      if (this.disposed || el !== this.active || !this.currentURI) return;
+      if (!isCurrent()) return;
+      this.playback = "idle";
       this.emitState("stopped");
     };
 
@@ -435,12 +467,14 @@ export class BrowserAudioEngine {
       }
       this.attachActiveListeners(this.active);
       this.updateMediaSessionMetadata(promotedMedia);
+      this.playback = "pending";
 
+      const generation = this.playbackGeneration;
       try {
         await this.active.play();
-        this.setMediaSessionPlaybackState("playing");
-        this.emitState("playing");
       } catch (err) {
+        if (generation !== this.playbackGeneration) return;
+        this.playback = "idle";
         if (isNotAllowedError(err)) {
           this.callbacks.onAutoplayBlocked?.(true);
           this.emitState("stopped");
@@ -450,16 +484,22 @@ export class BrowserAudioEngine {
         try {
           this.active.src = this.resolve(promotedURI);
           this.active.load();
+          this.playback = "pending";
           await this.active.play();
-          this.setMediaSessionPlaybackState("playing");
-          this.emitState("playing");
         } catch {
+          if (generation !== this.playbackGeneration) return;
+          this.playback = "idle";
           // Report stopped on prevURI so server fallback auto-advance recovers cleanly.
           this.currentURI = prevURI;
           this.setMediaSessionPlaybackState("none");
           this.emitState("stopped");
+          return;
         }
       }
+      if (generation !== this.playbackGeneration) return;
+      this.playback = "playing";
+      this.setMediaSessionPlaybackState("playing");
+      this.emitState("playing");
       return;
     }
 

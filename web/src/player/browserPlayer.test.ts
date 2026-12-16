@@ -40,8 +40,13 @@ class FakeAudio implements AudioLike {
     this.paused = true;
   }
 
+  removeAttribute(name: string): void {
+    if (name === "src") this.src = "";
+  }
+
   load(): void {
     this.loadCalls++;
+    this.ended = false;
   }
 
   canPlayType(mime: string): CanPlayTypeResult {
@@ -511,9 +516,12 @@ describe("BrowserAudioEngine command edge cases", () => {
     expect(reports.at(-1)).toMatchObject({ cmdId: "c4", ok: true, state: "paused" });
 
     await engine.handleCommand({ id: "c5", type: "stop" });
+    audios[0].emit("pause");
     expect(audios[0].currentTime).toBe(0);
     expect(audios[1].src).toBe("");
     expect(reports.at(-1)).toMatchObject({ cmdId: "c5", ok: true, state: "stopped" });
+    await engine.handleCommand({ id: "c6", type: "play" });
+    expect(reports.at(-1)).toMatchObject({ state: "playing", trackUri: "/media/local/t1.flac" });
     engine.dispose();
   });
 
@@ -623,6 +631,84 @@ describe("BrowserAudioEngine media element events", () => {
     vi.useRealTimers();
   });
 
+  const radio = makeMedia("radio:1", { url: "/media/radio/1", durationSec: 0, seekable: false });
+
+  it("never reports playing while a pending radio start buffers and fails", async () => {
+    vi.useFakeTimers();
+    const { engine, audios: [audio], reports } = makeEngine();
+    await engine.handleCommand({ id: "load", type: "set_uri", media: radio });
+    let fail!: (error: Error) => void;
+    audio.play = () => {
+      audio.paused = false;
+      return new Promise<void>((_, reject) => { fail = reject; });
+    };
+    const pending = engine.handleCommand({ id: "start", type: "play" });
+    vi.advanceTimersByTime(5000);
+    audio.emit("waiting");
+    vi.advanceTimersByTime(5000);
+    fail(new Error("stream failed"));
+    await pending;
+    vi.advanceTimersByTime(5000);
+    expect(reports.map((r) => r.state)).toEqual(["buffering", "buffering", "stopped"]);
+    engine.dispose();
+  });
+
+  it("suspends progress during stalls, resumes on playing and stops on error", async () => {
+    vi.useFakeTimers();
+    const { engine, audios: [audio], reports } = makeEngine();
+    await engine.handleCommand({ id: "load", type: "set_uri", media: radio });
+    await engine.handleCommand({ id: "start", type: "play" });
+    audio.emit("waiting");
+    vi.advanceTimersByTime(10000);
+    expect(reports.at(-1)?.state).toBe("buffering");
+    audio.emit("playing");
+    audio.currentTime = 8;
+    vi.advanceTimersByTime(5000);
+    expect(reports.at(-1)).toMatchObject({ state: "playing", positionSec: 8 });
+    audio.emit("error");
+    vi.advanceTimersByTime(5000);
+    expect(reports.at(-1)?.state).toBe("stopped");
+    engine.dispose();
+  });
+
+  it("keeps radio attached on pause but unloads it on stop and ignores delayed events", async () => {
+    const { engine, audios: [audio], reports } = makeEngine();
+    await engine.handleCommand({ id: "load", type: "set_uri", media: radio });
+    await engine.handleCommand({ id: "start", type: "play" });
+    await engine.handleCommand({ id: "pause", type: "pause" });
+    expect(audio.src).toBe(radio.url);
+    await engine.handleCommand({ id: "resume", type: "play" });
+    await engine.handleCommand({ id: "stop", type: "stop" });
+    for (const event of ["pause", "waiting", "playing", "error", "ended"]) audio.emit(event);
+    expect(reports.at(-1)).toMatchObject({ cmdId: "stop", state: "stopped" });
+    expect(audio.src).toBe("");
+    expect(audio.loadCalls).toBe(2);
+    await engine.handleCommand({ id: "bare", type: "play" });
+    expect(reports.at(-1)?.errorCode).toBe("NO_MEDIA");
+    await engine.handleCommand({ id: "reload", type: "set_uri", media: radio });
+    audio.emit("pause"); // A queued pause from the previous source.
+    expect(reports.at(-1)).toMatchObject({ cmdId: "reload", state: "buffering" });
+    await engine.handleCommand({ id: "restart", type: "play" });
+    expect(audio.src).toBe(radio.url);
+    expect(audio.loadCalls).toBe(3);
+    expect(reports.at(-1)).toMatchObject({ state: "playing", trackUri: radio.url });
+    engine.dispose();
+  });
+
+  it("does not confirm a replacement stream when an earlier play resolves", async () => {
+    const { engine, audios: [audio], reports } = makeEngine();
+    await engine.handleCommand({ id: "load", type: "set_uri", media: radio });
+    let finish!: () => void;
+    audio.play = () => new Promise<void>((resolve) => { finish = resolve; });
+    const pending = engine.handleCommand({ id: "start", type: "play" });
+    await engine.handleCommand({ id: "reload", type: "set_uri", media: radio });
+    finish();
+    await pending;
+    expect(reports.at(-1)).toMatchObject({ cmdId: "start", ok: true });
+    expect(reports.at(-1)?.state).toBeUndefined();
+    engine.dispose();
+  });
+
   it("maps playing/waiting/pause/error events to live state reports", async () => {
     const { engine, audios, reports } = makeEngine();
     await engine.handleCommand({ id: "c1", type: "set_uri", media: makeMedia("t1") });
@@ -663,6 +749,28 @@ describe("BrowserAudioEngine media element events", () => {
     expect(audios[1].src).toBe("/media/local/t2.flac");
     expect(audios[1].loadCalls).toBe(1);
     expect(reports.at(-1)).toMatchObject({ state: "playing", trackUri: "/media/local/t1.flac" });
+    engine.dispose();
+  });
+
+  it("does not carry progress or retry a pending gapless start after stop", async () => {
+    vi.useFakeTimers();
+    const { engine, audios, reports } = makeEngine();
+    await engine.handleCommand({ id: "load", type: "set_uri", media: makeMedia("t1", { durationSec: 20 }) });
+    await engine.handleCommand({ id: "start", type: "play" });
+    await engine.handleCommand({ id: "next", type: "set_next_uri", media: makeMedia("t2") });
+    let fail!: (error: Error) => void;
+    audios[1].play = () => {
+      audios[1].paused = false;
+      return new Promise<void>((_, reject) => { fail = reject; });
+    };
+    audios[0].emit("ended");
+    vi.advanceTimersByTime(5000);
+    expect(reports.at(-1)?.cmdId).toBe("next");
+    await engine.handleCommand({ id: "stop", type: "stop" });
+    fail(new Error("interrupted"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(audios[1].loadCalls).toBe(1);
+    expect(reports.at(-1)?.state).toBe("stopped");
     engine.dispose();
   });
 
