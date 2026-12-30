@@ -1,0 +1,164 @@
+# Scheduled jobs and fast Home recommendations
+
+**Status: proposal, not implemented.** Baseline: `tacet` `24d0313`, `tacet-mobile` `5a8fce6` (API v2, contract revision 2). Costs below are code-path budgets, not measurements. The [Qobuz cache](qobuz-caching-v2.md) tests established reuse of individual provider reads, not the latency or quality of personalized Home shelves.
+
+**Decision proposed:** extend the existing warm-up runner into a small, in-process job scheduler. Use it to keep completed Home recommendations in memory and SQLite. Run hourly checks for all four recommendation shelves. Target hourly freshness for New Releases and Popular on active servers, but pilot with three-hour provider acquisition until the traffic and quality tests pass. Repair Daily Picks and Today's Mixes as needed; rotate healthy selections only at local midnight. A normal Home visit should read the results, not start a recommendation pipeline.
+
+## Why Home still waits
+
+The [Home manifest](../src/api/handlers_home.rs) is local and cheap. Clients fetch independent sections in parallel. Keep that separation: a slow provider shouldn't hold up Recently Played. The expensive part is building the sections, even when the underlying Qobuz JSON is cached.
+
+| Section | Current behavior | Proposed behavior |
+|---|---|---|
+| Recently Played, Recently Added, Heavy Rotation | Local library/history queries | Keep live; don't schedule |
+| [Daily Picks](../src/dailypicks/mod.rs) | Startup and midnight warm-up; RAM and SQLite per date, account and limit; cold callers wait | One daily selection, hourly repair check, smaller limits read prefixes |
+| [Today's Mixes](../src/mixes/mod.rs) | Daily summaries persisted; separate on-demand tracklists | Maintain summaries only; preserve IDs and lazy tracklists |
+| [New Releases and Popular](../src/releases/mod.rs) | On demand, three-hour RAM cache per feed, catalog generation, model, auth generation and limit; 12-second build timeout | Separate hourly jobs and durable ranked rows; serve the last safe result during refresh |
+| [Discover](../src/qobuz/discover.rs) | Optional on Home; provider index cached for 15 minutes, genres for a day; local reranking | Measure separately. Defer scheduled warming of the default feed; never enumerate genre combinations |
+
+Three distinct costs matter:
+
+- **Network.** Each release feed requests three pages of 100 in parallel, even when the first page reports no more. That's up to six cold page reads and 600 candidates for two Home rows of at most 24 each. Daily Picks can visit three taste directions with two anchors each, sequentially. Each anchor can spend up to two seconds [matching a local album](../src/recommend/resolver.rs) and three seconds on similarity: up to 30 seconds of sequential timeout budgets, not a measured duration or a bound on total work. Matching itself can involve several provider requests.
+- **Local work.** Picks and the [mix artist pool](../src/mixes/daily.rs) each scan up to 10,000 grouped albums. Both can query up to 100 tracks per unresolved album to derive an embedding. The mix builder searches a growing artist vector linearly. A separate [whole-library profile](../src/recommend/profile.rs) can scan up to 100,000 albums. The [request and background profile paths](../src/recommend/mod.rs) can rebuild it concurrently.
+- **Publication.** [Only the daily rows](../src/home_warmup.rs) are warmed today. Reading a cached shelf on an hourly timer wouldn't refresh a three-hour entry. Worse, a builder using ordinary stale-while-revalidate reads can publish yesterday's inputs with a new timestamp. A failed page currently just reduces the pool, indistinguishable from a complete feed to the ranker.
+
+## Two responsibilities, one path to build a shelf
+
+```text
+startup / timer / dependency change / cache miss
+                      |
+              named job runner -------- diagnostics
+                      |
+        one builder per shelf and input version
+             /                        \
+   shared local inputs          shared Qobuz reads
+             \                        /
+              complete, validated result
+                      |
+           publish snapshot -> notify clients
+                      |
+Home section GET -> read snapshot -> apply live library and art state
+```
+
+The **runner** owns scheduling, admission, cancellation and outcomes. Each **shelf service** owns eligibility, input versions, data quality and publication. The runner doesn't know what an album is. The Qobuz client still owns credentials, provider keys, request sharing, retries, rate limits and upstream freshness. Do not cache final HTTP responses or build a second provider cache.
+
+### Scheduled jobs
+
+Evolve [`WarmRegistry`, `WarmTask` and `Schedule`](../src/warmup.rs), wired once in [server startup](../src/main.rs). Keep startup, local-calendar and interval triggers, panic isolation and the shutdown token. Add named wake-ups so a single job can respond to several triggers. Register a fixed set before starting; reject duplicate IDs. No arbitrary commands, cron parser, distributed queue or new service.
+
+| Job ID | Normal triggers | Work when due |
+|---|---|---|
+| `recommend.profile` | Engine ready, changed catalog or model | Coalesce and rebuild current local inputs, then wake dependent shelves |
+| `home.daily-picks` | Startup, local midnight, hourly, dependency ready | Build today's missing selection or upgrade a provisional fallback |
+| `home.mixes` | Same as Daily Picks | Repair missing summaries; never generate all six tracklists |
+| `home.new-releases` | Startup, hourly, profile/account change | Check age and demand; acquire if due or rescore the newest-first feed |
+| `home.popular` | Same, staggered from New Releases | Refresh or rescore one chart-ordered feed |
+
+**Demand policy.** For the pilot, an actual GET of either release section in the past hour makes that feed active. Track this separately per account and feed; a job, manifest read or internal prefetch does not count. An active feed gets a full acquisition when three hours have elapsed since the last complete acquisition. Set a wake-up at that deadline as well as the hourly check. A check on an idle server does not acquire pages. On return after inactivity, a GET wakes a due job immediately, serving a compatible snapshot if possible. Don't wait for the next tick. An idle restart with no demand history is not evidence of demand. Keep the existing daily startup/midnight work; hourly repair must not introduce extra idle provider calls. A guarantee of hourly validation even when nobody visits would require a separate, explicit always-warm policy and a higher traffic budget.
+
+`cache.prune` is a possible second consumer after the Home pilot. Leave filesystem watch/debounce, renderer discovery, resolver wake-ups and playback loops alone. They have different ownership and timing requirements.
+
+**Execution rules**
+
+1. **Reconcile, don't replay.** At startup inspect the actual stored result. If valid and not due, schedule the remaining delay. If overdue, run once, not once per missed hour. Use UTC timestamps for persisted deadlines, monotonic timers for waits and timeouts. Calculate hourly deadlines from the scheduled slot, not an hour after completion. Skip missed slots; spread the two feeds across the hour, but don't delay a first build just to stagger it. Recompute the next local date boundary after waking, including timezone, DST, sleep and clock changes. Treat implausibly future-dated snapshots as invalid.
+2. **Check prerequisites on every attempt.** The current gate eventually runs even when not ready. Instead, skip unavailable work with a reason and wake on engine/profile readiness, successful login or sync. Don't fetch release feeds when disconnected, disabled or lacking a usable profile. Debounce catalog/enrichment bursts. History changes inform the next daily selection, not a rebuild per play.
+3. **Coalesce.** One active execution per job. Timers, client misses and notifications use the same service flight, shared through publication and independent of a disconnected HTTP waiter. While running, merge triggers into one pending recheck of the latest inputs. Recheck before starting; a fresh row means no work. Superseded work cannot publish. Don't hold SQLite, cache or credential locks over network calls or ranking.
+4. **Limit work.** Start with one heavy local build at a time on blocking workers and one background provider request at a time. Don't hold the CPU permit while waiting for Qobuz. Use the [metadata prewarm admission path](../src/qobuz/client/metadata.rs), not foreground priority. Its single warming permit rejects excess work: sequence page reads, don't simply wrap today's parallel fetch in prewarm. Defer under load; respect the full shared provider cooldown. No work queue proportional to clients, albums or missed triggers.
+5. **Report outcomes.** Distinguish published (including confirmed empty), unchanged, skipped/not ready, deferred, transient failure, denied, superseded and cancelled. For transient failures start with jittered retry at one minute, doubling to 30 minutes, never earlier than provider backoff. Recheck eligibility on retry. A normal trigger must not bypass backoff. Denial invalidates affected data; wait for renewed authorization rather than retrying a rejected session. A panic is a failed attempt, not the end of the schedule.
+6. **Bound lifetime.** Start with a 60-second job deadline, measure before tuning. On timeout or shutdown stop admission, signal cancellation, fence publication and await workers within a shutdown budget. Dropping a task handle doesn't stop it. Check cancellation between blocking batches and before committing. A timed-out blocking worker retains its resource permit until it actually exits. Shared provider reads may still serve other waiters.
+
+Persist a bounded last-run record per fixed job ID in a separate `jobs:` namespace of the [existing cache](../src/cache/mod.rs): last attempt, last success, outcome, next due/retry and consecutive failures. Scope retry state to the inputs that failed. Missing records are normal after eviction. Never infer a valid snapshot from a successful job record, or restore a persisted `running` flag. Job records are advisory; jobs must tolerate re-execution after a crash.
+
+### Eligibility and publication quality
+
+Apply these rules before dispatch and again before publication. Security and explicit opt-out take priority over availability. A canonical result is a complete selection eligible for persistence. A provisional result is a temporary, replaceable fallback; it never consumes seen history or marks the job successful.
+
+| Condition | Daily Picks and Mixes | New Releases and Popular |
+|---|---|---|
+| Recommendations explicitly disabled | Hide both; no scheduled scans, downloads or rediscovery. This deliberately changes the current no-engine fallback on opt-out | Hide both; no work |
+| Enabled but model loading or unavailable | No canonical build. On demand only, allow bounded provisional Picks from verified local inputs; no new mixes. Recheck on readiness | Wait for a verified model and profile before serving or building |
+| Signed out, rejected or switching accounts | Fence old results first. With a ready model, allow a new local-mode daily selection only from demonstrably clean local inputs; otherwise empty | Hide and stop affected jobs until authorized |
+| Library empty or unmappable | No matches is valid after a complete evaluation. Wake on library/model change, not repeated requests | No profile means ineligible, not a successful empty feed |
+| Required provider input fails or is deferred | A local top-up cannot turn a failed similarity pass into a canonical selection. Keep safe prior results or provisional Picks; retry with backoff. Mix summaries need no provider fetch | Keep safe prior results; don't publish a partial ranking |
+| Complete inputs, few or no eligible results | Persist a healthy short selection. Cache confirmed empty against its inputs, reconsider on relevant change or next date | Persist the complete result, even if empty |
+
+A missing ID confirmed by the provider or an intentionally skipped optional anchor isn't a failed required read. Propagate the distinction from matching, similarity, paging and scoring instead of collapsing errors to empty lists. A verified change of mode or model may replace a same-day selection; ordinary history and availability changes must not reshuffle it.
+
+### Completed shelf snapshots
+
+Extend the existing `home:` namespace [used by the daily services](../src/api/mod.rs). Use one versioned envelope per canonical shelf and scope, not one per caller. Keep the ordered items or mix summaries, daily date/signals when relevant, input identity, provider validation times, build time, refresh deadline, hard expiry and a stable content revision. Store stable artwork IDs, not projected URLs, signed streams, credentials or response headers. Existing daily rows can be reused only if their dependencies can be verified; otherwise rebuild. Do not reset library, queues, mix links or seen history.
+
+- **Scope.** Include the durable Qobuz cache epoch and authenticated/local mode, algorithm version, and relevant model identity (variant and version). Also capture process-local auth generation and check for session rejection on every read and publish. Invalidate in-flight work immediately on logout, switch, rejection, disable or model change. Never fall back across those boundaries, even during outages. A local-only fallback cannot contain a rejected account's items.
+- **Library.** Release scoring depends on the profile. Use a stable fingerprint of the effective profile inputs and model for disk reuse; `catalog_generation` [starts over on restart](../src/library/store/mod.rs). Use the generation in memory to detect races, not as a durable identity. Verify the fingerprint before reusing a ranked row. A changed profile can rescore fresh provider pages without refetching. While the profile is unknown, don't assume a match. Normal rescans don't rotate successful daily selections.
+- **Limits.** Build up to 50 ranked results per release feed, then slice. Build Daily Picks once at 24 and return prefixes for 1–24. This deliberately changes smaller-limit selection: compare diversity and ordering against the current per-limit algorithm. Preserve the public defaults (10 releases, 6 picks) and Home's limit of 24. Keep the date-derived [mix IDs](../src/mixes/mod.rs) and ordering stable.
+- **Age.** Keep acquisition time distinct from scoring time. A profile-only rebuild may reuse the last complete, still-valid candidate set without advancing its acquisition deadline. Store that bounded input separately under the same scope if needed; if evicted, use fresh provider reads only when eligible. Start with a six-hour hard limit from the oldest required provider validation, never extended by reranking, failed refreshes or disk reads. Track provider age separately from the existing `updatedAt` build timestamp. Daily rows expire logically at the next **server-local** date even if retained for 36 hours on disk. Correct the UTC wording in [OpenAPI](../src/api/openapi.yaml) when implementing; the services already use local dates.
+
+| State on section GET | Behavior |
+|---|---|
+| Fresh, compatible | Return immediately. No provider work |
+| Due but still safe | Return previous row immediately; request one background refresh |
+| Refresh running | Serve a safe row without waiting for the builder |
+| Missing, hard-expired or incompatible | Request one eligible build. Allow a short bounded wait on the shared result (initially 250 ms); otherwise return the existing empty shape or safe local fallback, not a cached success |
+| Confirmed no matches | Publish a complete empty result with normal freshness. Don't retry on every visit |
+| Missing pages, timeout, overload or scoring failure | Keep the previous safe row until hard expiry; record the reason and retry later |
+| Authorization lost | Suppress affected rows immediately, including cached and late responses; never serve stale on denial |
+
+A build must distinguish complete-but-empty from partial input, unavailable engines and scoring errors. Make those outcomes explicit rather than inferring success from an empty vector or a count of finite scores. Never commit a failed run as a fresh empty shelf. Daily library-only rediscovery remains possible without a model; distinguish provisional output from a healthy selection so a late engine can upgrade it. Don't reroll a healthy short shelf just because the library is small.
+
+**Publication order:** build off to the side, verify current scope, generation, model, date and run ownership at commit, then replace the entire envelope atomically. Coordinate this final step with invalidation so an old run cannot overwrite a newer one. Expose the RAM result before signaling clients; on storage failure keep a valid RAM result and report degraded persistence. Recheck scope before returning. Apply [current membership](../src/api/handlers_library.rs) and [art revision hints](../src/api/artwork.rs) at response time. Never persist those overlays as recommendation truth.
+
+**Daily history counts publication, not views.** Move the seen update out of speculative selection. Count each winning canonical publication once per `(scope, local date, ordered selection revision)`, even if nobody opens Home. A provisional row never counts, even if displayed. A legitimate same-day replacement counts its new selection; retries, smaller limits and checks don't. Preserve the [existing soft suppression](../src/dailypicks/mod.rs) of prior-day picks within 30 days, anchor exemption, oldest-seen backfill and small-library relaxation. The separate 72-hour recent-play exclusion keeps its last-resort exception.
+
+The [current seen table](../src/library/store/history.rs) keeps the latest presentation per scoped album. Add a library transaction for the publication marker, monotonic latest-seen upserts and pruning. Use the original publication time, never recovery time. The shelf cache and library are separate databases. Keep a bounded pending record with the committed selection until acknowledged; reconcile pending publications before replacing them or building the next day's picks. Replays after a crash must be idempotent and never move a timestamp backward. If only RAM publication works, attempt the same library transaction and retry in memory; if both stores fail, report degraded history and accept that a restart can lose a presentation. Do not claim exactly-once delivery across two stores.
+
+## Reducing work, not just moving it
+
+**Hourly is a freshness target, not an instruction to bypass caches.** Six page reads every three hours would cost 48 reads/day with continuous demand and no invalidations. Six every hour would cost 144, even on an idle server. One page per feed per hour would cost 48. These examples exclude retries, hits from other consumers and daily picks. An idle on-demand server can cost zero. Measure both active and idle days; do not claim traffic savings from faster responses alone.
+
+The [release pages](../src/qobuz/discover.rs) are fresh for only 15 minutes, so ordinary provider caching won't bridge scheduled hourly reads. Existing flights already deduplicate identical concurrent loads. Compare against that actual baseline, not four independent cold clients. **Promotion gate:** require fewer measured total provider attempts/day on representative active workloads, no new idle provider traffic by default, and no quality regression before enabling more frequent acquisition. Report release-page attempts separately from Daily Picks matching and similarity attempts, including retries. If the gate fails, keep hourly reconciliation and the slower acquisition cadence; don't label it hourly upstream freshness.
+
+1. **Share local work first.** Use one profile build per catalog generation/model, shared by background and request paths. Share the grouped album embedding pass between Picks and Mixes; batch fallback track reads, preserve deterministic iteration and use a keyed artist accumulator. Keep distinct profile vs. album resolution rules and scan limits. Measure peak memory before retaining vectors beyond a build. A disabled engine must not trigger scans or downloads just to satisfy the scheduler.
+2. **Reduce matching and similarity requests.** Resolve known provider IDs, versions and cached matches first. Deduplicate resolved IDs. Try one anchor per direction. Skip the second only if the usable window is full after eligibility, deduplication and exclusions. With 24 picks and three directions, the quota is eight but the draw window is six: at most 18 fresh direction picks precede top-ups. Require six usable candidates, not eight raw results. Check effects on later directions and relaxed backfill too. Preserve seeded direction order, cross-direction deduplication, recent-play suppression and local top-up. Compare the final picks with full fan-out before enabling early stops; changing candidates can change downstream selections.
+3. **Read pages deliberately.** Use a fresh-required mode of the [same metadata cache](../src/qobuz/client/metadata.rs) for scheduled acquisition. Join existing refreshes; do not take stale input and mark it freshly validated. Follow provider continuation and raw offsets, stop on confirmed exhaustion, cap at the existing three pages. Require explicit, consistent paging evidence from recorded responses: `has_more` for New Releases, `total` against the raw offset and count for Popular. Don't use the browsing decoder's defaults for missing fields. Missing or contradictory evidence, truncation or zero progress with more promised means incomplete, not exhausted. A nonempty raw page that filters down to zero can still have a successor. The three-page budget is a deliberate depth cap, not proof the feed ended. Preserve newest-first ordering and affinity tie breaks for releases, chart order for Popular and the existing relevance threshold. Only stop early on a full ranked prefix if later pages provably cannot outrank it. Don't assume the first page of New Releases is sufficient.
+4. **Separate acquisition from scoring.** Rerank on a changed profile with still-fresh pages. If validation shows full hourly acquisition is too expensive, compare hourly leading pages plus less frequent deeper pages against the full baseline before enabling it. Mixed-age pagination can miss or duplicate moving entries; require bounded age, deduplication and measured quality. Prefer a documented slower full refresh over silently claiming full hourly freshness. Defer artwork work for rejected candidates only if the [trusted registration boundary](../src/qobuz/client/artwork.rs) is preserved.
+
+## Clients and diagnostics
+
+**Invalidate even without a new result.** Today a [background 401](../src/qobuz/client/metadata.rs) can reject a session without changing its auth generation, and [HomeSession](../src/dailypicks/mod.rs) doesn't capture authenticated state. Route rejection, logout, account switch and recommendation disable through a common invalidation path. Fence jobs, reads and pending responses first. Broadcast current `qobuz.status` on account transitions or `recommendations.status` on model changes, then notify removal of affected sections even if no replacement publishes. A grouped library can still contain synced Qobuz rows. Local mode must exclude affected candidates, history-derived seeds, profile inputs and mixed-version metadata, or return empty until clean inputs exist.
+
+Scope all personalized client keys and pending requests by verified server, account epoch and effective eligibility, including daily picks, mixes and mix detail. In particular, replace the [unscoped web keys](../web/src/components/useHome.ts) and Flutter path-only Home disk keys (`tacet-mobile/lib/core/api/tacet_client.dart`). On invalidation, cancel old requests, remove incompatible memory and disk entries and clear visible rows, not just mark them stale. Reject late completions and reverify before restoring persisted results on reconnect. If this cannot be guaranteed for a shelf, don't persist it on clients.
+
+Keep `GET /api/v2/home` and the independent section URLs and response shapes. Add a global, non-zone SSE event on `/api/v2/events` after publication, for example:
+
+```text
+event: home.updated
+data: {"sections":["new-releases","popular"]}
+```
+
+Batch affected section IDs. Notify on the first usable result and content or availability changes, not every timestamp update. Use the event as a hint, not a data transport. [Web/desktop](../web/src/components/useHome.ts) and Flutter (`tacet-mobile/lib/features/home/home_screen.dart`) should refetch visible affected sections and mark inactive ones stale. Keep visible safe content while revalidating; drop incompatible account data immediately. Invalidate old in-flight responses so an empty first fetch can't overwrite a subsequently published result. Reconcile on reconnect/resync, foreground and existing five-minute visible refreshes in case events are lost. Don't persist a provisional empty across a readiness change. Align Flutter's `onRecommendStatus` handling with [web readiness invalidation](../web/src/hooks/useTacet.ts), including daily picks, mixes and releases. Update OpenAPI, fixtures and both clients together; no new mandatory response fields or polling protocol.
+
+Expose proposed `GET /api/v2/diagnostics/jobs` with the same loopback-only, no-forwarding and `no-store` rules as [cache diagnostics](../src/api/mod.rs). Per fixed job: status, last attempt/success, next due/retry, duration, outcome, failures, snapshot age, item count and persistence health. Instrument candidate counts, pages contributing winners, stage durations, hits, joins, deferrals, provider attempts including retries and bytes. Attribute actual requests to the flight producer, not every waiter; never subtract global counters during concurrent traffic. No raw errors, keys, account identifiers, titles, search terms, paths or tokens. Defer manual run controls and a settings screen.
+
+## Rollout and acceptance
+
+1. **Baseline first.** Record cold, warm, post-restart, post-sync and idle runs on a fixed catalog/model/history, fixed clock and recorded or synthetic provider fixtures. Measure server-side section latency separately from client paint and image downloads. Compare identical workloads with one and four callers. Report requests/day as well as requests/visit. Keep private fixtures out of the repository.
+2. **Optimize inputs.** Ship equivalent local changes first. Compare ordered IDs at both 6 and 24 picks across multiple days, coverage, per-direction and artist diversity, fresh vs. relaxed repeats, local/provider balance, memory and provider costs. Keep adaptive strategies off until measured against full-depth results. Don't lower relevance thresholds to fill shelves.
+3. **Extend the runner.** Migrate the two current warm-ups without changing daily rotation. Add job diagnostics and fake-clock tests before enabling hourly release jobs. Verify that old and new runners never run the same work concurrently.
+4. **Pilot one feed, then two.** Add snapshot reads and client notification handling together. Start with New Releases, then Popular. Start with demand-gated three-hour acquisition. Compare candidate depth, quality and daily traffic against baseline before promoting hourly acquisition. Roll back per job to on-demand builds through the same service, keeping scope and expiry checks intact.
+
+| Test | Acceptance target (not measured) |
+|---|---|
+| Warm Home | Per recommendation section p95 under 50 ms server-side on the reference workload; zero upstream requests attributable to the visit |
+| Four clients plus timer, including cancelled first waiter | One build and publication per input version; no duplicate provider flights or seen updates |
+| Warm restart, evicted row, corrupt envelope, missed hours | Reuse compatible valid results with no upstream work; otherwise one catch-up, never a replay storm |
+| Active and idle day replay | Lower active-day attempts and no additional idle attempts before promoting hourly acquisition; report per-operation breakdown |
+| Missing flags/totals, truncated or zero-progress pages, fully filtered raw pages | Ambiguous inputs never displace a good row; valid continuation still followed |
+| Provisional upgrade, same-day replacement, crash between stores, out-of-order replay | Only canonical revisions count, once each; latest-seen never regresses |
+| Background 401 without generation change, synced catalog rows, warm Flutter disk, visible web rows and late response | All affected results disappear, no dirty local fallback or old response restored |
+| Slow refresh, partial pages, 429, transient errors, valid empty | Serve only safe rows, honor cooldown and hard expiry, distinguish failure from no matches |
+| Logout, rejection, model switch, catalog change or midnight during a build | Obsolete work cannot publish or leak; no prior-account fallback; successful daily rows stable within the day |
+| DST, clock changes, dependency not ready, panic, shutdown | One effective daily rotation; no busy loops, stuck jobs or unbounded shutdown |
+| Playback and browsing during warming | Foreground capacity remains available; compare latency and playback errors with warming disabled |
+| Open web/desktop and Flutter clients | Independent rendering, targeted updates, no stale overwrite, recovery after missed events |
+
+The first milestone is a measured improvement to Home, not a general automation product. A new continually changing For You shelf, prebuilding mix tracklists, warming every Discover filter, migrating unrelated workers and a user-configurable scheduler are outside this proposal.
