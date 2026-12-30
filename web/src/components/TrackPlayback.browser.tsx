@@ -49,6 +49,7 @@ function renderView(node: ReactNode, client = new QueryClient()) {
 
 function mount(view: "mix" | "album", { current, playing, queued = tracks, shuffle, remote }: PlaybackOptions = {}) {
   const client = new QueryClient();
+  client.setQueryData(["server", "/api/v1/info"], { capabilities: { mixQueueSource: true } });
   client.setQueryData(queryKeys.mixes.detail(mix.id), mix);
   vi.spyOn(tacetClient, "getSimilarAlbums").mockResolvedValue({ items: [] });
   const activeZone: CollectionZone = {
@@ -123,7 +124,7 @@ describe.each(["mix", "album"] as const)("%s playback", (view) => {
     await expect.element(play.element().querySelector<SVGElement>("svg.lucide-play")).toBeVisible();
     await play.click();
     expect(onPlay).toHaveBeenCalledExactlyOnceWith(
-      view === "mix" ? { type: "tracks", trackIds: tracks.map(t => t.id) } : { type: "album", albumId: "suite" }, 1,
+      view === "mix" ? { type: "mix", mixId: mix.id } : { type: "album", albumId: "suite" }, 1,
     );
   });
 
@@ -169,7 +170,7 @@ describe.each(["mix", "album"] as const)("%s playback", (view) => {
     await expect.element(button("Pause Finale")).toBeVisible();
     await button("Play").click();
     expect(onPlay).toHaveBeenCalledExactlyOnceWith(
-      view === "mix" ? { type: "tracks", trackIds: tracks.map(t => t.id) } : { type: "album", albumId: "suite" }, 0,
+      view === "mix" ? { type: "mix", mixId: mix.id } : { type: "album", albumId: "suite" }, 0,
     );
     expect(onTogglePlayPause).not.toHaveBeenCalled();
   });

@@ -1,8 +1,11 @@
 pub mod errors;
 pub mod handlers_groups;
+mod handlers_home;
 pub mod handlers_library;
 pub mod handlers_playlists;
 pub mod handlers_radio;
+pub mod handlers_search;
+mod handlers_suggestions;
 pub mod handlers_zones;
 mod radio_catalog;
 #[cfg(test)]
@@ -372,6 +375,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .route("/api/health", get(health))
         .route("/api/v1/info", get(info))
+        .route("/api/v1/home", get(handlers_home::home))
         .route("/api/v1/openapi.yaml", get(openapi_yaml))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
         .route(
@@ -644,6 +648,7 @@ fn library_routes() -> Router<Arc<AppState>> {
             "/api/v1/library/stats",
             get(handlers_library::library_stats),
         )
+        .route("/api/v1/search", get(handlers_search::search))
         .route(
             "/api/v1/library/search",
             get(handlers_library::library_search),
@@ -770,6 +775,10 @@ fn qobuz_and_discover_routes() -> Router<Arc<AppState>> {
             get(handlers_library::similar_artists_unified),
         )
         .route(
+            "/api/v1/tracks/{id}/suggestions",
+            get(handlers_suggestions::track_suggestions),
+        )
+        .route(
             "/api/v1/tracks/{id}/similar",
             get(handlers_library::similar_tracks_unified),
         )
@@ -798,6 +807,11 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
             "localLibrary": !st.catalog.roots().is_empty(),
             "qobuz": st.qobuz.is_some(),
             "gena": st.gena.is_some(),
+            "home": true,
+            "recentlyPlayed": true,
+            "unifiedSearch": true,
+            "trackSuggestions": true,
+            "mixQueueSource": true,
         },
     });
     if let Some(ts_url) = st.tailscale_url() {

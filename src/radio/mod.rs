@@ -97,10 +97,31 @@ impl RadioEngine {
     }
 
     pub async fn build_station(&self, req: RadioRequest) -> Result<RadioStation, RadioError> {
-        let limit = req.clamped_limit();
         let resolved =
             resolve_seed(&req.seed, req.scope, &self.catalog, self.qobuz.as_ref()).await?;
+        self.build_from_seed(req, resolved).await
+    }
 
+    pub(crate) async fn build_mix_station(
+        &self,
+        req: RadioRequest,
+    ) -> Result<RadioStation, RadioError> {
+        let resolved =
+            resolve_seed(&req.seed, req.scope, &self.catalog, self.qobuz.as_ref()).await?;
+        // Plain radio may fall back to the entire library. For a mix deep link,
+        // that would silently play unrelated music after the artist disappears.
+        if resolved.seed_tracks.is_empty() && resolved.qobuz_artist_id == 0 {
+            return Err(RadioError::SeedNotFound(resolved.artist_name));
+        }
+        self.build_from_seed(req, resolved).await
+    }
+
+    async fn build_from_seed(
+        &self,
+        req: RadioRequest,
+        resolved: seed::ResolvedSeed,
+    ) -> Result<RadioStation, RadioError> {
+        let limit = req.clamped_limit();
         let now = Utc::now().timestamp();
         let cooldowns: RecentCooldowns = self
             .catalog

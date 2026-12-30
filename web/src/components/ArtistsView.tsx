@@ -53,15 +53,6 @@ interface ArtistsViewProps {
   radioLoadingKey?: string | null;
 }
 
-function normTitle(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/\([^)]*\)/g, " ")
-    .replace(/\[[^\]]*\]/g, " ")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
 /**
  * Unified Smart Artist Page:
  * - Desktop: split master-detail with independently scrolled Library Artist rail & unified discography.
@@ -183,14 +174,7 @@ export function ArtistsView({
       }));
   }, [unifiedSimilarArtistsQuery.data?.items, remoteDetail?.similarArtists, similarArtistId, isBlendedSimilarMode]);
 
-  // Deduplicate Qobuz albums already present in the library section above.
-  const remoteOnlyAlbums = useMemo(() => {
-    const raw = remoteDetail?.albums ?? [];
-    if (raw.length === 0) return [];
-    const libIds = new Set(albums.map((a) => a.id));
-    const libTitles = new Set(albums.map((a) => normTitle(a.title)));
-    return raw.filter((alb) => !alb.inLibrary && !libIds.has(alb.id) && !libTitles.has(normTitle(alb.title)));
-  }, [remoteDetail, albums]);
+  const remoteOnlyAlbums = useMemo(() => remoteDetail?.albums ?? [], [remoteDetail]);
 
   const currentSummary = findCachedArtistSummary(queryClient, effectiveArtist);
 

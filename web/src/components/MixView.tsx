@@ -16,6 +16,7 @@ import { CollectionPlayButton, type CollectionZone, TrackPlayback } from "@/comp
 import { TrackRowActions } from "@/components/TrackRowActions";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
+import { useMixQueueSource } from "@/hooks/useMixQueueSource";
 import { mixDetailQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
@@ -74,13 +75,21 @@ export function MixView({
     () => mix?.tracks.reduce((acc, t) => acc + Math.max(0, t.durationSec), 0) ?? 0,
     [mix],
   );
-  const source: QueueSource = useMemo(() => ({ type: "tracks", trackIds }), [trackIds]);
+  const { getSource } = useMixQueueSource(mixId);
+  const playMix = async (index: number) => {
+    const source = await getSource(trackIds);
+    if (source) onPlay(source, index);
+  };
+  const playNext = async () => {
+    const source = await getSource(trackIds);
+    if (source) onAdd(source, "next");
+  };
   const trackCount = trackIds.length;
   const currentTrackId = activeZone?.currentTrack?.id;
   const currentIndex = currentTrackId ? trackIds.indexOf(currentTrackId) : -1;
   const playOrToggle = (index: number) => {
     if (index === currentIndex && onTogglePlayPause) onTogglePlayPause();
-    else onPlay(source, index);
+    else void playMix(index);
   };
   const durationLabel = durationSec > 0 ? fmtTotalDuration(durationSec) : null;
 
@@ -175,7 +184,7 @@ export function MixView({
                 tracks={mix.tracks}
                 activeZone={activeZone}
                 onTogglePlayPause={onTogglePlayPause}
-                onPlay={() => onPlay(source, 0)}
+                onPlay={() => void playMix(0)}
               />
 
               <Tip label="Play Next">
@@ -186,7 +195,7 @@ export function MixView({
                   disabled={trackCount === 0}
                   aria-label="Play next"
                   className="h-9 w-9 rounded-full bg-white/[0.07] hover:bg-white/[0.14] text-foreground"
-                  onClick={() => onAdd(source, "next")}
+                  onClick={() => void playNext()}
                 >
                   <SkipForward className="h-4 w-4" />
                 </Button>

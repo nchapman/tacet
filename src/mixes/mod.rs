@@ -126,6 +126,8 @@ pub struct MixDetail {
 pub enum MixError {
     #[error("mix not found: {0}")]
     NotFound(String),
+    #[error("mix has no playable tracks")]
+    Empty,
     #[error("mix unavailable: {0}")]
     Unavailable(String),
 }
@@ -382,10 +384,11 @@ impl MixService {
             candidate_artist_ids: Vec::new(),
             variation_seed: Some(variation),
         };
-        let station = radio
-            .build_station(req)
-            .await
-            .map_err(|e: RadioError| MixError::Unavailable(e.to_string()))?;
+        let station = radio.build_mix_station(req).await.map_err(|e| match e {
+            RadioError::SeedNotFound(_) => MixError::NotFound(id.into()),
+            RadioError::EmptyStation => MixError::Empty,
+            RadioError::InvalidRequest(_) => MixError::Unavailable(e.to_string()),
+        })?;
         Ok(Arc::new(MixDetail {
             id: id.to_string(),
             source: summary

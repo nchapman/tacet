@@ -1,9 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
 import { Disc3, History, Radio, Sparkles } from "lucide-react";
 import { shelfIcon } from "@/components/shelfIcon";
 import { memo, useState } from "react";
 import { Link } from "react-router";
-import { TacetAPIError, tacetClient } from "@/api/client";
+import { useHome } from "./useHome";
 import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
 import { PagedAlbumShelf } from "@/components/PagedAlbumShelf";
 import { PagedShelf } from "@/components/PagedShelf";
@@ -11,7 +10,7 @@ import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import type { AppSection } from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
-import { qobuzSession, queryErrorMessage, queryKeys } from "@/lib/query";
+import { qobuzSession, queryErrorMessage } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import { SECTION_PATHS } from "@/routes";
 
@@ -26,12 +25,13 @@ interface HomeViewProps {
 
 type ActivityTab = "played" | "added";
 
-/** Four six-album desktop pages. Page changes only slice this cached result. */
-const HOME_ALBUM_LIMIT = 24;
-/** The server caches the filtered feed for 3h; matching client staleness avoids refetch churn. */
-const RELEASES_STALE_MS = 3 * 60 * 60_000;
-/** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
-const DAILY_PICKS_STALE_MS = 60 * 60_000;
+function ShelfError({ title, error }: { title: string; error: unknown }) {
+  return (
+    <div role="alert" className="rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-3 text-sm text-red-200">
+      {title}: {queryErrorMessage(error)}
+    </div>
+  );
+}
 
 export const HomeView = memo(function HomeView({
   libraryStatus,
@@ -45,52 +45,12 @@ export const HomeView = memo(function HomeView({
   const qobuzConnected = session !== null;
   const [activityTab, setActivityTab] = useState<ActivityTab>("played");
 
-  const historyQuery = useQuery({
-    queryKey: queryKeys.library.recentlyPlayed,
-    queryFn: ({ signal }) => tacetClient.getRecentlyPlayed({ signal }),
-  });
-  const recentQuery = useQuery({
-    queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: HOME_ALBUM_LIMIT }),
-    queryFn: ({ signal }) =>
-      tacetClient.listLibraryAlbums(
-        { sort: "added", groupVersions: true, limit: HOME_ALBUM_LIMIT },
-        { signal },
-      ),
-  });
-  const dailyPicksQuery = useQuery({
-    queryKey: queryKeys.dailyPicks(HOME_ALBUM_LIMIT),
-    queryFn: ({ signal }) => tacetClient.getDailyPicks(HOME_ALBUM_LIMIT, { signal }),
-    staleTime: DAILY_PICKS_STALE_MS,
-  });
-  const releasesQuery = useQuery({
-    queryKey: queryKeys.recentReleases(HOME_ALBUM_LIMIT, session),
-    queryFn: ({ signal }) => tacetClient.getRecentReleases(HOME_ALBUM_LIMIT, { signal }),
-    enabled: qobuzConnected,
-    staleTime: RELEASES_STALE_MS,
-  });
-  const popularQuery = useQuery({
-    queryKey: queryKeys.popularReleases(HOME_ALBUM_LIMIT, session),
-    queryFn: ({ signal }) => tacetClient.getPopularReleases(HOME_ALBUM_LIMIT, { signal }),
-    enabled: qobuzConnected,
-    staleTime: RELEASES_STALE_MS,
-  });
-  const mixesQuery = useQuery({
-    queryKey: queryKeys.mixes.list(),
-    queryFn: ({ signal }) => tacetClient.getMixes({ signal }),
-    staleTime: DAILY_PICKS_STALE_MS,
-  });
-
-  const playedAlbums = historyQuery.data?.items ?? [];
-  const addedAlbums: Album[] = recentQuery.data?.items ?? [];
-  // Desktop may connect to a pre-shelf server. Keep Added available without
-  // trying to reconstruct Played from raw history.
-  const addedOnly = historyQuery.error instanceof TacetAPIError && historyQuery.error.status === 404;
-  const activityAlbums = addedOnly || activityTab === "added" ? addedAlbums : playedAlbums;
-
-  const loading = historyQuery.isPending || recentQuery.isPending;
-  const errMsg = queryErrorMessage(addedOnly ? recentQuery.error : historyQuery.error ?? recentQuery.error);
-  const libraryEmpty = !loading && addedAlbums.length === 0 && (libraryStatus?.albums ?? 0) === 0;
-  const hasActivity = playedAlbums.length > 0 || addedAlbums.length > 0;
+  const home = useHome(session);
+  const { rows } = home;
+  const activity = rows.filter(row => row.id === "recently-played" || row.id === "recently-added");
+  const libraryEmpty = home.legacy
+    ? libraryStatus?.albums === 0 && libraryStatus.tracks === 0
+    : home.libraryEmpty;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -109,22 +69,46 @@ export const HomeView = memo(function HomeView({
 
         <div className="mx-auto max-w-7xl px-4 sm:px-8 pt-3 space-y-10">
 
-        {errMsg && (
-          <div role="alert" className="rounded-xl border border-red-500/30 bg-red-950/50 px-4 py-3 text-sm text-red-200">
-            {errMsg}
-          </div>
-        )}
+        {home.error && <ShelfError title="Home" error={home.error} />}
+        {rows.map(row => {
+          const { id, title, data, error } = row;
+          if (error) return <ShelfError key={id} title={title} error={error} />;
+          if (row.kind === "mixes") {
+            if (!data?.mixes?.length) return null;
+            return (
+              <PagedShelf
+                key={id}
+                title={title}
+                icon={<Radio className="h-4 w-4 text-emerald-400" />}
+                items={data.mixes}
+                fallbackColumns={3}
+                renderPage={page => (
+                  <div className="grid grid-cols-1 @min-[37.25rem]:grid-cols-2 @min-[56.5rem]:grid-cols-3 gap-5">
+                    {page.map(mix => <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />)}
+                  </div>
+                )}
+              />
+            );
+          }
 
-        {/* Recent activity — played / added tabs, newest first */}
-        {hasActivity && (
-          <PagedAlbumShelf
-            scope={activityTab}
-            title={addedOnly ? "Recently Added" : "Recently"}
-            icon={<History className="h-4 w-4 text-sky-400" />}
-            albums={activityAlbums}
-            onOpenAlbum={onOpenAlbum}
-            onPlay={onPlay}
-            tabs={!addedOnly && (
+          // The two recent feeds share one tabbed shelf when both have data.
+          const hasTabs = activity.includes(row) && activity.length === 2 &&
+            activity.every(feed => !feed.error && feed.data?.items?.length);
+          if (hasTabs && row !== activity[0]) return null;
+          const selected = hasTabs ? activity.find(feed => feed.id === `recently-${activityTab}`) : row;
+          if (!selected?.data?.items?.length) return null;
+          return (
+            <PagedAlbumShelf
+              key={id}
+              scope={selected.id}
+              title={hasTabs ? "Recently" : title}
+              icon={activity.includes(row) ? <History className="h-4 w-4 text-sky-400" />
+                : id === "daily-picks" ? <Sparkles className="h-4 w-4 text-violet-400" />
+                : shelfIcon(id === "popular" ? "most-streamed" : id)}
+              albums={selected.data.items}
+              onOpenAlbum={onOpenAlbum}
+              onPlay={onPlay}
+              tabs={hasTabs && (
                 <div className="flex items-center gap-1" role="tablist" aria-label="Recent activity filter">
                   {(["played", "added"] as const).map((tab) => (
                     <button
@@ -144,57 +128,10 @@ export const HomeView = memo(function HomeView({
                     </button>
                   ))}
                 </div>
-            )}
-          />
-        )}
-
-        {/* Daily picks — one daily-rotating personalized row */}
-        {(dailyPicksQuery.data?.items.length ?? 0) > 0 && (
-          <PagedAlbumShelf
-            title="Daily picks"
-            icon={<Sparkles className="h-4 w-4 text-violet-400" />}
-            albums={dailyPicksQuery.data?.items ?? []}
-            onOpenAlbum={onOpenAlbum}
-            onPlay={onPlay}
-          />
-        )}
-
-        {/* Mixes — playlist-shaped mixes that rotate every day */}
-        {(mixesQuery.data?.mixes.length ?? 0) > 0 && (
-          <PagedShelf
-            title="Today's mixes"
-            icon={<Radio className="h-4 w-4 text-emerald-400" />}
-            items={mixesQuery.data?.mixes ?? []}
-            fallbackColumns={3}
-            renderPage={page => (
-              <div className="grid grid-cols-1 @min-[37.25rem]:grid-cols-2 @min-[56.5rem]:grid-cols-3 gap-5">
-                {page.map(mix => <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />)}
-              </div>
-            )}
-          />
-        )}
-
-        {/* New releases — Qobuz new releases filtered through the user's taste, newest first */}
-        {qobuzConnected && (releasesQuery.data?.items.length ?? 0) > 0 && (
-          <PagedAlbumShelf
-            title="New releases for you"
-            icon={shelfIcon("new-releases")}
-            albums={releasesQuery.data?.items ?? []}
-            onOpenAlbum={onOpenAlbum}
-            onPlay={onPlay}
-          />
-        )}
-
-        {/* Popular picks — Qobuz's most-streamed chart filtered through the user's taste */}
-        {qobuzConnected && (popularQuery.data?.items.length ?? 0) > 0 && (
-          <PagedAlbumShelf
-            title="Popular picks for you"
-            icon={shelfIcon("most-streamed")}
-            albums={popularQuery.data?.items ?? []}
-            onOpenAlbum={onOpenAlbum}
-            onPlay={onPlay}
-          />
-        )}
+              )}
+            />
+          );
+        })}
 
         {/* Empty library onboarding state */}
         {libraryEmpty && !qobuzConnected && (

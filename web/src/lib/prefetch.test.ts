@@ -153,7 +153,7 @@ describe("qobuzArtistQueryOptions", () => {
     const opts = qobuzArtistQueryOptions({ id: 42 });
     expect(opts.queryKey).toEqual(queryKeys.qobuz.artist({ id: 42 }));
     await expect(opts.queryFn({ signal })).resolves.toBe(detail);
-    expect(spy).toHaveBeenCalledWith({ id: 42, limit: 50 }, { signal });
+    expect(spy).toHaveBeenCalledWith({ id: 42, limit: 50, additionalOnly: true }, { signal });
     expect(opts.staleTime).toBe(QOBUZ_ARTIST_STALE_TIME_MS);
     expect(opts.gcTime).toBe(QOBUZ_ARTIST_GC_TIME_MS);
   });
@@ -162,7 +162,7 @@ describe("qobuzArtistQueryOptions", () => {
     const spy = vi.spyOn(tacetClient, "qobuzArtist").mockResolvedValue({} as QobuzArtistDetail);
     const opts = qobuzArtistQueryOptions({ name: "Miles Davis" });
     await opts.queryFn({ signal });
-    expect(spy).toHaveBeenCalledWith({ name: "Miles Davis", limit: 50 }, { signal });
+    expect(spy).toHaveBeenCalledWith({ name: "Miles Davis", limit: 50, additionalOnly: true }, { signal });
   });
 
   it("caches null for local-only artists that 404 on Qobuz", async () => {
@@ -245,7 +245,7 @@ describe("prefetchArtist", () => {
     const spy = vi.spyOn(tacetClient, "qobuzArtist").mockResolvedValue({} as QobuzArtistDetail);
     prefetchArtist("Miles Davis", 42);
     await vi.waitFor(() => {
-      expect(spy).toHaveBeenCalledWith({ id: 42, limit: 50 }, expect.objectContaining({ signal: expect.anything() }));
+      expect(spy).toHaveBeenCalledWith({ id: 42, limit: 50, additionalOnly: true }, expect.objectContaining({ signal: expect.anything() }));
     });
   });
 
@@ -256,7 +256,7 @@ describe("prefetchArtist", () => {
     prefetchArtist("Miles Davis");
     await vi.waitFor(() => {
       expect(spy).toHaveBeenCalledWith(
-        { name: "Miles Davis", limit: 50 },
+        { name: "Miles Davis", limit: 50, additionalOnly: true },
         expect.objectContaining({ signal: expect.anything() }),
       );
     });
@@ -360,7 +360,7 @@ describe("hover prefetch hooks", () => {
     act(() => root.render(createElement(ArtistHarness, { name: " Miles Davis ", id: 42 })));
     await hover();
     expect(albumsSpy).toHaveBeenCalledOnce();
-    expect(qobuzSpy).toHaveBeenCalledWith({ id: 42, limit: 50 }, expect.objectContaining({ signal: expect.anything() }));
+    expect(qobuzSpy).toHaveBeenCalledWith({ id: 42, limit: 50, additionalOnly: true }, expect.objectContaining({ signal: expect.anything() }));
   });
 
   it("prefetches the playlist detail on settled hover", async () => {

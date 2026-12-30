@@ -38,7 +38,8 @@ const QOBUZ_HOT_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_SIMILAR_ALBUM_TRACKS: i32 = 4;
 
 /// Ranking mode for Similar Albums / Artists / Tracks views.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SimilarMode {
     /// Unified pool (local + Qobuz) reranked by `tacet-rec` + whole-library `TasteProfile`.
     #[default]
@@ -64,7 +65,7 @@ impl SimilarMode {
     }
 }
 
-fn build_available_modes(has_profile: bool, has_qobuz: bool) -> Vec<&'static str> {
+pub(crate) fn build_available_modes(has_profile: bool, has_qobuz: bool) -> Vec<&'static str> {
     let mut modes = Vec::with_capacity(3);
     if has_profile {
         modes.push("personalized");

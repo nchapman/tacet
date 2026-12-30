@@ -1693,7 +1693,15 @@ async fn api_wire_contract_regression() {
     assert_eq!(resp.status(), StatusCode::OK);
     let info_json = json_body(resp).await;
     assert_eq!(info_json["apiVersion"], 1);
-    assert!(info_json["capabilities"].is_object());
+    for feature in [
+        "recentlyPlayed",
+        "home",
+        "unifiedSearch",
+        "trackSuggestions",
+        "mixQueueSource",
+    ] {
+        assert_eq!(info_json["capabilities"][feature], true, "{feature}");
+    }
 
     let reg_resp = send_loopback(
         &app,
@@ -2209,6 +2217,71 @@ fn seed_test_catalog(cat: &Catalog) {
 }
 
 #[tokio::test]
+async fn offline_responses_match_openapi_fixtures() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/responses.json")).unwrap();
+    for (name, path) in [
+        ("home", "/api/v1/home"),
+        ("info", "/api/v1/info"),
+        ("search", "/api/v1/search?q=Miles"),
+        ("suggestions", "/api/v1/tracks/missing/suggestions"),
+    ] {
+        let response = send(&app, Method::GET, path, "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let mut body = json_body(response).await;
+        if name == "info" {
+            for key in ["version", "hostname", "serverId"] {
+                assert!(body[key].is_string());
+                body[key] = "test".into();
+            }
+        }
+        assert_eq!(body, fixtures[name], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn home_reports_library_counts_not_recent_activity_or_provider_readiness() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(
+        Arc::clone(&cat),
+        None,
+        mgr,
+        None,
+        String::new(),
+    ));
+    seed_test_catalog(&cat);
+    let home = json_body(
+        send(
+            &app,
+            Method::GET,
+            "/api/v1/home?include=heavy-rotation,discover",
+            "",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(home["libraryEmpty"], false);
+    let sections = home["sections"].as_array().unwrap();
+    assert_eq!(
+        sections
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["recently-played", "recently-added", "heavy-rotation"]
+    );
+    for section in sections {
+        let row =
+            json_body(send(&app, Method::GET, section["path"].as_str().unwrap(), "").await).await;
+        let items = row["items"].as_array().unwrap();
+        assert_eq!(!items.is_empty(), section["id"] == "recently-added");
+    }
+}
+
+#[tokio::test]
 async fn recording_a_play_notifies_clients_to_refresh_history() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
@@ -2485,6 +2558,79 @@ fn seed_radio_test_catalog(cat: &Arc<Catalog>) {
             .upsert_album_with_tracks(&alb, std::slice::from_ref(&tr))
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn mix_queue_source_resolves_preview_in_order_and_preserves_context() {
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_radio_test_catalog(&cat);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let app = build_router(Arc::clone(&state));
+    let (zone_id, _, ack) = register_ack_player(&app, &state.players, "Mix Test", "mix_1").await;
+    let queue = format!("/api/v1/zones/{zone_id}/queue");
+    let source = r#"{"source":{"type":"mix","mixId":" miles-davis:1 "},"startIndex":1}"#;
+    let unavailable = send_loopback(&app, Method::PUT, &queue, source).await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_body(unavailable).await["error"]["code"],
+        "MIX_UNAVAILABLE"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    state.set_recommend(crate::recommend::RecommendService::new(
+        cat,
+        None,
+        tmp.path().join("rec"),
+        state.shutdown.clone(),
+    ));
+    // A bare id remains playable after its daily shelf rotates out.
+    let preview = json_body(send(&app, Method::GET, "/api/v1/mixes/miles-davis:1", "").await).await;
+    let tracks = preview["tracks"].as_array().unwrap();
+    assert!(tracks.len() > 1);
+    let replaced = json_body(send_loopback(&app, Method::PUT, &queue, source).await).await;
+    assert_eq!(replaced["currentIndex"], 1);
+    assert_eq!(replaced["queue"].as_array().unwrap().len(), tracks.len());
+    for (item, track) in replaced["queue"].as_array().unwrap().iter().zip(tracks) {
+        assert_eq!(item["track"]["id"], track["id"]);
+        assert_eq!(item["sourceContext"], "radio");
+    }
+    for (id, status) in [
+        (" ", StatusCode::BAD_REQUEST),
+        ("expired", StatusCode::NOT_FOUND),
+        ("gone-artist:1", StatusCode::NOT_FOUND),
+    ] {
+        let res = send_loopback(
+            &app,
+            Method::PUT,
+            &queue,
+            &source.replace("miles-davis:1", id),
+        )
+        .await;
+        assert_eq!(res.status(), status);
+        if status == StatusCode::NOT_FOUND {
+            assert_eq!(json_body(res).await["error"]["code"], "MIX_NOT_FOUND");
+        }
+    }
+    for (position, start) in [("next", 2), ("end", tracks.len() * 2)] {
+        let req = serde_json::json!({"source":{"type":"mix","mixId":"miles-davis:1"},"position":position,"autoplay":false});
+        let added = json_body(
+            send_loopback(
+                &app,
+                Method::POST,
+                &format!("{queue}/items"),
+                &req.to_string(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(added["currentItemId"], replaced["currentItemId"]);
+        for (i, track) in tracks.iter().enumerate() {
+            assert_eq!(added["queue"][start + i]["track"]["id"], track["id"]);
+            assert_eq!(added["queue"][start + i]["sourceContext"], "radio");
+        }
+    }
+    ack.abort();
 }
 
 #[tokio::test]
@@ -3881,5 +4027,254 @@ async fn remote_qobuz_playlist_source_streams_without_local_import() {
     assert_eq!(items[1]["track"]["title"], "Remote Two");
 
     ack_handle.abort();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn track_suggestions_without_recommendations_use_radio_except_for_qobuz() {
+    let cat = Catalog::open(":memory:", vec![]).unwrap();
+    seed_radio_test_catalog(&cat);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    let path = "/api/v1/tracks/local:t1/suggestions";
+    for (query, effective) in [
+        ("", "smart"),
+        ("&mode=auto", "smart"),
+        ("&mode=personalized", "personalized"),
+        ("&mode=smart", "smart"),
+    ] {
+        let res = send(&app, Method::GET, &format!("{path}?limit=1{query}"), "").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert_eq!(body["effectiveMode"], effective);
+        assert_eq!(body["availableModes"], serde_json::json!(["smart"]));
+        assert_eq!(body["fallback"], true);
+        assert_eq!(body["tracks"].as_array().unwrap().len(), 1);
+        assert_ne!(body["tracks"][0]["id"], "local:t1");
+    }
+    for (uri, mode) in [
+        (format!("{path}?mode=qobuz"), "qobuz"),
+        ("/api/v1/tracks/missing/suggestions".into(), "smart"),
+    ] {
+        let res = send(&app, Method::GET, &uri, "").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(res).await,
+            serde_json::json!({"tracks":[], "effectiveMode":mode, "availableModes":["smart"], "fallback":false})
+        );
+    }
+    assert_eq!(
+        send(&app, Method::GET, &format!("{path}?mode=bad"), "")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn unified_search_keeps_library_available_without_qobuz() {
+    let cat = Catalog::new_in_memory(vec![]);
+    cat.create_playlist("Miles", "", &[]).unwrap();
+    cat.create_playlist("Miles Live", "", &[]).unwrap();
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    for tier in ["", "&tier=library", "&tier=all"] {
+        let url = format!("/api/v1/search?q=+Miles+&limit=1{tier}");
+        let resp = send(&app, Method::GET, &url, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["library"]["query"], "Miles");
+        assert_eq!(body["library"]["playlists"].as_array().unwrap().len(), 1);
+        assert_eq!(body.get("remote"), Some(&serde_json::Value::Null));
+        assert!(body.get("remoteError").is_none());
+    }
+    let resp = send(&app, Method::GET, "/api/v1/search?tier=other", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn track_suggestions_provider_failure_keeps_qobuz_strict() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let called = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&called);
+    let mock = Router::new().fallback(move || async move {
+        flag.store(true, Ordering::Relaxed);
+        StatusCode::FORBIDDEN
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let qb = QobuzClient::new(crate::qobuz::Config {
+        base_url: format!("http://{addr}"),
+        app_id: "100".into(),
+        app_secret: "sec".into(),
+        auth_token: "tok".into(),
+        ..Default::default()
+    });
+    let cat = Catalog::open(":memory:", vec![]).unwrap();
+    seed_radio_test_catalog(&cat);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(
+        Arc::clone(&cat),
+        Some(Arc::clone(&qb)),
+        mgr,
+        None,
+        String::new(),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    state.set_recommend(RecommendService::new(
+        cat,
+        Some(qb),
+        tmp.path().join("rec"),
+        state.shutdown.clone(),
+    ));
+    let app = build_router(state);
+    for (mode, fallback) in [("qobuz", false), ("smart", true)] {
+        let uri = format!("/api/v1/tracks/local:t1/suggestions?mode={mode}");
+        let res = send(&app, Method::GET, &uri, "").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert!(called.load(Ordering::Relaxed));
+        assert_eq!(
+            body["availableModes"],
+            serde_json::json!(["smart", "qobuz"])
+        );
+        assert_eq!(body["effectiveMode"], mode);
+        assert_eq!(body["fallback"], fallback);
+        assert_eq!(!body["tracks"].as_array().unwrap().is_empty(), fallback);
+    }
+    srv.abort();
+}
+
+async fn search_provider() -> (Arc<QobuzClient>, tokio::task::JoinHandle<()>) {
+    use serde_json::json;
+    let albums = json!({"items": [
+        {"id":"duplicate", "title":"空", "artist":{"id": 1, "name":"Beyonce"}},
+        {"id":"other", "title":"夜", "artist":{"id":1, "name":"Beyonce"}},
+        {"id":"edition", "title":"空 (Deluxe)", "artist":{"id":1, "name":"Beyonce"}}
+    ]});
+    let releases = albums.clone();
+    let mock = Router::new()
+        .route("/catalog/search", get(move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String,String>>| async move {
+            if q["query"] == "offline" {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            axum::Json(json!({
+                "albums": albums,
+                "artists":{"items":[{"id":1,"name":"Beyonce"},{"id":2,"name":"坂本龍一"}]},
+                "tracks":{"items":[{"id":1,"title":"Renamed","isrc":"USAT21501950"},{"id":2,"title":"New"}]}
+            })).into_response()
+        }))
+        .route("/playlist/search", get(|| async { axum::Json(json!({"playlists":{"items":[
+            {"id":123,"name":"Synced"},{"id":456,"name":"Renamed"},{"id":789,"name":"New"}
+        ]}})) }))
+        .route("/artist/get", get(move || async move { axum::Json(json!({"id":1,"name":"Beyonce","albums":releases})) }))
+        .route("/artist/search", get(|| async { axum::Json(json!({"artists":{"items":[{"id":1,"name":"Beyonce"}]}})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let qb = QobuzClient::new(crate::qobuz::Config {
+        base_url: format!("http://{addr}"),
+        app_id: "100".into(),
+        app_secret: "sec".into(),
+        auth_token: "tok".into(),
+        ..Default::default()
+    });
+    (qb, srv)
+}
+
+#[tokio::test]
+async fn unified_search_filters_before_limits_and_shares_discography_identity() {
+    let (qb, srv) = search_provider().await;
+    let cat = Catalog::new_in_memory(vec![]);
+    for title in ["A", "空"] {
+        let album = Album {
+            id: format!("local:{title}"),
+            title: title.into(),
+            artist: "Beyoncé".into(),
+            source: SOURCE_LOCAL.into(),
+            available: true,
+            ..Default::default()
+        };
+        let track = Track {
+            id: format!("local:track{title}"),
+            album_id: album.id.clone(),
+            title: title.into(),
+            artist: album.artist.clone(),
+            isrc: if title == "空" {
+                "USAT21501950".into()
+            } else {
+                String::new()
+            },
+            available: true,
+            ..Default::default()
+        };
+        cat.store()
+            .upsert_album_with_tracks(&album, &[track])
+            .unwrap();
+    }
+    cat.import_remote_playlist("456", "My Import", "", "", &[])
+        .unwrap();
+    cat.replace_remote_playlists(
+        "qobuz",
+        &[crate::library::SyncedRemotePlaylist {
+            external_id: "123".into(),
+            name: "Synced".into(),
+            description: String::new(),
+            artwork_url: String::new(),
+            is_read_only: true,
+            created_at: 1,
+            updated_at: 1,
+            items: vec![],
+        }],
+    )
+    .unwrap();
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, Some(qb), mgr, None, String::new()));
+    let body =
+        json_body(send(&app, Method::GET, "/api/v1/search?q=Beyonce&limit=1", "").await).await;
+    assert_eq!(body["library"]["albums"][0]["title"], "A");
+    assert_eq!(body["library"]["artists"][0]["name"], "Beyoncé");
+    let remote = &body["remote"];
+    assert_eq!(remote["albums"].as_array().unwrap().len(), 1);
+    assert_eq!(remote["albums"][0]["title"], "夜");
+    assert_eq!(remote["artists"][0]["id"], 2);
+    assert_eq!(remote["tracks"][0]["id"], "qobuz:2");
+    assert_eq!(remote["playlists"][0]["playlistId"], 789);
+    for target in ["id=1", "name=Beyonc%C3%A9"] {
+        let url = format!("/api/v1/qobuz/artist?{target}&additionalOnly=true&limit=2");
+        let body = json_body(send(&app, Method::GET, &url, "").await).await;
+        assert_eq!(body["albums"][0]["title"], "夜");
+        assert_eq!(body["albums"][1]["title"], "空 (Deluxe)");
+    }
+    let body = json_body(send(&app, Method::GET, "/api/v1/search?q=offline", "").await).await;
+    assert_eq!(body["library"]["query"], "offline");
+    assert!(body["remote"].is_null());
+    assert!(body["remoteError"].is_string());
+    srv.abort();
+}
+
+#[tokio::test]
+async fn artist_validates_and_respects_limits_without_catalog_index() {
+    let (qb, srv) = search_provider().await;
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(
+        Arc::clone(&cat),
+        Some(qb),
+        mgr,
+        None,
+        String::new(),
+    ));
+    cat.close();
+    let path = "/api/v1/qobuz/artist?additionalOnly=true";
+    assert_eq!(
+        send(&app, Method::GET, path, "").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let resp = send(&app, Method::GET, &format!("{path}&id=1&limit=1"), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["albums"].as_array().unwrap().len(), 1);
     srv.abort();
 }

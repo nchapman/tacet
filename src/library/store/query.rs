@@ -231,7 +231,7 @@ impl LibraryStore {
     pub fn list_artists(&self, f: &FacetFilter) -> Result<(Vec<ArtistSummary>, i32)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
-        list_artists_conn(conn, f)
+        list_artists_conn(conn, f, false)
     }
 
     pub fn list_genres(&self, f: &FacetFilter) -> Result<(Vec<GenreSummary>, i32)> {
@@ -274,6 +274,7 @@ impl LibraryStore {
                 limit: candidate_limit,
                 ..Default::default()
             },
+            true,
         )?;
         let (albums, _) = query_albums_conn(
             conn,
@@ -702,7 +703,11 @@ fn query_tracks_conn(conn: &Connection, f: &TrackFilter) -> Result<(Vec<Track>, 
     Ok((out, total))
 }
 
-fn list_artists_conn(conn: &Connection, f: &FacetFilter) -> Result<(Vec<ArtistSummary>, i32)> {
+fn list_artists_conn(
+    conn: &Connection,
+    f: &FacetFilter,
+    search: bool,
+) -> Result<(Vec<ArtistSummary>, i32)> {
     let mut clauses: Vec<String> = vec!["a.artist != ''".into()];
     let mut bind_vals: Vec<Value> = Vec::new();
 
@@ -726,7 +731,19 @@ fn list_artists_conn(conn: &Connection, f: &FacetFilter) -> Result<(Vec<ArtistSu
     if !f.query.trim().is_empty() {
         let like = format!("%{}%", f.query.trim().to_lowercase());
         bind_vals.push(Value::Text(like));
-        clauses.push(format!("LOWER(a.artist) LIKE ?{}", bind_vals.len()));
+        let like = format!("LOWER(a.artist) LIKE ?{}", bind_vals.len());
+        // Preserve substring matches, but let search find accented artists just
+        // as it finds their albums and tracks through unicode61.
+        let fts = build_fts_query(&f.query);
+        if search && !fts.is_empty() {
+            bind_vals.push(Value::Text(format!("artist : ({fts})")));
+            clauses.push(format!(
+                "({like} OR a.id IN (SELECT album_id FROM albums_fts WHERE albums_fts MATCH ?{}))",
+                bind_vals.len()
+            ));
+        } else {
+            clauses.push(like);
+        }
     }
 
     let where_sql = format!("WHERE {}", clauses.join(" AND "));

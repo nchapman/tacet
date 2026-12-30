@@ -71,6 +71,7 @@ import type {
   TransportAction,
   UnifiedAlbumsResponse,
   UnifiedArtistsResponse,
+  TrackSuggestions,
   UnifiedTracksResponse,
   UpdatePlayerRequest,
   VolumeEvent,
@@ -797,6 +798,29 @@ export class TacetClient {
     return this.request(`/api/v1/mixes/${encodeURIComponent(mixId)}`, {}, {}, opts);
   }
 
+  async getUnifiedSearch(
+    query: string,
+    tier: "library" | "all" = "all",
+    limit = 8,
+    opts?: RequestOptions,
+  ): Promise<{ library: LibrarySearchResult; remote: QobuzSearchResult | null; remoteError?: string }> {
+    try {
+      return await this.request("/api/v1/search", {}, { q: query, tier, limit }, opts);
+    } catch (err) {
+      if (!(err instanceof TacetAPIError && err.status === 404)) throw err;
+      // Older servers expose only the independent feeds. Show them as-is rather
+      // than guessing which releases are the same on the client.
+      const library = await this.searchLibrary(query, limit, opts);
+      if (tier === "library") return { library, remote: null };
+      try {
+        return { library, remote: await this.qobuzSearch(query, { limit }, opts) };
+      } catch (error) {
+        if (opts?.signal?.aborted) throw error;
+        return { library, remote: null, remoteError: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  }
+
   searchLibrary(
     query: string,
     limit = 8,
@@ -892,13 +916,13 @@ export class TacetClient {
   }
 
   qobuzArtist(
-    params: { id?: number; name?: string; limit?: number },
+    params: { id?: number; name?: string; limit?: number; additionalOnly?: boolean },
     opts?: RequestOptions,
   ): Promise<QobuzArtistDetail> {
     return this.request(
       "/api/v1/qobuz/artist",
       {},
-      { id: params.id, name: params.name, limit: params.limit },
+      { id: params.id, name: params.name, limit: params.limit, additionalOnly: params.additionalOnly ? "true" : undefined },
       opts,
     );
   }
@@ -962,6 +986,25 @@ export class TacetClient {
       },
       opts,
     );
+  }
+
+  async getTrackSuggestions(
+    trackId: string,
+    limit = 20,
+    opts?: RequestOptions,
+    mode?: SimilarMode,
+  ): Promise<TrackSuggestions | null> {
+    try {
+      return await this.request<TrackSuggestions>(
+        `/api/v1/tracks/${encodeURIComponent(trackId)}/suggestions`,
+        {},
+        { limit, mode },
+        opts,
+      );
+    } catch (err) {
+      if (err instanceof TacetAPIError && err.status === 404) return null;
+      throw err;
+    }
   }
 
   getUnifiedSimilarTracks(

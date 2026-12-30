@@ -178,6 +178,15 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
     if (method === "GET" && path === "/api/v1/info") return response({ name: "Test server", version: "test",
       apiVersion: 1, capabilities: { localLibrary: true, qobuz: true, gena: false } });
     if (method === "GET" && path === "/api/v1/settings") return response(settings);
+    if (method === "GET" && path === "/api/v1/home") {
+      if (options.legacyHistory) return response({ error: { code: "NOT_FOUND", message: "endpoint not found", retryable: false } }, 404);
+      return response({ libraryEmpty: false, sections: [
+        { id: "recently-played", title: "Recently Played", kind: "albums", path: "/api/v1/library/recently-played?limit=24" },
+        { id: "recently-added", title: "Recently Added", kind: "albums", path: "/api/v1/library/albums?sort=added&groupVersions=true&limit=24" },
+        { id: "daily-picks", title: "Daily picks", kind: "albums", path: "/api/v1/daily-picks?limit=24" },
+        { id: "mixes", title: "Today's mixes", kind: "mixes", path: "/api/v1/mixes" },
+      ] });
+    }
     if (method === "GET" && path === "/api/v1/library/status") return response(library);
     if (method === "GET" && path === "/api/v1/library/artists") return response({
       items: [{ name: "Test Artist", albumCount: 1, trackCount: 2, providers: ["local"] }], total: 1, limit: 100, offset: 0,
@@ -191,8 +200,8 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
       if (options.legacyHistory) return response({ error: { code: "NOT_FOUND", message: "endpoint not found", retryable: false } }, 404);
       return response({ items: recentlyPlayed });
     }
-    if (method === "GET" && path === "/api/v1/library/search") return response({
-      query: url.searchParams.get("q"), artists: [], albums: [suite], tracks, playlists: [playlist],
+    if (method === "GET" && path === "/api/v1/search") return response({
+      library: { query: url.searchParams.get("q"), artists: [], albums: [suite], tracks, playlists: [playlist] }, remote: null,
     });
     if (method === "GET" && path === "/api/v1/library/enrichment") return response({
       enabled: false, running: false, totalAlbums: 1, matchedAlbums: 1, partialAlbums: 0, unmatchedAlbums: 0, failedAlbums: 0, pendingAlbums: 0,

@@ -15,7 +15,7 @@ use crate::library::{AlbumFilter, FacetFilter, SOURCE_LOCAL, SOURCE_QOBUZ, Track
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
 
-fn parse_page(q: &HashMap<String, String>, def_lim: i32, max_lim: i32) -> (i32, i32) {
+pub(super) fn parse_page(q: &HashMap<String, String>, def_lim: i32, max_lim: i32) -> (i32, i32) {
     let limit = q
         .get("limit")
         .and_then(|s| s.parse::<i32>().ok())
@@ -1123,19 +1123,43 @@ pub async fn qobuz_artist(
         )
     })?;
     let (limit, _) = parse_page(&qv, 50, 200);
-    let mut detail = if let Some(id_s) = qv.get("id")
-        && let Ok(id) = id_s.parse::<i64>()
-        && id > 0
-    {
-        qb.get_artist(id, limit).await?
-    } else if let Some(name) = qv.get("name").filter(|s| !s.trim().is_empty()) {
-        qb.get_artist_by_name(name, limit).await?
-    } else {
+    let additional = qv
+        .get("additionalOnly")
+        .is_some_and(|v| v == "true" || v == "1");
+    let id = qv
+        .get("id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|id| *id > 0);
+    let name = qv.get("name").map(|s| s.trim()).unwrap_or_default();
+    if id.is_none() && name.is_empty() {
         return Err(ApiError::bad_request(
             "id or name query parameter is required",
         ));
+    }
+    // The catalog is an optional overlay, not a prerequisite for provider browsing.
+    let identity = if additional {
+        st.catalog
+            .search_identity()
+            .inspect_err(|err| {
+                tracing::warn!(%err, "artist catalog overlay unavailable");
+            })
+            .ok()
+    } else {
+        None
     };
-    detail.albums = st.catalog.prefer_local_albums(detail.albums);
+    let candidates = if identity.is_some() { 200 } else { limit };
+    let id = id.or_else(|| identity.as_ref()?.artist_id(name));
+    let mut detail = if let Some(id) = id {
+        qb.get_artist(id, candidates).await?
+    } else {
+        qb.lookup_artist(name, candidates, additional).await?
+    };
+    if let Some(index) = identity {
+        index.additional_albums(&mut detail.albums, limit as usize);
+    } else {
+        detail.albums = st.catalog.prefer_local_albums(detail.albums);
+        detail.albums.truncate(limit as usize);
+    }
     detail.tracks = st.catalog.prefer_local_tracks(detail.tracks);
     Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
 }

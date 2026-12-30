@@ -120,6 +120,7 @@ export function qobuzSession(status: QobuzStatus | null): string | null {
 }
 
 export const queryKeys = {
+  home: (session: string | null) => ["library", "home", session] as const,
   library: {
     all: ["library"] as const,
     heavyRotation: (days: number, limit: number) => ["library", "heavy-rotation", { days, limit }] as const,
@@ -150,8 +151,8 @@ export const queryKeys = {
     search: (q: string) => ["qobuz", "search", q.toLowerCase()] as const,
   },
   dailyPicks: (limit: number) => ["daily-picks", { limit }] as const,
-  recentReleases: (limit: number, session: string | null = null) => ["releases", session, "for-you", { limit }] as const,
-  popularReleases: (limit: number, session: string | null = null) => ["releases", session, "popular", { limit }] as const,
+  recentReleases: (path: string, session: string | null = null) => ["releases", session, "for-you", path] as const,
+  popularReleases: (path: string, session: string | null = null) => ["releases", session, "popular", path] as const,
   mixes: {
     all: ["mixes"] as const,
     list: () => ["mixes", "list"] as const,
@@ -175,8 +176,8 @@ export const queryKeys = {
     status: ["recommendations", "status"] as const,
     similarArtists: (name: string, qobuzId?: number, limit = 10, mode = "personalized") =>
       ["recommendations", "similar-artists", name.toLowerCase(), qobuzId ?? 0, limit, mode] as const,
-    similarTracks: (trackId: string, limit = 20, mode = "personalized") =>
-      ["recommendations", "similar-tracks", trackId, limit, mode] as const,
+    trackSuggestions: (trackId: string, limit = 20, mode = "auto") =>
+      ["recommendations", "track-suggestions", trackId, limit, mode] as const,
   },
   radio: {
     stream: (trace?: string) => ["radio", "stream", trace] as const,

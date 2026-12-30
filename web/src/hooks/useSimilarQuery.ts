@@ -34,7 +34,7 @@ interface UseSimilarQueryOptions<TData extends { availableModes?: SimilarMode[] 
 
 /**
  * Shared state machine + React Query wrapper for similar-item shelves (Similar Albums,
- * Similar Artists, Queue Related Tracks). Handles default mode selection, Developer mode
+ * Similar Artists). Handles default mode selection, Developer mode
  * gating, clamping against server-reported `availableModes`, and flicker-free mode switches.
  */
 export function useSimilarQuery<TData extends { availableModes?: SimilarMode[] }>({

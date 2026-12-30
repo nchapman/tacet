@@ -15,8 +15,7 @@ use std::sync::Arc;
 use crate::api::AppState;
 use crate::warmup::{BoxFuture, Schedule, WarmRegistry, WarmTask};
 
-/// Row size the web home view requests (mirrors `HOME_ALBUM_LIMIT` in
-/// `web/src/components/HomeView.tsx`). Warming other limits still works:
+/// Row size advertised by the Home manifest. Warming other limits still works:
 /// those requests fall through to the persisted shelf, then to an on-demand
 /// build that persists its own row.
 pub const HOME_SHELF_LIMIT: usize = 24;

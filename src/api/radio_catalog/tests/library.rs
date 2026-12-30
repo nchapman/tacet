@@ -53,7 +53,11 @@ async fn radio_library_validates_new_favorites_but_works_offline_and_rejects_csr
             .status(),
         StatusCode::NOT_FOUND
     );
+    let mut events = state.manager.subscribe();
     let warmed = library_json(&app, Method::PUT, favorite).await;
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event_type, "radio.library.updated");
+    assert_eq!(event.data, json!({}));
     assert_eq!(warmed["favorites"], saved["favorites"]);
     assert_eq!(warmed["stations"][0]["name"], "Test FM");
     assert_eq!(library_json(&app, Method::GET, library).await, warmed);

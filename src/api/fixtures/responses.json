@@ -1,0 +1,54 @@
+{
+  "home": {
+    "libraryEmpty": true,
+    "sections": [
+      {
+        "id": "recently-played",
+        "title": "Recently Played",
+        "kind": "albums",
+        "path": "/api/v1/library/recently-played?limit=24"
+      },
+      {
+        "id": "recently-added",
+        "title": "Recently Added",
+        "kind": "albums",
+        "path": "/api/v1/library/albums?sort=added&groupVersions=true&limit=24"
+      }
+    ]
+  },
+  "search": {
+    "library": {
+      "query": "Miles",
+      "artists": [],
+      "albums": [],
+      "tracks": [],
+      "playlists": []
+    },
+    "remote": null
+  },
+  "suggestions": {
+    "tracks": [],
+    "effectiveMode": "smart",
+    "availableModes": [
+      "smart"
+    ],
+    "fallback": false
+  },
+  "info": {
+    "name": "tacet",
+    "version": "test",
+    "apiVersion": 1,
+    "hostname": "test",
+    "serverId": "test",
+    "capabilities": {
+      "localLibrary": false,
+      "qobuz": false,
+      "gena": false,
+      "home": true,
+      "recentlyPlayed": true,
+      "unifiedSearch": true,
+      "trackSuggestions": true,
+      "mixQueueSource": true
+    }
+  }
+}

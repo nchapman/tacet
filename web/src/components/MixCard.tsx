@@ -1,8 +1,9 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Loader2, Play, Radio } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import type { MixSummary, QueueSource } from "@/api/types";
 import { AlbumArt } from "@/components/ui/artwork";
+import { useMixQueueSource } from "@/hooks/useMixQueueSource";
 import { mixDetailQueryOptions, useMixHoverPrefetch } from "@/lib/prefetch";
 
 interface MixCardProps {
@@ -22,12 +23,15 @@ const FEATURING_PREVIEW = 3;
  * page; a small white Play circle fades in over the art and plays the tracklist.
  */
 export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCardProps) {
-  const queryClient = useQueryClient();
   const [playing, setPlaying] = useState(false);
   const hoverPrefetch = useMixHoverPrefetch(mix.id);
-  // Same cache entry the play button and the mix page use; mounting the card
-  // also warms it, so the featuring line fills in without an extra click.
-  const detailQuery = useQuery(mixDetailQueryOptions(mix.id));
+  const { getSource, needsPreview } = useMixQueueSource(mix.id);
+  // Only older servers need eager tracklists. Native cards still show featuring
+  // artists when a preview is cached or the user hovers an Open target.
+  const detailQuery = useQuery({
+    ...mixDetailQueryOptions(mix.id),
+    enabled: needsPreview,
+  });
 
   const featuring = useMemo(() => {
     const tracks = detailQuery.data?.tracks ?? [];
@@ -55,13 +59,8 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
     if (!onPlay || playing) return;
     setPlaying(true);
     try {
-      const detail = await queryClient.ensureQueryData(mixDetailQueryOptions(mix.id));
-      if (detail.tracks.length > 0) {
-        onPlay(
-          { type: "tracks", trackIds: detail.tracks.map((t) => t.id) },
-          0,
-        );
-      }
+      const source = await getSource();
+      if (source) onPlay(source, 0);
     } catch {
       // Playback couldn't start; open the mix page instead, where the fetch
       // error (if any) is surfaced inline.
@@ -74,12 +73,12 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
   return (
     <div
       className="group flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-4 transition-colors hover:bg-white/[0.06]"
-      {...hoverPrefetch}
     >
       <div className="relative aspect-square w-[32%] max-w-32 shrink-0">
         <button
           type="button"
           onClick={() => onOpenMix(mix)}
+          {...hoverPrefetch}
           aria-label={`Open ${mixLabel(mix)} by ${mix.artistName}`}
           className="block h-full w-full cursor-pointer overflow-hidden rounded-lg ring-1 ring-white/[0.08]"
         >
@@ -104,6 +103,7 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
       <button
         type="button"
         onClick={() => onOpenMix(mix)}
+        {...hoverPrefetch}
         className="min-w-0 flex-1 cursor-pointer text-left"
       >
         <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
@@ -112,7 +112,7 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
         </p>
         <p className="mt-1 truncate text-lg font-semibold leading-tight text-white">{mix.artistName}</p>
         <p className="mt-1 line-clamp-2 text-sm leading-snug text-muted-foreground">
-          {featuringLine ?? (detailQuery.isPending ? "Building tracklist…" : "")}
+          {featuringLine ?? (detailQuery.isLoading ? "Building tracklist…" : "")}
         </p>
       </button>
     </div>

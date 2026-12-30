@@ -1,13 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2, Plus, Radio, SkipForward } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { tacetClient } from "@/api/client";
-import type { QueuePosition, QueueSource, Track } from "@/api/types";
+import type { QueuePosition, QueueSource, SimilarMode, Track } from "@/api/types";
 import { SimilarModeSelect } from "@/components/SimilarModeSelect";
 import { AlbumArt } from "@/components/ui/artwork";
 import { useArtistHoverPrefetch } from "@/lib/prefetch";
 import { queryKeys } from "@/lib/query";
-import { useSimilarQuery } from "@/hooks/useSimilarQuery";
+import { useDebugMode } from "@/lib/debugMode";
 
 const RELATED_LIMIT = 20;
 const RELATED_STALE_MS = 5 * 60 * 1000;
@@ -21,47 +21,17 @@ interface QueueRelatedTabProps {
 export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRelatedTabProps) {
   const trackId = currentTrack?.id ?? "";
   const [recentlyAdded, setRecentlyAdded] = useState<Set<string>>(() => new Set());
-  const {
-    query: similarQuery,
-    mode: similarMode,
-    effectiveMode: effectiveSimilarMode,
-    setMode: setSimilarMode,
-    availableModes: availableSimilarModes,
-    isBlendedMode: isDefaultSimilarMode,
-    debugMode,
-  } = useSimilarQuery({
-    seedKey: trackId,
-    queryKeyForMode: (mode) => queryKeys.recommendations.similarTracks(trackId, RELATED_LIMIT, mode),
-    queryFn: (mode, signal) =>
-      tacetClient.getUnifiedSimilarTracks(trackId, RELATED_LIMIT, { signal }, mode),
+  const [debugMode] = useDebugMode();
+  const [override, setOverride] = useState<{ trackId: string; mode: SimilarMode }>();
+  const mode = debugMode && override?.trackId === trackId ? override.mode : undefined;
+  const { data, isPending, isError } = useQuery({
+    queryKey: queryKeys.recommendations.trackSuggestions(trackId, RELATED_LIMIT, mode),
+    queryFn: ({ signal }) => tacetClient.getTrackSuggestions(trackId, RELATED_LIMIT, { signal }, mode),
     enabled: Boolean(trackId),
     staleTime: RELATED_STALE_MS,
-    matchesPlaceholderSeed: (prevKey) => prevKey[2] === trackId,
+    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === trackId ? prev : undefined,
   });
-
-  // Fallback to radio preview only when default similar tracks returns empty (e.g. cold track with no signals)
-  const needsFallback =
-    isDefaultSimilarMode &&
-    Boolean(trackId) &&
-    similarQuery.isFetched &&
-    (similarQuery.data?.items?.length ?? 0) === 0;
-  const fallbackQuery = useQuery({
-    queryKey: queryKeys.radio.preview("track", trackId, 25),
-    queryFn: ({ signal }) =>
-      tacetClient.previewRadio({ kind: "track", id: trackId, limit: 25 }, { signal }),
-    enabled: needsFallback,
-    staleTime: RELATED_STALE_MS,
-  });
-
-  const tracks = useMemo(() => {
-    const unified = (similarQuery.data?.items ?? [])
-      .map((it) => it.track)
-      .filter((tr) => tr.id && tr.id !== trackId);
-    if (unified.length > 0 || !isDefaultSimilarMode) return unified.slice(0, RELATED_LIMIT);
-    return (fallbackQuery.data?.tracks ?? [])
-      .filter((tr) => tr.id && tr.id !== trackId)
-      .slice(0, RELATED_LIMIT);
-  }, [trackId, similarQuery.data, fallbackQuery.data, isDefaultSimilarMode]);
+  const tracks = data?.tracks ?? [];
 
   const handleQueue = useCallback(
     (id: string, position: QueuePosition) => {
@@ -91,32 +61,32 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
     );
   }
 
-  const loading = similarQuery.isPending || (needsFallback && fallbackQuery.isPending);
-
-  const showModeSelect = debugMode && (availableSimilarModes?.length ?? 0) > 1;
-
   return (
     <section aria-label="Suggested tracks" className="space-y-1">
-      {showModeSelect && (
+      {debugMode && data && data.availableModes.length > 1 && (
         <div className="flex items-center justify-end px-2 pb-2">
           <SimilarModeSelect
-            mode={effectiveSimilarMode}
-            availableModes={availableSimilarModes}
-            onChange={setSimilarMode}
+            mode={data.effectiveMode}
+            availableModes={data.availableModes}
+            onChange={(mode) => setOverride({ trackId, mode })}
           />
         </div>
       )}
-      {tracks.length === 0 && loading ? (
+      {isPending ? (
         <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
           Finding suggested tracks…
         </div>
+      ) : isError || data === null ? (
+        <p className="py-12 text-center text-xs text-muted-foreground">
+          {isError ? "Could not load suggested tracks" : "Suggestions unavailable on this server"}
+        </p>
       ) : tracks.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-12 text-center">
           <Radio className="h-8 w-8 text-white/20 mb-3" />
           <p className="text-sm font-medium text-foreground/80">No suggested tracks found</p>
           <p className="mt-1 text-xs text-muted-foreground max-w-[210px]">
-            {similarMode === "smart"
+            {data.effectiveMode === "smart"
               ? "Connect Qobuz in Settings to discover similar tracks."
               : "No similar tracks found for this source."}
           </p>

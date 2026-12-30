@@ -71,7 +71,7 @@ const sampleLibResult: LibrarySearchResult = {
 
 const sampleQobuzResult: QobuzSearchResult = {
   artists: [
-    { id: 1, name: "Miles Davis!" }, // duplicate after normalization
+    { id: 1, name: "Miles Davis!" }, // Similar names need not represent the same artist.
     { id: 2, name: "Bill Evans" },
   ],
   albums: [
@@ -121,177 +121,63 @@ const sampleQobuzResult: QobuzSearchResult = {
 };
 
 describe("useUnifiedSearch", () => {
-  it("debounces library and Qobuz searches, deduplicates Qobuz overlaps, and hides singleton topResult", async () => {
-    const searchLibrarySpy = vi
-      .spyOn(tacetClient, "searchLibrary")
-      .mockResolvedValue(sampleLibResult);
-    const qobuzSearchSpy = vi
-      .spyOn(tacetClient, "qobuzSearch")
-      .mockResolvedValue(sampleQobuzResult);
+  let result: ReturnType<typeof useUnifiedSearch>;
+  function Harness({ q, connected = true }: { q: string; connected?: boolean }) {
+    result = useUnifiedSearch(q, connected);
+    return null;
+  }
 
-    let result: ReturnType<typeof useUnifiedSearch> | null = null;
-    function Harness({ q, connected }: { q: string; connected: boolean }) {
-      result = useUnifiedSearch(q, connected);
-      return null;
-    }
+  async function advance(ms: number) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  }
 
-    // Start empty, then type "miles" so both 60ms and 280ms debounces are exercised.
-    await render(<Harness q="" connected={true} />);
-    await render(<Harness q="miles" connected={true} />);
-    expect(result!.libLoading).toBe(true);
-    expect(result!.qobuzLoading).toBe(true);
-    expect(searchLibrarySpy).not.toHaveBeenCalled();
+  it("paints the fast tier first and renders the server's additional results without filtering by title", async () => {
+    const spy = vi.spyOn(tacetClient, "getUnifiedSearch")
+      .mockResolvedValueOnce({ library: sampleLibResult, remote: null })
+      .mockResolvedValueOnce({ library: sampleLibResult, remote: sampleQobuzResult });
+    await render(<Harness q="" />);
+    await render(<Harness q="miles" />);
+    expect(result.libLoading).toBe(true);
+    expect(result.qobuzLoading).toBe(true);
+    expect(spy).not.toHaveBeenCalled();
 
-    // After 60ms, library fires while Qobuz is still debouncing.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60);
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
-    expect(searchLibrarySpy).toHaveBeenCalledTimes(1);
-    expect(qobuzSearchSpy).not.toHaveBeenCalled();
-    expect(result!.hasLibMatches).toBe(true);
-    // Singleton artist promoted to topResult is omitted from the artists shelf.
-    expect(result!.visibleLibArtists).toEqual([]);
-    expect(result!.visibleLibAlbums).toHaveLength(1);
+    await advance(60);
+    expect(spy).toHaveBeenCalledExactlyOnceWith("miles", "library", 8, { signal: expect.anything() });
+    expect(result.hasLibMatches).toBe(true);
+    expect(result.visibleLibArtists).toEqual([]);
+    expect(result.visibleLibAlbums).toHaveLength(1);
+    expect(result.dedupedQobuz).toBeNull();
 
-    // After 280ms total, Qobuz fires and deduplicates overlapping artist/album/track.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(220);
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
-    expect(qobuzSearchSpy).toHaveBeenCalledTimes(1);
-    expect(result!.dedupedQobuz!.artists.map((a) => a.name)).toEqual(["Bill Evans"]);
-    expect(result!.dedupedQobuz!.albums.map((a) => a.title)).toEqual(["In a Silent Way"]);
-    expect(result!.dedupedQobuz!.tracks.map((t) => t.title)).toEqual(["Blue in Green"]);
-    expect(result!.hasQobuzMatches).toBe(true);
+    await advance(220);
+    expect(spy).toHaveBeenLastCalledWith("miles", "all", 8, { signal: expect.anything() });
+    expect(result.dedupedQobuz).toEqual({ ...sampleQobuzResult, playlists: [] });
+    expect(result.hasQobuzMatches).toBe(true);
 
-    // Clearing the query clears visible results immediately.
-    await render(<Harness q="" connected={true} />);
-    expect(result!.libRes).toBeNull();
-    expect(result!.dedupedQobuz).toBeNull();
-    expect(result!.libLoading).toBe(false);
+    await render(<Harness q="other" />);
+    expect(result.dedupedQobuz).toBeNull();
+    await render(<Harness q="" />);
+    expect(result.libRes).toBeNull();
+    expect(result.libLoading).toBe(false);
   });
 
-  it("skips Qobuz search completely when disconnected", async () => {
-    vi.spyOn(tacetClient, "searchLibrary").mockResolvedValue(sampleLibResult);
-    const qobuzSearchSpy = vi.spyOn(tacetClient, "qobuzSearch").mockResolvedValue(sampleQobuzResult);
-
-    let result: ReturnType<typeof useUnifiedSearch> | null = null;
-    function Harness() {
-      result = useUnifiedSearch("miles", false);
-      return null;
-    }
-
-    await render(<Harness />);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
-    });
-    expect(qobuzSearchSpy).not.toHaveBeenCalled();
-    expect(result!.qobuzLoading).toBe(false);
-    expect(result!.dedupedQobuz).toBeNull();
+  it("skips the all tier when disconnected", async () => {
+    const spy = vi.spyOn(tacetClient, "getUnifiedSearch").mockResolvedValue({ library: sampleLibResult, remote: null });
+    await render(<Harness q="miles" connected={false} />);
+    await advance(400);
+    expect(spy).toHaveBeenCalledExactlyOnceWith("miles", "library", 8, { signal: expect.anything() });
+    expect(result.qobuzLoading).toBe(false);
+    expect(result.dedupedQobuz).toBeNull();
   });
 
-  it("deduplicates Qobuz playlists already synced into the library", async () => {
-    vi.spyOn(tacetClient, "searchLibrary").mockResolvedValue({
-      ...sampleLibResult,
-      playlists: [
-        {
-          id: "qobuz:555",
-          source: "qobuz",
-          isReadOnly: true,
-          name: "Jazz Classics",
-          mosaicArtworkUrls: [],
-          trackCount: 20,
-          durationSec: 4200,
-          createdAt: "2024-01-01T00:00:00Z",
-          updatedAt: "2024-01-01T00:00:00Z",
-        },
-        {
-          id: "local:imp",
-          source: "local",
-          externalId: "888",
-          isReadOnly: false,
-          name: "Imported Mix",
-          mosaicArtworkUrls: [],
-          trackCount: 9,
-          durationSec: 2100,
-          createdAt: "2024-01-01T00:00:00Z",
-          updatedAt: "2024-01-01T00:00:00Z",
-        },
-        {
-          id: "local:abc",
-          source: "local",
-          isReadOnly: false,
-          name: "Road Trip Jazz",
-          mosaicArtworkUrls: [],
-          trackCount: 12,
-          durationSec: 3000,
-          createdAt: "2024-01-01T00:00:00Z",
-          updatedAt: "2024-01-01T00:00:00Z",
-        },
-      ],
+  it("keeps the library and shows a remote failure independently", async () => {
+    vi.spyOn(tacetClient, "getUnifiedSearch").mockResolvedValue({
+      library: sampleLibResult, remote: null, remoteError: "Qobuz unavailable",
     });
-    vi.spyOn(tacetClient, "qobuzSearch").mockResolvedValue({
-      artists: [],
-      albums: [],
-      tracks: [],
-      playlists: [
-        { playlistId: 555, name: "Jazz Classics", trackCount: 20 }, // synced already
-        { playlistId: 888, name: "Imported Mix", trackCount: 9 }, // imported already
-        { playlistId: 777, name: "Focus Mix", trackCount: 33 },
-      ],
-    });
-
-    let result: ReturnType<typeof useUnifiedSearch> | null = null;
-    function Harness() {
-      result = useUnifiedSearch("miles", true);
-      return null;
-    }
-
-    await render(<Harness />);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
-    });
-    expect(result!.visibleLibPlaylists.map((p) => p.id)).toEqual([
-      "qobuz:555",
-      "local:imp",
-      "local:abc",
-    ]);
-    expect(result!.dedupedQobuz?.playlists.map((p) => p.playlistId)).toEqual([777]);
-    expect(result!.hasQobuzMatches).toBe(true);
-  });
-
-  it("preserves distinct non-Latin (CJK) Qobuz results instead of collapsing them to empty keys", async () => {
-    vi.spyOn(tacetClient, "searchLibrary").mockResolvedValue({
-      query: "坂本",
-      artists: [{ name: "坂本龍一", albumCount: 2, trackCount: 15, providers: ["local"] }],
-      albums: [],
-      tracks: [],
-    });
-    vi.spyOn(tacetClient, "qobuzSearch").mockResolvedValue({
-      artists: [
-        { id: 10, name: "坂本龍一" }, // exact CJK duplicate
-        { id: 11, name: "久石譲" }, // distinct CJK artist
-        { id: 12, name: "!!!" }, // punctuation-only edge case
-      ],
-      albums: [],
-      tracks: [],
-    });
-
-    let result: ReturnType<typeof useUnifiedSearch> | null = null;
-    function Harness() {
-      result = useUnifiedSearch("坂本", true);
-      return null;
-    }
-
-    await render(<Harness />);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
-    expect(result!.dedupedQobuz?.artists.map((a) => a.name)).toEqual(["久石譲", "!!!"]);
+    await render(<Harness q="miles" />);
+    await advance(1);
+    expect(result.qobuzErr).toBe("Qobuz unavailable");
+    expect(result.libErr).toBe("");
+    expect(result.hasLibMatches).toBe(true);
   });
 });

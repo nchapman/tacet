@@ -272,11 +272,22 @@ impl Client {
     }
 
     pub async fn get_artist_by_name(&self, name: &str, limit: i32) -> Result<ArtistDetail> {
+        self.lookup_artist(name, limit, false).await
+    }
+
+    pub(crate) async fn lookup_artist(
+        &self,
+        name: &str,
+        limit: i32,
+        allow_accents: bool,
+    ) -> Result<ArtistDetail> {
         let name = name.trim();
         if name.is_empty() {
             return Err(QobuzError::NotFound);
         }
-        if let Some(cached_id) = self.get_cached_artist_name(name) {
+        if let Some(cached_id) = self.get_cached_artist_name(name)
+            && (!allow_accents || cached_id > 0)
+        {
             if cached_id == 0 {
                 return Err(QobuzError::NotFound);
             }
@@ -304,6 +315,22 @@ impl Client {
             .items
             .iter()
             .find(|a| a.name.trim().eq_ignore_ascii_case(name));
+        if picked.is_none() && allow_accents {
+            // Never guess between multiple normalized matches or cache a fuzzy
+            // alias as an exact provider mapping.
+            use crate::library::store::identity::key;
+            let wanted = key(name);
+            let mut matches = resp
+                .artists
+                .items
+                .iter()
+                .filter(|a| a.id > 0 && key(&a.name) == wanted);
+            if let Some(art) = matches.next()
+                && matches.next().is_none()
+            {
+                return self.get_artist(art.id, limit).await;
+            }
+        }
         let Some(art) = picked else {
             // Never overwrite a previously cached positive artist ID on a search miss.
             self.cache_artist_name(name, 0, false);

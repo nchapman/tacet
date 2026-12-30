@@ -93,7 +93,7 @@ export function qobuzArtistQueryOptions(target: { id: number } | { name: string 
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<QobuzArtistDetail | null> => {
       try {
         return await tacetClient.qobuzArtist(
-          "id" in target ? { id: target.id, limit: 50 } : { name: target.name, limit: 50 },
+          { ...target, limit: 50, additionalOnly: true },
           { signal },
         );
       } catch (err) {

@@ -265,12 +265,23 @@ impl Manager {
         tracks: Vec<Track>,
         autoplay: bool,
     ) -> Result<ZoneSnapshot> {
+        self.enqueue_with_context(zone_id, tracks, autoplay, None)
+            .await
+    }
+
+    pub(crate) async fn enqueue_with_context(
+        &self,
+        zone_id: &str,
+        tracks: Vec<Track>,
+        autoplay: bool,
+        source_context: Option<PlayContext>,
+    ) -> Result<ZoneSnapshot> {
         let z = self
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
 
-        let new_items = self.wrap_tracks(tracks);
+        let new_items = self.wrap_tracks_with_context(tracks, source_context);
         if new_items.is_empty() {
             return Ok(self.snapshot_zone(zone_id, &z));
         }
@@ -333,12 +344,23 @@ impl Manager {
         tracks: Vec<Track>,
         autoplay: bool,
     ) -> Result<ZoneSnapshot> {
+        self.play_next_with_context(zone_id, tracks, autoplay, None)
+            .await
+    }
+
+    pub(crate) async fn play_next_with_context(
+        &self,
+        zone_id: &str,
+        tracks: Vec<Track>,
+        autoplay: bool,
+        source_context: Option<PlayContext>,
+    ) -> Result<ZoneSnapshot> {
         let z = self
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
 
-        let new_items = self.wrap_tracks(tracks);
+        let new_items = self.wrap_tracks_with_context(tracks, source_context);
         if new_items.is_empty() {
             return Ok(self.snapshot_zone(zone_id, &z));
         }

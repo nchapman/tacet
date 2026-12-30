@@ -1,5 +1,19 @@
 # Server API review: web and mobile
 
+## Implementation status
+
+The five findings below are the original audit, not an outstanding task list. Both clients now use these additive v1 contracts:
+
+- `GET /api/v1/home` returns `libraryEmpty` and ordered, independently loadable sections. Flutter opts into Heavy Rotation and Discover with `include=heavy-rotation,discover`. Both clients refresh Played on `history.updated` and after event gaps. Radio library changes also send `{}`; unknown event names are ignored before decoding on Flutter.
+- `GET /api/v1/search?q=…&tier=library|all` returns fast local results or a combined snapshot. `additionalOnly=true` applies the same catalog identities to `/api/v1/qobuz/artist`. Filtering precedes display limits within provider candidate windows (100 search hits, 50 playlists, 200 artist albums); a row can be short.
+- `GET /api/v1/tracks/{id}/suggestions` owns seed exclusion, modes and radio fallback. The raw similarity and preview endpoints remain available.
+- Queue replacement and insertion accept `{ "type": "mix", "mixId": "…" }`. Unresolvable IDs return `404 MIX_NOT_FOUND` without changing the queue.
+- `/api/v1/info` advertises `home`, `recentlyPlayed`, `unifiedSearch`, `trackSuggestions` and `mixQueueSource` under `capabilities`. Older servers can still supply legacy Home and search results (which may overlap), and web can play track lists instead of mix IDs. Queue suggestions show as unavailable rather than rebuilding recommendations locally.
+
+The served [OpenAPI document](../src/api/openapi.yaml) now covers all 124 explicit operations on 108 paths. `web/src/api/openapi.test.ts` compares methods and paths against the router and validates response fixtures shared with `src/api/tests.rs`. Both run under `mise run check` and in CI. These fixtures sample the contract; they do not verify every field on every endpoint.
+
+## Original audit
+
 Scope: Tacet `5e42e12` plus the Recently Played fix, and the Flutter client at `tacet-mobile` `dc7048b`. Client paths below are relative to `web/src/` and `tacet-mobile/lib/`. This is a source review of route coverage and selected end-to-end flows, not a certification of every response or a mobile runtime test.
 
 **Boundary:** the server decides which items qualify, identity, deduplication, ordering, fallbacks, availability and command semantics. Clients choose layout, page size, input debounce, artwork sizes and how to render loading or error states. Audio hardware and permission handling stay on the device.

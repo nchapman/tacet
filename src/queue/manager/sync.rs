@@ -67,7 +67,7 @@ impl Manager {
                 started_at,
                 entry.as_deref(),
             ) {
-                Ok(()) => manager.broadcast("radio.library.updated", &()),
+                Ok(()) => manager.broadcast("radio.library.updated", &serde_json::json!({})),
                 Err(error) => tracing::warn!(%error, "failed to record internet radio start"),
             }
         });

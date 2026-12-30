@@ -48,7 +48,7 @@ struct LocalLookupMaps {
     tracks_by_isrc: LocalTrackMap,
 }
 
-fn normalize_upc(raw: &str) -> String {
+pub(super) fn normalize_upc(raw: &str) -> String {
     let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     if digits.len() < 8 {
         return String::new();

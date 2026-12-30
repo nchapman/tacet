@@ -21,7 +21,9 @@ pub(in crate::api) async fn remove(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let library = snapshot(Arc::clone(&state), Some(FavoriteChange::Remove(id))).await?;
-    state.manager.broadcast("radio.library.updated", &());
+    state
+        .manager
+        .broadcast("radio.library.updated", &serde_json::json!({}));
     Ok(response(library))
 }
 
@@ -48,7 +50,9 @@ pub(in crate::api) async fn save(
             entry: directory::encode(&record)?,
         };
         let library = snapshot(Arc::clone(&state), Some(change)).await?;
-        state.manager.broadcast("radio.library.updated", &());
+        state
+            .manager
+            .broadcast("radio.library.updated", &serde_json::json!({}));
         return Ok(response(library));
     }
     // Even during an outage a repeat save is a successful no-op. Only new
@@ -60,7 +64,9 @@ pub(in crate::api) async fn save(
         loaded.map_err(catalog_error)?;
         return Err(not_found());
     }
-    state.manager.broadcast("radio.library.updated", &());
+    state
+        .manager
+        .broadcast("radio.library.updated", &serde_json::json!({}));
     Ok(response(library))
 }
 

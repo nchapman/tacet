@@ -24,6 +24,11 @@ export interface ServerInfo {
     localLibrary: boolean;
     qobuz: boolean;
     gena: boolean;
+    mixQueueSource?: boolean;
+    recentlyPlayed?: boolean;
+    home?: boolean;
+    unifiedSearch?: boolean;
+    trackSuggestions?: boolean;
   };
 }
 
@@ -441,6 +446,7 @@ export interface UpdateDeviceRequest {
 export type QueueSource =
   | { type: "album"; albumId: string }
   | { type: "playlist"; playlistId: string }
+  | { type: "mix"; mixId: string }
   | { type: "tracks"; trackIds: string[] }
   | { type: "radio"; stationId: string };
 
@@ -965,6 +971,13 @@ export interface UnifiedArtistsResponse {
   items: UnifiedArtistItem[];
   signals?: string[];
   availableModes?: SimilarMode[];
+}
+
+export interface TrackSuggestions {
+  tracks: Track[];
+  effectiveMode: SimilarMode;
+  availableModes: SimilarMode[];
+  fallback: boolean;
 }
 
 export interface UnifiedTracksResponse {

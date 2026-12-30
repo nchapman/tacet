@@ -69,7 +69,6 @@ export function SearchView({
     dedupedQobuz,
     qobuzLoading,
     qobuzErr,
-    qobuzIsPlaceholder,
     hasQobuzMatches,
   } = useUnifiedSearch(trimmed, qobuzConnected);
 
@@ -179,7 +178,7 @@ export function SearchView({
                       <div className={cn(libRes.topResult ? "lg:col-span-7" : "lg:col-span-12")}>
                         <div className="mb-2.5 text-sm font-semibold text-white">Songs</div>
                         <div className="space-y-0.5">
-                          {libRes.tracks.slice(0, 5).map((tr) => (
+                          {libRes.tracks.map((tr) => (
                             <TrackResultRow
                               key={tr.id}
                               track={tr}
@@ -202,7 +201,7 @@ export function SearchView({
                     <div className="space-y-3">
                       <h3 className="text-sm font-semibold text-white">Albums</h3>
                       <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                        {visibleLibAlbums.slice(0, 6).map((alb) => (
+                        {visibleLibAlbums.map((alb) => (
                           <AlbumCard key={alb.id} album={alb} onOpen={onOpenAlbum} onPlay={onPlay} />
                         ))}
                       </div>
@@ -213,7 +212,7 @@ export function SearchView({
                     <div className="space-y-3">
                       <h3 className="text-sm font-semibold text-white">Artists</h3>
                       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                        {visibleLibArtists.slice(0, 6).map((artist) => (
+                        {visibleLibArtists.map((artist) => (
                           <ArtistResultCard
                             key={artist.name}
                             name={artist.name}
@@ -230,7 +229,7 @@ export function SearchView({
                     <div className="space-y-3">
                       <h3 className="text-sm font-semibold text-white">Playlists</h3>
                       <div className={ALBUM_GRID_CLASS}>
-                        {visibleLibPlaylists.slice(0, 6).map((pl) => (
+                        {visibleLibPlaylists.map((pl) => (
                           <PlaylistResultCard
                             key={pl.id}
                             playlistId={pl.id}
@@ -274,10 +273,8 @@ export function SearchView({
                 )}
 
                 {!qobuzErr && dedupedQobuz && !hasQobuzMatches && (
-                  <p className={cn("text-sm text-muted-foreground transition-opacity", qobuzIsPlaceholder && "opacity-60")}>
-                    {qobuzIsPlaceholder
-                      ? "Searching Qobuz…"
-                      : `No additional results on Qobuz for “${debouncedQobuz || trimmed}”.`}
+                  <p className="text-sm text-muted-foreground">
+                    No additional results on Qobuz for “{debouncedQobuz || trimmed}”.
                   </p>
                 )}
 
@@ -287,7 +284,7 @@ export function SearchView({
                       <div className="space-y-3">
                         <h3 className="text-sm font-semibold text-white">Artists</h3>
                         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                          {dedupedQobuz.artists.slice(0, 6).map((artist: QobuzArtist) => (
+                          {dedupedQobuz.artists.map((artist: QobuzArtist) => (
                             <ArtistResultCard
                               key={artist.id}
                               name={artist.name}
@@ -309,7 +306,7 @@ export function SearchView({
                       <div className="space-y-3">
                         <h3 className="text-sm font-semibold text-white">Albums</h3>
                         <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                          {dedupedQobuz.albums.slice(0, 12).map((alb) => (
+                          {dedupedQobuz.albums.map((alb) => (
                             <AlbumCard
                               key={alb.id}
                               album={alb}
@@ -326,7 +323,7 @@ export function SearchView({
                       <div className="space-y-3">
                         <h3 className="text-sm font-semibold text-white">Playlists</h3>
                         <div className={ALBUM_GRID_CLASS}>
-                          {dedupedQobuz.playlists.slice(0, 6).map((pl) => (
+                          {dedupedQobuz.playlists.map((pl) => (
                             <PlaylistResultCard
                               key={pl.playlistId}
                               playlistId={`qobuz:${pl.playlistId}`}
@@ -344,7 +341,7 @@ export function SearchView({
                       <div className="space-y-3">
                         <h3 className="text-sm font-semibold text-white">Songs</h3>
                         <div className="space-y-0.5">
-                          {dedupedQobuz.tracks.slice(0, 8).map((tr) => (
+                          {dedupedQobuz.tracks.map((tr) => (
                             <TrackResultRow
                               key={tr.id}
                               track={tr}

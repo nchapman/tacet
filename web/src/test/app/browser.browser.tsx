@@ -59,7 +59,7 @@ describe("application shell navigation", () => {
     await expect.element(searchInput).toBeVisible();
     await searchInput.fill("Fina");
     await app.vi.waitFor(() => expect(app.requests.some(r =>
-      r.method === "GET" && r.path === "/api/v1/library/search")).toBe(true));
+      r.method === "GET" && r.path === "/api/v1/search")).toBe(true));
     await expect.element(page.getByText("Finale", { exact: true }).first()).toBeVisible();
   });
 

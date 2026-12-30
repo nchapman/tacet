@@ -1,6 +1,7 @@
 mod devices;
 mod enrichment;
 mod history;
+pub(crate) mod identity;
 mod ingest;
 mod playlists;
 mod prefs;
@@ -62,6 +63,7 @@ pub(super) struct StoreInner {
     pub(super) conn: Option<Connection>,
     pub(super) generation: u64,
     pub(super) catalog_generation: u64,
+    search_identity: Option<(u64, std::sync::Arc<identity::SearchIdentity>)>,
     pub(super) missing_retention: Duration,
 }
 
@@ -126,6 +128,7 @@ impl LibraryStore {
                 conn: Some(conn),
                 generation: 0,
                 catalog_generation: 0,
+                search_identity: None,
                 missing_retention: DEFAULT_MISSING_RETENTION,
             }),
             boot_id: hex::encode(nonce),

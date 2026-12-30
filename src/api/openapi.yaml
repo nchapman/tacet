@@ -138,14 +138,83 @@ paths:
             more than the `hidden` flag
           $ref: "#/components/responses/ErrorResponse"
         "500": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/home:
+    get:
+      summary: List eligible Home sections in display order without waiting for their contents
+      description: >
+        Fetch each path independently on this server. Omitted sections are unavailable;
+        a successful empty result is distinct from a shelf request failure. Refresh the
+        manifest on library or account changes. The two recent feeds may share a tabbed row.
+      parameters:
+        - name: include
+          in: query
+          description: Additional supported sections, subject to availability.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { type: string, enum: [heavy-rotation, discover] }
+      responses:
+        "200":
+          description: Library state and eligible shelf links
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HomeManifest" }
+  /api/v1/search:
+    get:
+      summary: Library search and additional remote results resolved against the full catalog
+      description: >
+        Use tier=library for fast local hits, then replace both sections with tier=all.
+        Remote is null for local-only requests, empty queries, disconnected providers
+        and provider errors. A failed main provider search includes remoteError.
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: tier, in: query, schema: { type: string, enum: [library, all], default: all } }
+        - { name: limit, in: query, description: Per section after filtering provider candidates, schema: { type: integer, minimum: 1, maximum: 50, default: 8 } }
+      responses:
+        "200":
+          description: Resolved sections
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SearchResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/tracks/{id}/suggestions:
+    get:
+      summary: Ordered queue recommendations excluding duplicates and the seed
+      description: >
+        Auto selects personalized with a taste profile, smart otherwise. Only blended
+        modes may fall back to radio when no other candidates remain. Unavailable
+        sources may yield an empty list. Explicit qobuz never uses radio.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: mode, in: query, schema: { type: string, enum: [auto, personalized, smart, qobuz], default: auto } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200":
+          description: Suggested tracks and selection provenance
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TrackSuggestions" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/events:
     get:
       summary: Server-Sent Events stream for multi-zone state updates
       description: >
         Emits named SSE events: snapshot, zone.playback, zone.volume, zone.queue,
         zone.error, zones.updated, settings.updated, qobuz.status, library.updated, history.updated, radio.library.updated,
-        and resync. Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
-        history.updated carries an empty JSON object after a play is recorded; refetch recently-played for the latest albums.
+        groups.updated, playlists.updated, enrichment.status, recommendations.status and resync.
+        Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
+        Start each connection with SnapshotEvent; replace state from this snapshot.
+        On resync (reason subscriber_lagged), reconnect. On any gap also refetch feeds
+        outside the snapshot. Ignore unknown event names before decoding their payload.
+        Both history.updated (after a play write) and radio.library.updated carry {};
+        refresh history and listening shelves or the radio library respectively.
+        groups.updated carries {groups}; playlists.updated carries {playlistId, deleted?}
+        (empty ID for bulk changes). Refresh affected lists and details. library.updated,
+        settings.updated, qobuz.status, enrichment.status and recommendations.status
+        carry the corresponding snapshot field. Invalidate library-backed queries on
+        ETag changes and personalized shelves on account or engine readiness changes.
         Events for hidden devices are never emitted (the snapshot, zones.updated and all
         per-zone events omit them), so a hidden device leaks nothing over this stream.
       parameters:
@@ -161,6 +230,102 @@ paths:
           content:
             text/event-stream:
               schema: { type: string }
+  /api/v1/groups:
+    get:
+      summary: List Songcast groups with visible members
+      responses:
+        "200":
+          description: Current groups
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupList" }
+    post:
+      summary: Create a Songcast group and link its followers to the leader
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [memberZoneIds]
+              properties:
+                memberZoneIds:
+                  type: array
+                  minItems: 2
+                  description: At least two distinct nonblank zone IDs, including the leader.
+                  items: { type: string }
+                leaderZoneId:
+                  type: [string, "null"]
+                  description: Defaults to a playing sender, otherwise the first sender.
+                name: { type: [string, "null"], description: Defaults to the leader's name. }
+      responses:
+        "200": { $ref: "#/components/responses/GroupMutation" }
+        "400": { $ref: "#/components/responses/ErrorResponse", description: Invalid membership or no eligible leader }
+        "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: ZONE_NOT_FOUND }
+        "422": { $ref: "#/components/responses/ErrorResponse", description: "NOT_A_SENDER, NOT_A_RECEIVER, NO_SENDER_URI or JOIN_FAILED" }
+  /api/v1/groups/{id}:
+    get:
+      summary: Get a group with hidden members omitted
+      parameters: [$ref: "#/components/parameters/GroupId"]
+      responses:
+        "200":
+          description: Visible group
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group]
+                properties:
+                  group: { $ref: "#/components/schemas/Group" }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND (including groups with no visible members) }
+    patch:
+      summary: Rename a group or edit its followers without changing its ID
+      parameters: [$ref: "#/components/parameters/GroupId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                addZoneIds:
+                  type: array
+                  description: Followers to add before removals. Existing members are ignored.
+                  items: { type: string }
+                removeZoneIds:
+                  type: array
+                  description: Cannot include the leader. Removing the last follower dissolves the group.
+                  items: { type: string }
+                name: { type: [string, "null"], description: Blank names are ignored. }
+      responses:
+        "200": { $ref: "#/components/responses/GroupMutation" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND or ZONE_NOT_FOUND }
+        "422": { $ref: "#/components/responses/ErrorResponse", description: "NOT_A_RECEIVER, NO_SENDER_URI or JOIN_FAILED" }
+    delete:
+      summary: Dissolve a group and ask its followers to leave
+      parameters: [$ref: "#/components/parameters/GroupId"]
+      responses:
+        "200": { $ref: "#/components/responses/GroupMutation" }
+        "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND }
+  /api/v1/groups/{id}/relink:
+    post:
+      summary: Reconnect visible followers to the leader's Songcast sender
+      parameters: [$ref: "#/components/parameters/GroupId"]
+      responses:
+        "200":
+          description: Current groups after relinking
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupList" }
+        "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND }
+        "422": { $ref: "#/components/responses/ErrorResponse", description: NO_SENDER_URI or JOIN_FAILED }
   /api/v1/zones:
     get:
       summary: List all discovered UPnP renderers and registered remote player zones
@@ -194,6 +359,49 @@ paths:
                     items: { $ref: "#/components/schemas/ZoneSnapshot" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/zones/connect:
+    get:
+      summary: List manually saved renderers, including offline devices (host only)
+      responses:
+        "200":
+          description: Saved renderer URLs and their current zone IDs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [savedRenderers]
+                properties:
+                  savedRenderers: { $ref: "#/components/schemas/SavedRenderers" }
+        "403": { $ref: "#/components/responses/ErrorResponse", description: DEVICE_FLAGS_LOCAL_ONLY }
+    delete:
+      summary: Forget a saved renderer and remove its live zone if connected (host only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url]
+              properties:
+                url: { type: string, minLength: 1, description: URL from savedRenderers }
+      responses:
+        "200":
+          description: Forgotten URL and updated renderer and zone lists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [forgot, savedRenderers, zones]
+                properties:
+                  forgot: { type: string }
+                  savedRenderers: { $ref: "#/components/schemas/SavedRenderers" }
+                  zones:
+                    type: array
+                    items: { $ref: "#/components/schemas/ZoneSnapshot" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse", description: DEVICE_FLAGS_LOCAL_ONLY }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: RENDERER_NOT_FOUND }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
     post:
       summary: Connect directly to a UPnP renderer description XML URL on the LAN
       requestBody:
@@ -215,6 +423,9 @@ paths:
                 required: [zone, zones]
                 properties:
                   zone: { $ref: "#/components/schemas/ZoneSnapshot" }
+                  savedRenderers:
+                    description: Included only for the host machine.
+                    $ref: "#/components/schemas/SavedRenderers"
                   zones:
                     type: array
                     items: { $ref: "#/components/schemas/ZoneSnapshot" }
@@ -225,7 +436,38 @@ paths:
             (hidden devices are unreachable to non-local peers, mirroring the
             zone guard; the host may connect hidden devices)
           $ref: "#/components/responses/ErrorResponse"
+        "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/zones/{zoneId}/external-art:
+    get:
+      summary: Fetch current external playback artwork from the renderer's own LAN IP over HTTPS
+      parameters:
+        - $ref: "#/components/parameters/ZoneId"
+        - name: v
+          in: query
+          description: A nonempty version key enables five minutes of public caching. Otherwise no-store.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Image bytes, possibly stale for the same URL if refreshing failed
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store, "public, max-age=300"] }
+            X-Content-Type-Options:
+              schema: { type: string, const: nosniff }
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+            image/gif: { schema: { type: string, format: binary } }
+        "404":
+          description: Missing or unsafe artwork, unsuccessful renderer response (empty body), or hidden zone (ZONE_NOT_FOUND)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "413": { description: Artwork exceeds 4 MiB }
+        "415": { description: Unsupported image signature }
+        "502": { description: Renderer request or response read failed }
   /api/v1/zones/{zoneId}:
     get:
       summary: Get a single zone snapshot
@@ -242,6 +484,7 @@ paths:
       description: Removes a UPnP zone from memory. Remote player zones return 409 and must be unregistered via DELETE /api/v1/players/{zoneId}.
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Zone removed
           content:
@@ -271,6 +514,7 @@ paths:
                 limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
                 scope: { type: string, enum: [all, local], default: all }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Started radio station and updated zone snapshot
           content:
@@ -516,6 +760,79 @@ paths:
                   sampleRate: { type: integer, description: Sample rate in Hz. }
                   channels: { type: integer }
         "404": { description: No open radio relay for this trace. }
+  /media/local/{id}:
+    parameters:
+      - { $ref: "#/components/parameters/MediaId" }
+      - { name: q, in: query, schema: { $ref: "#/components/schemas/AudioQuality" } }
+      - { name: container, in: query, schema: { type: string } }
+      - { name: c, in: query, description: Alias of container, schema: { type: string } }
+      - { name: t, in: query, description: Transcode seek offset in seconds, schema: { type: number } }
+      - { name: Range, in: header, schema: { type: string } }
+    get:
+      summary: Stream local audio with optional transcoding
+      responses:
+        "200": { $ref: "#/components/responses/AudioStream" }
+        "206": { $ref: "#/components/responses/AudioStream" }
+        "416": { description: Requested range unavailable }
+        "404": { description: Track or file missing }
+        "503": { description: Source or transcoder unavailable }
+    head:
+      summary: Request stream headers for local audio with optional transcoding
+      responses:
+        "200": { description: Stream headers }
+        "206": { description: Partial content headers }
+        "416": { description: Requested range unavailable }
+        "404": { description: Track or file missing }
+        "503": { description: Source or transcoder unavailable }
+  /media/qobuz/{id}:
+    parameters:
+      - { $ref: "#/components/parameters/MediaId" }
+      - { name: q, in: query, schema: { $ref: "#/components/schemas/AudioQuality" } }
+      - { name: container, in: query, schema: { type: string } }
+      - { name: c, in: query, description: Alias of container, schema: { type: string } }
+      - { name: t, in: query, description: Transcode seek offset in seconds, schema: { type: number } }
+      - { name: Range, in: header, schema: { type: string } }
+      - { name: src, in: query, schema: { $ref: "#/components/schemas/QobuzQuality" } }
+      - { name: handoff, in: query, schema: { type: string } }
+    get:
+      summary: Stream qobuz audio with optional transcoding
+      responses:
+        "200": { $ref: "#/components/responses/AudioStream" }
+        "206": { $ref: "#/components/responses/AudioStream" }
+        "416": { description: Requested range unavailable }
+        "400": { description: Invalid track ID }
+        "502": { description: Provider stream lookup or relay failed }
+        "503": { description: Source or transcoder unavailable }
+    head:
+      summary: Request stream headers for qobuz audio with optional transcoding
+      responses:
+        "200": { description: Stream headers }
+        "206": { description: Partial content headers }
+        "416": { description: Requested range unavailable }
+        "400": { description: Invalid track ID }
+        "502": { description: Provider stream lookup or relay failed }
+        "503": { description: Source or transcoder unavailable }
+  /media/art/{id}:
+    get:
+      summary: Fetch library artwork
+      parameters:
+        - { $ref: "#/components/parameters/MediaId" }
+        - { $ref: "#/components/parameters/ArtWidth" }
+      responses:
+        "200": { $ref: "#/components/responses/Artwork" }
+        "404": { description: Artwork unavailable }
+  /media/art/remote:
+    get:
+      summary: Fetch and cache artwork from an allowed HTTPS host
+      parameters:
+        - { name: url, in: query, required: true, schema: { type: string, format: uri } }
+        - { $ref: "#/components/parameters/ArtWidth" }
+      responses:
+        "200": { $ref: "#/components/responses/Artwork" }
+        "400": { description: Missing or invalid URL }
+        "403": { description: Scheme or host not allowed }
+        "404": { description: Artwork unavailable }
+        "502": { description: Failed to retrieve artwork }
   /media/radio/{stationId}:
     parameters:
       - name: stationId
@@ -651,6 +968,7 @@ paths:
                 source: { $ref: "#/components/schemas/QueueSource" }
                 startIndex: { type: integer, minimum: 0, default: 0 }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -668,6 +986,7 @@ paths:
       summary: Clear zone queue and stop playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -690,6 +1009,7 @@ paths:
                 position: { type: string, enum: [end, next], default: end }
                 autoplay: { type: boolean, default: true }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -716,6 +1036,7 @@ paths:
               properties:
                 itemId: { type: string }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -731,6 +1052,7 @@ paths:
         - $ref: "#/components/parameters/ZoneId"
         - $ref: "#/components/parameters/ItemId"
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -753,6 +1075,7 @@ paths:
               properties:
                 toIndex: { type: integer, minimum: 0 }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -765,6 +1088,7 @@ paths:
       summary: Start or resume playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -779,6 +1103,7 @@ paths:
       summary: Pause playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -792,6 +1117,7 @@ paths:
       summary: Stop playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -805,6 +1131,7 @@ paths:
       summary: Advance to next queued track
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -818,6 +1145,7 @@ paths:
       summary: Restart current track (>5s) or jump to previous track
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -839,6 +1167,7 @@ paths:
               properties:
                 positionSec: { type: integer, minimum: 0 }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -866,6 +1195,7 @@ paths:
               properties:
                 toZoneId: { type: string, minLength: 1 }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Transfer complete; snapshot of the target zone
           content:
@@ -908,6 +1238,7 @@ paths:
               properties:
                 volume: { type: integer, minimum: 0, maximum: 100 }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -930,6 +1261,7 @@ paths:
               properties:
                 muted: { type: boolean }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -952,6 +1284,7 @@ paths:
               properties:
                 quality: { $ref: "#/components/schemas/AudioQuality" }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -974,6 +1307,7 @@ paths:
               properties:
                 enabled: { type: boolean }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -995,6 +1329,7 @@ paths:
               properties:
                 mode: { $ref: "#/components/schemas/RepeatMode" }
       responses:
+        "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
           description: Updated zone snapshot
           content:
@@ -1289,6 +1624,144 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/HeavyRotationAlbum" }
+  /api/v1/daily-picks:
+    get:
+      summary: Personalized albums for the current UTC day
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 24, default: 6 }
+      responses:
+        "200":
+          description: Daily picks, possibly empty when recommendations are unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DailyPicksResponse" }
+  /api/v1/mixes:
+    get:
+      summary: List the day's personalized mixes
+      responses:
+        "200":
+          description: Daily mix shelf, possibly empty
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MixesResponse" }
+  /api/v1/mixes/{id}:
+    get:
+      summary: Resolve a mix and its cached tracklist
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Mix ID returned by the mix shelf.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Mix with tracks in playback order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MixDetail" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/releases/for-you:
+    get:
+      summary: Personalized Qobuz new releases, newest first
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        "200":
+          description: Matching releases, empty if Qobuz or recommendations are unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecentReleasesResponse" }
+  /api/v1/releases/popular:
+    get:
+      summary: Personalized Qobuz most-streamed releases in chart order
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        "200":
+          description: Matching releases, empty if Qobuz or recommendations are unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecentReleasesResponse" }
+  /api/v1/library/history:
+    get:
+      summary: List recorded plays, newest first
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: outcome
+          in: query
+          schema: { $ref: "#/components/schemas/PlayOutcome" }
+        - name: zoneId
+          in: query
+          description: Filter by zone. Takes precedence over the zone_id alias.
+          schema: { type: string }
+        - name: zone_id
+          in: query
+          description: Alias for zoneId.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Matching plays and total before pagination
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PlayHistoryPage" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/library/stats:
+    get:
+      summary: Listening totals and top artists over a rolling window
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 3650, default: 90 }
+        - name: limit
+          in: query
+          description: Maximum number of top artists.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: Plays and artist rankings count completions; total listening time includes all outcomes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ListeningStats" }
+  /api/v1/library/enrichment:
+    get:
+      summary: Get metadata enrichment worker status and album counts
+      responses:
+        "200":
+          description: Current status, including counts even when the worker is disabled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EnrichmentStatus" }
+  /api/v1/library/enrichment/run:
+    post:
+      summary: Trigger background metadata enrichment
+      parameters:
+        - name: retryFailed
+          in: query
+          description: Reset failed albums to pending. Also accepts 1 for true.
+          schema: { type: boolean, default: false }
+        - name: retryUnmatched
+          in: query
+          description: Reset both unmatched and failed albums to pending. Also accepts 1 for true.
+          schema: { type: boolean, default: false }
+      responses:
+        "202":
+          description: Run requested; returns current worker status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EnrichmentStatus" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/library/rescan:
     post:
       summary: Trigger incremental local NAS library rescan (async 202 by default, sync 200 with ?wait=true)
@@ -1410,6 +1883,304 @@ paths:
                   removed: { type: boolean }
                   id: { type: string }
         "404": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/playlists:
+    get:
+      summary: List local and synced playlists
+      responses:
+        "200":
+          description: All stored playlists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlaylistList"
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+    post:
+      summary: Create a playlist and optionally publish it to Qobuz
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              allOf:
+                - $ref: "#/components/schemas/PlaylistTrackSelection"
+              unevaluatedProperties: false
+              required: [name]
+              properties:
+                name: { type: string, pattern: '\S', maxLength: 160 }
+                description: { type: string, maxLength: 2000, default: "" }
+                syncToQobuz: { type: boolean, default: false }
+                tracks: { maxItems: 2000 }
+                trackIds: { maxItems: 2000 }
+      responses:
+        "201": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/playlists/sync:
+    post:
+      summary: Refresh playlists from Qobuz unless a sync was attempted in the last five minutes
+      responses:
+        "200":
+          description: Stored playlists even if the remote sync failed
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PlaylistList"
+                  - type: object
+                    required: [synced, error]
+                    properties:
+                      synced: { type: integer, minimum: 0, description: Zero if skipped or failed. }
+                      error: { type: [string, "null"], description: Remote sync failure message or null. }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/playlists/import-qobuz:
+    post:
+      summary: Import a public Qobuz playlist locally or return the existing copy unchanged
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [playlistId]
+              properties:
+                playlistId: { type: integer, format: int64 }
+      responses:
+        "200": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/playlists/{playlistId}:
+    get:
+      summary: Get a playlist with ordered items and playback availability
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+      responses:
+        "200": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+    patch:
+      summary: Update playlist metadata or change Qobuz synchronization
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              anyOf:
+                - required: [name]
+                  properties: { name: { type: string } }
+                - required: [description]
+                  properties: { description: { type: string } }
+                - required: [syncToQobuz]
+                  properties: { syncToQobuz: { type: boolean } }
+              properties:
+                name: { type: [string, "null"], pattern: '\S', maxLength: 160 }
+                description: { type: [string, "null"], maxLength: 2000 }
+                syncToQobuz:
+                  type: [boolean, "null"]
+                  description: Enabling publishes to Qobuz. Disabling deletes the remote playlist and keeps a local copy.
+      responses:
+        "200": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+    delete:
+      summary: Delete the playlist, including its remote copy if synced
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+      responses:
+        "200":
+          description: Removed playlist ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed, id]
+                properties:
+                  removed: { type: boolean, const: true }
+                  id: { type: string }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/playlists/{playlistId}/suggestions:
+    get:
+      summary: Suggest tracks to continue a playlist
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+        - name: limit
+          in: query
+          description: Zero selects the default. Values above 30 are capped at 30.
+          schema: { type: integer, minimum: 0, default: 12 }
+        - name: scope
+          in: query
+          schema: { type: string, enum: [all, local, qobuz], default: all }
+        - name: exclude
+          in: query
+          description: Comma-separated track IDs to exclude. Only the first 200 nonblank IDs are used.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { type: string }
+      responses:
+        "200":
+          description: Suggestions and their source and signal breakdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlaylistSuggestions"
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/playlists/{playlistId}/copy:
+    post:
+      summary: Duplicate a playlist as an editable copy
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: [string, "null"], pattern: '\S', maxLength: 160, description: Defaults to the original name with a (Copy) suffix. }
+                syncToQobuz: { type: boolean, default: false }
+      responses:
+        "201": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/playlists/{playlistId}/tracks:
+    post:
+      summary: Append tracks to a playlist (maximum 2000 items after additions)
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              allOf:
+                - $ref: "#/components/schemas/PlaylistTrackSelection"
+              unevaluatedProperties: false
+              anyOf:
+                - required: [trackIds]
+                  properties: { trackIds: { minItems: 1 } }
+                - required: [tracks]
+                  properties: { tracks: { minItems: 1 } }
+              properties:
+                allowDuplicates: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Updated playlist and addition counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [playlist, added, skipped]
+                properties:
+                  playlist: { $ref: "#/components/schemas/PlaylistDetail" }
+                  added: { type: integer, minimum: 0 }
+                  skipped: { type: integer, minimum: 0 }
+                  localOnly: { type: integer, minimum: 0, description: Additions not published to Qobuz (synced playlists only). }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/playlists/{playlistId}/tracks/{itemId}:
+    delete:
+      summary: Remove one playlist item by its item ID
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+        - $ref: "#/components/parameters/ItemId"
+      responses:
+        "200": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/playlists/{playlistId}/tracks/{itemId}/move:
+    post:
+      summary: Move one playlist item by its item ID
+      parameters:
+        - $ref: "#/components/parameters/PlaylistId"
+        - $ref: "#/components/parameters/ItemId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [toPosition]
+              properties:
+                toPosition: { type: integer, minimum: 0, description: Zero-based destination clamped to the last position. }
+      responses:
+        "200": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
+  /api/v1/qobuz/playlists/{id}:
+    get:
+      summary: Browse a public Qobuz playlist without importing it
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        "200":
+          description: Remote metadata and track snapshots
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QobuzPlaylistDetail"
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: NOT_FOUND }
+        "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
+        "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
   /api/v1/qobuz/status:
     get:
       summary: Get Qobuz authentication and quality status
@@ -1509,6 +2280,10 @@ paths:
     get:
       summary: Fetch Qobuz artist profile and remote discography by ID or exact artist name
       parameters:
+        - name: additionalOnly
+          in: query
+          description: Exclude catalog matches before limiting the returned discography.
+          schema: { type: boolean, default: false }
         - name: id
           in: query
           schema: { type: integer }
@@ -1607,6 +2382,77 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Album" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/artists/similar:
+    get:
+      summary: Find similar artists across the library and Qobuz
+      description: Supply a nonblank name, a positive qobuzId, or both.
+      parameters:
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: qobuzId
+          in: query
+          description: Positive Qobuz artist ID, optionally prefixed with `qobuz:`.
+          schema: { type: string, pattern: '^(qobuz:)?0*[1-9][0-9]*$' }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 12 }
+        - name: mode
+          in: query
+          schema: { $ref: "#/components/schemas/SimilarMode", default: personalized }
+      responses:
+        "200":
+          description: Ranked artists and contributing signals
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UnifiedArtistsResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/tracks/{id}/similar:
+    get:
+      summary: Find similar tracks across the library and Qobuz
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 16 }
+        - name: mode
+          in: query
+          schema: { $ref: "#/components/schemas/SimilarMode", default: personalized }
+      responses:
+        "200":
+          description: Ranked tracks and contributing signals
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UnifiedTracksResponse" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/recommendations/status:
+    get:
+      summary: Get recommendation model and download status
+      responses:
+        "200":
+          description: Current status, or disabled defaults if the service is unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecommendStatus" }
+  /api/v1/recommendations/config:
+    put:
+      summary: Enable or disable recommendations and optionally select a model bundle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecommendationsConfigBody" }
+      responses:
+        "200":
+          description: Updated status; downloads and loading may still be in progress
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecommendStatus" }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/artists/{id}/similar:
     get:
       summary: Fetch similar artists for a streaming provider artist ID (raw integer or qobuz:<id>)
@@ -1743,6 +2589,16 @@ components:
       name: tacet_player_session
       description: HttpOnly SameSite=Lax cookie scoped to /api/v1/players/{zoneId}
   parameters:
+    MediaId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    ArtWidth:
+      name: w
+      in: query
+      description: Preferred artwork width in pixels, rounded to a supported bucket.
+      schema: { type: integer }
     RadioOffset:
       name: offset
       in: query
@@ -1769,6 +2625,16 @@ components:
       in: query
       description: ISO 3166-1 alpha-2 country code.
       schema: { type: string, example: US }
+    GroupId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    PlaylistId:
+      name: playlistId
+      in: path
+      required: true
+      schema: { type: string }
     ZoneId:
       name: zoneId
       in: path
@@ -1780,6 +2646,40 @@ components:
       required: true
       schema: { type: string }
   responses:
+    PrivateZone:
+      description: >
+        ZONE_PRIVATE. A private zone is readable but control requires host or owner
+        access. A hidden or unknown zone instead returns 404 ZONE_NOT_FOUND.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    AudioStream:
+      description: Original or transcoded audio bytes
+      content:
+        audio/*:
+          schema: { type: string, format: binary }
+    Artwork:
+      description: Artwork negotiated using Accept
+      content:
+        image/*:
+          schema: { type: string, format: binary }
+    PlaylistDetailResponse:
+      description: Playlist metadata and ordered items
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/PlaylistDetail" }
+    GroupMutation:
+      description: Affected group and updated group list. Dissolved groups are echoed but absent from the list.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [group, groups]
+            properties:
+              group: { $ref: "#/components/schemas/Group" }
+              groups:
+                type: array
+                items: { $ref: "#/components/schemas/Group" }
     RadioLibraryResponse:
       description: Current shared Internet Radio library, newest first in each list.
       content:
@@ -1890,19 +2790,70 @@ components:
         transcodeAvailable: { type: boolean }
         libraryWatchEnabled: { type: boolean }
         libraryScanIntervalMin: { type: integer, minimum: 0, maximum: 10080 }
+    HomeManifest:
+      type: object
+      required: [libraryEmpty, sections]
+      properties:
+        libraryEmpty: { type: boolean, description: Both library album and track counts are zero. }
+        sections:
+          type: array
+          items:
+            type: object
+            required: [id, title, kind, path]
+            properties:
+              id:
+                type: string
+                description: >
+                  Stable ID. Currently recently-played, recently-added, daily-picks,
+                  mixes, new-releases, popular, heavy-rotation and discover.
+              title: { type: string }
+              kind: { type: string, enum: [albums, mixes, discover] }
+              path:
+                type: string
+                pattern: "^/api/v1/"
+                description: >
+                  Same-server GET path including query. Albums return items of type Album,
+                  mixes return MixesResponse and discover returns DiscoverFeed.
+    SearchResponse:
+      type: object
+      required: [library, remote]
+      properties:
+        library: { $ref: "#/components/schemas/LibrarySearchResult" }
+        remote:
+          anyOf:
+            - $ref: "#/components/schemas/QobuzSearchResult"
+            - type: "null"
+        remoteError: { type: string }
+    TrackSuggestions:
+      type: object
+      required: [tracks, effectiveMode, availableModes, fallback]
+      properties:
+        tracks: { type: array, items: { $ref: "#/components/schemas/Track" } }
+        effectiveMode: { $ref: "#/components/schemas/SimilarMode" }
+        availableModes: { type: array, items: { $ref: "#/components/schemas/SimilarMode" } }
+        fallback: { type: boolean, description: True when radio supplied the returned tracks. }
     ServerInfo:
       type: object
-      required: [name, version, apiVersion, capabilities]
+      required: [name, version, apiVersion, hostname, serverId, capabilities]
       properties:
         name: { type: string }
         version: { type: string }
         apiVersion: { type: integer }
+        hostname: { type: string }
+        serverId: { type: string }
+        tailscaleUrl: { type: string }
         capabilities:
+          description: Optional feature flags may be absent on earlier v1 servers.
           type: object
           properties:
             localLibrary: { type: boolean }
             qobuz: { type: boolean }
             gena: { type: boolean }
+            home: { type: boolean }
+            recentlyPlayed: { type: boolean }
+            unifiedSearch: { type: boolean }
+            trackSuggestions: { type: boolean }
+            mixQueueSource: { type: boolean }
     Track:
       type: object
       required: [id, source, title, artist, album, durationSec, mime, ext, available, inLibrary]
@@ -2053,6 +3004,220 @@ components:
         name: { type: string }
         albumCount: { type: integer }
         trackCount: { type: integer }
+    DailyPicksResponse:
+      type: object
+      required: [date, items, signals]
+      properties:
+        date: { type: string, format: date }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Album" }
+        signals: { type: array, items: { type: string } }
+    MixesResponse:
+      type: object
+      required: [date, mixes]
+      properties:
+        date: { type: string, format: date }
+        mixes:
+          type: array
+          items: { $ref: "#/components/schemas/MixSummary" }
+    MixSummary:
+      type: object
+      required: [id, source, mixNumber, artistName, artworkUrl]
+      properties:
+        id: { type: string, description: "Stable mix ID of the form <artist-slug>:<variation>." }
+        source: { type: string, description: Generator label such as daily. }
+        mixNumber: { type: integer, minimum: 0, description: One-based shelf position or zero for a mix resolved outside the shelf. }
+        artistName: { type: string }
+        artworkUrl: { type: string }
+    MixDetail:
+      allOf:
+        - $ref: "#/components/schemas/MixSummary"
+        - type: object
+          required: [tracks]
+          properties:
+            tracks:
+              type: array
+              items: { $ref: "#/components/schemas/Track" }
+    RecentReleasesResponse:
+      type: object
+      required: [items, updatedAt]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Album" }
+        updatedAt:
+          description: RFC 3339 time of the last feed rebuild, or an empty string if never built.
+          anyOf:
+            - { type: string, format: date-time }
+            - { type: string, const: "" }
+    PlayOutcome:
+      type: string
+      enum: [completed, skipped, partial]
+    PlayHistoryPage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/PlayHistoryEntry" }
+        total: { type: integer }
+        limit: { type: integer }
+        offset: { type: integer }
+    PlayHistoryEntry:
+      type: object
+      required: [id, trackId, provider, title, artist, sourceContext, startedAt, playedAt, listenedSec, durationSec, outcome]
+      properties:
+        id: { type: integer, format: int64 }
+        trackId: { type: string }
+        albumId: { type: string }
+        provider: { type: string }
+        title: { type: string }
+        artist: { type: string }
+        albumArtist: { type: string }
+        album: { type: string }
+        genre: { type: string }
+        isrc: { type: string }
+        mbRecordingId: { type: string }
+        mbArtistId: { type: string }
+        qobuzTrackId: { type: integer, format: int64 }
+        qobuzArtistId: { type: integer, format: int64 }
+        artworkUrl: { type: string }
+        zoneId: { type: string }
+        sourceContext: { type: string, enum: [manual, album, playlist, radio, autoplay, shuffle] }
+        startedAt: { type: string, format: date-time }
+        playedAt: { type: string, format: date-time }
+        listenedSec: { type: integer }
+        durationSec: { type: integer }
+        outcome: { $ref: "#/components/schemas/PlayOutcome" }
+    ListeningStats:
+      type: object
+      required: [days, totalPlays, totalSkips, totalListenedSec, topArtists]
+      properties:
+        days: { type: integer }
+        totalPlays: { type: integer, format: int64 }
+        totalSkips: { type: integer, format: int64 }
+        totalListenedSec: { type: integer, format: int64 }
+        topArtists:
+          type: array
+          items: { $ref: "#/components/schemas/TopArtistEntry" }
+    TopArtistEntry:
+      type: object
+      required: [artist, plays, listenedSec, lastPlayedAt]
+      properties:
+        artist: { type: string }
+        plays: { type: integer, format: int64 }
+        listenedSec: { type: integer, format: int64 }
+        lastPlayedAt: { type: string, format: date-time }
+    EnrichmentStatus:
+      type: object
+      required: [enabled, running, totalAlbums, matchedAlbums, partialAlbums, unmatchedAlbums, pendingAlbums, failedAlbums, lastRunAt, lastError]
+      properties:
+        enabled: { type: boolean }
+        running: { type: boolean }
+        totalAlbums: { type: integer }
+        matchedAlbums: { type: integer }
+        partialAlbums: { type: integer }
+        unmatchedAlbums: { type: integer }
+        pendingAlbums: { type: integer }
+        failedAlbums: { type: integer }
+        lastRunAt: { type: [integer, "null"], format: int64, description: Unix time in seconds. }
+        lastError: { type: [string, "null"] }
+    SimilarMode:
+      type: string
+      enum: [personalized, smart, qobuz]
+      description: Rank with the taste profile (personalized), without it (smart), or use native Qobuz order (qobuz).
+    UnifiedArtistsResponse:
+      type: object
+      required: [items, signals]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/UnifiedArtistItem" }
+        signals: { type: array, items: { type: string } }
+        availableModes:
+          type: array
+          items: { $ref: "#/components/schemas/SimilarMode" }
+    UnifiedArtistItem:
+      type: object
+      required: [name, inLibrary, albumCount, trackCount, score, sources]
+      properties:
+        name: { type: string }
+        qobuzId: { type: integer, format: int64 }
+        artworkUrl: { type: string }
+        inLibrary: { type: boolean }
+        albumCount: { type: integer }
+        trackCount: { type: integer }
+        score: { type: number, format: float }
+        sources: { type: array, items: { type: string } }
+    UnifiedTracksResponse:
+      type: object
+      required: [items, signals]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/UnifiedTrackItem" }
+        signals: { type: array, items: { type: string } }
+        availableModes:
+          type: array
+          items: { $ref: "#/components/schemas/SimilarMode" }
+    UnifiedTrackItem:
+      type: object
+      required: [track, score, sources]
+      properties:
+        track: { $ref: "#/components/schemas/Track" }
+        score: { type: number, format: float }
+        sources: { type: array, items: { type: string } }
+    RecommendationsConfigBody:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        variant:
+          description: Omit, pass null, or leave blank to keep the current bundle.
+          type: [string, "null"]
+          enum: [mini, lite, full, "", null]
+    RecommendStatus:
+      type: object
+      required: [enabled, variant, approxSizeMb, bundleReady, loaded, loading, downloading, hasVibe, hasAcarec]
+      properties:
+        enabled: { type: boolean }
+        variant: { type: string, enum: [mini, lite, full] }
+        approxSizeMb: { type: integer, minimum: 0 }
+        bundleReady: { type: boolean }
+        loaded: { type: boolean }
+        loading: { type: boolean }
+        downloading: { type: boolean }
+        hasVibe: { type: boolean }
+        hasAcarec: { type: boolean }
+        modelVersion: { type: string }
+        downloadProgress: { $ref: "#/components/schemas/DownloadProgress" }
+        tasteProfile: { $ref: "#/components/schemas/TasteProfileSummary" }
+        lastError: { type: string }
+    DownloadProgress:
+      type: object
+      required: [currentFile, completedFiles, totalFiles, downloadedBytes, totalBytes]
+      properties:
+        currentFile: { type: string }
+        completedFiles: { type: integer, minimum: 0 }
+        totalFiles: { type: integer, minimum: 0 }
+        downloadedBytes: { type: integer, minimum: 0 }
+        totalBytes: { type: integer, minimum: 0 }
+    TasteProfileSummary:
+      type: object
+      required: [itemCount, clusters]
+      properties:
+        itemCount: { type: integer, minimum: 0 }
+        clusters:
+          type: array
+          items: { $ref: "#/components/schemas/TasteClusterSummary" }
+    TasteClusterSummary:
+      type: object
+      required: [weight, itemCount, topGenres]
+      properties:
+        weight: { type: number, format: float }
+        itemCount: { type: integer, minimum: 0 }
+        topGenres: { type: array, items: { type: string } }
     HeavyRotationAlbum:
       allOf:
         - $ref: "#/components/schemas/Album"
@@ -2104,8 +3269,9 @@ components:
         maxQuality: { $ref: "#/components/schemas/QobuzQuality" }
     LibrarySearchResult:
       type: object
-      required: [query, artists, albums, tracks]
+      required: [query, artists, albums, tracks, playlists]
       properties:
+        playlists: { type: array, items: { $ref: "#/components/schemas/PlaylistSummary" } }
         query: { type: string }
         topResult:
           type: object
@@ -2200,8 +3366,30 @@ components:
         albums:
           type: array
           items: { $ref: "#/components/schemas/Album" }
+        playlists:
+          type: array
+          items:
+            type: object
+            required: [playlistId, name, artworkUrl, trackCount]
+            properties:
+              playlistId: { type: integer, format: int64 }
+              name: { type: string }
+              description: { type: string }
+              artworkUrl: { type: string }
+              trackCount: { type: integer }
     QueueSource:
       oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, mixId]
+          description: >
+            Resolve in mix order, skipping unavailable tracks and adjusting startIndex.
+            A rotated mix may be rebuilt if its artist still resolves. Missing or expired
+            ID returns 404 MIX_NOT_FOUND; blank ID or no playable tracks returns 400;
+            unavailable service returns 503 MIX_UNAVAILABLE. Queue is unchanged on resolution failure.
+          properties:
+            type: { const: mix }
+            mixId: { type: string, minLength: 1 }
         - type: object
           additionalProperties: false
           required: [type, albumId]
@@ -2281,6 +3469,144 @@ components:
           type: [string, "null"]
           enum: [speaker, tv, desktop, laptop, phone, cast, home, wifi, group, null]
         audioQuality: { type: [string, "null"] }
+    PlaylistSummary:
+      type: object
+      required: [id, source, isReadOnly, name, mosaicArtworkUrls, trackCount, durationSec, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        source: { type: string, enum: [local, qobuz] }
+        externalId: { type: string, description: Qobuz ID for synced or imported playlists. }
+        isReadOnly: { type: boolean }
+        name: { type: string }
+        description: { type: string }
+        artworkUrl: { type: string }
+        mosaicArtworkUrls:
+          type: array
+          items: { type: string }
+        trackCount: { type: integer }
+        durationSec: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        lastPlayedAt: { type: string, format: date-time }
+    PlaylistList:
+      type: object
+      required: [playlists, total]
+      properties:
+        playlists:
+          type: array
+          items: { $ref: "#/components/schemas/PlaylistSummary" }
+        total: { type: integer, minimum: 0 }
+    PlaylistItem:
+      type: object
+      required: [id, position, trackId, addedAt, available, track]
+      properties:
+        id: { type: string, description: Item ID for removal and reordering (not trackId). }
+        position: { type: integer, minimum: 0 }
+        trackId: { type: string }
+        addedAt: { type: string, format: date-time }
+        available: { type: boolean }
+        notSynced: { type: boolean, description: Present only for local-only items in a synced playlist. }
+        track: { $ref: "#/components/schemas/Track" }
+    PlaylistDetail:
+      allOf:
+        - $ref: "#/components/schemas/PlaylistSummary"
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: { $ref: "#/components/schemas/PlaylistItem" }
+    PlaylistTrackInput:
+      type: object
+      required: [trackId]
+      properties:
+        trackId: { type: string, pattern: '\S' }
+        title: { type: string }
+        artist: { type: string }
+        album: { type: string }
+        albumId: { type: string }
+        durationSec: { type: integer, format: int32 }
+        artworkUrl: { type: string }
+        isrc: { type: string }
+    PlaylistTrackSelection:
+      type: object
+      description: Supply track IDs or track metadata, not two nonempty arrays.
+      properties:
+        trackIds:
+          type: array
+          items: { type: string, pattern: '\S' }
+        tracks:
+          type: array
+          items: { $ref: "#/components/schemas/PlaylistTrackInput" }
+      not:
+        required: [trackIds, tracks]
+        properties:
+          trackIds: { minItems: 1 }
+          tracks: { minItems: 1 }
+    PlaylistSuggestions:
+      type: object
+      required: [tracks, sourceCounts, signalsUsed]
+      properties:
+        tracks:
+          type: array
+          items: { $ref: "#/components/schemas/Track" }
+        sourceCounts:
+          type: object
+          additionalProperties: { type: integer, minimum: 0 }
+        signalsUsed:
+          type: array
+          items: { type: string }
+    QobuzPlaylistDetail:
+      type: object
+      required: [playlistId, name, description, artworkUrl, trackCount, remote, items]
+      properties:
+        playlistId: { type: integer, format: int64 }
+        name: { type: string }
+        description: { type: string }
+        artworkUrl: { type: string }
+        trackCount: { type: integer, description: May exceed the number of returned items. }
+        remote: { type: boolean, const: true }
+        items:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/PlaylistTrackInput"
+              - required: [title, artist, album, albumId, durationSec, artworkUrl, isrc]
+    GroupMember:
+      type: object
+      required: [zoneId, deviceIdentity, name, leader]
+      properties:
+        zoneId: { type: string }
+        deviceIdentity: { type: string, description: Stable device key across zone changes. }
+        name: { type: string }
+        leader: { type: boolean }
+    Group:
+      type: object
+      required: [id, name, technology, leaderZoneId, members]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        technology: { type: string, enum: [songcast] }
+        leaderZoneId: { type: string }
+        members:
+          type: array
+          items: { $ref: "#/components/schemas/GroupMember" }
+    GroupList:
+      type: object
+      required: [groups]
+      properties:
+        groups:
+          type: array
+          items: { $ref: "#/components/schemas/Group" }
+    SavedRenderer:
+      type: object
+      required: [url, zoneId]
+      properties:
+        url: { type: string }
+        zoneId: { type: [string, "null"], description: Null when disconnected. }
+    SavedRenderers:
+      type: array
+      items: { $ref: "#/components/schemas/SavedRenderer" }
     ZoneSnapshot:
       type: object
       required: [zoneId, renderer, revision, state, positionSec, positionUpdatedAt, durationSec, volume, muted, queue, currentIndex, gaplessArmed, eventsActive]
@@ -2405,15 +3731,26 @@ components:
         muted: { type: boolean }
     SnapshotEvent:
       type: object
-      required: [serverTime, zones, settings, qobuz, library]
+      required: [serverTime, zones, groups, settings, qobuz, library, enrichment, recommendations]
       properties:
         serverTime: { type: string, format: date-time }
+        groups:
+          type: array
+          items: { $ref: "#/components/schemas/Group" }
         zones:
           type: array
           items: { $ref: "#/components/schemas/ZoneSnapshot" }
         settings: { $ref: "#/components/schemas/Settings" }
         qobuz: { $ref: "#/components/schemas/QobuzStatus" }
         library: { $ref: "#/components/schemas/LibraryStatus" }
+        enrichment:
+          anyOf:
+            - $ref: "#/components/schemas/EnrichmentStatus"
+            - type: "null"
+        recommendations:
+          anyOf:
+            - $ref: "#/components/schemas/RecommendStatus"
+            - type: "null"
     PlaybackEvent:
       type: object
       required: [zoneId, revision, state, positionSec, positionUpdatedAt, serverTime, durationSec, currentIndex, gaplessArmed, eventsActive]

@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, Track};
+use crate::library::{DeviceSettings, PREF_MANUAL_RENDERERS, PlayContext, Track};
 use crate::linkplay;
 use crate::player::{RegisterRequest, StateReport, UpdateRequest};
 use crate::queue::{AudioQuality, Manager as QueueManager, PlaybackState, RepeatMode};
@@ -586,11 +586,21 @@ fn forget_manual_renderer(st: &AppState, loc: &str) -> ApiResult<bool> {
 enum QueueSource {
     Album { album_id: String },
     Playlist { playlist_id: String },
+    Mix { mix_id: String },
     Tracks { track_ids: Vec<String> },
     Radio { station_id: String },
 }
 
 impl QueueSource {
+    fn context(&self, replacing: bool) -> Option<PlayContext> {
+        match self {
+            Self::Playlist { .. } if replacing => Some(PlayContext::Playlist),
+            // Mixes are seeded radio stations, not user-curated playlists.
+            Self::Mix { .. } => Some(PlayContext::Radio),
+            _ => None,
+        }
+    }
+
     fn playlist_id(&self) -> Option<String> {
         match self {
             Self::Playlist { playlist_id } => Some(playlist_id.trim().to_owned()),
@@ -681,6 +691,66 @@ async fn resolve_playlist_source(
     Ok((out, final_start))
 }
 
+async fn resolve_mix_source(
+    st: &AppState,
+    mix_id: &str,
+    start_index: i32,
+) -> ApiResult<(Vec<Track>, i32)> {
+    use crate::mixes::MixError;
+    let id = mix_id.trim();
+    if id.is_empty() {
+        return Err(ApiError::bad_request("source.mixId is required"));
+    }
+    let unavailable = |msg| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MIX_UNAVAILABLE",
+            msg,
+            true,
+        )
+    };
+    let svc = st
+        .mixes()
+        .ok_or_else(|| unavailable("mixes unavailable".to_owned()))?;
+    let detail = svc.detail(id, &st.radio()).await.map_err(|err| match err {
+        MixError::NotFound(_) => {
+            ApiError::not_found("MIX_NOT_FOUND", format!("mix {id:?} not found or expired"))
+        }
+        MixError::Empty => ApiError::bad_request(err.to_string()),
+        MixError::Unavailable(_) => unavailable(err.to_string()),
+    })?;
+    playable_mix_tracks(
+        &detail.tracks,
+        start_index,
+        st.qobuz.as_ref().is_some_and(|q| q.is_connected()),
+    )
+}
+
+fn playable_mix_tracks(
+    tracks: &[Track],
+    start_index: i32,
+    qobuz_connected: bool,
+) -> ApiResult<(Vec<Track>, i32)> {
+    // A preview can outlive the Qobuz session. Keep the index relative to the
+    // original preview, moving forward over unavailable rows when possible.
+    let mut start = 0;
+    let mut playable = Vec::with_capacity(tracks.len());
+    for (idx, track) in tracks.iter().enumerate() {
+        if !track.available || (!qobuz_connected && track.id.starts_with("qobuz:")) {
+            continue;
+        }
+        if idx < start_index.max(0) as usize {
+            start += 1;
+        }
+        playable.push(track.clone());
+    }
+    if playable.is_empty() {
+        return Err(ApiError::bad_request("mix has no playable tracks"));
+    }
+    let start = start.min(playable.len() - 1) as i32;
+    Ok((playable, start))
+}
+
 async fn resolve_source(
     st: &AppState,
     zone_id: &str,
@@ -720,6 +790,7 @@ async fn resolve_source(
         QueueSource::Playlist { playlist_id } => {
             resolve_playlist_source(st, &playlist_id, default_start).await
         }
+        QueueSource::Mix { mix_id } => resolve_mix_source(st, &mix_id, default_start).await,
         QueueSource::Radio { station_id } => {
             let (renderer, quality) = st.manager.zone_media_preferences(zone_id)?;
             let track = st
@@ -785,23 +856,13 @@ pub async fn replace_queue(
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: ReplaceQueueReq = parse_strict_json(&body)?;
     let playlist_id = req.source.playlist_id();
+    let context = req.source.context(true);
     let (tracks, start_index) =
         resolve_source(&st, &zone_id, req.source, Some(req.start_index)).await?;
-    let snap = if playlist_id.is_some() {
-        st.manager
-            .set_queue_with_context(
-                &zone_id,
-                tracks,
-                start_index,
-                true,
-                Some(crate::library::PlayContext::Playlist),
-            )
-            .await?
-    } else {
-        st.manager
-            .set_queue(&zone_id, tracks, start_index, true)
-            .await?
-    };
+    let snap = st
+        .manager
+        .set_queue_with_context(&zone_id, tracks, start_index, true, context)
+        .await?;
     if let Some(pid) = playlist_id.filter(|s| !s.is_empty()) {
         let _ = st.catalog.touch_playlist_played(&pid);
     }
@@ -839,15 +900,16 @@ pub async fn add_queue_items(
         ));
     }
     let playlist_id = req.source.playlist_id();
+    let context = req.source.context(false);
     let (tracks, _) = resolve_source(&st, &zone_id, req.source, None).await?;
     let autoplay = req.autoplay.unwrap_or(true);
     let snap = if pos.eq_ignore_ascii_case("next") {
         st.manager
-            .play_next_with_autoplay(&zone_id, tracks, autoplay)
+            .play_next_with_context(&zone_id, tracks, autoplay, context)
             .await?
     } else {
         st.manager
-            .enqueue_with_autoplay(&zone_id, tracks, autoplay)
+            .enqueue_with_context(&zone_id, tracks, autoplay, context)
             .await?
     };
     if autoplay && let Some(pid) = playlist_id.filter(|s| !s.is_empty()) {
@@ -1764,6 +1826,29 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::Response;
     use std::time::Duration;
+
+    #[test]
+    fn mix_queue_source_adjusts_preview_index_and_rejects_empty() {
+        use super::{Track, playable_mix_tracks};
+        let tracks = ["qobuz:7", "local:a", "local:missing", "local:b"].map(|id| Track {
+            id: id.into(),
+            available: id != "local:missing",
+            ..Default::default()
+        });
+        for (index, expected) in [(-1, 0), (1, 0), (2, 1), (3, 1), (99, 1)] {
+            let (out, start) = playable_mix_tracks(&tracks, index, false).unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(start, expected);
+        }
+        assert_eq!(playable_mix_tracks(&tracks, 1, true).unwrap().1, 1);
+        assert_eq!(
+            playable_mix_tracks(&tracks[..1], 0, false)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(playable_mix_tracks(&[], 0, true).is_err());
+    }
 
     fn entry(url: &str, mime: &'static str, bytes: &[u8], age: Duration) -> ArtEntry {
         (
