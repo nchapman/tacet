@@ -116,6 +116,13 @@ impl AppState {
             mgr_lib.broadcast("library.updated", &status);
         }));
 
+        let mgr_history = Arc::downgrade(&manager);
+        catalog.set_on_history_change(Arc::new(move || {
+            if let Some(manager) = mgr_history.upgrade() {
+                manager.broadcast("history.updated", &serde_json::json!({}));
+            }
+        }));
+
         let radio = Arc::new(RadioEngine::new(Arc::clone(&catalog), qobuz.clone(), None));
 
         let mut sid_bytes = [0u8; 8];
@@ -624,6 +631,10 @@ fn library_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/releases/popular",
             get(handlers_library::popular_releases),
+        )
+        .route(
+            "/api/v1/library/recently-played",
+            get(handlers_library::recently_played),
         )
         .route(
             "/api/v1/library/history",

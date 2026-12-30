@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::query::{ALBUM_SELECT_COLS_A, row_to_album};
 use super::{LibraryStore, unix_to_dt};
 use crate::library::types::{
     Album, HeavyRotationAlbum, LibraryError, Result, Track, normalize_isrc,
@@ -485,6 +486,43 @@ impl LibraryStore {
         Ok(out)
     }
 
+    /// Walk idx_play_events_recent only until we have enough distinct albums.
+    /// Limiting the events first would let repeat plays displace older albums.
+    pub fn recently_played_albums(&self, limit: usize) -> Result<Vec<Album>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let mut history = conn.prepare(
+            "SELECT album_id, album, artist, album_artist, artwork_url
+             FROM play_events ORDER BY played_at DESC, id DESC",
+        )?;
+        let mut library = conn.prepare(&format!(
+            "SELECT {ALBUM_SELECT_COLS_A}, 0 FROM albums a WHERE a.id = ?1"
+        ))?;
+        let mut rows = history.query([])?;
+        let mut seen = HashSet::new();
+        let mut albums = Vec::new();
+        while albums.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let raw: String = row.get(0)?;
+            let id = raw.trim();
+            if id.is_empty() || seen.contains(id) {
+                continue;
+            }
+            // Prefer current metadata, but retain non-library streams and removed
+            // albums using the latest play snapshot without a provider request.
+            let album = match library
+                .query_row([id], |r| row_to_album(r, false))
+                .optional()?
+            {
+                Some(album) => album,
+                None => album_from_play(id, row)?,
+            };
+            seen.insert(album.id.clone());
+            albums.push(album);
+        }
+        Ok(albums)
+    }
+
     /// Paginated listening history across both local and non-library streaming tracks.
     pub fn play_history(
         &self,
@@ -900,6 +938,38 @@ impl LibraryStore {
         }
         Ok(out)
     }
+}
+
+fn album_from_play(id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Album> {
+    use crate::library::types::{
+        SOURCE_LOCAL, SOURCE_QOBUZ, SOURCE_TYPE_LOCAL, SOURCE_TYPE_REMOTE,
+    };
+
+    let title: String = row.get(1)?;
+    let artist: String = row.get(2)?;
+    let album_artist: String = row.get(3)?;
+    let remote_id = id.strip_prefix("qobuz:");
+    let (provider, source_type) = if remote_id.is_some() {
+        (SOURCE_QOBUZ, SOURCE_TYPE_REMOTE)
+    } else {
+        (SOURCE_LOCAL, SOURCE_TYPE_LOCAL)
+    };
+    Ok(Album {
+        id: id.into(),
+        source: provider.into(),
+        source_type: source_type.into(),
+        provider: provider.into(),
+        external_id: remote_id.unwrap_or_default().into(),
+        title: non_empty_or(title.trim(), "Unknown album"),
+        artist: [artist.trim(), album_artist.trim()]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or("Unknown artist")
+            .into(),
+        artwork_url: row.get(4)?,
+        available: remote_id.is_some(),
+        ..Default::default()
+    })
 }
 
 fn non_empty_or(primary: &str, fallback: &str) -> String {

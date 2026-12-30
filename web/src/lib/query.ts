@@ -123,6 +123,7 @@ export const queryKeys = {
   library: {
     all: ["library"] as const,
     heavyRotation: (days: number, limit: number) => ["library", "heavy-rotation", { days, limit }] as const,
+    recentlyPlayed: ["library", "history", "albums"] as const,
     history: (limit: number) => ["library", "history", { limit }] as const,
     albums: (params: {
       source?: string;

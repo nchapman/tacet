@@ -68,6 +68,7 @@ pub struct Catalog {
     pub(super) scan_state: Mutex<ScanState>,
     pub(super) syncing_provs: Mutex<HashMap<String, bool>>,
     on_change: RwLock<Option<OnChangeFn>>,
+    on_history_change: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     local_lookup: RwLock<LocalLookupCache>,
 }
 
@@ -99,6 +100,7 @@ impl Catalog {
             }),
             syncing_provs: Mutex::new(HashMap::new()),
             on_change: RwLock::new(None),
+            on_history_change: RwLock::new(None),
             local_lookup: RwLock::new(LocalLookupCache {
                 etag: String::new(),
                 albums: Arc::new(HashMap::new()),
@@ -315,9 +317,30 @@ impl Catalog {
         self.store.record_radio_start(id, uuid, started_at, entry)
     }
 
+    // Updating history should not force clients to reload their entire library.
+    pub(crate) fn set_on_history_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .on_history_change
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn notify_history_change(&self) {
+        let cb = self
+            .on_history_change
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
     pub fn record_play(&self, track: &Track) {
         if let Err(e) = self.store.record_play(track) {
             tracing::warn!(track_id = %track.id, error = %e, "library record play failed");
+        } else if !track.id.trim().is_empty() {
+            self.notify_history_change();
         }
     }
 
@@ -329,7 +352,13 @@ impl Catalog {
                 error = %e,
                 "library record play event failed"
             );
+        } else if !event.track.id.trim().is_empty() {
+            self.notify_history_change();
         }
+    }
+
+    pub fn recently_played_albums(&self, limit: usize) -> Result<Vec<Album>> {
+        self.store.recently_played_albums(limit)
     }
 
     pub fn heavy_rotation(&self, days: i32, limit: i32) -> Result<Vec<HeavyRotationAlbum>> {

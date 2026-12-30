@@ -114,6 +114,7 @@ export interface EventHandlers {
   onSettingsUpdated?: (ev: Settings) => void;
   onQobuzStatus?: (ev: QobuzStatus) => void;
   onRadioLibraryUpdated?: () => void;
+  onHistoryUpdated?: () => void;
   onLibraryUpdated?: (ev: LibraryStatus) => void;
   onPlaylistsUpdated?: (ev: PlaylistsUpdatedEvent) => void;
   onEnrichmentStatus?: (ev: EnrichmentStatus) => void;
@@ -542,6 +543,7 @@ export class TacetClient {
     bind<Settings>("settings.updated", handlers.onSettingsUpdated);
     bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
     bind<null>("radio.library.updated", handlers.onRadioLibraryUpdated);
+    bind<Record<string, never>>("history.updated", handlers.onHistoryUpdated);
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
     bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);
     bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
@@ -762,6 +764,10 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<{ days: number; items: HeavyRotationAlbum[] }> {
     return this.request("/api/v1/library/heavy-rotation", {}, { days, limit }, opts);
+  }
+
+  getRecentlyPlayed(opts?: RequestOptions): Promise<{ items: Album[] }> {
+    return this.request("/api/v1/library/recently-played", {}, {}, opts);
   }
 
   getHistory(

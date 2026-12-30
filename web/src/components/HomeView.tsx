@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { Disc3, History, Radio, Sparkles } from "lucide-react";
 import { shelfIcon } from "@/components/shelfIcon";
-import { memo, useMemo, useState } from "react";
+import { memo, useState } from "react";
 import { Link } from "react-router";
-import { tacetClient } from "@/api/client";
+import { TacetAPIError, tacetClient } from "@/api/client";
 import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
 import { PagedAlbumShelf } from "@/components/PagedAlbumShelf";
 import { PagedShelf } from "@/components/PagedShelf";
@@ -32,33 +32,6 @@ const HOME_ALBUM_LIMIT = 24;
 const RELEASES_STALE_MS = 3 * 60 * 60_000;
 /** Picks rotate on the server per UTC day, so an hour of client staleness is plenty. */
 const DAILY_PICKS_STALE_MS = 60 * 60_000;
-/** Play events fetched for the Played tab; dedupe by album leaves room to fill the row. */
-const HISTORY_FETCH_LIMIT = HOME_ALBUM_LIMIT * 4;
-
-/** Map a play event to the album it belongs to, newest play first, deduped. */
-function albumsFromHistory(
-  entries: { albumId?: string; album?: string; artist?: string; albumArtist?: string; artworkUrl?: string; provider?: string }[],
-  limit: number,
-): Album[] {
-  const out: Album[] = [];
-  const seen = new Set<string>();
-  for (const ev of entries) {
-    const id = ev.albumId?.trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    out.push({
-      id,
-      source: id.startsWith("qobuz:") ? "qobuz" : "local",
-      sourceType: id.startsWith("qobuz:") ? "remote" : "local",
-      title: ev.album?.trim() || "Unknown album",
-      artist: ev.artist?.trim() || ev.albumArtist?.trim() || "Unknown artist",
-      artworkUrl: ev.artworkUrl || undefined,
-      trackCount: 0,
-    });
-    if (out.length >= limit) break;
-  }
-  return out;
-}
 
 export const HomeView = memo(function HomeView({
   libraryStatus,
@@ -73,8 +46,8 @@ export const HomeView = memo(function HomeView({
   const [activityTab, setActivityTab] = useState<ActivityTab>("played");
 
   const historyQuery = useQuery({
-    queryKey: queryKeys.library.history(HISTORY_FETCH_LIMIT),
-    queryFn: ({ signal }) => tacetClient.getHistory(HISTORY_FETCH_LIMIT, { signal }),
+    queryKey: queryKeys.library.recentlyPlayed,
+    queryFn: ({ signal }) => tacetClient.getRecentlyPlayed({ signal }),
   });
   const recentQuery = useQuery({
     queryKey: queryKeys.library.albums({ sort: "added", groupVersions: true, limit: HOME_ALBUM_LIMIT }),
@@ -107,15 +80,15 @@ export const HomeView = memo(function HomeView({
     staleTime: DAILY_PICKS_STALE_MS,
   });
 
-  const playedAlbums = useMemo(
-    () => albumsFromHistory(historyQuery.data?.items ?? [], HOME_ALBUM_LIMIT),
-    [historyQuery.data],
-  );
+  const playedAlbums = historyQuery.data?.items ?? [];
   const addedAlbums: Album[] = recentQuery.data?.items ?? [];
-  const activityAlbums = activityTab === "played" ? playedAlbums : addedAlbums;
+  // Desktop may connect to a pre-shelf server. Keep Added available without
+  // trying to reconstruct Played from raw history.
+  const addedOnly = historyQuery.error instanceof TacetAPIError && historyQuery.error.status === 404;
+  const activityAlbums = addedOnly || activityTab === "added" ? addedAlbums : playedAlbums;
 
   const loading = historyQuery.isPending || recentQuery.isPending;
-  const errMsg = queryErrorMessage(historyQuery.error ?? recentQuery.error);
+  const errMsg = queryErrorMessage(addedOnly ? recentQuery.error : historyQuery.error ?? recentQuery.error);
   const libraryEmpty = !loading && addedAlbums.length === 0 && (libraryStatus?.albums ?? 0) === 0;
   const hasActivity = playedAlbums.length > 0 || addedAlbums.length > 0;
 
@@ -146,12 +119,12 @@ export const HomeView = memo(function HomeView({
         {hasActivity && (
           <PagedAlbumShelf
             scope={activityTab}
-            title="Recently"
+            title={addedOnly ? "Recently Added" : "Recently"}
             icon={<History className="h-4 w-4 text-sky-400" />}
             albums={activityAlbums}
             onOpenAlbum={onOpenAlbum}
             onPlay={onPlay}
-            tabs={
+            tabs={!addedOnly && (
                 <div className="flex items-center gap-1" role="tablist" aria-label="Recent activity filter">
                   {(["played", "added"] as const).map((tab) => (
                     <button
@@ -171,7 +144,7 @@ export const HomeView = memo(function HomeView({
                     </button>
                   ))}
                 </div>
-            }
+            )}
           />
         )}
 

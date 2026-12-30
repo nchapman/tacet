@@ -4,7 +4,7 @@ import { BrowserRouter } from "react-router";
 import { expect, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { selectTacetClient, tacetClient, TacetClient } from "@/api/client";
-import type { Album, MixSummary, PlayHistoryEntry, QueueSource, Track, ZoneSnapshot } from "@/api/types";
+import type { Album, MixSummary, QueueSource, Track, ZoneSnapshot } from "@/api/types";
 import type { AudioLike } from "@/player/browserPlayer";
 import { App } from "@/App";
 import { saveArea } from "@/lib/radio/location";
@@ -68,6 +68,7 @@ class FakeEventSource {
 }
 
 interface FixtureOptions {
+  legacyHistory?: boolean;
   zone?: ZoneSnapshot;
   zones?: ZoneSnapshot[];
   /** Zone id the browser player registration should map to (defaults to the fixture zone). */
@@ -99,10 +100,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
   const radioLibrary: { stations: typeof radioStation[]; favorites: string[]; recent: string[] } =
     { stations: [radioStation], favorites: [], recent: [] };
   const initialZone = options.zone ?? zone();
-  const history: PlayHistoryEntry[] = [{ id: 1, trackId: tracks[0].id, albumId: suite.id, provider: "local",
-    title: tracks[0].title, artist: tracks[0].artist, album: suite.title, zoneId: initialZone.zoneId,
-    sourceContext: "album", startedAt: "2026-01-01T00:00:00Z", playedAt: "2026-01-01T00:00:00Z",
-    listenedSec: 120, durationSec: 120, outcome: "completed" }];
+  let recentlyPlayed = [suite];
   let activeZone = initialZone;
   let revision = initialZone.revision;
   let connectedZone = activeZone;
@@ -189,7 +187,10 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
     });
     if (method === "GET" && path === "/api/v1/library/tracks") return response({ items: tracks, total: 2, limit: 100, offset: 0 });
     if (method === "GET" && path === "/api/v1/library/genres") return response({ items: [{ name: "Jazz", trackCount: 2 }] });
-    if (method === "GET" && path === "/api/v1/library/history") return response({ items: history, total: history.length, limit: 96, offset: 0 });
+    if (method === "GET" && path === "/api/v1/library/recently-played") {
+      if (options.legacyHistory) return response({ error: { code: "NOT_FOUND", message: "endpoint not found", retryable: false } }, 404);
+      return response({ items: recentlyPlayed });
+    }
     if (method === "GET" && path === "/api/v1/library/search") return response({
       query: url.searchParams.get("q"), artists: [], albums: [suite], tracks, playlists: [playlist],
     });
@@ -421,6 +422,10 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
     page, userEvent, vi, expect, requests, tracks, suite, playlist,
     playlists,
     getZone: () => activeZone,
+    historyUpdated(items: Album[]) {
+      recentlyPlayed = items;
+      stream().emit("history.updated", {});
+    },
     playbackEvent() {
       stream().emit("zone.playback", { zoneId: activeZone.zoneId, revision: activeZone.revision,
         state: activeZone.state, positionSec: activeZone.positionSec, positionUpdatedAt: new Date().toISOString(),

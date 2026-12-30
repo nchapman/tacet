@@ -457,6 +457,15 @@ pub async fn heavy_rotation(
     Ok(Json(serde_json::json!({ "days": days, "items": items })))
 }
 
+pub async fn recently_played(
+    State(st): State<Arc<AppState>>,
+    Query(qv): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (limit, _) = parse_page(&qv, crate::home_warmup::HOME_SHELF_LIMIT as i32, 100);
+    let items = st.catalog.recently_played_albums(limit as usize)?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
 pub async fn library_history(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,

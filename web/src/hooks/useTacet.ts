@@ -240,12 +240,13 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       }
     };
 
-    const refreshRadioLibrary = async () => {
-      // A pending initial GET may predate the confirmed start or favorite change.
-      const queryKey = queryKeys.radio.library;
+    const refreshFeed = async (queryKey: readonly string[]) => {
+      // A pending initial GET may predate the committed server change.
       await queryClient.cancelQueries({ queryKey, fetchStatus: "fetching" });
       await queryClient.invalidateQueries({ queryKey });
     };
+    const refreshRadioLibrary = () => refreshFeed(queryKeys.radio.library);
+    const refreshHistory = () => refreshFeed(["library", "history"]);
     const unsubscribe = tacetClient.subscribeEvents({
       onOpen: () => {
         setConnection("live");
@@ -253,7 +254,10 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         resyncAll();
       },
       onError: () => setConnection("reconnecting"),
-      onResync: resyncAll,
+      onResync: () => {
+        void refreshHistory();
+        resyncAll();
+      },
       onSnapshot: (snap) => {
         if (queryClient.getQueryData(queryKeys.radio.library)) void refreshRadioLibrary();
         syncClockOffset(snap.serverTime);
@@ -350,6 +354,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onSettingsUpdated: (s) => setSettings(s),
       onQobuzStatus: (st) => setQobuzStatus(st),
       onRadioLibraryUpdated: refreshRadioLibrary,
+      onHistoryUpdated: refreshHistory,
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onPlaylistsUpdated: (ev) => {
         void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.list() });

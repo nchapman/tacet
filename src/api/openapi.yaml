@@ -143,8 +143,9 @@ paths:
       summary: Server-Sent Events stream for multi-zone state updates
       description: >
         Emits named SSE events: snapshot, zone.playback, zone.volume, zone.queue,
-        zone.error, zones.updated, settings.updated, qobuz.status, library.updated, radio.library.updated,
+        zone.error, zones.updated, settings.updated, qobuz.status, library.updated, history.updated, radio.library.updated,
         and resync. Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
+        history.updated carries an empty JSON object after a play is recorded; refetch recently-played for the latest albums.
         Events for hidden devices are never emitted (the snapshot, zones.updated and all
         per-zone events omit them), so a hidden device leaks nothing over this stream.
       parameters:
@@ -1240,6 +1241,31 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/GenreSummary" }
+  /api/v1/library/recently-played:
+    get:
+      summary: Most recently played distinct albums across zones
+      description: >
+        Newest recorded play first (including skipped and partial plays), with no time window.
+        Each album appears once; tracks without an album ID are omitted. Uses current library
+        metadata when available, otherwise the newest play snapshot, including non-library streams.
+        Refresh on the history.updated event.
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of distinct albums, not track events.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 24 }
+      responses:
+        "200":
+          description: Ordered album cards
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Album" }
   /api/v1/library/heavy-rotation:
     get:
       summary: Most-played library albums over the last N days (Rdio-style Heavy Rotation)

@@ -3,13 +3,31 @@ import { page, userEvent } from "vitest/browser";
 import type { ZoneSnapshot } from "@/api/types";
 import type { AppSection } from "@/components/Sidebar";
 import { SECTION_LABELS, SECTION_PATHS } from "@/routes";
-import { mountApp, zone } from "../appHarness";
+import { album, mountApp, zone } from "../appHarness";
 
 // Accessible names include shortcut hints (e.g. "Search⌘K"), so match by prefix.
 const navLink = (name: string) => page.getByRole("navigation", { name: "Main navigation" })
   .getByRole("link", { name: new RegExp(`^${name}`) });
 // Settings lives in the sidebar brand header, not the nav list.
 const settingsLink = () => page.getByRole("link", { name: "Settings", exact: true });
+
+describe("Home", () => {
+  it("keeps Recently Added usable on a server without the Played endpoint", async () => {
+    await mountApp("/", { legacyHistory: true });
+    const recent = page.getByRole("region", { name: "Recently Added" });
+    await expect.element(recent.getByRole("button", { name: "Play Suite", exact: true })).toBeVisible();
+    expect(page.getByRole("alert").elements()).toHaveLength(0);
+  });
+
+  it("refreshes the server's Recently Played albums when history changes", async () => {
+    const app = await mountApp();
+    const recent = page.getByRole("region", { name: "Recently", exact: true });
+    await expect.element(recent.getByRole("button", { name: "Play Suite", exact: true })).toBeVisible();
+    expect(app.requests.some(r => r.path === "/api/v1/library/history")).toBe(false);
+    app.historyUpdated([album({ id: "local:encore", title: "Encore" })]);
+    await expect.element(recent.getByRole("button", { name: "Play Encore", exact: true })).toBeVisible();
+  });
+});
 
 describe("application shell navigation", () => {
   it("marks the active section and navigates every sidebar destination", async () => {

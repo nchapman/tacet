@@ -2209,6 +2209,145 @@ fn seed_test_catalog(cat: &Catalog) {
 }
 
 #[tokio::test]
+async fn recording_a_play_notifies_clients_to_refresh_history() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let mut events = state.manager.subscribe();
+    seed_test_catalog(&cat);
+    let now = chrono::Utc::now();
+    cat.record_play_event(&crate::library::PlayEventRecord {
+        track: crate::library::Track {
+            id: "local:t1".into(),
+            album: "Stale album title".into(),
+            ..Default::default()
+        },
+        zone_id: "studio".into(),
+        source_context: crate::library::PlayContext::Manual,
+        started_at: now - chrono::Duration::seconds(15),
+        played_at: now,
+        listened_sec: 15,
+        duration_sec: 120,
+        outcome: crate::library::PlayOutcome::Partial,
+    });
+    let event = events
+        .try_recv()
+        .expect("committed play should notify clients");
+    assert_eq!(event.event_type, "history.updated");
+    // Mobile decodes every event as an object before checking its name.
+    assert_eq!(event.data, serde_json::json!({}));
+
+    let app = build_router(state);
+    let shelf =
+        json_body(send(&app, Method::GET, "/api/v1/library/recently-played", "").await).await;
+    assert_eq!(shelf["items"][0]["id"], "local:a1");
+    assert_eq!(shelf["items"][0]["title"], "Test Album");
+    assert_eq!(shelf["items"][0]["inLibrary"], true);
+}
+
+#[tokio::test]
+async fn recently_played_limits_distinct_albums_not_track_events() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let app = build_router(state);
+    let uri = "/api/v1/library/recently-played";
+    let empty = send(&app, Method::GET, uri, "").await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(json_body(empty).await["items"], serde_json::json!([]));
+
+    let now = chrono::Utc::now();
+    let play = |id: &str, title: &str, at| {
+        cat.record_play_event(&crate::library::PlayEventRecord {
+            track: crate::library::Track {
+                id: format!("{id}:track"),
+                album_id: id.into(),
+                album: title.into(),
+                album_artist: "Album Artist".into(),
+                artwork_url: "https://example.org/cover.jpg".into(),
+                ..Default::default()
+            },
+            zone_id: "studio".into(),
+            source_context: crate::library::PlayContext::Manual,
+            started_at: at,
+            played_at: at,
+            listened_sec: 120,
+            duration_sec: 120,
+            outcome: crate::library::PlayOutcome::Completed,
+        });
+    };
+    let old = now - chrono::Duration::days(400);
+    for i in 0..25 {
+        play(&format!("local:{i}"), "Old", old);
+    }
+    for _ in 0..100 {
+        play("qobuz:repeat", "Earlier title", now);
+    }
+    play("local:23", "Replayed", now);
+    play("qobuz:repeat", "Latest title", now);
+    play("  ", "No album", now);
+    play(
+        "local:backdated",
+        "Inserted last, played first",
+        old - chrono::Duration::days(1),
+    );
+
+    let shelf = json_body(send(&app, Method::GET, uri, "").await).await;
+    let items = shelf["items"].as_array().unwrap();
+    assert_eq!(items.len(), 24);
+    assert_eq!(items[0]["id"], "qobuz:repeat");
+    assert_eq!(items[0]["sourceType"], "remote");
+    assert_eq!(items[0]["title"], "Latest title");
+    assert_eq!(items[0]["artist"], "Album Artist");
+    assert_eq!(items[0]["artworkUrl"], "https://example.org/cover.jpg");
+    assert_eq!(items[1]["id"], "local:23");
+    assert_eq!(items[2]["id"], "local:24");
+    assert_eq!(items[3]["id"], "local:22");
+    assert_eq!(items[23]["id"], "local:2");
+
+    let limited = json_body(send(&app, Method::GET, &format!("{uri}?limit=2"), "").await).await;
+    assert_eq!(limited["items"].as_array().unwrap(), &items[..2]);
+}
+
+#[tokio::test]
+async fn manual_play_only_notifies_for_an_inserted_event() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let mut events = state.manager.subscribe();
+    cat.record_play(&crate::library::Track::default());
+    assert!(events.is_empty());
+    cat.record_play(&crate::library::Track {
+        id: "local:t1".into(),
+        ..Default::default()
+    });
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.event_type, "history.updated");
+    assert_eq!(event.data, serde_json::json!({}));
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
+async fn recently_played_defaults_invalid_limits_and_caps_large_requests() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
+    let app = build_router(state);
+    for i in 0..101 {
+        cat.record_play(&crate::library::Track {
+            id: format!("local:t{i}"),
+            album_id: format!("local:a{i}"),
+            ..Default::default()
+        });
+    }
+    for (limit, expected) in [("0", 24), ("-5", 24), ("abc", 24), ("500", 100)] {
+        let uri = format!("/api/v1/library/recently-played?limit={limit}");
+        let shelf = json_body(send(&app, Method::GET, &uri, "").await).await;
+        assert_eq!(shelf["items"].as_array().unwrap().len(), expected, "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn history_and_stats_endpoints_filter_and_validate() {
     let cat = Catalog::open(":memory:", vec![]).unwrap();
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
