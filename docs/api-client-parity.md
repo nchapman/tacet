@@ -1,6 +1,6 @@
 # Tacet API v2: upgrading the server and clients
 
-Upgrade the server, desktop app and Flutter app together. Reload any browser tabs still running the old bundle. A v2 client checks `GET /api/v2/info` for `apiVersion: 2`; there is no `/api/v1` route set or fallback to the old feature probes. `/api/health`, renderer media URLs under `/media/` and UPnP callbacks remain unversioned. The [OpenAPI document](../src/api/openapi.yaml) is served at `/api/v2/openapi.yaml`.
+Upgrade the server, desktop app and Flutter app together. Reload any browser tabs still running the old bundle. A v2 client checks `GET /api/v2/info` for **both** `apiVersion: 2` and `contractRevision: 2` before restoring any cached state; there is no `/api/v1` route set or fallback to the old feature probes. `/api/health`, renderer media URLs under `/media/` and UPnP callbacks remain unversioned. The [OpenAPI document](../src/api/openapi.yaml) is served at `/api/v2/openapi.yaml`.
 
 Back up the stopped server's data directory before upgrading. Keep the existing database and queue files. Migration 13 records independent track favorites for partial albums. An old full album does not reveal which of its tracks were also favorited. **Run a successful Qobuz favorites sync before removing full albums** to recover those overlaps. A credential change can temporarily hide remote items until the new sync confirms membership. Restore the backup rather than opening a migrated database with an old server.
 
@@ -16,6 +16,9 @@ The server decides content identity, eligibility, availability, ordering, fallba
 | Paging | Send a positive `limit` within the operation's bounds and a nonnegative `offset`. Follow **`nextOffset`** when Discover returns `hasMore`, even after an empty filtered page. Genres return a page, not the whole filter list. Use `q`, `genreIds` and `zoneId`, not legacy aliases. |
 | Album and track favorites | `inLibrary` is effective membership. Use `savedIndividually` for the independent track toggle. Removing an album leaves its individually saved tracks; removing a track favorite does not remove it from a saved album. |
 | Queue sources | Send mix and playlist IDs to the server. For playlists, `startIndex` addresses the original list including unavailable rows; disable those rows without renumbering. Use track lists for arbitrary selections. |
+| Public Qobuz playlists | Read `/qobuz/playlists/{id}`, then send `{type: "qobuzPlaylist", playlistId: 42, snapshotRevision: "…"}` as the queue source. Send the same numeric ID and revision without `type` to `/playlists/import-qobuz`. A missing revision is invalid; on `409 PLAYLIST_CHANGED`, reload and ask for a new selection. The `playlist` source is for library IDs only. |
+| Cache identity | Verify the server ID and the Qobuz status `cacheEpoch` before restoring account data and on reconnect. Invalidate on epoch/authentication changes even if the username matches. Treat `authGen` as process-local. |
+| Artwork | Resolve `/media/art/qobuz/{id}` against the selected server. Merge `w=400` or `w=1000` with any existing `v` hint; respect HTTP freshness. Do not construct CDN or remote-proxy links. Missing artwork is a placeholder. |
 | Partial success | On `QUEUE_APPLIED_PLAYBACK_FAILED` or `PLAYBACK_BLOCKED` after a queue change, refresh the zone and address playback separately. Replaying an append can duplicate items. |
 
 ## Live state and playback

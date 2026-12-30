@@ -67,6 +67,12 @@ pub(super) struct StoreInner {
     pub(super) missing_retention: Duration,
 }
 
+pub(crate) enum SessionCredentials<'a> {
+    Keep,
+    Set(&'a str),
+    Delete,
+}
+
 pub struct LibraryStore {
     pub(super) inner: Mutex<StoreInner>,
     pub(super) boot_id: String,

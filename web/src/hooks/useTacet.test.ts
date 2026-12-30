@@ -278,7 +278,7 @@ function makeSnapshot(zones: ZoneSnapshot[], overrides: Partial<SnapshotEvent> =
     serverTime: "2026-01-01T00:00:00Z",
     zones,
     settings: { ...baseSettings, streamMode: "direct", libraryScanIntervalMin: 30 },
-    qobuz: { configured: true, authenticated: true, maxFormatId: 27, maxQuality: "flac_24_192" },
+    qobuz: { configured: true, cacheEpoch: "epoch", authenticated: true, maxFormatId: 27, maxQuality: "flac_24_192" },
     library: { configured: true, scanning: false, tracks: 120, albums: 12, etag: "e1" },
     ...overrides,
   };
@@ -609,7 +609,7 @@ describe("useTacet (hook)", () => {
     await emit(() => handlers.onSettingsUpdated?.({ ...baseSettings, streamMode: "direct" }));
     expect(state!.settings.streamMode).toBe("direct");
     await emit(() =>
-      handlers.onQobuzStatus?.({ configured: false, authenticated: false, maxFormatId: 0, maxQuality: "mp3_320" }),
+      handlers.onQobuzStatus?.({ configured: false, authenticated: false, cacheEpoch: "", maxFormatId: 0, maxQuality: "mp3_320" }),
     );
     expect(state!.qobuzStatus?.configured).toBe(false);
     await emit(() =>
@@ -668,6 +668,21 @@ describe("useTacet (hook)", () => {
       expect(await state!.seek(10)).toBeUndefined();
     });
     expect(tacetClient.zone).not.toHaveBeenCalled();
+  });
+
+  it.each(["play", "addItems"] as const)("refreshes on a %s conflict without replaying the stale selection", async command => {
+    await renderWithZones({ defaultZoneId: LOCAL_ID });
+    const source = { type: "qobuzPlaylist", playlistId: 7, snapshotRevision: "before" } as const;
+    const key = ["qobuz", "playlist", 7];
+    queryClient.setQueryData(key, source);
+    zoneApi[command].mockRejectedValue(new TacetAPIError(409, { code: "PLAYLIST_CHANGED", message: "changed", retryable: false }));
+    await act(async () => {
+      if (command === "play") await state!.playSource(source, 3);
+      else await state!.addSource(source);
+    });
+    expect(zoneApi[command]).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(state!.error).toContain("select again");
   });
 
   it("plays and enqueues on the active zone and upserts the returned snapshot", async () => {

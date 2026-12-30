@@ -1,3 +1,4 @@
+import { artworkPath } from "@/lib/artworkPath";
 import { useEffect, useRef } from "react";
 import { tacetClient } from "@/api/client";
 import type { TransportAction, ZoneSnapshot } from "@/api/types";
@@ -51,7 +52,8 @@ export function buildMediaStateUpdate(
     zone.state === "playing" ? "playing" : "paused";
   const durationSec = zoneDurationSec(zone);
   const positionSec = zonePositionSec(zone, nowMs);
-  const coverUrl = track.artworkUrl ? resolveUrl(track.artworkUrl) : undefined;
+  const cover = artworkPath(track.artworkUrl);
+  const coverUrl = cover ? resolveUrl(cover) : undefined;
   const volume = Number.isFinite(zone.volume)
     ? Math.max(0, Math.min(1, zone.volume / 100))
     : undefined;

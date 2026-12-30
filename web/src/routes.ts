@@ -98,6 +98,16 @@ export function mixIdFromRoute(artistSlug: string, variation: string): string {
   return `${artistSlug}:${variation}`;
 }
 
+// A mirror keeps its library key (qobuz:<id>); only public results use this route namespace.
+export const PUBLIC_PLAYLIST_PREFIX = "public_qobuz:";
+
+export function publicPlaylistId(routeId: string): number | null {
+  if (!routeId.startsWith(PUBLIC_PLAYLIST_PREFIX)) return null;
+  const suffix = routeId.slice(PUBLIC_PLAYLIST_PREFIX.length);
+  const id = /^\d+$/.test(suffix) ? Number(suffix) : NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 export function playlistPath(playlistId: string): string {
   return `/playlists/${encodeAlbumKey(playlistId)}`;
 }

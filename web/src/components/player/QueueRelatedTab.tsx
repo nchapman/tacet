@@ -10,7 +10,6 @@ import { queryKeys } from "@/lib/query";
 import { useDebugMode } from "@/lib/debugMode";
 
 const RELATED_LIMIT = 20;
-const RELATED_STALE_MS = 5 * 60 * 1000;
 
 interface QueueRelatedTabProps {
   currentTrack?: Track;
@@ -28,7 +27,6 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
     queryKey: queryKeys.recommendations.trackSuggestions(trackId, RELATED_LIMIT, mode),
     queryFn: ({ signal }) => tacetClient.getTrackSuggestions(trackId, RELATED_LIMIT, { signal }, mode),
     enabled: Boolean(trackId),
-    staleTime: RELATED_STALE_MS,
     placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === trackId ? prev : undefined,
   });
   const tracks = data?.tracks ?? [];

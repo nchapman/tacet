@@ -131,9 +131,7 @@ fn score_snapshot(scores: &[f32], top: usize) -> Vec<f32> {
 struct CacheKey {
     feed: Feed,
     generation: u64,
-    /// Whether the recommender bundle was loaded; a row built without embeddings
-    /// must not persist once the engine is ready.
-    engine_ready: bool,
+    model_version: Option<String>,
     auth_gen: u64,
     limit: usize,
 }
@@ -182,7 +180,7 @@ impl RecentReleasesService {
         self.filtered(Feed::Popular, limit).await
     }
 
-    /// Filtered releases for `feed`, cached per `(feed, generation, engine_ready,
+    /// Filtered releases for `feed`, cached per `(feed, generation, model_version,
     /// auth_gen, limit)` and TTL. Returns an empty row (UI hides the shelf)
     /// when Qobuz is disconnected, the recommender bundle is still loading, or
     /// nothing clears the relevance bar.
@@ -197,7 +195,10 @@ impl RecentReleasesService {
         let key = CacheKey {
             feed,
             generation: self.recommend.catalog.catalog_generation(),
-            engine_ready: self.recommend.engine().is_some(),
+            model_version: self
+                .recommend
+                .engine()
+                .map(|engine| engine.model_version.clone()),
             auth_gen,
             limit,
         };
@@ -208,7 +209,7 @@ impl RecentReleasesService {
                 Ok(self.filtered_for_session(key).await)
             })
             .await;
-        if qobuz.auth_gen() != auth_gen {
+        if !qobuz.is_connected() || qobuz.auth_gen() != auth_gen {
             return Arc::new(RecentReleasesResponse::empty());
         }
         row
@@ -227,6 +228,9 @@ impl RecentReleasesService {
             return Arc::new(RecentReleasesResponse::empty());
         }
 
+        if !self.session_active(&key) {
+            return Arc::new(RecentReleasesResponse::empty());
+        }
         match tokio::time::timeout(BUILDER_TIMEOUT, self.build(feed, key.limit)).await {
             Ok((resp, feed_reachable)) => self.record_success(resp, feed_reachable, &key).await,
             Err(_) => {
@@ -251,7 +255,7 @@ impl RecentReleasesService {
         feed_reachable: bool,
         key: &CacheKey,
     ) -> Arc<RecentReleasesResponse> {
-        if resp.items.is_empty() && key.engine_ready && !feed_reachable {
+        if resp.items.is_empty() && key.model_version.is_some() && !feed_reachable {
             self.record_failure(key).await;
             tracing::warn!(feed = ?key.feed, "release shelf build produced no items; backing off");
             return self
@@ -260,10 +264,14 @@ impl RecentReleasesService {
         }
         let resp = Arc::new(resp);
         let mut cache = self.cache.lock().await;
+        // A late completion must not evict the new account's rows or reset its backoff.
+        if !self.session_active(key) {
+            return Arc::new(RecentReleasesResponse::empty());
+        }
         // Entries keyed to an older library generation can never match a future
         // lookup again; drop them, then keep the map bounded by evicting the
         // least-recently-built entries when limits churn the key space.
-        cache.retain(|k, _| k.generation == key.generation);
+        cache.retain(|k, _| k.generation == key.generation && k.auth_gen == key.auth_gen);
         while cache.len() >= MAX_CACHE_ENTRIES {
             match cache
                 .iter()
@@ -298,13 +306,15 @@ impl RecentReleasesService {
         guard.get(key).map(|hit| Arc::clone(&hit.resp))
     }
 
+    fn session_active(&self, key: &CacheKey) -> bool {
+        self.qobuz
+            .as_ref()
+            .is_some_and(|q| q.is_connected() && q.auth_gen() == key.auth_gen)
+    }
+
     async fn record_failure(&self, key: &CacheKey) {
         let mut failures = self.failed_at.lock().await;
-        if self
-            .qobuz
-            .as_ref()
-            .is_some_and(|q| q.auth_gen() == key.auth_gen)
-        {
+        if self.session_active(key) {
             failures.insert(key.feed, (key.auth_gen, Instant::now()));
         }
     }
@@ -439,6 +449,11 @@ mod tests {
         assert!(new_a.items.is_empty());
         assert!(Arc::ptr_eq(&new_a, &new_b));
         assert!(Arc::ptr_eq(&new_b, &service.new_releases(6).await));
+        // A late success must not publish a stale entry or displace the current row.
+        service
+            .record_success(RecentReleasesResponse::empty(), true, &key)
+            .await;
+        assert!(!service.cache.lock().await.contains_key(&key));
     }
 
     fn mk_album(id: &str) -> Album {

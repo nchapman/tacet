@@ -140,6 +140,18 @@ impl Client {
         })
     }
 
+    /// The provider-issued token may be restored; never store the supplied password.
+    pub async fn login_library_session(
+        &self,
+        catalog: &crate::library::Catalog,
+        email: &str,
+        password: &str,
+    ) -> Result<Status> {
+        let credentials = self.prepare_login(email, password).await?;
+        self.commit_library_session(catalog, Some(credentials))
+            .map_err(|e| QobuzError::Other(format!("failed to commit Qobuz login: {e}")))
+    }
+
     pub async fn login(&self, email: &str, password: &str) -> Result<Status> {
         let credentials = self.prepare_login(email, password).await?;
         Ok(self.apply_login(credentials))

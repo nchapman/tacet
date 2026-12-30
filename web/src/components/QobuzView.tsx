@@ -9,7 +9,7 @@ import { shelfIcon } from "@/components/shelfIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
-import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryKeys } from "@/lib/query";
+import { DEFAULT_GC_TIME_MS, DEFAULT_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { discoverShelfPath } from "@/routes";
 
 const SHELF_ROW_LIMIT = 6;
@@ -55,8 +55,8 @@ export function QobuzView({
     queryKey: queryKeys.discover.feed(discoverGenreIds),
     queryFn: ({ signal }) =>
       tacetClient.getDiscover(discoverGenreIds.length > 0 ? discoverGenreIds : undefined, { signal }),
-    staleTime: QOBUZ_SEARCH_STALE_TIME_MS,
-    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
     enabled: Boolean(status?.authenticated),
     placeholderData: keepPreviousData,
   });

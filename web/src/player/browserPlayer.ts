@@ -1,3 +1,4 @@
+import { artworkPath } from "@/lib/artworkPath";
 import { desktop, localPlayerModel } from "../lib/platform";
 import type { PlayerCommand, PlayerMediaPayload, PlayerStateUpdate } from "../api/types";
 
@@ -591,9 +592,8 @@ export class BrowserAudioEngine {
     if (desktop) return;
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !navigator.mediaSession) return;
     if (typeof MediaMetadata === "undefined") return;
-    const artwork = media.artworkUrl
-      ? [{ src: this.resolve(media.artworkUrl) }]
-      : [];
+    const cover = artworkPath(media.artworkUrl);
+    const artwork = cover ? [{ src: this.resolve(cover) }] : [];
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: media.title || "Unknown Title",

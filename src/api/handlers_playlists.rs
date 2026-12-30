@@ -29,16 +29,39 @@ fn map_playlist_err(err: LibraryError) -> ApiError {
     }
 }
 
-/// Fetch a public Qobuz playlist's metadata and tracks for browsing/importing.
-async fn fetch_public_playlist(
-    qb: &QobuzClient,
+fn playlist_changed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "PLAYLIST_CHANGED",
+        "playlist changed; reload and select again",
+        false,
+    )
+}
+
+/// Fetch outside the login/write lock, then hold it through the caller's commit.
+pub(super) async fn confirmed_public_playlist<'a>(
+    st: &'a AppState,
     playlist_id: i64,
-) -> ApiResult<(crate::qobuz::QobuzPlaylistSummary, Vec<Track>)> {
-    let (meta, tracks) = tokio::try_join!(
-        qb.get_playlist_meta(playlist_id),
-        qb.get_qobuz_playlist_tracks(playlist_id),
-    )?;
-    Ok((meta, tracks.into_iter().map(|t| t.track).collect()))
+    revision: &str,
+) -> ApiResult<(
+    crate::qobuz::QobuzPlaylistSummary,
+    Vec<Track>,
+    tokio::sync::MutexGuard<'a, ()>,
+)> {
+    if playlist_id <= 0 || revision.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "positive playlistId and snapshotRevision are required",
+        ));
+    }
+    let qb = require_qobuz_connected(st)?;
+    let generation = qb.auth_gen();
+    let snapshot = qb.public_playlist(playlist_id, false).await?;
+    let guard = st.qobuz_playlist_lock.lock().await;
+    check_qobuz_auth_gen(qb, generation)?;
+    if !qb.snapshot_current(&snapshot, generation) || revision != snapshot.revision {
+        return Err(playlist_changed());
+    }
+    Ok((snapshot.meta.clone(), snapshot.tracks.clone(), guard))
 }
 
 fn track_to_input(t: &Track) -> PlaylistTrackInput {
@@ -66,29 +89,35 @@ pub async fn qobuz_playlist_detail(
         .filter(|id| *id > 0)
         .ok_or_else(|| ApiError::bad_request("invalid playlist id"))?;
     let qb = require_qobuz_connected(&st)?;
-    let (meta, tracks) = fetch_public_playlist(qb, playlist_id).await?;
+    let generation = qb.auth_gen();
+    let snapshot = qb.public_playlist(playlist_id, true).await?;
+    let meta = &snapshot.meta;
     #[derive(serde::Serialize)]
     struct PublicPlaylistItem {
         #[serde(flatten)]
         track: PlaylistTrackInput,
         available: bool,
     }
-    let items: Vec<_> = tracks
+    let items: Vec<_> = snapshot
+        .tracks
         .iter()
         .map(|track| PublicPlaylistItem {
             track: track_to_input(track),
             available: track.available,
         })
         .collect();
-    Ok(Json(serde_json::json!({
+    let response = serde_json::json!({
         "playlistId": meta.playlist_id,
+        "snapshotRevision": snapshot.revision,
         "name": meta.name,
         "description": meta.description,
         "artworkUrl": meta.artwork_url,
-        "trackCount": items.len().max(meta.track_count as usize),
+        "trackCount": items.len(),
         "remote": true,
         "items": items,
-    })))
+    });
+    check_qobuz_auth_gen(qb, generation)?;
+    Ok(Json(response))
 }
 
 /// POST /api/v2/playlists/import-qobuz — save a public Qobuz playlist locally.
@@ -97,13 +126,19 @@ pub async fn import_qobuz_playlist(
     body: Bytes,
 ) -> ApiResult<Json<PlaylistDetail>> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Body {
-        #[serde(rename = "playlistId")]
         playlist_id: i64,
+        snapshot_revision: String,
     }
     let body = parse_strict_json::<Body>(&body)?;
-    let qb = require_qobuz_connected(&st)?;
-    let (meta, tracks) = fetch_public_playlist(qb, body.playlist_id).await?;
+    let (meta, tracks, _guard) =
+        confirmed_public_playlist(&st, body.playlist_id, &body.snapshot_revision).await?;
+    if tracks.iter().any(|t| !t.available || t.qobuz_track_id <= 0) {
+        return Err(ApiError::bad_request(
+            "playlist contains unavailable tracks that cannot be imported",
+        ));
+    }
     let items: Vec<PlaylistTrackInput> = tracks.iter().map(track_to_input).collect();
     let external_id = body.playlist_id.to_string();
     let detail = st
@@ -116,6 +151,16 @@ pub async fn import_qobuz_playlist(
             &items,
         )
         .map_err(map_playlist_err)?;
+    // The store returns an existing import or mirror without modifying it.
+    // Never acknowledge a different order as the requested snapshot.
+    if !detail
+        .items
+        .iter()
+        .map(|i| &i.track_id)
+        .eq(items.iter().map(|i| &i.track_id))
+    {
+        return Err(playlist_changed());
+    }
     broadcast_playlists_updated(&st, &detail.summary.id);
     Ok(Json(detail))
 }

@@ -1,12 +1,10 @@
 import { createAsyncStoragePersister } from "@tanstack/query-async-storage-persister";
 import {
-  persistQueryClientSave,
   removeOldestQuery,
   type AsyncStorage,
   type PersistQueryClientOptions,
 } from "@tanstack/react-query-persist-client";
 import {
-  defaultShouldDehydrateMutation,
   defaultShouldDehydrateQuery,
   QueryClient,
   type Query,
@@ -16,20 +14,13 @@ import type { QobuzStatus, RadioNearbyQuery, RadioStationsQuery } from "@/api/ty
 import { TacetAPIError } from "@/api/client";
 
 export const QUERY_PERSIST_STORAGE_KEY = "tacet.queryCache";
-// API v2 changes membership semantics and the paths in Home manifests.
-export const QUERY_PERSIST_BUSTER = "api-v2";
+export const QUERY_PERSIST_BUSTER = "api-v2-revision-2";
 export const QUERY_PERSIST_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export const DEFAULT_STALE_TIME_MS = 30_000;
 // Keep gcTime >= QUERY_PERSIST_MAX_AGE_MS per TanStack Query persist docs so
 // hydrated cache entries are not discarded by garbage collection on restore.
 export const DEFAULT_GC_TIME_MS = QUERY_PERSIST_MAX_AGE_MS;
-export const QOBUZ_ARTIST_STALE_TIME_MS = 60 * 60_000;
-export const QOBUZ_ARTIST_GC_TIME_MS = QUERY_PERSIST_MAX_AGE_MS;
-export const QOBUZ_ALBUM_STALE_TIME_MS = 60 * 60_000;
-export const QOBUZ_ALBUM_GC_TIME_MS = QUERY_PERSIST_MAX_AGE_MS;
-export const QOBUZ_SEARCH_STALE_TIME_MS = 15 * 60_000;
-export const QOBUZ_SEARCH_GC_TIME_MS = QUERY_PERSIST_MAX_AGE_MS;
 
 function getBrowserLocalStorage(): AsyncStorage<string> | undefined {
   try {
@@ -87,8 +78,7 @@ export const queryPersistOptions: Omit<PersistQueryClientOptions, "queryClient">
   buster: QUERY_PERSIST_BUSTER,
   dehydrateOptions: {
     shouldDehydrateQuery: shouldPersistQuery,
-    shouldDehydrateMutation: mutation =>
-      mutation.options.mutationKey?.[0] !== "radio" && defaultShouldDehydrateMutation(mutation),
+    shouldDehydrateMutation: () => false,
   },
 };
 
@@ -106,7 +96,8 @@ export function createQueryClient(): QueryClient {
         staleTime: DEFAULT_STALE_TIME_MS,
         gcTime: DEFAULT_GC_TIME_MS,
         retry: shouldRetryQuery,
-        refetchOnWindowFocus: false,
+        refetchOnWindowFocus: "always",
+        refetchInterval: 5 * 60_000,
       },
     },
   });
@@ -116,7 +107,7 @@ export const queryClient = createQueryClient();
 
 /** Display names alone need not change when credentials are replaced. */
 export function qobuzSession(status: QobuzStatus | null): string | null {
-  return status?.authenticated ? `${status.authGen ?? 0}:${status.userName ?? ""}` : null;
+  return status?.authenticated ? status.cacheEpoch ?? null : null;
 }
 
 export const queryKeys = {
@@ -144,6 +135,7 @@ export const queryKeys = {
   },
   qobuz: {
     all: ["qobuz"] as const,
+    playlist: (playlistId: number) => ["qobuz", "playlist", playlistId] as const,
     artist: (target: { id: number } | { name: string }) =>
       "id" in target
         ? (["qobuz", "artist", "id", target.id] as const)
@@ -202,12 +194,14 @@ export const queryKeys = {
 
 /** Marks library, album, and Qobuz queries stale after an SSE library ETag change (mounted views refetch in the background). */
 export function invalidateLibraryQueries(client: QueryClient = queryClient): void {
-  void client.invalidateQueries({ queryKey: ["daily-picks"] });
-  void client.invalidateQueries({ queryKey: queryKeys.library.all });
-  void client.invalidateQueries({ queryKey: queryKeys.albums });
-  void client.invalidateQueries({ queryKey: queryKeys.qobuz.all });
-  void client.invalidateQueries({ queryKey: queryKeys.discover.all });
-  void client.invalidateQueries({ queryKey: queryKeys.recommendations.all });
+  for (const queryKey of [
+    ["daily-picks"], ["releases"], queryKeys.mixes.all, queryKeys.library.all, queryKeys.albums,
+    queryKeys.qobuz.all, queryKeys.discover.all, queryKeys.recommendations.all, queryKeys.playlists.all,
+  ]) {
+    // Otherwise invalidation can join a pending first fetch from before a favorite change.
+    void client.cancelQueries({ queryKey, fetchStatus: "fetching" });
+    void client.invalidateQueries({ queryKey });
+  }
 }
 
 /** Clears cached Qobuz remote queries and marks library/album queries stale on Qobuz sign-out. */
@@ -220,23 +214,12 @@ export function invalidateQobuzLogout(client: QueryClient = queryClient, previou
   void client.invalidateQueries({ queryKey: ["daily-picks"] });
   void client.invalidateQueries({ queryKey: queryKeys.library.all });
   void client.invalidateQueries({ queryKey: queryKeys.albums });
-  if (client === queryClient) {
-    void (async () => {
-      try {
-        await persistQueryClientSave({
-          ...queryPersistOptions,
-          queryClient: client,
-        });
-      } catch (err) {
-        console.warn("Failed to update persisted query cache on Qobuz logout:", err);
-        try {
-          await queryPersister.removeClient();
-        } catch {
-          // Storage unavailable or blocked; nothing more to clear.
-        }
-      }
-    })();
-  }
+}
+
+export function playlistConflict(client: QueryClient, playlistId: number, error: unknown): Error | undefined {
+  if (!(error instanceof TacetAPIError && error.status === 409 && error.code === "PLAYLIST_CHANGED")) return;
+  void client.invalidateQueries({ queryKey: queryKeys.qobuz.playlist(playlistId) });
+  return new Error("Playlist changed. Review the refreshed playlist and select again.");
 }
 
 export function queryErrorMessage(error: unknown): string {

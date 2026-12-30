@@ -47,6 +47,24 @@ paths:
           content:
             application/yaml:
               schema: { type: string }
+  /api/v2/diagnostics/cache:
+    get:
+      summary: Read aggregate cache counters from the server host only
+      description: No provider identifiers, keys, credentials, queries or URLs. Forwarded connections are denied.
+      responses:
+        "200":
+          description: Process counters and cache budgets; an absent service is null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kv, qobuz, artwork]
+                properties:
+                  kv: { type: [object, "null"] }
+                  qobuz: { type: [object, "null"] }
+                  artwork: { type: object }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v2/info:
     get:
       summary: Server metadata and enabled capabilities
@@ -841,18 +859,21 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Artwork" }
         "404": { description: Artwork unavailable }
-  /media/art/remote:
+  /media/art/qobuz/{id}:
     get:
-      summary: Fetch and cache artwork from an allowed HTTPS host
+      summary: Retrieve public artwork registered by Tacet
+      description: Resolve relative artworkUrl values against the selected server. Preserve any v hint when adding w. Varies by Accept.
       parameters:
-        - { name: url, in: query, required: true, schema: { type: string, format: uri } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: v, in: query, description: Content revision hint only, schema: { type: string } }
         - { $ref: "#/components/parameters/ArtWidth" }
+        - { name: If-None-Match, in: header, schema: { type: string } }
       responses:
         "200": { $ref: "#/components/responses/Artwork" }
-        "400": { description: Missing or invalid URL }
-        "403": { description: Scheme or host not allowed }
-        "404": { description: Artwork unavailable }
+        "304": { description: Selected representation is unchanged }
+        "404": { description: Unknown or missing source }
         "502": { description: Failed to retrieve artwork }
+        "503": { description: Artwork service unavailable }
   /media/radio/{stationId}:
     parameters:
       - name: stationId
@@ -1991,17 +2012,20 @@ paths:
   /api/v2/playlists/import-qobuz:
     post:
       summary: Import a public Qobuz playlist locally or return the existing copy unchanged
+      description: Requires the snapshotRevision from the selected public detail. Reload and reselect on PLAYLIST_CHANGED.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [playlistId]
+              required: [playlistId, snapshotRevision]
               properties:
+                snapshotRevision: { type: string, minLength: 1 }
                 playlistId: { type: integer, format: int64 }
       responses:
         "200": { $ref: "#/components/responses/PlaylistDetailResponse" }
+        "409": { $ref: "#/components/responses/ErrorResponse", description: PLAYLIST_CHANGED }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED }
         "404": { $ref: "#/components/responses/ErrorResponse" }
@@ -2916,11 +2940,12 @@ components:
         fallback: { type: boolean, description: True when radio supplied the returned tracks. }
     ServerInfo:
       type: object
-      required: [name, version, apiVersion, hostname, serverId, capabilities]
+      required: [name, version, apiVersion, contractRevision, hostname, serverId, capabilities]
       properties:
         name: { type: string }
         version: { type: string }
         apiVersion: { type: integer, const: 2 }
+        contractRevision: { type: integer, const: 2, description: Clients must match before restoring cached state. }
         hostname: { type: string }
         serverId: { type: string }
         tailscaleUrl: { type: string }
@@ -3349,10 +3374,11 @@ components:
         etag: { type: string }
     QobuzStatus:
       type: object
-      required: [configured, authenticated, maxFormatId, maxQuality]
+      required: [configured, authenticated, cacheEpoch, maxFormatId, maxQuality]
       properties:
         configured: { type: boolean }
         authenticated: { type: boolean }
+        cacheEpoch: { type: string, description: Opaque persistent Qobuz session scope. Empty when the service is absent. }
         authGen: { type: integer, description: "Process-local Qobuz authentication generation" }
         userName: { type: string }
         subscription: { type: string }
@@ -3500,7 +3526,16 @@ components:
             albumId: { type: string }
         - type: object
           additionalProperties: false
+          required: [type, playlistId, snapshotRevision]
+          description: Public Qobuz detail only. PLAYLIST_CHANGED (409) leaves the queue unchanged; reload and reselect.
+          properties:
+            type: { const: qobuzPlaylist }
+            playlistId: { type: integer, format: int64, minimum: 1 }
+            snapshotRevision: { type: string, minLength: 1 }
+        - type: object
+          additionalProperties: false
           required: [type, playlistId]
+          description: Library playlist ID only, including synchronized mirrors.
           properties:
             type: { const: playlist }
             playlistId: { type: string }
@@ -3660,8 +3695,9 @@ components:
           items: { type: string }
     QobuzPlaylistDetail:
       type: object
-      required: [playlistId, name, description, artworkUrl, trackCount, remote, items]
+      required: [playlistId, snapshotRevision, name, description, artworkUrl, trackCount, remote, items]
       properties:
+        snapshotRevision: { type: string, minLength: 1, description: Opaque revision of ordered occurrences and availability. }
         playlistId: { type: integer, format: int64 }
         name: { type: string }
         description: { type: string }

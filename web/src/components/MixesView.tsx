@@ -16,7 +16,6 @@ export function MixesView({ onOpenMix, onPlay }: MixesViewProps) {
   const mixesQuery = useQuery({
     queryKey: queryKeys.mixes.list(),
     queryFn: ({ signal }) => tacetClient.getMixes({ signal }),
-    staleTime: 60 * 60_000,
   });
 
   const mixes = mixesQuery.data?.mixes ?? [];

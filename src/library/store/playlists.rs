@@ -1458,6 +1458,15 @@ impl LibraryStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
         let tx = conn.transaction()?;
+        let changed = Self::clear_remote_playlists_tx(&tx, source)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub(super) fn clear_remote_playlists_tx(
+        tx: &rusqlite::Transaction<'_>,
+        source: &str,
+    ) -> Result<usize> {
         let mut stmt = tx.prepare("SELECT id FROM playlists WHERE source = ?1")?;
         let ids: Vec<String> = stmt
             .query_map(params![source], |r| r.get::<_, String>(0))?
@@ -1465,11 +1474,10 @@ impl LibraryStore {
         drop(stmt);
         let mut changed = 0usize;
         for pid in ids {
-            if demote_or_delete_remote_playlist(&tx, &pid)? {
+            if demote_or_delete_remote_playlist(tx, &pid)? {
                 changed += 1;
             }
         }
-        tx.commit()?;
         Ok(changed)
     }
 

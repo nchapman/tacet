@@ -3,9 +3,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use bytes::Bytes;
+
+use super::qobuz_art::Service;
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer, images::Image};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageFormat, Rgba};
+use image::{DynamicImage, ImageDecoder, ImageFormat, Rgba};
 use sha2::{Digest, Sha256};
 
 pub const ART_SIZE_SMALL: u32 = 400;
@@ -13,7 +16,7 @@ pub const ART_SIZE_LARGE: u32 = 1000;
 const ART_JPEG_QUALITY: u8 = 80;
 const MAX_ART_DIMENSION: u32 = 8192;
 const MAX_ART_PIXELS: u64 = 40_000_000;
-const MAX_MEM_CACHE_ENTRIES: usize = 256;
+pub(super) const DEFAULT_RAM_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArtFormat {
@@ -118,19 +121,74 @@ pub fn hash_art_key(s: &str) -> String {
     hex::encode(&sum[..8])
 }
 
+/// Byte-budgeted LRU shared by local and remote variants, also usable when
+/// disk persistence is unavailable. Cloned Bytes remain safe during eviction.
+pub(super) struct HotCache {
+    entries: HashMap<String, (Bytes, u64)>,
+    pub used: u64,
+    pub limit: u64,
+    tick: u64,
+}
+
+impl HotCache {
+    pub fn new(limit: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            used: 0,
+            limit,
+            tick: 0,
+        }
+    }
+
+    pub fn get(&mut self, name: &str) -> Option<Bytes> {
+        let (data, tick) = self.entries.get_mut(name)?;
+        self.tick += 1;
+        *tick = self.tick;
+        Some(data.clone())
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        if let Some((data, _)) = self.entries.remove(name) {
+            self.used -= data.len() as u64;
+        }
+    }
+
+    pub fn put(&mut self, name: &str, data: Bytes) {
+        let size = data.len() as u64;
+        if size > self.limit {
+            return;
+        }
+        self.remove(name);
+        while self.used > self.limit - size {
+            let Some(key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, tick))| tick)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove(&key);
+        }
+        self.tick += 1;
+        self.used += size;
+        self.entries.insert(name.to_owned(), (data, self.tick));
+    }
+}
+
 pub struct ArtCache {
     dir: Option<PathBuf>,
-    mem: Mutex<HashMap<String, (Vec<u8>, &'static str)>>,
+    pub(super) service: Option<Arc<Service>>,
+    fallback: Mutex<HotCache>,
 }
 
 impl ArtCache {
     pub fn new(dir: Option<PathBuf>) -> Arc<Self> {
-        if let Some(ref d) = dir {
-            let _ = std::fs::create_dir_all(d);
-        }
+        let service = dir.as_deref().and_then(Service::open);
         Arc::new(Self {
             dir,
-            mem: Mutex::new(HashMap::new()),
+            service,
+            fallback: Mutex::new(HotCache::new(DEFAULT_RAM_BYTES)),
         })
     }
 
@@ -146,20 +204,16 @@ impl ArtCache {
         }
     }
 
-    fn disk_path(&self, key: &str, size: u32, fmt: ArtFormat) -> Option<PathBuf> {
-        let dir = self.dir.as_ref()?;
-        let safe_key: String = key
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if safe_key.is_empty() {
-            return None;
-        }
-        Some(dir.join(format!("{safe_key}_{size}.{}", fmt.ext)))
+    fn local_key(key: &str, size: u32, fmt: ArtFormat) -> String {
+        format!("local-{}-{size}-v1.{}", hash_art_key(key), fmt.ext)
     }
 
     pub fn exists_disk(&self, key: &str, size: u32, fmt: ArtFormat) -> bool {
-        self.disk_path(key, size, fmt).is_some_and(|p| p.is_file())
+        self.dir.as_ref().is_some_and(|d| {
+            d.join("variants")
+                .join(Self::local_key(key, size, fmt))
+                .is_file()
+        })
     }
 
     pub fn get_or_build<F>(
@@ -172,50 +226,57 @@ impl ArtCache {
     where
         F: FnOnce() -> Option<(Vec<u8>, String)>,
     {
-        let cache_key = format!("{key}_{size}.{}", fmt.ext);
-        if let Some(hit) = self
-            .mem
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-            .cloned()
-        {
-            return Some(hit);
+        let cache_key = Self::local_key(key, size, fmt);
+        let data = match &self.service {
+            Some(service) => service.store.read(&cache_key),
+            None => self
+                .fallback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key),
+        };
+        if let Some(data) = data {
+            return Some((data.to_vec(), fmt.mime));
         }
 
-        if let Some(path) = self.disk_path(key, size, fmt)
-            && let Ok(bytes) = std::fs::read(&path)
-            && !bytes.is_empty()
-        {
-            self.put_mem(cache_key, bytes.clone(), fmt.mime);
-            return Some((bytes, fmt.mime));
-        }
-
-        let (raw, _orig_mime) = loader()?;
-        // Never serve unvalidated raw bytes on decode failure (prevents arbitrary file / SSRF oracle).
+        let (raw, _) = loader()?;
         let (encoded, out_mime) = resize_and_encode(&raw, size, fmt)?;
-
-        if let Some(path) = self.disk_path(key, size, fmt) {
-            let suffix: u64 = rand::random();
-            let tmp = path.with_file_name(format!(
-                "{}.{suffix:016x}.tmp",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("art")
-            ));
-            if std::fs::write(&tmp, &encoded).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        let actual = if out_mime == ART_FORMAT_WEBP.mime {
+            ART_FORMAT_WEBP
+        } else {
+            ART_FORMAT_JPEG
+        };
+        let actual_key = Self::local_key(key, size, actual);
+        if let Some(service) = &self.service {
+            service
+                .store
+                .write(&actual_key, None, encoded.clone().into());
+        } else {
+            self.fallback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(&actual_key, encoded.clone().into());
         }
-        self.put_mem(cache_key, encoded.clone(), out_mime);
         Some((encoded, out_mime))
     }
+}
 
-    fn put_mem(&self, key: String, bytes: Vec<u8>, mime: &'static str) {
-        let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= MAX_MEM_CACHE_ENTRIES {
-            g.clear();
-        }
-        g.insert(key, (bytes, mime));
+pub(super) fn decode(raw: &[u8]) -> Option<DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ART_DIMENSION);
+    limits.max_image_height = Some(MAX_ART_DIMENSION);
+    limits.max_alloc = Some(192 << 20);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_ART_PIXELS || decoder.total_bytes() > 192 << 20
+    {
+        return None;
     }
+    DynamicImage::from_decoder(decoder).ok()
 }
 
 pub fn resize_and_encode(
@@ -223,29 +284,19 @@ pub fn resize_and_encode(
     max_dim: u32,
     fmt: ArtFormat,
 ) -> Option<(Vec<u8>, &'static str)> {
-    let reader = image::ImageReader::new(Cursor::new(raw))
-        .with_guessed_format()
-        .ok()?;
-    let (w, h) = reader.into_dimensions().ok()?;
-    if w == 0 || h == 0 || w > MAX_ART_DIMENSION || h > MAX_ART_DIMENSION {
-        return None;
-    }
-    if (w as u64) * (h as u64) > MAX_ART_PIXELS {
-        return None;
-    }
-
-    let img = image::load_from_memory(raw).ok()?;
+    let img = decode(raw)?;
+    let (w, h) = (img.width(), img.height());
     let (dst_w, dst_h) = fit_dimensions(w, h, max_dim);
 
     let resized_rgba = if dst_w != w || dst_h != h {
-        let src_rgba = img.to_rgba8();
+        let src_rgba = img.into_rgba8();
         let mut dst = Image::new(dst_w, dst_h, fast_image_resize::PixelType::U8x4);
         let mut resizer = Resizer::new();
         let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
         resizer.resize(&src_rgba, &mut dst, &opts).ok()?;
         image::RgbaImage::from_raw(dst_w, dst_h, dst.into_vec())?
     } else {
-        img.to_rgba8()
+        img.into_rgba8()
     };
 
     // Flatten alpha onto dark background (#09090b)

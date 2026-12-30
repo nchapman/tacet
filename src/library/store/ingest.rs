@@ -274,6 +274,18 @@ impl LibraryStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
         let tx = conn.transaction()?;
+        Self::set_provider_available_tx(&tx, provider, available)?;
+        tx.commit()?;
+        inner.generation += 1;
+        inner.catalog_generation += 1;
+        Ok(())
+    }
+
+    pub(super) fn set_provider_available_tx(
+        tx: &Transaction<'_>,
+        provider: &str,
+        available: bool,
+    ) -> Result<()> {
         let av = if available { 1 } else { 0 };
         let albums = tx.execute(
             "UPDATE albums SET available = ?1 WHERE provider = ?2 AND available != ?1 AND (?1 = 0 OR missing_since = 0)",
@@ -290,12 +302,9 @@ impl LibraryStore {
             )?;
         }
         if albums + tracks > 0 {
-            rebuild_provider_fts(&tx, provider)?;
-            recompute_versions_tx(&tx)?;
+            rebuild_provider_fts(tx, provider)?;
+            recompute_versions_tx(tx)?;
         }
-        tx.commit()?;
-        inner.generation += 1;
-        inner.catalog_generation += 1;
         Ok(())
     }
 }

@@ -1,3 +1,4 @@
+import { artworkPath } from "@/lib/artworkPath";
 import { Disc3 } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tacetClient } from "@/api/client";
@@ -28,17 +29,8 @@ export function markArtworkLoaded(src: string): void {
   loadedArtUrls.add(src);
 }
 
-/**
- * Resolves cover art URLs and appends a fixed width bucket (?w=400 or ?w=1000)
- * for server-hosted /media/art/ endpoints while leaving external CDN URLs untouched.
- */
 export function resolveArtworkSrc(artworkUrl?: string, size: ArtworkSize = "sm"): string {
-  const resolved = tacetClient.resolveUrl(artworkUrl);
-  if (!resolved) return "";
-  if (!resolved.includes("/media/art/")) return resolved;
-  const sep = resolved.includes("?") ? "&" : "?";
-  if (/[?&]w=/.test(resolved)) return resolved;
-  return `${resolved}${sep}w=${size === "lg" ? 1000 : 400}`;
+  return tacetClient.resolveUrl(artworkPath(artworkUrl, size));
 }
 
 interface AlbumArtProps {

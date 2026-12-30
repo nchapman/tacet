@@ -6,13 +6,15 @@ import { StrictMode, useCallback, useEffect, useRef, useState, type ReactNode } 
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
 import { App } from "./App";
-import { selectTacetClient, TacetClient } from "./api/client";
+import { selectTacetClient, tacetClient, TacetClient } from "./api/client";
 import { ServerPicker } from "./components/ServerPicker";
 import { WindowTitlebar } from "./components/WindowTitlebar";
 import type { ConnectionStatus } from "./hooks/useTacet";
 import { stopNativeAudio } from "./lib/nativeAudio";
 import { queryClient, QUERY_PERSIST_STORAGE_KEY, queryPersistOptions } from "./lib/query";
 import {
+  accountScope,
+  verifyServerScope,
   initialServer,
   normalizeTailscaleUrl,
   rememberedServer,
@@ -39,14 +41,23 @@ function changeServer() {
   window.location.replace("/");
 }
 
+// Reboot rather than re-key a live QueryClient: even a late mutation or a
+// throttled persistence write then belongs exclusively to the old namespace.
+function restartSession() {
+  queryClient.clear();
+  root.render(null);
+  window.location.reload();
+}
+
 interface TacetRootProps {
+  scope: Awaited<ReturnType<typeof verifyServerScope>>;
   initialActiveUrl: string;
   primaryUrl: string;
   tailscaleUrl: string | null;
   onChangeServer?: () => void;
 }
 
-function TacetRoot({ initialActiveUrl, primaryUrl, tailscaleUrl, onChangeServer }: TacetRootProps) {
+function TacetRoot({ scope, initialActiveUrl, primaryUrl, tailscaleUrl, onChangeServer }: TacetRootProps) {
   const [activeUrl, setActiveUrl] = useState(initialActiveUrl);
   const controllerRef = useRef<ServerFailoverController | null>(null);
 
@@ -61,9 +72,17 @@ function TacetRoot({ initialActiveUrl, primaryUrl, tailscaleUrl, onChangeServer 
       tailscaleUrl,
       initialActiveUrl: activeUrl,
       onSwitchUrl: (nextUrl) => {
-        selectTacetClient(new TacetClient({ baseUrl: nextUrl }));
-        setActiveUrl(nextUrl);
-        void queryClient.invalidateQueries();
+        const next = new TacetClient({ baseUrl: nextUrl });
+        void verifyServerScope(next).then(verified => {
+          if (controllerRef.current !== controller) return;
+          if (verified.buster !== scope.buster) return restartSession();
+          void queryClient.cancelQueries();
+          selectTacetClient(next);
+          setActiveUrl(nextUrl);
+          void queryClient.invalidateQueries();
+        }).catch(() => {
+          if (controllerRef.current === controller) restartSession();
+        });
       },
     });
     controllerRef.current = controller;
@@ -81,9 +100,21 @@ function TacetRoot({ initialActiveUrl, primaryUrl, tailscaleUrl, onChangeServer 
     controllerRef.current?.setActiveUrl(activeUrl);
   }, [activeUrl]);
 
+  const reconnecting = useRef(false);
   const handleConnectionChange = useCallback((status: ConnectionStatus) => {
     controllerRef.current?.setConnection(status);
-  }, []);
+    if (status === "reconnecting") reconnecting.current = true;
+    if (status !== "live" || !reconnecting.current) return;
+    reconnecting.current = false;
+    const current = tacetClient;
+    void verifyServerScope(current).then(verified => {
+      if (tacetClient !== current) return;
+      if (verified.buster !== scope.buster) return restartSession();
+      void queryClient.invalidateQueries();
+    }).catch(() => {
+      if (tacetClient === current) restartSession();
+    });
+  }, [scope]);
 
   const handlePlaybackActiveChange = useCallback((playing: boolean) => {
     controllerRef.current?.setPlaybackActive(playing);
@@ -98,6 +129,9 @@ function TacetRoot({ initialActiveUrl, primaryUrl, tailscaleUrl, onChangeServer 
   return (
     <App
       key={activeUrl}
+      onAccountStatus={status => {
+        if (accountScope(status) !== scope.account) restartSession();
+      }}
       onChangeServer={onChangeServer ? handleChangeServer : undefined}
       onConnectionChange={handleConnectionChange}
       onPlaybackActiveChange={handlePlaybackActiveChange}
@@ -105,17 +139,36 @@ function TacetRoot({ initialActiveUrl, primaryUrl, tailscaleUrl, onChangeServer 
   );
 }
 
-function startApp(
+async function startApp(
   client: TacetClient,
   options: { primaryUrl: string; tailscaleUrl: string | null; onChangeServer?: () => void },
 ) {
+  let scope: TacetRootProps["scope"];
+  try {
+    scope = await verifyServerScope(client);
+  } catch (error) {
+    renderStartup(
+      <div className="flex min-h-full items-center justify-center gap-4 text-sm text-rose-200">
+        <p role="alert">{String(error)}</p>
+        <button onClick={() => window.location.reload()}>Retry</button>
+        {options.onChangeServer && <button onClick={options.onChangeServer}>Change server</button>}
+      </div>,
+    );
+    return;
+  }
   selectTacetClient(client);
+  const persistOptions = {
+    ...queryPersistOptions,
+    buster: scope.buster,
+    // An origin can be reassigned. Without a durable server ID use memory only.
+  };
   const initialActiveUrl = client.resolveUrl("/").replace(/\/+$/, "");
   root.render(
     <StrictMode>
-      <PersistQueryClientProvider client={queryClient} persistOptions={queryPersistOptions}>
+      <PersistQueryClientProvider client={queryClient} persistOptions={persistOptions}>
         <BrowserRouter>
           <TacetRoot
+            scope={scope}
             initialActiveUrl={initialActiveUrl}
             primaryUrl={options.primaryUrl}
             tailscaleUrl={options.tailscaleUrl}

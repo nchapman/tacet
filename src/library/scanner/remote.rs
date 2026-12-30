@@ -79,10 +79,15 @@ impl Catalog {
 
     // Called under the provider's credentials lock. Notify only after releasing it:
     // status callbacks consult the provider's connection state.
-    pub(crate) fn reset_remote_account(&self, provider: &str) -> Result<()> {
-        self.store.set_provider_available(provider, false)?;
-        self.store.clear_remote_playlists(provider)?;
-        Ok(())
+    pub(crate) fn commit_remote_session(
+        &self,
+        provider: &str,
+        credentials: crate::library::store::SessionCredentials<'_>,
+        prefs: &[(&str, Option<&str>)],
+        reset: bool,
+    ) -> Result<()> {
+        self.store
+            .commit_remote_session(provider, credentials, prefs, reset)
     }
 
     pub fn set_provider_available(&self, provider: &str, available: bool) -> Result<()> {

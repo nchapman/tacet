@@ -92,19 +92,19 @@ describe("useServerSyncEffects", () => {
       return null;
     }
 
-    const baseQobuz = { configured: true, maxFormatId: 27, maxQuality: "flac_24_192" as const };
+    const baseQobuz = { configured: true as const, maxFormatId: 27, maxQuality: "flac_24_192" as const };
 
-    await render(<Harness qobuz={{ ...baseQobuz, authenticated: true, userName: "alice" }} />);
+    await render(<Harness qobuz={{ ...baseQobuz, authenticated: true, userName: "alice", cacheEpoch: "a" }} />);
     expect(removeSpy).not.toHaveBeenCalled();
 
     // Switching accounts clears cached Qobuz/discover queries.
-    await render(<Harness qobuz={{ ...baseQobuz, authenticated: true, userName: "bob" }} />);
+    await render(<Harness qobuz={{ ...baseQobuz, authenticated: true, userName: "alice", cacheEpoch: "b" }} />);
     expect(removeSpy).toHaveBeenCalledWith({ queryKey: queryKeys.qobuz.all });
     expect(removeSpy).toHaveBeenCalledWith({ queryKey: queryKeys.discover.all });
 
     removeSpy.mockClear();
     // Signing out clears cached Qobuz/discover queries.
-    await render(<Harness qobuz={{ ...baseQobuz, authenticated: false }} />);
+    await render(<Harness qobuz={{ ...baseQobuz, authenticated: false, cacheEpoch: "c" }} />);
     expect(removeSpy).toHaveBeenCalledWith({ queryKey: queryKeys.qobuz.all });
   });
 });

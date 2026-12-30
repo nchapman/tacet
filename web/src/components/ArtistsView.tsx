@@ -21,7 +21,7 @@ import { StackedAlbumCard } from "@/components/artists/StackedAlbumCard";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { artistAlbumsQueryOptions, qobuzArtistQueryOptions } from "@/lib/prefetch";
-import { QOBUZ_ARTIST_GC_TIME_MS, QOBUZ_ARTIST_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
+import { DEFAULT_GC_TIME_MS, DEFAULT_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
 import { useScrollRestoration } from "@/lib/scroll";
 import { useSimilarQuery } from "@/hooks/useSimilarQuery";
 import { cn } from "@/lib/utils";
@@ -149,8 +149,8 @@ export function ArtistsView({
     queryFn: (mode, signal) =>
       tacetClient.getUnifiedSimilarArtists(effectiveArtist, similarArtistId, 10, { signal }, mode),
     enabled: readyForUnifiedSimilar,
-    staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
-    gcTime: QOBUZ_ARTIST_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
     matchesPlaceholderSeed: (prevKey) => prevKey[2] === effectiveArtist.toLowerCase(),
   });
 

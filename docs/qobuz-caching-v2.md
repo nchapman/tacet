@@ -1,6 +1,14 @@
 # Server-owned Qobuz caching in API v2
 
-**Status: proposal, not implemented.** Baseline: `tacet` `34e257f` and `tacet-mobile` `9a41da2`. This extends the [v2 client contract](api-client-parity.md). All budgets, new routes and freshness windows below are proposed defaults, not measurements of live traffic.
+**Status: API v2, contract revision 2.** Upgrade the [server and clients together](api-client-parity.md). The design and acceptance targets below use `tacet` `34e257f` and `tacet-mobile` `9a41da2` as the pre-change baseline. These budgets are defaults, not measurements of live traffic.
+
+## Operating this revision
+
+- Restart with the same data directory to retain server identity, verified account scope, metadata and public artwork. On a new server or account, let the caches fill on demand. The older unscoped entries are not a fallback. Back up the stopped data directory before upgrading or rolling back.
+- Read `GET /api/v2/diagnostics/cache` directly on loopback, not through a forwarding proxy. Compare `qobuz.operations` demand, flight joins, attempts and bytes with `artwork` downloads, encodes, evictions and byte usage. The KV budget is shared with other metadata. An in-memory fallback loses warm reuse on restart.
+- Set `TACET_ART_CACHE_BYTES` (default 2147483648), `TACET_ART_RAM_BYTES` (67108864) and `TACET_ART_MAX_MAPPINGS` (250000) before startup. These limits do not change the audio transcode budget.
+- Only trusted provider conversions register public artwork. The current index uses one selected unsigned HTTPS source per ID, not a candidate ladder. The metadata KV keeps a vetted descriptor for lazy index repair. Library and queue rows keep stable relative IDs. Unverified legacy URLs and private covers become placeholders; a provider refresh or successful sync can supply trusted replacements. Mappings age by access rather than a full library reference scan. Stale originals are conditionally revalidated on demand.
+- The design below also records longer-term targets. Dynamic suggestion caching, broader prewarming and shared palette generation remain deferred. A playlist revision protects the ordered selection, not a transaction on the provider. Mock-provider and fake-CDN tests exercise sharing and restart; no live latency or byte-savings estimates are implied.
 
 **Goal:** four clients browsing one Tacet server should generate no more upstream work than one client for the same cacheable data. With cold caches, four concurrent album views should cost one album fetch. Four requests for its cover, even at different sizes, should cost one source download. Restarting Tacet with a healthy, fresh disk cache should cost zero additional fetches.
 
@@ -18,11 +26,11 @@ The unit of reuse is a **provider read**, not an entire Tacet response. One scre
 
 Keep these stores separate. In particular, scrolling through album covers must not evict catalog metadata from SQLite. No new daemon, Redis dependency or cross-server coordination.
 
-## What exists and where requests duplicate
+## Baseline: where requests duplicated
 
 [Startup](../src/main.rs) opens `cache/cache.db` under the data directory, falling back to memory. The [SQLite KV](../src/cache/mod.rs) has namespaces, TTLs, eviction by access time, a shared 256 MiB value budget and aggregate hit/miss counters. The [Qobuz client](../src/qobuz/client/mod.rs) uses `qobuz:` and [singleflight](../src/singleflight.rs) for selected reads. Expired entries are deleted on read. The in-flight operation currently ends **before** validation and KV publication; each waiter can write the result again.
 
-| Today | Consequence |
+| Before revision 2 | Consequence |
 |---|---|
 | [Catalog](../src/qobuz/client/catalog.rs) album, track and artist JSON lasts 7 days; catalog and public playlist search last 1 hour. | Identical requests generally share results. The [album handler](../src/api/handlers_library.rs) correctly overlays current library data after lookup. |
 | [Web/desktop](../web/src/lib/prefetch.ts) request 50 additional artist albums, expanded to 200 candidates on the server. Flutter requests 40 unfiltered. [Prewarming](../src/qobuz/client/favorites.rs) requests 50. | Three different `/artist/get` keys for one artist. Conversely, [unified search](../src/api/handlers_search.rs) already uses fixed upstream windows before filtering. |
@@ -123,7 +131,7 @@ Keep instant navigation, disk reuse, native image caches and small-to-large plac
 
 Expose the opaque epoch in Qobuz status, snapshots and status events. Scope client stores by server identity and epoch. Compare before restoring cached account data, on reconnect and on account change, not just by username. Purge incompatible persisted data on cutover and cancel or ignore late responses. Use existing SSE invalidations for library and playlist changes. Revalidate visible metadata on foreground and at most five minutes apart while visible; batch refresh notifications by affected operation, not one event per image. On a new artwork revision, refresh decoded-image and [palette](../web/src/lib/ultrablur.ts) keys on both platforms, including Flutter's ambient backdrop. Ignore obsolete extraction results. A cache hit must not hide a favorite toggle on another device.
 
-Propose host-only `GET /api/v2/diagnostics/cache` with fixed operation labels: fresh/stale hits, misses, joined flights, actual upstream attempts including retries, refresh successes/failures, rate limits, image downloads/encodes, bytes, evictions and persistence status. Count user demand separately from prewarm. No raw keys, queries, URLs, identities, tokens or artwork. Log the memory fallback at startup. Start with read-only diagnostics, not a global flush button.
+Use host-only `GET /api/v2/diagnostics/cache` with fixed operation labels: fresh/stale hits, misses, joined flights, actual upstream attempts including retries, refresh successes/failures, rate limits, image downloads/encodes, bytes, evictions and persistence status. Count user demand separately from prewarm. No raw keys, queries, URLs, identities, tokens or artwork. Log the memory fallback at startup. Start with read-only diagnostics, not a global flush button.
 
 ## Delivery and acceptance
 

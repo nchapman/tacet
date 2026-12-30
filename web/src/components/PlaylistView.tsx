@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { TacetAPIError, tacetClient } from "@/api/client";
+import { tacetClient } from "@/api/client";
 import { fmtCount, fmtDuration, fmtTotalDuration } from "@/api/format";
 import type { PlaylistDetail, PlaylistItem, QueuePosition, QueueSource, RadioSeedKind, Track } from "@/api/types";
 import { trackToPlaylistInput } from "@/components/playlists/AddToPlaylistContext";
@@ -35,6 +35,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { playlistDetailQueryOptions } from "@/lib/prefetch";
 import { queryErrorMessage, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
+import { PUBLIC_PLAYLIST_PREFIX, publicPlaylistId } from "@/routes";
 
 interface PlaylistViewProps {
   playlistId: string;
@@ -52,7 +53,26 @@ interface PlaylistViewProps {
   radioLoadingKey?: string | null;
 }
 
-export function PlaylistView({
+// Public search results and library mirrors can have the same numeric provider ID.
+export function PlaylistView(props: PlaylistViewProps) {
+  if (props.playlistId.startsWith(PUBLIC_PLAYLIST_PREFIX)) {
+    const id = publicPlaylistId(props.playlistId);
+    if (id === null) return <p role="alert">Invalid playlist ID</p>;
+    return (
+      <RemotePlaylistView
+        key={id}
+        remoteId={id}
+        onBack={props.onBack}
+        onOpenPlaylist={props.onOpenPlaylist ?? props.onBack}
+        onPlay={props.onPlay}
+        onAdd={props.onAdd}
+      />
+    );
+  }
+  return <LibraryPlaylistView {...props} />;
+}
+
+function LibraryPlaylistView({
   playlistId,
   currentTrackId,
   qobuzConnected = false,
@@ -118,7 +138,6 @@ export function PlaylistView({
         { signal },
       ),
     enabled: canSuggest,
-    staleTime: 5 * 60 * 1000,
     // Keep the current playlist's rows mounted while Refresh or scope switching fetches
     // so the list doesn't collapse and jump the page scroll position.
     placeholderData: (prev, prevQuery) =>
@@ -332,24 +351,6 @@ export function PlaylistView({
   }
 
   if (error || !playlist) {
-    // A `qobuz:<id>` key the server reports as not-found may still exist as a
-    // public Qobuz playlist — fall back to a read-only remote view. Other
-    // errors (network blips, 5xx) keep the normal error state so we never
-    // swap a transient failure for the remote browser.
-    const notFound = error instanceof TacetAPIError && error.status === 404;
-    const remoteId = playlistId.startsWith("qobuz:")
-      ? Number(playlistId.slice("qobuz:".length))
-      : NaN;
-    if (notFound && Number.isFinite(remoteId) && remoteId > 0) {
-      return (
-        <RemotePlaylistView
-          remoteId={remoteId}
-          onBack={onBack}
-          onOpenPlaylist={onOpenPlaylist ?? onBack}
-          onPlay={onPlay}
-        />
-      );
-    }
     return (
       <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
         <p className="text-sm text-red-300">{error ? queryErrorMessage(error) : "Playlist not found"}</p>

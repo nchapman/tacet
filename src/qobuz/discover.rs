@@ -14,7 +14,7 @@ use super::types::{
 
 const DISCOVER_GENRES_TTL: Duration = Duration::from_secs(24 * 3600);
 const DISCOVER_FEED_TTL: Duration = Duration::from_secs(15 * 60);
-const DISCOVER_SIMILAR_TTL: Duration = Duration::from_secs(3600);
+const DISCOVER_SIMILAR_TTL: Duration = Duration::from_secs(6 * 3600);
 
 struct ShelfDef {
     slug: &'static str,
@@ -96,6 +96,7 @@ fn normalize_genre_ids(ids: &[i64]) -> String {
 
 impl Client {
     pub async fn genres(&self) -> Result<Vec<DiscoverGenre>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         #[derive(Deserialize)]
         struct Resp {
@@ -117,7 +118,7 @@ impl Client {
         let resp: Resp = self
             .get_cached_json("/genre/list", &[], DISCOVER_GENRES_TTL)
             .await?;
-        Ok(resp
+        let genres = resp
             .genres
             .items
             .into_iter()
@@ -129,10 +130,13 @@ impl Client {
                     None
                 }
             })
-            .collect())
+            .collect();
+        self.check_catalog_generation(generation)?;
+        Ok(genres)
     }
 
     pub async fn discover(&self, genre_ids: &[i64]) -> Result<DiscoverFeed> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         let genre_param = normalize_genre_ids(genre_ids);
         let mut params = Vec::new();
@@ -162,6 +166,7 @@ impl Client {
             .get_cached_json("/discover/index", &params, DISCOVER_FEED_TTL)
             .await?;
 
+        self.check_catalog_generation(generation)?;
         let genres = self.genres().await.unwrap_or_default();
         let mut shelves = Vec::with_capacity(DISCOVER_SHELF_DEFS.len());
         for def in DISCOVER_SHELF_DEFS {
@@ -178,7 +183,7 @@ impl Client {
             else {
                 continue;
             };
-            let albums = convert_discover_albums(&raw_items);
+            let albums = self.discover_albums(&raw_items);
             if albums.is_empty() {
                 continue;
             }
@@ -191,7 +196,16 @@ impl Client {
                 has_more,
             });
         }
+        self.check_catalog_generation(generation)?;
+        self.require_auth()?;
         Ok(DiscoverFeed { genres, shelves })
+    }
+
+    fn discover_albums(&self, items: &[QDiscoverAlbum]) -> Vec<Album> {
+        convert_discover_albums(items)
+            .into_iter()
+            .map(|album| self.public_album(album))
+            .collect()
     }
 
     pub async fn discover_shelf(
@@ -201,6 +215,7 @@ impl Client {
         limit: i32,
         offset: i32,
     ) -> Result<DiscoverShelfPage> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         let def = lookup_shelf_def(slug).ok_or(QobuzError::NotFound)?;
         let limit = if limit <= 0 { 24 } else { limit.min(100) };
@@ -226,12 +241,17 @@ impl Client {
                 .await?;
             let raw_count = resp.items.len() as i32;
             let has_more = resp.has_more && raw_count > 0;
-            let next_offset = if has_more { offset + raw_count } else { 0 };
+            let next_offset = if has_more {
+                offset.saturating_add(raw_count)
+            } else {
+                0
+            };
+            self.check_catalog_generation(generation)?;
             Ok(DiscoverShelfPage {
                 slug: def.slug.into(),
                 title: def.title.into(),
                 subtitle: def.subtitle.into(),
-                items: convert_discover_albums(&resp.items),
+                items: self.discover_albums(&resp.items),
                 has_more,
                 total: 0,
                 offset,
@@ -271,10 +291,15 @@ impl Client {
                 .items
                 .into_iter()
                 .filter(|qa| qa.streamable != Some(false))
-                .map(|qa| qa.to_library_album(false))
+                .map(|qa| self.public_album(qa.to_library_album(false)))
                 .collect();
-            let has_more = raw_count > 0 && offset + raw_count < wrap.total;
-            let next_offset = if has_more { offset + raw_count } else { 0 };
+            let has_more = raw_count > 0 && offset.saturating_add(raw_count) < wrap.total;
+            let next_offset = if has_more {
+                offset.saturating_add(raw_count)
+            } else {
+                0
+            };
+            self.check_catalog_generation(generation)?;
             Ok(DiscoverShelfPage {
                 slug: def.slug.into(),
                 title: def.title.into(),
@@ -290,6 +315,7 @@ impl Client {
     }
 
     pub async fn similar_albums(&self, album_id: &str, limit: i32) -> Result<Vec<Album>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         let raw_id = album_id
             .trim()
@@ -299,6 +325,8 @@ impl Client {
             return Err(QobuzError::NotFound);
         }
         let limit = if limit <= 0 { 12 } else { limit.min(50) };
+        // Unlike artist similarity, /album/suggest takes a requested candidate
+        // count (including the radio fan-out budget), not a discography page.
         let lim_s = limit.to_string();
         #[derive(Deserialize)]
         struct AlbumsWrap {
@@ -318,19 +346,20 @@ impl Client {
             )
             .await?;
         let items = resp.albums.map(|w| w.items).unwrap_or_default();
-        let mut out = convert_discover_albums(&items);
+        let mut out = self.discover_albums(&items);
         out.truncate(limit as usize);
+        self.check_catalog_generation(generation)?;
         Ok(out)
     }
 
     pub async fn similar_artists(&self, artist_id: i64, limit: i32) -> Result<Vec<Artist>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         if artist_id <= 0 {
             return Err(QobuzError::NotFound);
         }
         let limit = if limit <= 0 { 12 } else { limit.min(50) };
         let aid_s = artist_id.to_string();
-        let lim_s = limit.to_string();
         #[derive(Deserialize)]
         struct ArtistsWrap {
             #[serde(default)]
@@ -344,16 +373,19 @@ impl Client {
         let resp: Resp = self
             .get_cached_json(
                 "/artist/getSimilarArtists",
-                &[("artist_id", &aid_s), ("limit", &lim_s)],
+                &[("artist_id", &aid_s), ("limit", "50")],
                 DISCOVER_SIMILAR_TTL,
             )
             .await?;
         let items = resp.artists.map(|w| w.items).unwrap_or_default();
-        Ok(items
+        let artists = items
             .into_iter()
-            .map(|qa| qa.to_artist())
+            .map(|qa| self.public_artist(qa.to_artist()))
             .filter(|a| a.id > 0 && !a.name.is_empty())
-            .collect())
+            .take(limit as usize)
+            .collect();
+        self.check_catalog_generation(generation)?;
+        Ok(artists)
     }
 
     /// Calls Qobuz's `POST /dynamic/suggest` radio/autoplay endpoint.
@@ -365,6 +397,7 @@ impl Client {
         listened_track_ids: &[i64],
         limit: i32,
     ) -> Result<Vec<Track>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         let valid_seeds: Vec<&DynamicSuggestSeed> = seeds
             .iter()
@@ -392,26 +425,30 @@ impl Client {
         };
         let resp: Resp = self.post_json("/dynamic/suggest", &body).await?;
         let items = resp.tracks.map(|t| t.items).unwrap_or_default();
-        Ok(items
+        let tracks = items
             .into_iter()
             .filter(|qt| qt.id > 0)
-            .map(|qt| qt.to_library_track(None))
-            .collect())
+            .map(|qt| self.public_track(qt.to_library_track(None)))
+            .collect();
+        self.check_catalog_generation(generation)?;
+        Ok(tracks)
     }
 
     /// Calls Qobuz's dedicated `GET /radio/artist?artist_id=<id>` endpoint (~25 tracks, single request).
     pub async fn radio_artist(&self, artist_id: i64) -> Result<Vec<Track>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         if artist_id <= 0 {
             return Err(QobuzError::NotFound);
         }
         let aid = artist_id.to_string();
-        self.fetch_radio_endpoint("/radio/artist", &[("artist_id", &aid)])
+        self.fetch_radio_endpoint(generation, "/radio/artist", &[("artist_id", &aid)])
             .await
     }
 
     /// Calls Qobuz's dedicated `GET /radio/album?album_id=<id>` endpoint (~30 tracks, single request).
     pub async fn radio_album(&self, album_id: &str) -> Result<Vec<Track>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         let raw_id = album_id
             .trim()
@@ -420,23 +457,25 @@ impl Client {
         if raw_id.is_empty() {
             return Err(QobuzError::NotFound);
         }
-        self.fetch_radio_endpoint("/radio/album", &[("album_id", raw_id)])
+        self.fetch_radio_endpoint(generation, "/radio/album", &[("album_id", raw_id)])
             .await
     }
 
     /// Calls Qobuz's dedicated `GET /radio/track?track_id=<id>` endpoint (~25-30 tracks, single request).
     pub async fn radio_track(&self, track_id: i64) -> Result<Vec<Track>> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         if track_id <= 0 {
             return Err(QobuzError::NotFound);
         }
         let tid = track_id.to_string();
-        self.fetch_radio_endpoint("/radio/track", &[("track_id", &tid)])
+        self.fetch_radio_endpoint(generation, "/radio/track", &[("track_id", &tid)])
             .await
     }
 
     async fn fetch_radio_endpoint(
         &self,
+        generation: u64,
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<Vec<Track>> {
@@ -454,11 +493,14 @@ impl Client {
             .get_cached_json(path, params, DISCOVER_FEED_TTL)
             .await?;
         let items = resp.tracks.map(|w| w.items).unwrap_or_default();
-        Ok(items
+        let tracks = items
             .into_iter()
             .filter(|t| t.id > 0)
             .map(QRadioTrack::into_library_track)
-            .collect())
+            .map(|track| self.public_track(track))
+            .collect();
+        self.check_catalog_generation(generation)?;
+        Ok(tracks)
     }
 }
 
@@ -861,7 +903,8 @@ mod tests {
                         "artists": {"items": [
                             {"id": 7, "name": " Seven "},
                             {"id": 0, "name": "Zero Id"},
-                            {"id": 8, "name": "   "}
+                            {"id": 8, "name": "   "},
+                            {"id": 9, "name": "Nine"}
                         ]}
                     }))
                 }),
@@ -886,7 +929,8 @@ mod tests {
         ));
 
         let artists = c.similar_artists(42, 500).await.unwrap();
-        assert_eq!(artists.len(), 1);
+        assert_eq!(artists.len(), 2);
+        assert_eq!(c.similar_artists(42, 1).await.unwrap().len(), 1);
         assert_eq!(artists[0].id, 7);
         assert_eq!(artists[0].name, "Seven");
         assert!(matches!(
@@ -894,6 +938,40 @@ mod tests {
             Err(QobuzError::NotFound)
         ));
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dynamic_suggest_drops_late_response_after_account_change() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let app = Router::new().route(
+            "/dynamic/suggest",
+            post(move || async move {
+                ready.notify_one();
+                gate.notified().await;
+                Json(serde_json::json!({"tracks":{"items":[{"id":1}]}}))
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+        let seeds = [DynamicSuggestSeed {
+            track_id: 1,
+            artist_id: 2,
+            genre_id: 3,
+            label_id: 4,
+        }];
+        let (_, result) = tokio::join!(
+            async {
+                started.notified().await;
+                c.logout();
+                release.notify_one();
+            },
+            c.dynamic_suggest(&seeds, &[], 1)
+        );
+        assert!(matches!(result, Err(QobuzError::Unauthenticated)));
         srv.abort();
     }
 

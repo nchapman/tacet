@@ -7,7 +7,7 @@ import type { Album, QueueSource } from "@/api/types";
 import { AlbumGrid, AlbumGridSkeleton } from "@/components/AlbumShelf";
 import { Button } from "@/components/ui/button";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
-import { QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
+import { DEFAULT_GC_TIME_MS, DEFAULT_STALE_TIME_MS, queryErrorMessage, queryKeys } from "@/lib/query";
 
 interface DiscoverShelfViewProps {
   discoverGenreIds: number[];
@@ -41,8 +41,8 @@ export const DiscoverShelfView = memo(function DiscoverShelfView({
       lastPage.hasMore && lastPage.nextOffset && lastPage.nextOffset > lastPage.offset
         ? lastPage.nextOffset
         : undefined,
-    staleTime: QOBUZ_SEARCH_STALE_TIME_MS,
-    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
     placeholderData: keepPreviousData,
     enabled: slug.length > 0,
   });

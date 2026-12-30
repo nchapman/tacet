@@ -1,5 +1,8 @@
+import { TacetClient } from "../api/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  accountScope,
+  verifyServerScope,
   bakedServer,
   canonicalServerKey,
   connectToServer,
@@ -15,6 +18,38 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("React server selection", () => {
+  it("also scopes a disconnected provider by its epoch when reported", () => {
+    const status = { configured: false, authenticated: false, cacheEpoch: "", maxFormatId: 27, maxQuality: "flac_24_192" as const };
+    expect(accountScope(status)).not.toBeNull();
+    expect(accountScope({ ...status, cacheEpoch: "a" })).not.toBe(accountScope({ ...status, cacheEpoch: "b" }));
+  });
+
+  it("checks compatibility before status and requires a configured epoch", async () => {
+    const info = { name: "tacet", apiVersion: 2, contractRevision: 2, serverId: "nas" };
+    const status = { configured: true, authenticated: true, cacheEpoch: "a" };
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...info, contractRevision: 3 }));
+    vi.stubGlobal("fetch", fetch);
+    const client = new TacetClient();
+    await expect(verifyServerScope(client)).rejects.toThrow("compatible");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    for (const serverId of [undefined, "", " "]) {
+      fetch.mockResolvedValueOnce(Response.json({ ...info, serverId }));
+      await expect(verifyServerScope(client)).rejects.toThrow("identity");
+    }
+    for (const cacheEpoch of [undefined, " ", 1]) {
+      fetch.mockResolvedValueOnce(Response.json(info)).mockResolvedValueOnce(Response.json({ ...status, cacheEpoch }));
+      await expect(verifyServerScope(client)).rejects.toThrow("epoch");
+    }
+    const scope = async (serverId: string, cacheEpoch: string) => {
+      fetch.mockResolvedValueOnce(Response.json({ ...info, serverId })).mockResolvedValueOnce(Response.json({ ...status, cacheEpoch }));
+      return (await verifyServerScope(client)).buster;
+    };
+    const buster = await scope("nas", "a");
+    expect(await scope("nas", "a")).toBe(buster);
+    expect(await scope("nas", "b")).not.toBe(buster);
+    expect(await scope("other", "a")).not.toBe(buster);
+  });
+
   it("uses relative URLs for hosted builds and prompts only for an unconfigured standalone build", () => {
     expect(bakedServer("production")).toBe("");
     expect(bakedServer("development")).toBe("");
@@ -27,14 +62,19 @@ describe("React server selection", () => {
   });
 
   it("probes the chosen server and resolves subsequent media against the same address", async () => {
-    const fetch = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 2 }));
+    const fetch = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2 }));
     vi.stubGlobal("fetch", fetch);
     const { client } = await connectToServer("http://nas.local:4320/", new AbortController().signal);
     expect(fetch.mock.calls[0][0]).toBe("http://nas.local:4320/api/v2/info");
     expect(client.resolveUrl("/media/art/cover")).toBe("http://nas.local:4320/media/art/cover");
   });
 
-  it.each([{ name: "other", apiVersion: 2 }, { name: "tacet", apiVersion: 1 }])("rejects unrelated or incompatible endpoints", async (info) => {
+  it.each([1, 3, undefined].map(contractRevision => ({ name: "tacet", apiVersion: 2, contractRevision })))("rejects contract revision %j", async info => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(info)));
+    await expect(connectToServer("http://nas", new AbortController().signal)).rejects.toThrow("compatible Tacet server");
+  });
+
+  it.each([{ name: "other", apiVersion: 2, contractRevision: 2 }, { name: "tacet", apiVersion: 1 }])("rejects unrelated or incompatible endpoints", async (info) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(info)));
     await expect(connectToServer("http://nas", new AbortController().signal)).rejects.toThrow("compatible Tacet server");
   });
@@ -83,7 +123,7 @@ describe("React server selection", () => {
     const fetchLocalOk = vi.fn().mockResolvedValue(
       Response.json({
         name: "tacet",
-        apiVersion: 2,
+        apiVersion: 2, contractRevision: 2,
         serverId: "srv-home",
         tailscaleUrl: "http://kamek.tail94dbe.ts.net:4320",
       }),
@@ -100,7 +140,7 @@ describe("React server selection", () => {
       .mockResolvedValueOnce(
         Response.json({
           name: "tacet",
-          apiVersion: 2,
+          apiVersion: 2, contractRevision: 2,
           serverId: "srv-office",
           tailscaleUrl: "http://office.tail94dbe.ts.net:4320",
         }),
@@ -108,7 +148,7 @@ describe("React server selection", () => {
       .mockResolvedValueOnce(
         Response.json({
           name: "tacet",
-          apiVersion: 2,
+          apiVersion: 2, contractRevision: 2,
           serverId: "srv-home",
           tailscaleUrl: "http://kamek.tail94dbe.ts.net:4320",
         }),
@@ -124,7 +164,7 @@ describe("React server selection", () => {
       .mockResolvedValueOnce(
         Response.json({
           name: "tacet",
-          apiVersion: 2,
+          apiVersion: 2, contractRevision: 2,
           serverId: "srv-office",
           tailscaleUrl: "http://office.tail94dbe.ts.net:4320",
         }),
@@ -138,8 +178,8 @@ describe("React server selection", () => {
     // Different Tacet server on office LAN with no tailscaleUrl -> cross-check serverId rejects office LAN
     const fetchDifferentId = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, serverId: "srv-office" }))
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, serverId: "srv-home" }));
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2, serverId: "srv-office" }))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2, serverId: "srv-home" }));
     vi.stubGlobal("fetch", fetchDifferentId);
     expect(
       await probeReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
@@ -161,7 +201,7 @@ describe("React server selection", () => {
     const fetchFallback = vi
       .fn()
       .mockRejectedValueOnce(new Error("timeout"))
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2 }));
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2 }));
     vi.stubGlobal("fetch", fetchFallback);
     expect(
       await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
@@ -171,8 +211,8 @@ describe("React server selection", () => {
     // Primary returns an unrelated service on a different LAN -> falls back to Tailscale
     const fetchForeignLan = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ name: "other-app", apiVersion: 2 }))
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2 }));
+      .mockResolvedValueOnce(Response.json({ name: "other-app", apiVersion: 2, contractRevision: 2 }))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2 }));
     vi.stubGlobal("fetch", fetchForeignLan);
     expect(
       await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),

@@ -13,6 +13,7 @@ import {
 import { useUnifiedSearch } from "@/components/search/useUnifiedSearch";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { cn } from "@/lib/utils";
+import { PUBLIC_PLAYLIST_PREFIX } from "@/routes";
 
 interface SearchViewProps {
   query: string;
@@ -326,11 +327,11 @@ export function SearchView({
                           {dedupedQobuz.playlists.map((pl) => (
                             <PlaylistResultCard
                               key={pl.playlistId}
-                              playlistId={`qobuz:${pl.playlistId}`}
+                              playlistId={`${PUBLIC_PLAYLIST_PREFIX}${pl.playlistId}`}
                               name={pl.name}
                               subtitle={`${fmtCount(pl.trackCount)} ${pl.trackCount === 1 ? "song" : "songs"}`}
                               artworkUrl={pl.artworkUrl}
-                              onClick={() => onOpenPlaylist(`qobuz:${pl.playlistId}`)}
+                              onClick={() => onOpenPlaylist(`${PUBLIC_PLAYLIST_PREFIX}${pl.playlistId}`)}
                             />
                           ))}
                         </div>

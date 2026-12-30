@@ -3,15 +3,12 @@ import { TacetAPIError, tacetClient } from "@/api/client";
 import type { Album, QobuzArtistDetail } from "@/api/types";
 import { createHoverIntent, type HoverIntentHandlers } from "@/lib/hoverIntent";
 import {
+  queryClient,
   DEFAULT_GC_TIME_MS,
   DEFAULT_STALE_TIME_MS,
-  QOBUZ_ALBUM_GC_TIME_MS,
-  QOBUZ_ALBUM_STALE_TIME_MS,
-  QOBUZ_ARTIST_GC_TIME_MS,
-  QOBUZ_ARTIST_STALE_TIME_MS,
-  queryClient,
   queryKeys,
 } from "@/lib/query";
+import { PUBLIC_PLAYLIST_PREFIX, publicPlaylistId } from "@/routes";
 
 let qobuzConnectedFlag = false;
 
@@ -43,9 +40,8 @@ export function albumDetailQueryOptions(albumId: string, { qobuzConnected, hint 
     queryKey: queryKeys.album(albumId),
     queryFn: ({ signal }: { signal: AbortSignal }): Promise<Album> => {
       if (!albumId) return Promise.reject(new Error("Missing album id"));
-      // Always fetch Qobuz albums via qobuzAlbum when connected (served from Go catalogCache
-      // with live SQLite inLibrary/versions/playCount overlay) so partial 1-track SQLite albums
-      // never hide the rest of the album's tracklist.
+      // The server overlays live library membership on catalog detail so a partial
+      // one-track library album never hides the rest of the tracklist.
       if (isOutOfLibraryQobuz || (isQobuzAlbum && qobuzConnected)) {
         return tacetClient.qobuzAlbum(albumId, { signal }).catch((err) => {
           if (err instanceof TacetAPIError && err.status === 404 && !isOutOfLibraryQobuz) {
@@ -61,8 +57,8 @@ export function albumDetailQueryOptions(albumId: string, { qobuzConnected, hint 
         throw err;
       });
     },
-    staleTime: isQobuzAlbum ? QOBUZ_ALBUM_STALE_TIME_MS : 60_000,
-    gcTime: isQobuzAlbum ? QOBUZ_ALBUM_GC_TIME_MS : DEFAULT_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
   };
 }
 
@@ -102,8 +98,8 @@ export function qobuzArtistQueryOptions(target: { id: number } | { name: string 
         throw err;
       }
     },
-    staleTime: QOBUZ_ARTIST_STALE_TIME_MS,
-    gcTime: QOBUZ_ARTIST_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
   };
 }
 
@@ -146,11 +142,10 @@ export function playlistDetailQueryOptions(playlistId: string) {
 /** Shared query options for public Qobuz playlist detail (see RemotePlaylistView). */
 export function qobuzPlaylistQueryOptions(remoteId: number) {
   return {
-    queryKey: ["qobuz", "playlist", remoteId] as const,
+    queryKey: queryKeys.qobuz.playlist(remoteId),
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       tacetClient.qobuzPlaylist(remoteId, { signal }),
-    // Public playlists can change upstream; keep the historical 5-minute window.
-    staleTime: 5 * 60_000,
+    staleTime: DEFAULT_STALE_TIME_MS,
     gcTime: DEFAULT_GC_TIME_MS,
   };
 }
@@ -159,10 +154,10 @@ export function prefetchPlaylist(playlistId: string): void {
   if (isSaveDataEnabled()) return;
   const trimmed = playlistId.trim();
   if (!trimmed) return;
-  if (trimmed.startsWith("qobuz:")) {
+  if (trimmed.startsWith(PUBLIC_PLAYLIST_PREFIX)) {
     if (!qobuzConnectedFlag) return;
-    const remoteId = Number(trimmed.slice("qobuz:".length));
-    if (!Number.isFinite(remoteId) || remoteId <= 0) return;
+    const remoteId = publicPlaylistId(playlistId);
+    if (remoteId === null) return;
     void queryClient.prefetchQuery(qobuzPlaylistQueryOptions(remoteId));
     return;
   }
@@ -170,11 +165,10 @@ export function prefetchPlaylist(playlistId: string): void {
 }
 
 export function usePlaylistHoverPrefetch(playlistId?: string | null): HoverIntentHandlers {
-  const trimmed = playlistId?.trim() ?? "";
   const handlers = useMemo(() => {
-    if (!trimmed) return NOOP_HANDLERS;
-    return createHoverIntent(() => prefetchPlaylist(trimmed));
-  }, [trimmed]);
+    if (!playlistId?.trim()) return NOOP_HANDLERS;
+    return createHoverIntent(() => prefetchPlaylist(playlistId));
+  }, [playlistId]);
 
   useEffect(() => () => handlers.onMouseLeave(), [handlers]);
 
@@ -226,7 +220,6 @@ export function mixDetailQueryOptions(mixId: string) {
   return {
     queryKey: queryKeys.mixes.detail(mixId),
     queryFn: ({ signal }: { signal: AbortSignal }) => tacetClient.getMix(mixId, { signal }),
-    staleTime: 60 * 60_000,
   };
 }
 

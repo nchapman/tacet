@@ -310,6 +310,28 @@ describe("AmbientBackdrop", () => {
     expect(meshLayers()[0].style.backgroundImage).toContain("rgb(42, 98, 128)");
   });
 
+  it("keys the ambient palette by revision and ignores late extraction of the old portrait", async () => {
+    const images: HTMLImageElement[] = [];
+    vi.stubGlobal("Image", class {
+      constructor() {
+        const image = document.createElement("img");
+        images.push(image);
+        return image;
+      }
+    });
+    stubCanvas();
+    await render(<AmbientBackdrop artworkUrl="/media/art/qobuz/portrait?v=1" />);
+    await render(<AmbientBackdrop artworkUrl="/media/art/qobuz/portrait?v=2" />);
+    expect(images.map(img => img.getAttribute("src"))).toEqual([
+      "/media/art/qobuz/portrait?v=1&w=400", "/media/art/qobuz/portrait?v=2&w=400",
+    ]);
+    await act(() => images[1].dispatchEvent(new Event("load")));
+    await act(() => images[0].dispatchEvent(new Event("error")));
+    await settleCrossfade();
+    expect(getCachedUltraBlurPalette("/media/art/qobuz/portrait?v=2&w=400")).toBeTruthy();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
   it("crossfades between cached palettes when the artwork changes", async () => {
     stubImage("load");
     stubCanvas();

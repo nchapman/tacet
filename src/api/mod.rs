@@ -1,3 +1,4 @@
+mod artwork;
 pub mod errors;
 pub mod handlers_groups;
 mod handlers_home;
@@ -114,6 +115,9 @@ impl AppState {
         );
 
         let media = MediaHandler::new(Arc::clone(&catalog), qobuz.clone());
+        if let Some(client) = &qobuz {
+            client.attach_artwork(&media);
+        }
 
         let mgr_lib = Arc::clone(&manager);
         catalog.set_on_change(Arc::new(move |status| {
@@ -131,7 +135,18 @@ impl AppState {
 
         let mut sid_bytes = [0u8; 8];
         rand::fill(&mut sid_bytes);
-        let server_id = hex::encode(sid_bytes);
+        let server_id = catalog
+            .get_pref("server.id")
+            .ok()
+            .flatten()
+            .filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_else(|| {
+                let id = hex::encode(sid_bytes);
+                if let Err(error) = catalog.set_pref("server.id", &id) {
+                    tracing::warn!(%error, "server identity is not persistent");
+                }
+                id
+            });
         let hostname = crate::advertise::system_hostname();
 
         let groups = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
@@ -377,6 +392,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .route("/api/health", get(health))
         .route("/api/v2/info", get(info))
+        .route("/api/v2/diagnostics/cache", get(cache_diagnostics))
         .route("/api/v2/home", get(handlers_home::home))
         .route("/api/v2/openapi.yaml", get(openapi_yaml))
         .route("/api/v2/settings", get(get_settings).patch(patch_settings))
@@ -428,7 +444,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/media/radio/{stationId}",
             get(radio_catalog::media_radio).head(radio_catalog::media_radio),
         )
-        .route("/media/art/remote", get(media_remote_art))
+        .route("/media/art/qobuz/{id}", get(media_qobuz_art))
         .route("/media/art/{id}", get(media_art))
         // UPnP GENA NOTIFY endpoint
         .route("/upnp/event/{token}", any(upnp_gena_notify))
@@ -803,6 +819,7 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "name": "tacet",
         "version": SERVER_VERSION,
         "apiVersion": 2,
+        "contractRevision": 2,
         "hostname": st.hostname,
         "serverId": st.server_id,
         "capabilities": {
@@ -822,6 +839,47 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         payload["tailscaleUrl"] = serde_json::Value::String(ts_url);
     }
     Json(payload)
+}
+
+async fn cache_diagnostics(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    if !peer_is_local(peer.ip(), &headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "HOST_ONLY",
+            "cache diagnostics require a local connection",
+            false,
+        ));
+    }
+    let kv = st.cache.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let kv = kv.map(|cache| {
+            let stats = cache.stats();
+            serde_json::json!({
+                "persistent": cache.is_persistent(),
+                "items": stats.items, "bytes": stats.bytes, "maxBytes": stats.max_bytes,
+                "hits": stats.hits, "misses": stats.misses
+            })
+        });
+        serde_json::json!({
+            "kv": kv,
+            "qobuz": st.qobuz.as_ref().map(|q| q.metadata_cache_stats()),
+            "artwork": st.media.artwork_cache_stats()
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DIAGNOSTICS_FAILED",
+            "cache diagnostics unavailable",
+            true,
+        )
+    })?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
 async fn openapi_yaml() -> Response {
@@ -962,12 +1020,13 @@ async fn media_art(
     st.media.serve_art(&id, &q, &headers).await
 }
 
-async fn media_remote_art(
+async fn media_qobuz_art(
     State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    st.media.serve_remote_art(&q, &headers).await
+    st.media.serve_qobuz_art(&id, &q, &headers).await
 }
 
 async fn upnp_gena_notify(
@@ -1168,6 +1227,33 @@ async fn zone_visibility_guard(
     }
 }
 
+async fn api_response(st: &AppState, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let albums = path == "/api/v2/library/albums";
+    let project = req.method() != Method::HEAD
+        && (!path.starts_with("/api/v2/radio/") || path == "/api/v2/radio/preview");
+    let condition = req.headers().get(header::IF_NONE_MATCH).cloned();
+    let mut resp = errors::normalize_error(next.run(req).await);
+    if resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"))
+    {
+        if project
+            && matches!(
+                resp.status(),
+                StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
+            )
+        {
+            resp = artwork::response(st.manager.clone(), resp, albums, condition).await;
+        }
+        resp.headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("private, no-cache"));
+    }
+    resp
+}
+
 async fn cors_and_csrf_middleware(
     State(st): State<Arc<AppState>>,
     req: Request,
@@ -1241,7 +1327,7 @@ async fn cors_and_csrf_middleware(
         .into_response();
     }
 
-    let mut resp = errors::normalize_error(next.run(req).await);
+    let mut resp = api_response(&st, req, next).await;
     resp.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Origin"));
     if allowed && let Ok(hv) = HeaderValue::from_str(&origin) {

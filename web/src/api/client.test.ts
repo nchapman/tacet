@@ -54,6 +54,19 @@ describe("TacetClient v2", () => {
     expect(client.resolveUrl("")).toBe("");
   });
 
+  it("passes public playlist revisions through replace, append and import", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({}));
+    const client = new TacetClient({ fetchImpl });
+    const snapshot = { playlistId: 42, snapshotRevision: "opaque" };
+    const source = { type: "qobuzPlaylist", ...snapshot } as const;
+    await client.zone("room").play(source, 3);
+    await client.zone("room").addItems(source);
+    await client.importQobuzPlaylist(42, "opaque");
+    expect(fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { source, startIndex: 3 }, { source, position: "end", autoplay: true }, snapshot,
+    ]);
+  });
+
   it("uses zone facade routes and discriminated QueueSource payloads", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
       new Response(JSON.stringify({ zoneId: "uuid:wiim", revision: 2 }), {

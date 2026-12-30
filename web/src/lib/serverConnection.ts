@@ -1,5 +1,6 @@
 import { TacetClient } from "../api/client";
-import type { ServerInfo } from "../api/types";
+import { QUERY_PERSIST_BUSTER } from "./query";
+import type { QobuzStatus, ServerInfo } from "../api/types";
 
 /** Empty string means use relative URLs; null means ask the user. */
 export function bakedServer(mode: string, configuredUrl?: string): string | null {
@@ -56,7 +57,28 @@ export function normalizeTailscaleUrl(input?: string | null): string | null {
 }
 
 function isCompatibleInfo(info: ServerInfo | null | undefined): info is ServerInfo {
-  return info?.name === "tacet" && info.apiVersion === 2;
+  return info?.name === "tacet" && info.apiVersion === 2 && info.contractRevision === 2;
+}
+
+/** Even a signed-out configured provider must prove its namespace. */
+export function accountScope(status: QobuzStatus): string | null {
+  if (typeof status?.configured !== "boolean" || typeof status.authenticated !== "boolean") return null;
+  if (typeof status.cacheEpoch === "string" && status.cacheEpoch.trim()) {
+    return JSON.stringify([status.configured, status.authenticated, status.cacheEpoch]);
+  }
+  return !status.configured && !status.authenticated ? "unconfigured" : null;
+}
+
+/** Called before mounting even the hosted app: hydration must never race verification. */
+export async function verifyServerScope(client: TacetClient) {
+  const info = await client.info({ timeoutMs: 5000 });
+  if (!isCompatibleInfo(info)) throw new Error("Incompatible Tacet server. API v2 contract revision 2 required.");
+  if (typeof info.serverId !== "string" || !info.serverId.trim()) throw new Error("Cannot verify Tacet server identity.");
+  const account = accountScope(await client.qobuzStatus({ timeoutMs: 5000 }));
+  if (!account) throw new Error("Cannot verify Qobuz cache epoch.");
+  const serverId = info.serverId;
+  const buster = JSON.stringify([QUERY_PERSIST_BUSTER, serverId, account]);
+  return { serverId, account, buster };
 }
 
 export async function probeServerInfo(
@@ -77,7 +99,7 @@ export async function connectToServer(input: string, signal: AbortSignal) {
   const client = new TacetClient({ baseUrl });
   const info = await client.info({ signal, timeoutMs: 5000 });
   if (!isCompatibleInfo(info)) {
-    throw new Error("This address did not return a compatible Tacet server (API v2).");
+    throw new Error("This address did not return a compatible Tacet server (API v2, contract revision 2).");
   }
   const tailscaleUrl = normalizeTailscaleUrl(info.tailscaleUrl);
   return { baseUrl, tailscaleUrl: tailscaleUrl && tailscaleUrl !== baseUrl ? tailscaleUrl : null, client };

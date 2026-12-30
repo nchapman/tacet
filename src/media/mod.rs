@@ -1,4 +1,5 @@
 pub mod art;
+mod qobuz_art;
 mod radio_input;
 mod radio_relay;
 pub mod server;

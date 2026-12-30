@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use crate::library::Catalog;
 use crate::qobuz::Client as QobuzClient;
@@ -28,8 +27,6 @@ use super::transcode::{
 };
 use super::transcode_cache::TranscodeCache;
 
-const MAX_REMOTE_ART_BYTES: usize = 10 << 20;
-
 pub struct MediaHandler {
     catalog: Arc<Catalog>,
     qobuz: Option<Arc<QobuzClient>>,
@@ -37,7 +34,6 @@ pub struct MediaHandler {
     transcode_cache: Mutex<Option<Arc<TranscodeCache>>>,
     probe_cache: Mutex<Vec<(String, crate::library::AudioProps)>>,
     relay_http: reqwest::Client,
-    remote_art_http: reqwest::Client,
     prewarm_cancel: Mutex<Option<CancellationToken>>,
 }
 
@@ -80,25 +76,6 @@ impl MediaHandler {
             .build()
             .expect("build media relay reqwest client");
 
-        let remote_art_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 3 {
-                    return attempt.error("too many remote art redirects");
-                }
-                if attempt.url().scheme() != "https" {
-                    return attempt.error("refusing non-HTTPS remote art redirect");
-                }
-                let host = attempt.url().host_str().unwrap_or("");
-                if !is_allowed_remote_art_host(host) {
-                    return attempt.error("refusing remote art redirect off allowlisted host");
-                }
-                attempt.follow()
-            }))
-            .build()
-            .expect("build remote art reqwest client");
-
         Arc::new(Self {
             catalog,
             qobuz,
@@ -106,7 +83,6 @@ impl MediaHandler {
             transcode_cache: Mutex::new(None),
             probe_cache: Mutex::new(Vec::new()),
             relay_http,
-            remote_art_http,
             prewarm_cancel: Mutex::new(None),
         })
     }
@@ -514,91 +490,43 @@ impl MediaHandler {
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
 
-    /// Serves `/media/art/remote?url=...&w=...` for allowlisted remote artwork hosts (`*.qobuz.com`).
-    pub async fn serve_remote_art(
+    /// Resolve an existing opaque reference without accepting a replacement URL.
+    pub(crate) fn current_qobuz_art(&self, id: &str) -> Option<String> {
+        self.art.get().service.as_ref()?.current(id)
+    }
+
+    /// Only call with public descriptors from verified Qobuz responses, never
+    /// with a playlist submission, arbitrary legacy row or HTTP parameter.
+    pub(crate) fn register_qobuz_art(&self, url: &str) -> Option<String> {
+        self.art.get().service.as_ref()?.register(url)
+    }
+
+    pub fn artwork_cache_stats(&self) -> serde_json::Value {
+        self.art
+            .get()
+            .service
+            .as_ref()
+            .map(|s| s.stats())
+            .unwrap_or_else(|| serde_json::json!({"persistent":false}))
+    }
+
+    pub async fn serve_qobuz_art(
         &self,
+        id: &str,
         query: &HashMap<String, String>,
         headers: &HeaderMap,
     ) -> Response {
-        let Some(raw_url) = query.get("url").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-            return (StatusCode::BAD_REQUEST, "missing url").into_response();
-        };
-        let Ok(parsed) = Url::parse(raw_url) else {
-            return (StatusCode::BAD_REQUEST, "invalid url").into_response();
-        };
-        if parsed.scheme() != "https"
-            || !is_allowed_remote_art_host(parsed.host_str().unwrap_or(""))
-        {
-            return (StatusCode::FORBIDDEN, "remote art host not allowed").into_response();
-        }
-
-        let bucket = parse_art_bucket(query.get("w").map(String::as_str));
-        let accept = headers
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let fmt = if accepts_webp(accept) {
-            ART_FORMAT_WEBP
-        } else {
-            ART_FORMAT_JPEG
-        };
-        let key = hash_art_key(raw_url);
         let art = self.art.get();
-
-        // Check cache first
-        if let Some((bytes, mime)) = art.get_or_build(&key, bucket, fmt, || None) {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::CACHE_CONTROL, "public, max-age=604800")
-                .header(header::VARY, "Accept")
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-
-        let mut resp = match self.remote_art_http.get(parsed.as_str()).send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => return StatusCode::BAD_GATEWAY.into_response(),
+        let Some(service) = &art.service else {
+            return StatusCode::NOT_FOUND.into_response();
         };
-        if let Some(cl) = resp.content_length()
-            && cl as usize > MAX_REMOTE_ART_BYTES
-        {
-            return StatusCode::BAD_GATEWAY.into_response();
-        }
-        let mut raw_bytes = Vec::new();
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if raw_bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_ART_BYTES {
-                        return StatusCode::BAD_GATEWAY.into_response();
-                    }
-                    raw_bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-            }
-        }
-        if raw_bytes.is_empty() {
-            return StatusCode::BAD_GATEWAY.into_response();
-        }
-        let raw_vec = raw_bytes.to_vec();
-        let res = tokio::task::spawn_blocking(move || {
-            art.get_or_build(&key, bucket, fmt, || Some((raw_vec, "image/jpeg".into())))
-        })
-        .await
-        .ok()
-        .flatten();
-
-        let Some((bytes, mime)) = res else {
-            return StatusCode::BAD_GATEWAY.into_response();
-        };
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime)
-            .header(header::CACHE_CONTROL, "public, max-age=604800")
-            .header(header::VARY, "Accept")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        service
+            .serve(
+                id,
+                parse_art_bucket(query.get("w").map(String::as_str)),
+                headers,
+            )
+            .await
     }
 }
 
@@ -943,8 +871,7 @@ fn strip_ext(raw: &str) -> &str {
 }
 
 pub fn is_allowed_remote_art_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    h == "static.qobuz.com" || h.ends_with(".qobuz.com")
+    host.eq_ignore_ascii_case("static.qobuz.com")
 }
 
 fn is_private_or_loopback(ip: IpAddr) -> bool {

@@ -1,27 +1,53 @@
+// @vitest-environment jsdom
+import { focusManager, QueryObserver } from "@tanstack/react-query";
 import {
   persistQueryClientRestore,
   persistQueryClientSave,
   type AsyncStorage,
 } from "@tanstack/react-query-persist-client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TacetAPIError } from "@/api/client";
 import {
-  DEFAULT_GC_TIME_MS,
-  QOBUZ_ALBUM_GC_TIME_MS,
-  QOBUZ_ARTIST_GC_TIME_MS,
-  QOBUZ_SEARCH_GC_TIME_MS,
   QUERY_PERSIST_STORAGE_KEY,
   QUERY_PERSIST_MAX_AGE_MS,
   createQueryClient,
   createQueryPersister,
   invalidateLibraryQueries,
   invalidateQobuzLogout,
+  DEFAULT_GC_TIME_MS,
   queryKeys,
   queryPersistOptions,
   shouldRetryQuery,
 } from "./query";
 
 describe("query config and helpers", () => {
+  it("revalidates visible data on foreground and every five minutes, not while hidden", async () => {
+    vi.useFakeTimers();
+    const client = createQueryClient();
+    client.mount();
+    const fetch = vi.fn(async () => ({ favorite: true }));
+    const queryKey = queryKeys.album("qobuz:123");
+    client.setQueryData(queryKey, { favorite: false });
+    const unsubscribe = new QueryObserver(client, { queryKey, queryFn: fetch }).subscribe(() => {});
+    try {
+      focusManager.setFocused(false);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(fetch).not.toHaveBeenCalled();
+      focusManager.setFocused(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(client.getQueryData(queryKey)).toEqual({ favorite: true });
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      client.unmount();
+      client.clear();
+      focusManager.setFocused(undefined);
+      vi.useRealTimers();
+    }
+  });
+
   it("respects TacetAPIError.retryable and retries transient errors once", () => {
     expect(
       shouldRetryQuery(0, new TacetAPIError(404, { code: "not_found", message: "not found", retryable: false })),
@@ -37,6 +63,23 @@ describe("query config and helpers", () => {
     ).toBe(true);
     expect(shouldRetryQuery(0, new Error("network down"))).toBe(true);
     expect(shouldRetryQuery(1, new Error("network down"))).toBe(false);
+  });
+
+  it("does not join a first overlay read that predates a library invalidation", async () => {
+    const client = createQueryClient();
+    const queryKey = queryKeys.album("qobuz:123");
+    let release!: (data: { favorite: boolean }) => void;
+    const queryFn = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockResolvedValue({ favorite: true });
+    const unsubscribe = new QueryObserver(client, { queryKey, queryFn }).subscribe(() => {});
+    try {
+      invalidateLibraryQueries(client);
+      release({ favorite: false });
+      await vi.waitFor(() => expect(client.getQueryData(queryKey)).toEqual({ favorite: true }));
+    } finally {
+      unsubscribe();
+      client.clear();
+    }
   });
 
   it("invalidates library, album, and qobuz queries on library ETag change", () => {
@@ -83,9 +126,6 @@ describe("query config and helpers", () => {
 
   it("keeps gcTime >= persist maxAge across all query presets", () => {
     expect(DEFAULT_GC_TIME_MS).toBeGreaterThanOrEqual(QUERY_PERSIST_MAX_AGE_MS);
-    expect(QOBUZ_ARTIST_GC_TIME_MS).toBeGreaterThanOrEqual(QUERY_PERSIST_MAX_AGE_MS);
-    expect(QOBUZ_ALBUM_GC_TIME_MS).toBeGreaterThanOrEqual(QUERY_PERSIST_MAX_AGE_MS);
-    expect(QOBUZ_SEARCH_GC_TIME_MS).toBeGreaterThanOrEqual(QUERY_PERSIST_MAX_AGE_MS);
   });
 
   function memoryCache() {

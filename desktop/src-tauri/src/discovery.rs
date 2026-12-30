@@ -85,6 +85,7 @@ struct ProbeServerInfo {
     name: String,
     version: String,
     api_version: u32,
+    contract_revision: u32,
     #[serde(default)]
     hostname: Option<String>,
     #[serde(default)]
@@ -513,7 +514,7 @@ fn parse_probe_server_info(body: &[u8]) -> Option<ProbeServerInfo> {
         return None;
     }
     let mut info: ProbeServerInfo = serde_json::from_slice(body).ok()?;
-    if info.name != "tacet" || info.api_version != 2 {
+    if info.name != "tacet" || info.api_version != 2 || info.contract_revision != 2 {
         return None;
     }
     info.version = clean_bounded_text(&info.version, MAX_VERSION_CHARS).unwrap_or_default();
@@ -722,9 +723,14 @@ mod tests {
         let old = br#"{"name":"tacet","version":"0.19.0","apiVersion":1}"#;
         assert!(parse_probe_server_info(old).is_none());
 
+        for revision in ["", r#","contractRevision":1"#, r#","contractRevision":3"#] {
+            let body = format!(r#"{{"name":"tacet","version":"1","apiVersion":2{revision}}}"#);
+            assert!(parse_probe_server_info(body.as_bytes()).is_none());
+        }
+
         let long_version = "9".repeat(120);
         let payload = format!(
-            r#"{{"name":"tacet","version":"{long_version}\u0007\u202E","apiVersion":2,"hostname":"nas\u0000\u202E.local","serverId":"abc\n123","tailscaleUrl":"https://nas.tail94dbe.ts.net/"}}"#
+            r#"{{"name":"tacet","version":"{long_version}\u0007\u202E","apiVersion":2,"contractRevision":2,"hostname":"nas\u0000\u202E.local","serverId":"abc\n123","tailscaleUrl":"https://nas.tail94dbe.ts.net/"}}"#
         );
         let info = parse_probe_server_info(payload.as_bytes()).expect("valid info");
         assert_eq!(info.version.len(), MAX_VERSION_CHARS);
@@ -735,25 +741,25 @@ mod tests {
             Some("https://nas.tail94dbe.ts.net")
         );
 
-        let bad_ts = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"tailscaleUrl":"javascript:alert(1)"}"#;
+        let bad_ts = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"contractRevision":2,"tailscaleUrl":"javascript:alert(1)"}"#;
         let info = parse_probe_server_info(bad_ts).expect("valid info");
         assert_eq!(info.tailscale_url, None);
 
         // Non-Tailscale hosts and non-root paths must be rejected so untrusted LAN
         // servers cannot spoof arbitrary URLs as Tailscale cards.
-        let evil_host = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"tailscaleUrl":"https://evil.example.com"}"#;
+        let evil_host = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"contractRevision":2,"tailscaleUrl":"https://evil.example.com"}"#;
         assert_eq!(
             parse_probe_server_info(evil_host).unwrap().tailscale_url,
             None
         );
 
-        let with_path = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"tailscaleUrl":"https://nas.tail94dbe.ts.net/extra"}"#;
+        let with_path = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"contractRevision":2,"tailscaleUrl":"https://nas.tail94dbe.ts.net/extra"}"#;
         assert_eq!(
             parse_probe_server_info(with_path).unwrap().tailscale_url,
             None
         );
 
-        let cgnat_ip = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"tailscaleUrl":"http://100.88.10.5:4320/"}"#;
+        let cgnat_ip = br#"{"name":"tacet","version":"0.11.0","apiVersion":2,"contractRevision":2,"tailscaleUrl":"http://100.88.10.5:4320/"}"#;
         assert_eq!(
             parse_probe_server_info(cgnat_ip)
                 .unwrap()

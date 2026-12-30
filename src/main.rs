@@ -115,8 +115,11 @@ fn open_library_and_cache(
     let cache_dir = data_dir.join("cache");
     let _ = std::fs::create_dir_all(&cache_dir);
     let cache_db = cache_dir.join("cache.db");
-    let app_cache = Cache::open(&cache_db.to_string_lossy(), CacheOptions::default())
-        .or_else(|_| Cache::open(":memory:", CacheOptions::default()))?;
+    let app_cache =
+        Cache::open(&cache_db.to_string_lossy(), CacheOptions::default()).or_else(|err| {
+            tracing::warn!(%err, "persistent metadata cache unavailable; using memory only");
+            Cache::open(":memory:", CacheOptions::default())
+        })?;
     Ok(LibraryStore {
         catalog,
         cache: app_cache,
@@ -384,9 +387,11 @@ async fn try_env_qobuz_login(catalog: &Catalog, qobuz: &QobuzClient) {
     if email.trim().is_empty() || password.is_empty() {
         return;
     }
-    match qobuz.login(&email, &password).await {
+    match qobuz
+        .login_library_session(catalog, &email, &password)
+        .await
+    {
         Ok(st) => {
-            let _ = catalog.set_provider_credentials(SOURCE_QOBUZ, &qobuz.export_credentials());
             tracing::info!(user = %st.user_name, "logged in to Qobuz via env credentials");
         }
         Err(e) => tracing::warn!(error = %e, "Qobuz env login failed"),

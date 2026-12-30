@@ -101,7 +101,7 @@ impl Client {
                 .ok_or_else(|| QobuzError::Other("missing favorite tracks".into()))?;
             let count = wrap.items.len() as i32;
             for qt in wrap.items {
-                let tr = qt.to_library_track(None);
+                let tr = self.public_track(qt.to_library_track(None));
                 fav_tracks.push(tr);
             }
             if page_complete(count, fav_tracks.len() as i32, wrap.total)? {
@@ -110,7 +110,7 @@ impl Client {
             offset += PAGE_SIZE;
         }
 
-        let albums = self.hydrate_favorite_albums(fav_albums).await?;
+        let albums = self.hydrate_favorite_albums(generation, fav_albums).await?;
         self.cache_session_tracks(generation, &fav_tracks)?;
 
         Ok(RemoteCollection {
@@ -119,23 +119,28 @@ impl Client {
         })
     }
 
-    async fn hydrate_favorite_albums(&self, fav_albums: Vec<QAlbum>) -> Result<Vec<Album>> {
+    async fn hydrate_favorite_albums(
+        &self,
+        generation: u64,
+        fav_albums: Vec<QAlbum>,
+    ) -> Result<Vec<Album>> {
         use futures_util::stream::{self, StreamExt};
 
         let mut indexed: Vec<(usize, Album)> = Vec::with_capacity(fav_albums.len());
         let mut futs = stream::iter(fav_albums.into_iter().enumerate().map(|(idx, qa)| async move {
-            match self.get_album(&qa.id).await {
+            self.check_catalog_generation(generation)?;
+            match self.read_album(&qa.id, true).await {
                 Ok(full) => Ok((idx, full)),
                 Err(QobuzError::NotFound) => {
                     tracing::warn!(album_id = %qa.id, "qobuz favorites sync: album not found; marking unavailable");
-                    let mut summary = qa.to_library_album(false);
+                    let mut summary = self.public_album(qa.to_library_album(false));
                     summary.available = false;
                     Ok((idx, summary))
                 }
                 Err(e @ (QobuzError::Unauthenticated | QobuzError::RateLimited)) => Err(e),
                 Err(e) => {
                     tracing::warn!(album_id = %qa.id, error = %e, "qobuz favorites sync: album detail fetch failed; using summary");
-                    Ok((idx, qa.to_library_album(true)))
+                    Ok((idx, self.public_album(qa.to_library_album(true))))
                 }
             }
         }))
@@ -189,6 +194,7 @@ impl Client {
         artist_names: Vec<String>,
         local_albums: Vec<AlbumLookup>,
     ) {
+        let generation = self.auth_gen();
         if !self.is_connected() || (artist_names.is_empty() && local_albums.is_empty()) {
             return;
         }
@@ -207,9 +213,16 @@ impl Client {
             let start = std::time::Instant::now();
             let mut warmed_artists = 0usize;
             let mut warmed_albums = 0usize;
+            let stop = || {
+                cancel.is_cancelled()
+                    || client.check_catalog_generation(generation).is_err()
+                    || !client.is_connected()
+                    || client.is_rate_limited()
+                    || client.req_sem.available_permits() == 0
+            };
             let mut seen_a = HashSet::new();
             for name in artist_names.into_iter().take(250) {
-                if cancel.is_cancelled() || !client.is_connected() {
+                if stop() {
                     return;
                 }
                 let key = norm_match_key(&name);
@@ -220,20 +233,14 @@ impl Client {
                     if id == 0 {
                         continue;
                     }
-                    let aid_s = id.to_string();
                     if client.has_cached_json(
                         "/artist/get",
-                        &[
-                            ("artist_id", aid_s.as_str()),
-                            ("extra", "albums"),
-                            ("limit", "50"),
-                            ("offset", "0"),
-                        ],
+                        &super::catalog::artist_album_params(&id.to_string()),
                     ) {
                         continue;
                     }
                 }
-                match client.get_artist_by_name(&name, 50).await {
+                match super::metadata::prewarm(client.get_artist_by_name(&name, 200)).await {
                     Ok(_) => warmed_artists += 1,
                     Err(QobuzError::RateLimited) => {
                         tracing::info!(
@@ -247,7 +254,7 @@ impl Client {
             }
             let mut seen_alb = HashSet::new();
             for a in local_albums.into_iter().take(250) {
-                if cancel.is_cancelled() || !client.is_connected() {
+                if stop() {
                     return;
                 }
                 let key = format!("{}|{}", norm_match_key(&a.artist), norm_match_key(&a.title));
@@ -265,7 +272,7 @@ impl Client {
                         continue;
                     }
                 }
-                match client.match_album(&a.artist, &a.title).await {
+                match super::metadata::prewarm(client.match_album(&a.artist, &a.title)).await {
                     Ok(_) => warmed_albums += 1,
                     Err(QobuzError::RateLimited) => {
                         tracing::info!(
@@ -331,7 +338,7 @@ impl RemoteSource for RemoteSourceAdapter {
 
     async fn get_album(&self, external_id: &str) -> crate::library::Result<Album> {
         self.client
-            .get_album(external_id)
+            .read_album(external_id, true)
             .await
             .map_err(|e| LibraryError::Remote(e.to_string()))
     }
@@ -869,6 +876,8 @@ mod tests {
     #[tokio::test]
     #[expect(clippy::too_many_lines)]
     async fn prewarm_library_warms_artist_and_album_caches_once_per_unique_input() {
+        let artist_hits = Arc::new(AtomicUsize::new(0));
+        let discographies = artist_hits.clone();
         let search_hits = Arc::new(AtomicUsize::new(0));
         let album_hits = Arc::new(AtomicUsize::new(0));
         let sh = Arc::clone(&search_hits);
@@ -888,15 +897,19 @@ mod tests {
             )
             .route(
                 "/artist/get",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "id": 77, "name": "Adele",
-                        "albums": {"items": [{
-                            "id": "a30", "title": "30", "release_type": "album",
-                            "artist": {"id": 77, "name": "Adele"}, "streamable": true
-                        }]}
-                    }))
-                }),
+                get(
+                    move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                        assert_eq!(q["limit"], "200");
+                        discographies.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "id": 77, "name": "Adele",
+                            "albums": {"items": [{
+                                "id": "a30", "title": "30", "release_type": "album",
+                                "artist": {"id": 77, "name": "Adele"}, "streamable": true
+                            }]}
+                        }))
+                    },
+                ),
             )
             .route(
                 "/artist/page",
@@ -952,6 +965,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(c.cached_artist_id("Adele"), Some(77));
+        assert_eq!(c.get_artist(77, 40).await.unwrap().albums.len(), 1);
+        assert_eq!(c.get_artist(77, 200).await.unwrap().albums.len(), 1);
+        assert_eq!(artist_hits.load(Ordering::SeqCst), 1);
         assert_eq!(search_hits.load(Ordering::SeqCst), 1);
         assert_eq!(album_hits.load(Ordering::SeqCst), 1);
 

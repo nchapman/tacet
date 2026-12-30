@@ -55,6 +55,38 @@ mod tests {
         assert!(!c2.is_connected());
     }
 
+    async fn assert_album_errors(c: &Client) {
+        // 401 maps to Unauthenticated
+        assert!(matches!(
+            c.get_album("unauth").await,
+            Err(QobuzError::Unauthenticated)
+        ));
+
+        // A confirmed session rejection also fences previous cache hits.
+        assert!(matches!(
+            c.get_album("alb123").await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(
+            c.login("user@example.com", "pw")
+                .await
+                .unwrap()
+                .authenticated
+        );
+
+        // 404 maps to NotFound
+        assert!(matches!(
+            c.get_album("missing").await,
+            Err(QobuzError::NotFound)
+        ));
+
+        // 429 maps to RateLimited
+        assert!(matches!(
+            c.get_album("rate").await,
+            Err(QobuzError::RateLimited)
+        ));
+    }
+
     #[tokio::test]
     async fn mock_qobuz_api_login_album_cache_401_and_429() {
         use axum::{
@@ -151,24 +183,7 @@ mod tests {
         let _ = c.get_album("alb123").await.unwrap();
         assert_eq!(album_hits.load(Ordering::SeqCst), 1);
 
-        // 401 maps to Unauthenticated
-        assert!(matches!(
-            c.get_album("unauth").await,
-            Err(QobuzError::Unauthenticated)
-        ));
-
-        // 404 maps to NotFound
-        assert!(matches!(
-            c.get_album("missing").await,
-            Err(QobuzError::NotFound)
-        ));
-
-        // 429 maps to RateLimited
-        assert!(matches!(
-            c.get_album("rate").await,
-            Err(QobuzError::RateLimited)
-        ));
-
+        assert_album_errors(&c).await;
         srv.abort();
     }
 
@@ -297,18 +312,19 @@ mod tests {
             app_id: "100".into(),
             app_secret: "sec".into(),
             auth_token: "tok".into(),
-            cache: Some(
-                crate::cache::Cache::open(":memory:", crate::cache::CacheOptions::default())
-                    .unwrap(),
-            ),
             ..Default::default()
         });
 
+        let dir = tempfile::tempdir().unwrap();
+        let media =
+            crate::media::MediaHandler::new(crate::library::Catalog::new_in_memory(vec![]), None);
+        media.set_art_cache_dir(dir.path().to_owned());
+        c.attach_artwork(&media);
+        let portrait = media
+            .register_qobuz_art("https://static.qobuz.com/images/artists/covers/large/abc123.jpg")
+            .unwrap();
         let detail = c.get_artist(77, 50).await.unwrap();
-        assert_eq!(
-            detail.artist.artwork_url,
-            "https://static.qobuz.com/images/artists/covers/large/abc123.jpg"
-        );
+        assert_eq!(detail.artist.artwork_url, portrait);
         assert_eq!(detail.tracks.len(), 1);
         assert_eq!(detail.tracks[0].title, "Easy On Me");
         assert_eq!(detail.similar_artists.len(), 1);
@@ -320,10 +336,7 @@ mod tests {
         assert_eq!(page_hits.load(Ordering::SeqCst), 1);
 
         // cached_artist_portrait resolves portrait from cached /artist/page.
-        assert_eq!(
-            c.cached_artist_portrait("Adele"),
-            "https://static.qobuz.com/images/artists/covers/large/abc123.jpg"
-        );
+        assert_eq!(c.cached_artist_portrait("Adele"), portrait);
 
         srv.abort();
     }

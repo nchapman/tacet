@@ -17,13 +17,12 @@ interface Manifest {
 
 // Keep each feed under its existing SSE invalidation and account scope.
 function cache({ id, path }: Section, session: string | null) {
-  const hour = 60 * 60_000;
   switch (id) {
     case "recently-played": return { queryKey: [...queryKeys.library.recentlyPlayed, path] };
-    case "daily-picks": return { queryKey: ["daily-picks", path], staleTime: hour };
-    case "mixes": return { queryKey: path === "/api/v2/mixes" ? queryKeys.mixes.list() : [...queryKeys.mixes.list(), path], staleTime: hour };
-    case "new-releases": return { queryKey: queryKeys.recentReleases(path, session), staleTime: 3 * hour };
-    case "popular": return { queryKey: queryKeys.popularReleases(path, session), staleTime: 3 * hour };
+    case "daily-picks": return { queryKey: ["daily-picks", path] };
+    case "mixes": return { queryKey: path === "/api/v2/mixes" ? queryKeys.mixes.list() : [...queryKeys.mixes.list(), path] };
+    case "new-releases": return { queryKey: queryKeys.recentReleases(path, session) };
+    case "popular": return { queryKey: queryKeys.popularReleases(path, session) };
     default: return { queryKey: ["library", "home-section", session, path] };
   }
 }

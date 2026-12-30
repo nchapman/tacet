@@ -82,6 +82,7 @@ struct Inner {
 /// Thread-safe, SQLite-backed KV cache with TTL, LRU eviction, and namespaces.
 pub struct Cache {
     inner: Mutex<Inner>,
+    persistent: bool,
     default_ttl: Option<Duration>,
     max_bytes: i64,
     now_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -139,6 +140,10 @@ CREATE TABLE IF NOT EXISTS kv_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_kv_cache_expires ON kv_cache(expires_at) WHERE expires_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_kv_cache_accessed ON kv_cache(accessed_at);
+CREATE TABLE IF NOT EXISTS cache_revocations (
+    namespace TEXT PRIMARY KEY,
+    epoch TEXT NOT NULL
+);
 "#,
         )?;
 
@@ -147,6 +152,7 @@ CREATE INDEX IF NOT EXISTS idx_kv_cache_accessed ON kv_cache(accessed_at);
 
         let cache = Arc::new(Self {
             inner: Mutex::new(Inner { conn: Some(conn) }),
+            persistent: !is_memory,
             default_ttl: opts.default_ttl,
             max_bytes: opts.max_bytes.max(0),
             now_fn,
@@ -464,6 +470,10 @@ CREATE INDEX IF NOT EXISTS idx_kv_cache_accessed ON kv_cache(accessed_at);
         Ok(n)
     }
 
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
     pub fn stats(&self) -> Stats {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
@@ -528,6 +538,38 @@ pub struct Namespaced {
 }
 
 impl Namespaced {
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.parent.now_ms()
+    }
+
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.parent.is_persistent()
+    }
+
+    // One current account epoch per namespace. Value eviction, expiry and
+    // flushing the KV are not reauthentication and cannot lift a revocation.
+    pub(crate) fn revoked_epoch(&self) -> Result<Option<String>> {
+        let inner = self.parent.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(CacheError::Closed)?;
+        Ok(conn
+            .query_row(
+                "SELECT epoch FROM cache_revocations WHERE namespace=?1",
+                [&self.prefix],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn revoke_epoch(&self, epoch: &str) -> Result<()> {
+        let inner = self.parent.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(CacheError::Closed)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO cache_revocations(namespace,epoch) VALUES(?1,?2)",
+            params![&self.prefix, epoch],
+        )?;
+        Ok(())
+    }
+
     fn qualify(&self, key: &str) -> String {
         format!("{}{key}", self.prefix)
     }

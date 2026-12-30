@@ -1711,6 +1711,120 @@ async fn health_info_and_csrf_guard() {
     );
 }
 
+#[tokio::test]
+async fn album_art_is_registered_once_and_never_discloses_or_accepts_cdn_urls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let provider = Router::new().route("/album/get", get(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        async {
+        Json(serde_json::json!({"id":"a", "title":"Cover",
+            "image":{"large":"https://static.qobuz.com/cover-600.jpg", "extralarge":"https://static.qobuz.com/cover-1200.jpg"},
+            "tracks":{"items":[{"id":7,"title":"Intro"}]}})) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let qb = QobuzClient::new(crate::qobuz::Config {
+        base_url,
+        app_id: "app".into(),
+        auth_token: "token".into(),
+        ..Default::default()
+    });
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(cat.clone(), Some(qb.clone()), 4320, StreamMode::Relay);
+    let state = AppState::new(
+        cat.clone(),
+        Some(qb.clone()),
+        mgr.clone(),
+        None,
+        String::new(),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    state.media.set_art_cache_dir(tmp.path().join("art"));
+    let app = build_router(state.clone());
+    let requests = (0..4).map(|_| send(&app, Method::GET, "/api/v2/qobuz/albums/a", ""));
+    let mut expected = None;
+    for response in futures_util::future::join_all(requests).await {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-cache"
+        );
+        let body = json_body(response).await;
+        let url = body["artworkUrl"].as_str().unwrap();
+        assert!(url.starts_with("/media/art/qobuz/"));
+        assert_eq!(body["tracks"][0]["artworkUrl"], url);
+        assert_eq!(expected.get_or_insert_with(|| url.to_owned()), url);
+        assert!(!body.to_string().contains("static.qobuz.com"));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let stats =
+        json_body(send_loopback(&app, Method::GET, "/api/v2/diagnostics/cache", "").await).await;
+    assert_eq!(stats["qobuz"]["operations"]["album"]["upstreamAttempts"], 1);
+    assert_eq!(stats["artwork"]["downloads"], 0);
+    let url = expected.unwrap();
+    state.media.set_art_cache_dir(tmp.path().join("rebuilt"));
+    assert_eq!(mgr.project_artwork(&url), url);
+    assert_eq!(
+        mgr.project_artwork("https://static.qobuz.com/forged.jpg"),
+        ""
+    );
+    let unknown = format!("/media/art/qobuz/{}", "0".repeat(64));
+    assert_eq!(
+        send(&app, Method::GET, &unknown, "").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::GET,
+            "/media/art/remote?url=https://static.qobuz.com/forged.jpg",
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(state.media.artwork_cache_stats()["downloads"], 0);
+    assert_eq!(
+        state.server_id,
+        AppState::new(cat, Some(qb), mgr, None, String::new()).server_id
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn cache_diagnostics_are_loopback_only_and_not_cached() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(cat.clone(), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    let path = "/api/v2/diagnostics/cache";
+    let remote = send(&app, Method::GET, path, "").await;
+    assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+    let forwarded = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("forwarded", "for=203.0.113.7")
+                .extension(loopback_info())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forwarded.status(), StatusCode::FORBIDDEN);
+    let local = send_loopback(&app, Method::GET, path, "").await;
+    assert_eq!(local.status(), StatusCode::OK);
+    assert_eq!(local.headers()[header::CACHE_CONTROL], "no-store");
+    let stats = json_body(local).await;
+    assert!(stats["artwork"].is_object());
+    assert!(stats["qobuz"].is_null());
+    assert!(stats["kv"].is_null());
+}
+
 #[test]
 fn opus_quality_wire_names() {
     assert_eq!(
@@ -1734,6 +1848,7 @@ async fn api_wire_contract_regression() {
     assert_eq!(resp.status(), StatusCode::OK);
     let info_json = json_body(resp).await;
     assert_eq!(info_json["apiVersion"], 2);
+    assert_eq!(info_json["contractRevision"], 2);
     let old = send_loopback(&app, Method::GET, "/api/v1/info", "").await;
     assert_eq!(old.status(), StatusCode::NOT_FOUND);
     assert_eq!(json_body(old).await["error"]["code"], "NOT_FOUND");
@@ -2452,7 +2567,10 @@ async fn recently_played_limits_distinct_albums_not_track_events() {
     assert_eq!(items[0]["sourceType"], "remote");
     assert_eq!(items[0]["title"], "Latest title");
     assert_eq!(items[0]["artist"], "Album Artist");
-    assert_eq!(items[0]["artworkUrl"], "https://example.org/cover.jpg");
+    assert_eq!(
+        items[0]["artworkUrl"], "",
+        "a legacy URL is not provider provenance"
+    );
     assert_eq!(items[1]["id"], "local:23");
     assert_eq!(items[2]["id"], "local:24");
     assert_eq!(items[3]["id"], "local:22");
@@ -4135,25 +4253,32 @@ async fn playlist_sync_endpoint_throttles_repeated_visits() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn remote_qobuz_playlist_source_streams_without_local_import() {
     use axum::routing::get;
-
-    // A restricted row precedes two playable tracks.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    // A missing row and a restricted row precede two playable tracks.
     let mock = axum::Router::new().route(
         "/playlist/get",
-        get(|| async {
-            axum::Json(serde_json::json!({
-                "name": "Public Mix",
-                "tracks": {"total": 3, "items": [
-                    {"playlist_track_id": 10, "id": 900, "title": "Blocked", "streamable": false},
-                    {"playlist_track_id": 11, "id": 901, "title": "Remote One", "duration": 200,
-                     "artist": {"id": 5, "name": "Remote Artist"},
-                     "album": {"id": "a1", "title": "Remote Album"}},
-                    {"playlist_track_id": 12, "id": 902, "title": "Remote Two", "duration": 180,
-                     "artist": {"id": 5, "name": "Remote Artist"},
-                     "album": {"id": "a1", "title": "Remote Album"}},
-                ]}
-            }))
+        get(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(serde_json::json!({
+                    "name": "Public Mix",
+                    "tracks": {"total": 4, "items": [
+                        null,
+                        {"playlist_track_id": 10, "id": 900, "title": "Blocked", "streamable": false},
+                        {"playlist_track_id": 11, "id": 901, "title": "Remote One", "duration": 200,
+                         "artist": {"id": 5, "name": "Remote Artist"},
+                         "album": {"id": "a1", "title": "Remote Album"}},
+                        {"playlist_track_id": 12, "id": 902, "title": "Remote Two", "duration": 180,
+                         "artist": {"id": 5, "name": "Remote Artist"},
+                         "album": {"id": "a1", "title": "Remote Album"}},
+                    ]}
+                }))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4172,20 +4297,76 @@ async fn remote_qobuz_playlist_source_streams_without_local_import() {
         ),
         ..Default::default()
     });
-    let state = AppState::new(cat, Some(qb), mgr, None, String::new());
+    let state = AppState::new(cat.clone(), Some(qb), mgr, None, String::new());
     let players = Arc::clone(&state.players);
     let app = build_router(state);
 
     let (zone_id, token, ack_handle) =
         register_ack_player(&app, &players, "Desk", "desk_remote_pl").await;
 
+    let path = "/api/v2/qobuz/playlists/777";
+    let opens =
+        futures_util::future::join_all((0..4).map(|_| send(&app, Method::GET, path, ""))).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let mut revision = None;
+    for response in opens {
+        let detail = json_body(response).await;
+        assert_eq!(detail["items"].as_array().unwrap().len(), 4);
+        assert_eq!(detail["items"][1]["trackId"], "qobuz:900");
+        assert_eq!(detail["items"][0]["available"], false);
+        assert_eq!(detail["items"][1]["available"], false);
+        assert_eq!(detail["items"][2]["available"], true);
+        let rev = detail["snapshotRevision"].as_str().unwrap().to_owned();
+        assert_eq!(revision.get_or_insert(rev.clone()), &rev);
+    }
+    let source =
+        serde_json::json!({"type":"qobuzPlaylist","playlistId":777,"snapshotRevision":revision});
+    let queue = format!("/api/v2/zones/{zone_id}/queue");
+    for (body, expected) in [
+        (
+            r#"{"source":{"type":"playlist","playlistId":"qobuz:777"}}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            r#"{"source":{"type":"qobuzPlaylist","playlistId":777}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"source":{"type":"qobuzPlaylist","playlistId":777,"snapshotRevision":"wrong"}}"#,
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let response = send_owner(&app, Method::PUT, &queue, body, &token).await;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::CONFLICT {
+            assert_eq!(
+                json_body(response).await["error"]["code"],
+                "PLAYLIST_CHANGED"
+            );
+        }
+    }
+    // A mirror may exist at the same ID but must not replace the public rows.
+    cat.replace_remote_playlists(
+        "qobuz",
+        &[crate::library::SyncedRemotePlaylist {
+            external_id: "777".into(),
+            name: "Mirror".into(),
+            description: String::new(),
+            artwork_url: String::new(),
+            is_read_only: true,
+            created_at: 1,
+            updated_at: 1,
+            items: vec![],
+        }],
+    )
+    .unwrap();
     // The zone is private to its registered host peer; drive it with the
     // owner token like a web client would.
     let rep = send_owner(
         &app,
         Method::POST,
         &format!("/api/v2/zones/{zone_id}/queue/items"),
-        r#"{"source":{"type":"playlist","playlistId":"qobuz:777"},"position":"end"}"#,
+        &serde_json::json!({"source":source,"position":"end"}).to_string(),
         &token,
     )
     .await;
@@ -4203,22 +4384,125 @@ async fn remote_qobuz_playlist_source_streams_without_local_import() {
             &app,
             Method::PUT,
             &format!("/api/v2/zones/{zone_id}/queue"),
-            r#"{"source":{"type":"playlist","playlistId":"qobuz:777"},"startIndex":1}"#,
+            &serde_json::json!({"source":source,"startIndex":3}).to_string(),
             &token,
         )
         .await,
     )
     .await;
-    assert_eq!(snapshot["currentTrack"]["id"], "qobuz:901", "{snapshot}");
-    assert_eq!(snapshot["currentIndex"], 0);
+    assert_eq!(snapshot["currentTrack"]["id"], "qobuz:902", "{snapshot}");
+    assert_eq!(snapshot["currentIndex"], 1);
 
-    let detail = json_body(send(&app, Method::GET, "/api/v2/qobuz/playlists/777", "").await).await;
-    assert_eq!(detail["items"].as_array().unwrap().len(), 3);
-    assert_eq!(detail["items"][0]["trackId"], "qobuz:900");
-    assert_eq!(detail["items"][0]["available"], false);
-    assert_eq!(detail["items"][1]["available"], true);
+    let import = "/api/v2/playlists/import-qobuz";
+    assert_eq!(
+        send(&app, Method::POST, import, r#"{"playlistId":777}"#)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(
+            &app,
+            Method::POST,
+            import,
+            r#"{"playlistId":777,"snapshotRevision":"wrong"}"#
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    // The local playlist store cannot retain disabled positions.
+    let body = serde_json::json!({"playlistId":777,"snapshotRevision":revision});
+    assert_eq!(
+        send(&app, Method::POST, import, &body.to_string())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     ack_handle.abort();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn public_playlist_import_checks_expired_order_and_keeps_repeated_occurrences() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let mock = Router::new().route(
+        "/playlist/get",
+        get(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut rows = [
+                    serde_json::json!({"playlist_track_id":10,"id":42,"title":"one"}),
+                    serde_json::json!({"playlist_track_id":11,"id":42,"title":"one"}),
+                    serde_json::json!({"playlist_track_id":12,"id":43,"title":"two"}),
+                ];
+                if n > 0 {
+                    rows.swap(1, 2);
+                }
+                Json(serde_json::json!({"name":"Ordered","tracks":{"total":3,"items":rows}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let clock = Arc::new(AtomicI64::new(1000));
+    let now = clock.clone();
+    let cache = crate::cache::Cache::open(
+        ":memory:",
+        crate::cache::CacheOptions {
+            now_fn: Some(Arc::new(move || now.load(Ordering::SeqCst))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url: format!("http://{addr}"),
+        app_id: "100".into(),
+        auth_token: "tok".into(),
+        cache: Some(cache),
+        ..Default::default()
+    });
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(cat.clone(), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(
+        cat.clone(),
+        Some(qb),
+        mgr,
+        None,
+        String::new(),
+    ));
+    let path = "/api/v2/qobuz/playlists/77";
+    let import = "/api/v2/playlists/import-qobuz";
+    let request = |detail: &serde_json::Value| {
+        serde_json::json!({"playlistId":77,"snapshotRevision":detail["snapshotRevision"]})
+            .to_string()
+    };
+    let old = json_body(send(&app, Method::GET, path, "").await).await;
+    clock.fetch_add(15 * 60_000, Ordering::SeqCst);
+    let response = send(&app, Method::POST, import, &request(&old)).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(response).await["error"]["code"],
+        "PLAYLIST_CHANGED"
+    );
+    assert!(cat.list_playlists().unwrap().is_empty());
+    let fresh = json_body(send(&app, Method::GET, path, "").await).await;
+    let response = send(&app, Method::POST, import, &request(&fresh)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let imported = json_body(response).await;
+    let ids = imported["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["trackId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["qobuz:42", "qobuz:43", "qobuz:42"]);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
     srv.abort();
 }
 

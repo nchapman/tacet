@@ -6,12 +6,9 @@ import { TacetAPIError, tacetClient } from "@/api/client";
 import type { Album, QobuzArtistDetail } from "@/api/types";
 import { cancelActiveHoverIntent, type HoverIntentHandlers } from "@/lib/hoverIntent";
 import {
-  DEFAULT_GC_TIME_MS,
-  QOBUZ_ALBUM_GC_TIME_MS,
-  QOBUZ_ALBUM_STALE_TIME_MS,
-  QOBUZ_ARTIST_GC_TIME_MS,
-  QOBUZ_ARTIST_STALE_TIME_MS,
   queryClient,
+  DEFAULT_GC_TIME_MS,
+  DEFAULT_STALE_TIME_MS,
   queryKeys,
 } from "@/lib/query";
 import {
@@ -53,19 +50,19 @@ describe("albumDetailQueryOptions", () => {
     expect(opts.queryKey).toEqual(queryKeys.album("local:1"));
     await expect(opts.queryFn({ signal })).resolves.toEqual(album("local:1"));
     expect(spy).toHaveBeenCalledWith("local:1", { signal });
-    expect(opts.staleTime).toBe(60_000);
+    expect(opts.staleTime).toBe(DEFAULT_STALE_TIME_MS);
     expect(opts.gcTime).toBe(DEFAULT_GC_TIME_MS);
   });
 
-  it("fetches qobuz albums via qobuzAlbum when connected, with the long qobuz stale window", async () => {
+  it("fetches qobuz albums via qobuzAlbum when connected, with the same UI freshness window", async () => {
     const spy = vi.spyOn(tacetClient, "qobuzAlbum").mockResolvedValue(album("qobuz:9"));
     const libSpy = vi.spyOn(tacetClient, "getLibraryAlbum");
     const opts = albumDetailQueryOptions("qobuz:9", { qobuzConnected: true });
     await expect(opts.queryFn({ signal })).resolves.toEqual(album("qobuz:9"));
     expect(spy).toHaveBeenCalledWith("qobuz:9", { signal });
     expect(libSpy).not.toHaveBeenCalled();
-    expect(opts.staleTime).toBe(QOBUZ_ALBUM_STALE_TIME_MS);
-    expect(opts.gcTime).toBe(QOBUZ_ALBUM_GC_TIME_MS);
+    expect(opts.staleTime).toBe(DEFAULT_STALE_TIME_MS);
+    expect(opts.gcTime).toBe(DEFAULT_GC_TIME_MS);
   });
 
   it("falls back to the library copy when a connected qobuz fetch 404s", async () => {
@@ -147,15 +144,15 @@ describe("artistAlbumsQueryOptions", () => {
 });
 
 describe("qobuzArtistQueryOptions", () => {
-  it("fetches by id with the shared cache key and long stale window", async () => {
+  it("fetches by id with the shared cache key and UI freshness window", async () => {
     const detail = { name: "Miles Davis" } as unknown as QobuzArtistDetail;
     const spy = vi.spyOn(tacetClient, "qobuzArtist").mockResolvedValue(detail);
     const opts = qobuzArtistQueryOptions({ id: 42 });
     expect(opts.queryKey).toEqual(queryKeys.qobuz.artist({ id: 42 }));
     await expect(opts.queryFn({ signal })).resolves.toBe(detail);
     expect(spy).toHaveBeenCalledWith({ id: 42, limit: 50, additionalOnly: true }, { signal });
-    expect(opts.staleTime).toBe(QOBUZ_ARTIST_STALE_TIME_MS);
-    expect(opts.gcTime).toBe(QOBUZ_ARTIST_GC_TIME_MS);
+    expect(opts.staleTime).toBe(DEFAULT_STALE_TIME_MS);
+    expect(opts.gcTime).toBe(DEFAULT_GC_TIME_MS);
   });
 
   it("fetches by name when no id is known", async () => {
@@ -401,14 +398,14 @@ describe("playlist query options", () => {
     expect(spy).toHaveBeenCalledWith("pl1", { signal });
   });
 
-  it("keeps the 5-minute stale window on public qobuz playlists", async () => {
+  it("uses short UI freshness on public qobuz playlists", async () => {
     const detail = { playlistId: 9 } as never;
     const spy = vi.spyOn(tacetClient, "qobuzPlaylist").mockResolvedValue(detail);
     const opts = qobuzPlaylistQueryOptions(9);
     expect(opts.queryKey).toEqual(["qobuz", "playlist", 9]);
     await expect(opts.queryFn({ signal })).resolves.toEqual(detail);
     expect(spy).toHaveBeenCalledWith(9, { signal });
-    expect(opts.staleTime).toBe(5 * 60_000);
+    expect(opts.staleTime).toBe(30_000);
   });
 });
 
@@ -423,12 +420,12 @@ describe("prefetchPlaylist", () => {
     expect(spy).toHaveBeenCalledWith("pl1", expect.objectContaining({ signal: expect.anything() }));
   });
 
-  it("routes qobuz:<id> ids through qobuzPlaylist only when connected", async () => {
+  it("routes public_qobuz:<id> ids through qobuzPlaylist only when connected", async () => {
     const spy = vi.spyOn(tacetClient, "qobuzPlaylist").mockResolvedValue({ playlistId: 9 } as never);
-    prefetchPlaylist("qobuz:9");
+    prefetchPlaylist("public_qobuz:9");
     expect(spy).not.toHaveBeenCalled();
     setPrefetchQobuzConnected(true);
-    prefetchPlaylist("qobuz:9");
+    prefetchPlaylist("public_qobuz:9");
     await vi.waitFor(() => {
       expect(queryClient.getQueryData(["qobuz", "playlist", 9])).toEqual({ playlistId: 9 });
     });
@@ -438,9 +435,13 @@ describe("prefetchPlaylist", () => {
   it("ignores malformed or non-positive qobuz ids and empty input", () => {
     const spy = vi.spyOn(tacetClient, "qobuzPlaylist");
     const libSpy = vi.spyOn(tacetClient, "getPlaylist");
-    prefetchPlaylist("qobuz:0");
-    prefetchPlaylist("qobuz:-5");
-    prefetchPlaylist("qobuz:abc");
+    setPrefetchQobuzConnected(true);
+    prefetchPlaylist("public_qobuz:0x10");
+    prefetchPlaylist("public_qobuz:1e3");
+    prefetchPlaylist("public_qobuz:9 ");
+    prefetchPlaylist("public_qobuz:0");
+    prefetchPlaylist("public_qobuz:-5");
+    prefetchPlaylist("public_qobuz:abc");
     prefetchPlaylist("");
     expect(spy).not.toHaveBeenCalled();
     expect(libSpy).not.toHaveBeenCalled();

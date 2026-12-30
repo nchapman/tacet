@@ -81,6 +81,20 @@ function assertValid(schema: object, data: unknown) {
   expect(validate(data), ajv.errorsText(validate.errors)).toBe(true);
 }
 
+it("requires the cache contract revision, session scope and playlist selection", () => {
+  const { ServerInfo, QobuzStatus, QueueSource, QobuzPlaylistDetail } = spec.components.schemas;
+  expect(ServerInfo.required).toContain("contractRevision");
+  expect(ServerInfo.properties.contractRevision.const).toBe(2);
+  expect(QobuzStatus.required).toContain("cacheEpoch");
+  expect(QobuzPlaylistDetail.required).toContain("snapshotRevision");
+  const queue = new Ajv2020({ strict: false }).compile(QueueSource);
+  const source = { type: "qobuzPlaylist", playlistId: 42 };
+  expect(queue(source)).toBe(false);
+  expect(queue({ ...source, snapshotRevision: "rev" })).toBe(true);
+  const body = spec.paths["/api/v2/playlists/import-qobuz"].post.requestBody.content["application/json"].schema;
+  expect(body.required).toContain("snapshotRevision");
+});
+
 it("models continuation even when filtering changes page size", () => {
   const schema = spec.components.schemas.DiscoverShelfPage;
   expect(schema.properties.nextOffset).toBeDefined();

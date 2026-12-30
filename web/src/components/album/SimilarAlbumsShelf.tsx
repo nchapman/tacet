@@ -3,7 +3,7 @@ import type { QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types"
 import { AlbumCard } from "@/components/AlbumCard";
 import { RadioIconButton } from "@/components/RadioButton";
 import { SimilarModeSelect } from "@/components/SimilarModeSelect";
-import { QOBUZ_ALBUM_GC_TIME_MS, QOBUZ_ALBUM_STALE_TIME_MS, queryKeys } from "@/lib/query";
+import { DEFAULT_GC_TIME_MS, DEFAULT_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { useSimilarQuery } from "@/hooks/useSimilarQuery";
 import { cn } from "@/lib/utils";
 
@@ -33,8 +33,8 @@ export function SimilarAlbumsShelf({
     queryKeyForMode: (mode) => queryKeys.discover.similarAlbums(albumId, mode),
     queryFn: (mode, signal) => tacetClient.getSimilarAlbums(albumId, 12, { signal }, mode),
     enabled: Boolean(albumId),
-    staleTime: QOBUZ_ALBUM_STALE_TIME_MS,
-    gcTime: QOBUZ_ALBUM_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
     matchesPlaceholderSeed: (prevKey) => prevKey[2] === albumId,
   });
 

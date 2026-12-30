@@ -116,7 +116,6 @@ pub async fn library_status(State(st): State<Arc<AppState>>) -> Json<serde_json:
 pub async fn library_albums(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
-    headers: HeaderMap,
 ) -> ApiResult<Response> {
     check_library_filters(&qv, &["artist", "genre", "sort", "groupVersions"])?;
     check_choice(&qv, "sort", &["artist", "title", "year", "added", "plays"])?;
@@ -149,23 +148,6 @@ pub async fn library_albums(
     let group_versions = qv.get("groupVersions").is_some_and(|v| v == "true");
     let include_unavailable = qv.get("includeUnavailable").is_some_and(|v| v == "true");
 
-    let mut etag_opt = None;
-    if q.is_empty() && artist.is_empty() && genre.is_empty() {
-        let base = st.catalog.etag();
-        let base_trim = base.trim_matches('"');
-        let etag = format!(
-            "\"{base_trim}-{sort}-{source_type}-{provider}-{group_versions}-{include_unavailable}-{limit}-{offset}\""
-        );
-        if headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|m| m.trim() == etag)
-        {
-            return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
-        }
-        etag_opt = Some(etag);
-    }
-
     let (items, total) = st.catalog.query_albums(&AlbumFilter {
         query: q,
         source_type,
@@ -179,19 +161,13 @@ pub async fn library_albums(
         offset,
     })?;
 
-    let mut resp = Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "items": items,
         "total": total,
         "limit": limit,
         "offset": offset,
     }))
-    .into_response();
-    if let Some(etag) = etag_opt
-        && let Ok(hv) = HeaderValue::from_str(&etag)
-    {
-        resp.headers_mut().insert(header::ETAG, hv);
-    }
-    Ok(resp)
+    .into_response())
 }
 
 pub async fn library_album(
@@ -835,6 +811,7 @@ pub async fn qobuz_status(State(st): State<Arc<AppState>>) -> Json<serde_json::V
         None => Json(serde_json::json!({
             "configured": false,
             "authenticated": false,
+            "cacheEpoch": "",
             "maxFormatId": 27,
             "maxQuality": "flac_24_192",
         })),

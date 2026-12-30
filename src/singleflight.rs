@@ -4,17 +4,9 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// Async singleflight group that deduplicates concurrent in-flight computations
-/// keyed by `K`.
-///
-/// The first caller runs the producer future; concurrent callers for the same
-/// key wait for that result via a `watch` channel without duplicating work.
-/// Unlike Go's `singleflight`, if a waiter drops its future, the producer still
-/// completes for other waiters (the producer itself is spawned or driven by the
-/// leader — here we spawn it on Tokio so leader cancellation never aborts
 type InflightMap<K, V, E> = HashMap<K, watch::Receiver<Option<Result<V, E>>>>;
 
-/// shared work for other waiters).
+/// Coalesce concurrent computations by key, with spawned or inline producers.
 pub struct SingleFlight<K, V, E> {
     inflight: Arc<Mutex<InflightMap<K, V, E>>>,
 }
@@ -59,11 +51,35 @@ where
     where
         F: Future<Output = Result<V, E>> + Send + 'static,
     {
-        let mut rx = {
+        self.start(key, fut).1.await
+    }
+
+    /// Start or join immediately. Dropping the returned waiter leaves the
+    /// producer running (for stale-while-revalidate). `true` denotes a join.
+    pub(crate) fn start<F>(&self, key: K, fut: F) -> (bool, impl Future<Output = Result<V, E>>)
+    where
+        F: Future<Output = Result<V, E>> + Send + 'static,
+    {
+        self.try_start(key, || Some(fut))
+            .expect("unconditional producer")
+    }
+
+    /// `admit` runs synchronously under the map lock only for a new producer;
+    /// it can reserve capacity or decline work without spawning a task.
+    pub(crate) fn try_start<F>(
+        &self,
+        key: K,
+        admit: impl FnOnce() -> Option<F>,
+    ) -> Option<(bool, impl Future<Output = Result<V, E>>)>
+    where
+        F: Future<Output = Result<V, E>> + Send + 'static,
+    {
+        let (joined, mut rx) = {
             let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&key) {
-                existing.clone()
+                (true, existing.clone())
             } else {
+                let fut = admit()?;
                 let (tx, rx) = watch::channel(None);
                 map.insert(key.clone(), rx.clone());
                 let inflight = Arc::clone(&self.inflight);
@@ -95,22 +111,24 @@ where
                     }));
                     let _ = tx.send(Some(res));
                 });
-                rx
+                (false, rx)
             }
         };
 
-        loop {
-            if let Some(res) = rx.borrow().clone() {
-                return res;
-            }
-            if rx.changed().await.is_err() {
+        Some((joined, async move {
+            loop {
                 if let Some(res) = rx.borrow().clone() {
                     return res;
                 }
-                // Producer panicked; panic is not swallowed silently, re-report cleanly.
-                panic!("singleflight producer panicked before sending result");
+                if rx.changed().await.is_err() {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
+                    }
+                    // Producer panicked; panic is not swallowed silently, re-report cleanly.
+                    panic!("singleflight producer panicked before sending result");
+                }
             }
-        }
+        }))
     }
 
     /// Execute `fut` inline in the leader task (no `'static` bound required),

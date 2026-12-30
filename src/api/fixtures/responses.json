@@ -44,6 +44,7 @@
     },
     "qobuz": {
       "authGen": 0,
+      "cacheEpoch": "",
       "authenticated": false,
       "configured": false,
       "maxFormatId": 27,
@@ -115,6 +116,7 @@
     "name": "tacet",
     "version": "test",
     "apiVersion": 2,
+    "contractRevision": 2,
     "hostname": "test",
     "serverId": "test",
     "capabilities": {

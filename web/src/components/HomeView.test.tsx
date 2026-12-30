@@ -56,8 +56,8 @@ it("switches both release rows without showing or joining the previous account's
     return Response.json({ items: [], mixes: [] });
   });
   const client = createQueryClient();
-  const first: QobuzStatus = { configured: true, authenticated: true, authGen: 0, maxFormatId: 27, maxQuality: "flac_24_192" };
-  const second = { ...first, authGen: 1 }; // token-only accounts: neither has a display name
+  const first: QobuzStatus = { configured: true, authenticated: true, cacheEpoch: "first", maxFormatId: 27, maxQuality: "flac_24_192" };
+  const second = { ...first, cacheEpoch: "second" }; // token-only accounts: neither has a display name
   const container = document.createElement("div");
   const root = createRoot(container);
   function Home({ status }: { status: QobuzStatus }) {

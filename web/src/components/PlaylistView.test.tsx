@@ -907,17 +907,12 @@ describe("PlaylistView edge cases", () => {
     expect(buttonByText("Back")).toBeDefined();
   });
 
-  it("falls back to a remote view for unsynced qobuz:<id> keys and imports on Save", async () => {
+  it("plays, appends and imports the displayed public snapshot without consulting a mirror", async () => {
     const qc = makeQueryClient();
-    vi.spyOn(tacetClient, "getPlaylist").mockRejectedValue(
-      new TacetAPIError(404, {
-        code: "PLAYLIST_NOT_FOUND",
-        message: "playlist not found",
-        retryable: false,
-      }),
-    );
+    vi.spyOn(tacetClient, "getPlaylist").mockResolvedValue(mkPlaylist({ id: "qobuz:777" }));
     const remoteSpy = vi.spyOn(tacetClient, "qobuzPlaylist").mockResolvedValue({
       playlistId: 777,
+      snapshotRevision: "rev1",
       name: "Public Jazz Mix",
       description: "from the qobuz catalog",
       artworkUrl: "",
@@ -933,7 +928,7 @@ describe("PlaylistView edge cases", () => {
     );
 
     const onOpenPlaylist = vi.fn();
-    const props = baseProps({ playlistId: "qobuz:777", onOpenPlaylist });
+    const props = baseProps({ playlistId: "public_qobuz:777", onOpenPlaylist });
     await renderView(<PlaylistView {...props} />, qc);
 
     expect(remoteSpy).toHaveBeenCalledWith(777, expect.anything());
@@ -943,13 +938,48 @@ describe("PlaylistView edge cases", () => {
     expect(byAria("Play Track A")).toBeNull();
     expect(container.textContent).toContain("Unavailable");
     await click(byAria("Play Track B")!);
-    expect(props.onPlay).toHaveBeenCalledWith({ type: "playlist", playlistId: "qobuz:777" }, 1);
+    const source = { type: "qobuzPlaylist", playlistId: 777, snapshotRevision: "rev1" };
+    expect(props.onPlay).toHaveBeenCalledWith(source, 1);
+    expect(tacetClient.getPlaylist).not.toHaveBeenCalled();
+    await click(buttonByText("Add to Queue")!);
+    expect(props.onAdd).toHaveBeenCalledWith(source, "end");
 
     const saveBtn = buttonByText("Save to Library");
     expect(saveBtn).toBeDefined();
     await click(saveBtn!);
-    expect(importSpy).toHaveBeenCalledWith(777);
+    expect(importSpy).toHaveBeenCalledWith(777, "rev1");
     expect(onOpenPlaylist).toHaveBeenCalledWith("local:p9");
+  });
+
+  it("refreshes a changed snapshot without repeating the import", async () => {
+    const detail = { playlistId: 777, name: "Public", trackCount: 0, remote: true as const, items: [] };
+    const read = vi.spyOn(tacetClient, "qobuzPlaylist")
+      .mockResolvedValueOnce({ ...detail, snapshotRevision: "v1" })
+      .mockResolvedValue({ ...detail, name: "Updated", snapshotRevision: "v2" });
+    const save = vi.spyOn(tacetClient, "importQobuzPlaylist").mockRejectedValue(
+      new TacetAPIError(409, { code: "PLAYLIST_CHANGED", message: "changed", retryable: false }),
+    );
+    await renderView(<PlaylistView {...baseProps({ playlistId: "public_qobuz:777" })} />, makeQueryClient());
+    await click(buttonByText("Save to Library")!);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Updated");
+    expect(container.textContent).toContain("select again");
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["0x10", "1e3"])("rejects non-decimal public ID %s", async id => {
+    await renderView(<PlaylistView {...baseProps({ playlistId: "public_qobuz:" + id })} />, makeQueryClient());
+    expect(container.textContent).toContain("Invalid playlist ID");
+  });
+
+  it("never substitutes the public playlist for a missing library mirror", async () => {
+    const remote = vi.spyOn(tacetClient, "qobuzPlaylist");
+    vi.spyOn(tacetClient, "getPlaylist").mockRejectedValue(
+      new TacetAPIError(404, { code: "PLAYLIST_NOT_FOUND", message: "missing mirror", retryable: false }),
+    );
+    await renderView(<PlaylistView {...baseProps({ playlistId: "qobuz:777" })} />, makeQueryClient());
+    expect(container.textContent).toContain("missing mirror");
+    expect(remote).not.toHaveBeenCalled();
   });
 
   it("keeps the error state for transient failures on qobuz:<id> keys without remote fallback", async () => {

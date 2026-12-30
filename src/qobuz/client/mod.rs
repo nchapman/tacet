@@ -1,5 +1,7 @@
+mod artwork;
 mod catalog;
 mod favorites;
+mod metadata;
 mod playlists;
 
 pub(crate) use catalog::strip_bracketed_suffix;
@@ -15,6 +17,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{Cache, CacheOptions, Namespaced, Ttl};
+use crate::library::store::SessionCredentials;
 use crate::library::{Catalog, SOURCE_QOBUZ, Track};
 use crate::singleflight::SingleFlight;
 
@@ -25,13 +28,16 @@ use super::types::{
 
 pub(super) const MAX_URL_CACHE_ENTRIES: usize = 512;
 const MAX_TRACK_CACHE_ENTRIES: usize = 4096;
+const TRACK_RAM_TTL: Duration = Duration::from_secs(5 * 60);
+const SESSION_EPOCH: &str = "qobuz.cache_epoch";
+const SESSION_OWNER: &str = "qobuz.cache_owner";
 const SESSION_OVERRIDE: &str = "qobuz.environment_session";
 
 pub(super) const ALBUM_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 pub(super) const ARTIST_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-const ARTIST_NAME_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const ARTIST_NAME_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 const ARTIST_MISS_TTL: Duration = Duration::from_secs(24 * 3600);
-const ALBUM_MATCH_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const ALBUM_MATCH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 const ALBUM_MISS_TTL: Duration = Duration::from_secs(24 * 3600);
 pub(super) const SEARCH_CACHE_TTL: Duration = Duration::from_secs(3600);
 
@@ -48,18 +54,36 @@ pub struct Config {
     pub cache: Option<Arc<Cache>>,
 }
 
+fn new_cache_epoch() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+// Bind the random public namespace to its owner without storing an environment token.
+fn session_owner(epoch: &str, token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(
+        Sha256::new()
+            .chain_update(epoch)
+            .chain_update(token)
+            .finalize(),
+    )
+}
+
 pub(super) struct ClientInner {
     pub(super) app_id: String,
     pub(super) app_secret: String,
+    configured_app_secret: bool,
     pub(super) private_key: String,
     pub(super) alt_secrets: Vec<String>,
     pub(super) auth_token: String,
+    pub(super) cache_epoch: String,
     pub(super) user_name: String,
     pub(super) subscription: String,
     pub(super) format_id: i32,
+    quality_gen: u64,
     /// Signed stream URLs keyed by `(track_id, format_id)`.
     pub(super) url_cache: HashMap<(i64, i32), StreamInfo>,
-    pub(super) track_cache: HashMap<i64, Track>,
+    pub(super) track_cache: HashMap<i64, (i64, Track)>,
 }
 
 impl ClientInner {
@@ -79,16 +103,19 @@ impl ClientInner {
 }
 
 pub struct Client {
+    artwork: RwLock<Option<std::sync::Weak<crate::media::MediaHandler>>>,
     base_url: String,
     http: reqwest::Client,
     pub(super) inner: RwLock<ClientInner>,
     pub(super) kv: Option<Namespaced>,
     _owned_cache: Option<Arc<Cache>>,
     pub(super) auth_gen: AtomicU64,
-    sf: SingleFlight<String, Vec<u8>, String>,
+    metadata: metadata::Metadata,
     req_sem: Arc<Semaphore>,
     cooldown_until_ms: AtomicI64,
     consecutive_429: AtomicI32,
+    streams: catalog::StreamFlights,
+    snapshots: playlists::SnapshotCache,
     pub(super) prewarm_cancel: Mutex<Option<CancellationToken>>,
 }
 
@@ -121,33 +148,40 @@ impl Client {
             .build()
             .expect("build qobuz reqwest client");
 
-        Arc::new(Self {
+        Arc::new_cyclic(|owner| Self {
+            artwork: RwLock::new(None),
             base_url,
             http,
             inner: RwLock::new(ClientInner {
                 app_id: cfg.app_id.trim().to_string(),
                 app_secret: cfg.app_secret.trim().to_string(),
+                configured_app_secret: !cfg.app_secret.trim().is_empty(),
                 private_key: String::new(),
                 alt_secrets: Vec::new(),
                 auth_token: cfg.auth_token.trim().to_string(),
+                cache_epoch: new_cache_epoch(),
                 user_name: String::new(),
                 subscription: String::new(),
                 format_id,
+                quality_gen: 0,
                 url_cache: HashMap::new(),
                 track_cache: HashMap::new(),
             }),
+            metadata: metadata::Metadata::new(owner.clone(), kv.as_ref()),
             kv,
             _owned_cache: owned,
             auth_gen: AtomicU64::new(0),
-            sf: SingleFlight::new(),
             req_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cooldown_until_ms: AtomicI64::new(0),
             consecutive_429: AtomicI32::new(0),
+            streams: catalog::StreamFlights::new(owner.clone()),
+            snapshots: playlists::SnapshotCache::default(),
             prewarm_cancel: Mutex::new(None),
         })
     }
 
     pub fn close(&self) {
+        self.metadata.shutdown.cancel();
         if let Some(tok) = self
             .prewarm_cancel
             .lock()
@@ -158,12 +192,27 @@ impl Client {
         }
     }
 
+    pub fn cache_epoch(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cache_epoch
+            .clone()
+    }
+
     pub fn status(&self) -> Status {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        self.status_locked(&g)
+    }
+
+    fn status_locked(&self, g: &ClientInner) -> Status {
         Status {
+            cache_epoch: g.cache_epoch.clone(),
             configured: !g.app_id.is_empty() && !g.app_secret.is_empty(),
             auth_gen: self.auth_gen(),
-            authenticated: !g.auth_token.is_empty() && !g.app_id.is_empty(),
+            authenticated: !g.auth_token.is_empty()
+                && !g.app_id.is_empty()
+                && !self.metadata_session_rejected(&g.cache_epoch),
             user_name: g.user_name.clone(),
             subscription: g.subscription.clone(),
             max_format_id: g.format_id,
@@ -173,7 +222,9 @@ impl Client {
 
     pub fn is_connected(&self) -> bool {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        !g.auth_token.is_empty() && !g.app_id.is_empty()
+        !g.auth_token.is_empty()
+            && !g.app_id.is_empty()
+            && !self.metadata_session_rejected(&g.cache_epoch)
     }
 
     pub fn max_quality(&self) -> String {
@@ -195,28 +246,36 @@ impl Client {
     pub(crate) fn set_max_format(&self, fid: i32) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if g.format_id != fid {
+            g.quality_gen += 1;
             g.format_id = fid;
             g.url_cache.clear();
         }
     }
 
     pub fn logout(&self) -> Status {
-        {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            g.install_login(PersistedCredentials::default());
-            self.clear_account_cache(&mut g);
-        }
-        self.status()
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.install_login(PersistedCredentials::default());
+        self.install_epoch(&mut g, new_cache_epoch());
+        self.status_locked(&g)
     }
 
-    // Publish the generation and drop cached responses under the credentials lock,
-    // so a request for the new account cannot observe the old account's pages.
-    fn clear_account_cache(&self, g: &mut ClientInner) {
-        g.track_cache.clear();
-        if let Some(kv) = &self.kv {
-            let _ = kv.clear();
+    // Only the namespace changes. Old KV records are unreachable and evicted normally.
+    fn install_epoch(&self, g: &mut ClientInner, epoch: String) {
+        if g.cache_epoch == epoch {
+            return;
         }
-        self.auth_gen.fetch_add(1, Ordering::Relaxed);
+        g.cache_epoch = epoch;
+        g.track_cache.clear();
+        g.url_cache.clear();
+        self.auth_gen.fetch_add(1, Ordering::Release);
+        if let Some(cancel) = self
+            .prewarm_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cancel.cancel();
+        }
     }
 
     pub fn export_credentials(&self) -> PersistedCredentials {
@@ -247,6 +306,7 @@ impl Client {
             g.alt_secrets = creds.alt_secrets;
         }
         if !creds.auth_token.trim().is_empty() && g.auth_token.is_empty() {
+            self.install_epoch(&mut g, new_cache_epoch());
             g.auth_token = creds.auth_token.trim().to_string();
             g.user_name = creds.user_name.trim().to_string();
             g.subscription = creds.subscription.trim().to_string();
@@ -263,14 +323,13 @@ impl Client {
             g.app_secret = app_secret.trim().to_string();
         }
         let new_tok = auth_token.trim();
-        let switched = !new_tok.is_empty() && !g.auth_token.is_empty() && g.auth_token != new_tok;
-        if !new_tok.is_empty() {
+        if !new_tok.is_empty() && new_tok != g.auth_token {
+            self.install_epoch(&mut g, new_cache_epoch());
             g.auth_token = new_tok.to_string();
+            g.user_name.clear();
+            g.subscription.clear();
         }
         g.url_cache.clear();
-        if switched {
-            self.clear_account_cache(&mut g);
-        }
     }
 
     pub(crate) fn app_id(&self) -> String {
@@ -302,6 +361,7 @@ impl Client {
     ) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         g.app_id = app_id;
+        g.configured_app_secret = false;
         if let Some(first) = secrets.first() {
             g.app_secret = first.clone();
         }
@@ -318,24 +378,32 @@ impl Client {
         catalog: &Catalog,
         saved_token: &str,
     ) -> crate::library::Result<()> {
-        use sha2::{Digest, Sha256};
-        let fingerprint = |token: &str| format!("{:x}", Sha256::digest(token.as_bytes()));
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let previous = catalog
-            .get_pref(SESSION_OVERRIDE)?
-            .unwrap_or_else(|| fingerprint(saved_token));
-        let current = fingerprint(&g.auth_token);
-        // App credentials can be rediscovered. Only the account token
-        // identifies the owner; without one, no saved rows are trusted.
-        if previous != current || g.auth_token.is_empty() {
-            catalog.reset_remote_account(SOURCE_QOBUZ)?;
-            self.clear_account_cache(&mut g);
-        }
-        if g.auth_token != saved_token {
-            catalog.set_pref(SESSION_OVERRIDE, &current)?;
+        let overridden = g.auth_token != saved_token;
+        let previous = catalog.get_pref(SESSION_EPOCH)?.unwrap_or_default();
+        let owner = session_owner(&previous, &g.auth_token);
+        let verified = !g.auth_token.is_empty()
+            && previous.len() == 32
+            && previous.bytes().all(|b| b.is_ascii_hexdigit())
+            && catalog.get_pref(SESSION_OWNER)?.as_ref() == Some(&owner)
+            && catalog.get_pref(SESSION_OVERRIDE)?.as_ref() == overridden.then_some(&owner);
+        let epoch = if verified {
+            previous
         } else {
-            catalog.delete_pref(SESSION_OVERRIDE)?;
-        }
+            new_cache_epoch()
+        };
+        let owner = session_owner(&epoch, &g.auth_token);
+        catalog.commit_remote_session(
+            SOURCE_QOBUZ,
+            SessionCredentials::Keep,
+            &[
+                (SESSION_EPOCH, Some(&epoch)),
+                (SESSION_OWNER, Some(&owner)),
+                (SESSION_OVERRIDE, overridden.then_some(owner.as_str())),
+            ],
+            !verified,
+        )?;
+        self.install_epoch(&mut g, epoch);
         Ok(())
     }
 
@@ -347,35 +415,62 @@ impl Client {
         login: Option<PersistedCredentials>,
     ) -> crate::library::Result<Status> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if login.as_ref().is_none_or(|next| g.switches_account(next)) {
-            catalog.reset_remote_account(SOURCE_QOBUZ)?;
-            self.clear_account_cache(&mut g);
+        let reset = login.as_ref().is_none_or(|next| g.switches_account(next));
+        // A validated reauthentication also retires any persisted rejection of
+        // the previous session. Keep the mirror when the identity is unchanged.
+        let epoch = new_cache_epoch();
+        let keep_override = login
+            .as_ref()
+            .is_some_and(|next| next.auth_token == g.auth_token)
+            && catalog.get_pref(SESSION_OVERRIDE)?.is_some();
+        // Application credentials supplied by the host are not account data.
+        let mut login = login;
+        if g.configured_app_secret
+            && let Some(next) = &mut login
+        {
+            next.app_id.clear();
+            next.app_secret.clear();
         }
-        if let Some(next) = &login {
-            catalog.set_provider_credentials(SOURCE_QOBUZ, next)?;
+        let data = login.as_ref().map(serde_json::to_string).transpose()?;
+        let credentials = if keep_override {
+            SessionCredentials::Keep
         } else {
-            catalog.delete_provider_credentials(SOURCE_QOBUZ)?;
-        }
-        g.install_login(login.unwrap_or_default());
+            data.as_deref()
+                .map_or(SessionCredentials::Delete, SessionCredentials::Set)
+        };
+        let next = login.unwrap_or_default();
+        let owner = session_owner(&epoch, &next.auth_token);
+        catalog.commit_remote_session(
+            SOURCE_QOBUZ,
+            credentials,
+            &[
+                (SESSION_EPOCH, Some(&epoch)),
+                (SESSION_OWNER, Some(&owner)),
+                (SESSION_OVERRIDE, keep_override.then_some(owner.as_str())),
+            ],
+            reset,
+        )?;
+        g.install_login(next);
+        self.install_epoch(&mut g, epoch);
+        let status = self.status_locked(&g);
         drop(g);
-        catalog.delete_pref(SESSION_OVERRIDE)?;
         catalog.notify_change();
-        Ok(self.status())
+        Ok(status)
     }
 
     pub(crate) fn apply_login(&self, login: PersistedCredentials) -> Status {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !g.auth_token.is_empty() && g.switches_account(&login) {
-            self.clear_account_cache(&mut g);
-        }
+        self.install_epoch(&mut g, new_cache_epoch());
         g.install_login(login);
-        drop(g);
-        self.status()
+        self.status_locked(&g)
     }
 
     pub(crate) fn require_auth(&self) -> Result<()> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        if g.app_id.is_empty() || g.auth_token.is_empty() {
+        if g.app_id.is_empty()
+            || g.auth_token.is_empty()
+            || self.metadata_session_rejected(&g.cache_epoch)
+        {
             return Err(QobuzError::Unauthenticated);
         }
         Ok(())
@@ -386,7 +481,7 @@ impl Client {
     }
 
     pub fn auth_gen(&self) -> u64 {
-        self.auth_gen.load(Ordering::Relaxed)
+        self.auth_gen.load(Ordering::Acquire)
     }
 
     pub fn cached_track(&self, id: i64) -> Option<Track> {
@@ -394,20 +489,23 @@ impl Client {
             return None;
         }
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        g.track_cache.get(&id).cloned()
+        let (inserted, track) = g.track_cache.get(&id)?;
+        let age = self
+            .kv
+            .as_ref()
+            .map_or_else(now_ms, Namespaced::now_ms)
+            .checked_sub(*inserted)?;
+        (0..TRACK_RAM_TTL.as_millis() as i64)
+            .contains(&age)
+            .then(|| track.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn cache_track(&self, tr: Track) {
-        if tr.qobuz_track_id <= 0 {
-            return;
-        }
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if g.track_cache.len() >= MAX_TRACK_CACHE_ENTRIES {
-            g.track_cache.clear();
-        }
-        g.track_cache.insert(tr.qobuz_track_id, tr);
+        self.cache_tracks(&[tr]);
     }
 
+    #[cfg(test)]
     pub(super) fn cache_tracks(&self, tracks: &[Track]) {
         let _ = self.cache_session_tracks(self.auth_gen(), tracks);
     }
@@ -420,20 +518,48 @@ impl Client {
         if g.track_cache.len() + tracks.len() > MAX_TRACK_CACHE_ENTRIES {
             g.track_cache.clear();
         }
-        for tr in tracks {
+        let inserted = self.kv.as_ref().map_or_else(now_ms, Namespaced::now_ms);
+        for tr in tracks.iter().take(MAX_TRACK_CACHE_ENTRIES) {
             if tr.qobuz_track_id > 0 {
-                g.track_cache.insert(tr.qobuz_track_id, tr.clone());
+                g.track_cache
+                    .insert(tr.qobuz_track_id, (inserted, tr.clone()));
             }
         }
         Ok(())
     }
 
-    pub(super) fn cache_artist_name(&self, name: &str, id: i64, overwrite: bool) {
-        let Some(kv) = &self.kv else { return };
-        let k = format!("aname:{}", norm_match_key(name));
-        if k == "aname:" {
-            return;
+    fn match_key(epoch: &str, kind: &str, fields: &[&str]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for field in fields {
+            let normalized = norm_match_key(field);
+            digest.update((normalized.len() as u64).to_be_bytes());
+            digest.update(normalized);
         }
+        format!("match:v3:{epoch}:{kind}:{:x}", digest.finalize())
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_artist_name(&self, name: &str, id: i64, overwrite: bool) {
+        let _ = self.cache_session_artist_name(self.auth_gen(), name, id, overwrite);
+    }
+
+    fn cache_session_artist_name(
+        &self,
+        generation: u64,
+        name: &str,
+        id: i64,
+        overwrite: bool,
+    ) -> Result<()> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if generation != self.auth_gen() {
+            return Err(QobuzError::Unauthenticated);
+        }
+        let Some(kv) = &self.kv else { return Ok(()) };
+        if norm_match_key(name).is_empty() || id < 0 {
+            return Ok(());
+        }
+        let k = Self::match_key(&g.cache_epoch, "artist", &[name]);
         if !overwrite
             && let Ok(Some(raw)) = kv.get(&k)
             && std::str::from_utf8(&raw)
@@ -441,7 +567,7 @@ impl Client {
                 .and_then(|s| s.parse::<i64>().ok())
                 .is_some_and(|existing_id| existing_id > 0)
         {
-            return;
+            return Ok(());
         }
         let ttl = if id == 0 {
             ARTIST_MISS_TTL
@@ -449,13 +575,22 @@ impl Client {
             ARTIST_NAME_TTL
         };
         let _ = kv.set(&k, id.to_string().as_bytes(), Ttl::After(ttl));
+        Ok(())
     }
 
     pub(super) fn get_cached_artist_name(&self, name: &str) -> Option<i64> {
         let kv = self.kv.as_ref()?;
-        let k = format!("aname:{}", norm_match_key(name));
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if g.auth_token.is_empty() || self.metadata_session_rejected(&g.cache_epoch) {
+            return None;
+        }
+        let k = Self::match_key(&g.cache_epoch, "artist", &[name]);
         let raw = kv.get(&k).ok()??;
-        std::str::from_utf8(&raw).ok()?.parse().ok()
+        std::str::from_utf8(&raw)
+            .ok()?
+            .parse()
+            .ok()
+            .filter(|id| *id >= 0)
     }
 
     /// Returns a positively cached Qobuz artist ID for `name` (0 HTTP calls).
@@ -463,113 +598,42 @@ impl Client {
         self.get_cached_artist_name(name).filter(|&id| id > 0)
     }
 
+    #[cfg(test)]
     pub(super) fn put_cached_album_match(&self, artist: &str, title: &str, album_id: &str) {
-        let Some(kv) = &self.kv else { return };
-        let k = format!(
-            "amatch2:{}|{}",
-            norm_match_key(artist),
-            norm_match_key(title)
-        );
+        let _ = self.put_session_album_match(self.auth_gen(), artist, title, album_id);
+    }
+
+    fn put_session_album_match(
+        &self,
+        generation: u64,
+        artist: &str,
+        title: &str,
+        album_id: &str,
+    ) -> Result<()> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if generation != self.auth_gen() {
+            return Err(QobuzError::Unauthenticated);
+        }
+        let Some(kv) = &self.kv else { return Ok(()) };
+        let k = Self::match_key(&g.cache_epoch, "album", &[artist, title]);
         let ttl = if album_id.is_empty() {
             ALBUM_MISS_TTL
         } else {
             ALBUM_MATCH_TTL
         };
         let _ = kv.set(&k, album_id.as_bytes(), Ttl::After(ttl));
+        Ok(())
     }
 
     pub(super) fn get_cached_album_match(&self, artist: &str, title: &str) -> Option<String> {
         let kv = self.kv.as_ref()?;
-        let k = format!(
-            "amatch2:{}|{}",
-            norm_match_key(artist),
-            norm_match_key(title)
-        );
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if g.auth_token.is_empty() || self.metadata_session_rejected(&g.cache_epoch) {
+            return None;
+        }
+        let k = Self::match_key(&g.cache_epoch, "album", &[artist, title]);
         let raw = kv.get(&k).ok()??;
         String::from_utf8(raw).ok()
-    }
-
-    pub(crate) fn has_cached_json(&self, path: &str, params: &[(&str, &str)]) -> bool {
-        let Some(kv) = &self.kv else {
-            return false;
-        };
-        let key = cache_key_for_req(path, params);
-        matches!(kv.get(&key), Ok(Some(_)))
-    }
-
-    pub(crate) async fn get_cached_json<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        params: &[(&str, &str)],
-        ttl: Duration,
-    ) -> Result<T> {
-        self.get_cached_json_valid(path, params, ttl, |_| true)
-            .await
-    }
-
-    pub(crate) async fn get_cached_json_valid<T, F>(
-        &self,
-        path: &str,
-        params: &[(&str, &str)],
-        ttl: Duration,
-        valid: F,
-    ) -> Result<T>
-    where
-        T: DeserializeOwned,
-        F: Fn(&T) -> bool,
-    {
-        let key = cache_key_for_req(path, params);
-        if let Some(kv) = &self.kv
-            && let Ok(Some(raw)) = kv.get(&key)
-            && let Ok(val) = decode_qobuz_json::<T>(&raw)
-            && valid(&val)
-        {
-            return Ok(val);
-        }
-
-        let auth_gen = self.auth_gen.load(Ordering::Relaxed);
-        let path_owned = path.to_string();
-        let params_owned: Vec<(String, String)> = params
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect();
-
-        let sf_key = format!("{auth_gen}:{key}");
-        let raw_res = self
-            .sf
-            .work_inline(sf_key, async {
-                let refs: Vec<(&str, &str)> = params_owned
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                self.get_raw_json(&path_owned, &refs, true)
-                    .await
-                    .map_err(|e| e.to_string())
-            })
-            .await;
-
-        let raw = raw_res.map_err(|msg| {
-            if msg.contains("rate limited") {
-                QobuzError::RateLimited
-            } else if msg.contains("returned 401") || msg.contains("not authenticated") {
-                QobuzError::Unauthenticated
-            } else if msg.contains("not found") || msg.contains("returned 404") {
-                QobuzError::NotFound
-            } else {
-                QobuzError::Other(msg)
-            }
-        })?;
-
-        let parsed: T = decode_qobuz_json(&raw)?;
-        if valid(&parsed)
-            && let Some(kv) = &self.kv
-        {
-            let _guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if self.auth_gen() == auth_gen {
-                let _ = kv.set(&key, &raw, Ttl::After(ttl));
-            }
-        }
-        Ok(parsed)
     }
 
     pub(crate) async fn get_json<T: DeserializeOwned>(
@@ -578,8 +642,15 @@ impl Client {
         params: &[(&str, &str)],
         with_auth: bool,
     ) -> Result<T> {
-        let raw = self.get_raw_json(path, params, with_auth).await?;
-        decode_qobuz_json(&raw)
+        let generation = self.auth_gen();
+        let raw = self
+            .get_raw_json(path, params, with_auth, generation)
+            .await?;
+        let result = decode_qobuz_json(&raw);
+        if with_auth && self.auth_gen() != generation {
+            return Err(QobuzError::Unauthenticated);
+        }
+        result
     }
 
     async fn get_raw_json(
@@ -587,21 +658,22 @@ impl Client {
         path: &str,
         params: &[(&str, &str)],
         with_auth: bool,
+        generation: u64,
     ) -> Result<Vec<u8>> {
-        let (app_id, token) = {
+        let (app_id, token, epoch) = {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            (g.app_id.clone(), g.auth_token.clone())
+            (
+                g.app_id.clone(),
+                g.auth_token.clone(),
+                g.cache_epoch.clone(),
+            )
         };
+        let label = metadata::operation(path);
         let url = format!("{}{}", self.base_url, path);
 
         let mut last_err = QobuzError::Other("qobuz request failed".into());
         for attempt in 0..MAX_RETRY_ATTEMPTS {
-            self.wait_for_cooldown().await?;
-            let _permit = self
-                .req_sem
-                .acquire()
-                .await
-                .map_err(|_| QobuzError::Other("semaphore closed".into()))?;
+            let _permit = self.dispatch_permit().await?;
 
             let mut req = self
                 .http
@@ -618,10 +690,17 @@ impl Client {
                 req = req.header("X-User-Auth-Token", &token);
             }
 
+            if with_auth
+                && (generation != self.auth_gen() || self.metadata_session_rejected(&epoch))
+            {
+                return Err(QobuzError::Unauthenticated);
+            }
+            self.metadata.attempt(label);
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = QobuzError::Http(e);
+                    drop(_permit);
+                    last_err = QobuzError::Http(e.without_url());
                     if attempt + 1 < MAX_RETRY_ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
                         continue;
@@ -637,6 +716,7 @@ impl Client {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
+                self.metadata.rate_limited(label);
                 let delay = self.note_rate_limit(ra);
                 drop(_permit);
                 if attempt + 1 < MAX_RETRY_ATTEMPTS && delay <= Duration::from_secs(5) {
@@ -647,13 +727,28 @@ impl Client {
             }
 
             if status == 401 {
+                // A file URL can reject an app signature, not the account;
+                // the stream producer must be able to try a backup secret.
+                if with_auth && path != "/track/getFileUrl" {
+                    self.reject_metadata_session(generation);
+                }
                 return Err(QobuzError::Unauthenticated);
             }
             if status == 404 {
                 return Err(QobuzError::NotFound);
             }
 
-            let body = resp.bytes().await.map_err(QobuzError::Http)?.to_vec();
+            let body = resp
+                .bytes()
+                .await
+                .map_err(|e| QobuzError::Http(e.without_url()))?
+                .to_vec();
+            if with_auth
+                && (generation != self.auth_gen() || self.metadata_session_rejected(&epoch))
+            {
+                return Err(QobuzError::Unauthenticated);
+            }
+            self.metadata.bytes(label, body.len());
             if (200..300).contains(&status) {
                 self.consecutive_429.store(0, Ordering::Relaxed);
                 return Ok(body);
@@ -680,16 +775,12 @@ impl Client {
         form: &[(&str, &str)],
         with_auth: bool,
     ) -> Result<T> {
-        let token = if with_auth {
-            self.inner
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .auth_token
-                .clone()
-        } else {
-            String::new()
-        };
-        self.post_form_json_with_token(path, form, &token).await
+        let request = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .form(form);
+        self.send_post(request, if with_auth { None } else { Some("") }, "mutation")
+            .await
     }
 
     pub(crate) async fn post_form_json_with_token<T: DeserializeOwned>(
@@ -698,27 +789,62 @@ impl Client {
         form: &[(&str, &str)],
         token: &str,
     ) -> Result<T> {
-        self.wait_for_cooldown().await?;
-        let app_id = self.app_id();
-        let url = format!("{}{}", self.base_url, path);
-        let _permit = self
-            .req_sem
-            .acquire()
-            .await
-            .map_err(|_| QobuzError::Other("semaphore closed".into()))?;
-
-        let mut req = self
+        let request = self
             .http
-            .post(&url)
-            .form(form)
-            .header("User-Agent", "Mozilla/5.0");
+            .post(format!("{}{path}", self.base_url))
+            .form(form);
+        // A failed login must not revoke the currently installed session.
+        self.send_post(request, Some(token), "login").await
+    }
+
+    pub(crate) async fn post_json<B: serde::Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let request = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .json(body);
+        self.send_post(request, None, "dynamic").await
+    }
+
+    async fn send_post<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        explicit_token: Option<&str>,
+        label: &'static str,
+    ) -> Result<T> {
+        let (generation, app_id, token) = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            (
+                self.auth_gen(),
+                g.app_id.clone(),
+                explicit_token.unwrap_or(&g.auth_token).to_owned(),
+            )
+        };
+        let check = || {
+            if explicit_token.is_none() {
+                self.require_auth()?;
+                self.check_catalog_generation(generation)?;
+            }
+            Ok::<_, QobuzError>(())
+        };
+        check()?;
+        let _permit = self.dispatch_permit().await?;
+        check()?;
+        let mut req = request.header("User-Agent", "Mozilla/5.0");
         if !app_id.is_empty() {
             req = req.header("X-App-Id", &app_id);
         }
         if !token.is_empty() {
             req = req.header("X-User-Auth-Token", token);
         }
-        let resp = req.send().await?;
+        self.metadata.attempt(label);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| QobuzError::Http(e.without_url()))?;
         let status = resp.status().as_u16();
         if status == 429 {
             let ra = resp
@@ -726,16 +852,25 @@ impl Client {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
+            self.metadata.rate_limited(label);
             self.note_rate_limit(ra);
             return Err(QobuzError::RateLimited);
         }
         if status == 401 {
+            if explicit_token.is_none() {
+                self.reject_metadata_session(generation);
+            }
             return Err(QobuzError::Unauthenticated);
         }
         if status == 404 {
             return Err(QobuzError::NotFound);
         }
-        let body = resp.bytes().await?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| QobuzError::Http(e.without_url()))?;
+        check()?;
+        self.metadata.bytes(label, body.len());
         if !(200..300).contains(&status) {
             return Err(QobuzError::Api {
                 status,
@@ -744,69 +879,6 @@ impl Client {
         }
         self.consecutive_429.store(0, Ordering::Relaxed);
         decode_qobuz_json(&body)
-    }
-
-    pub(crate) async fn post_json<B: serde::Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T> {
-        let token = self
-            .inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .auth_token
-            .clone();
-        if token.is_empty() {
-            return Err(QobuzError::Unauthenticated);
-        }
-        self.wait_for_cooldown().await?;
-        let app_id = self.app_id();
-        let url = format!("{}{}", self.base_url, path);
-        let _permit = self
-            .req_sem
-            .acquire()
-            .await
-            .map_err(|_| QobuzError::Other("semaphore closed".into()))?;
-
-        let mut req = self
-            .http
-            .post(&url)
-            .json(body)
-            .header("User-Agent", "Mozilla/5.0")
-            .header("X-User-Auth-Token", &token);
-        if !app_id.is_empty() {
-            req = req.header("X-App-Id", &app_id);
-        }
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        if status == 429 {
-            let ra = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            self.note_rate_limit(ra);
-            return Err(QobuzError::RateLimited);
-        }
-        if status == 401 {
-            return Err(QobuzError::Unauthenticated);
-        }
-        if status == 404 {
-            return Err(QobuzError::NotFound);
-        }
-        let resp_bytes = resp.bytes().await?;
-        if !(200..300).contains(&status) {
-            return Err(QobuzError::Api {
-                status,
-                body: String::from_utf8_lossy(&resp_bytes)
-                    .chars()
-                    .take(200)
-                    .collect(),
-            });
-        }
-        self.consecutive_429.store(0, Ordering::Relaxed);
-        decode_qobuz_json(&resp_bytes)
     }
 
     pub(crate) async fn fetch_text(&self, target_url: &str) -> Result<String> {
@@ -826,6 +898,21 @@ impl Client {
         Ok(resp.text().await?)
     }
 
+    async fn dispatch_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        loop {
+            self.wait_for_cooldown().await?;
+            let permit = self
+                .req_sem
+                .acquire()
+                .await
+                .map_err(|_| QobuzError::Other("semaphore closed".into()))?;
+            // A different dispatch can extend the cooldown while we queue.
+            if !self.is_rate_limited() {
+                return Ok(permit);
+            }
+        }
+    }
+
     async fn wait_for_cooldown(&self) -> Result<()> {
         let until = self.cooldown_until_ms.load(Ordering::Relaxed);
         let now = now_ms();
@@ -843,8 +930,8 @@ impl Client {
         let n = self.consecutive_429.fetch_add(1, Ordering::Relaxed) + 1;
         let secs =
             parse_retry_after_secs(retry_after).unwrap_or_else(|| (1u64 << n.min(5)).min(60));
-        let delay = Duration::from_secs(secs.min(60));
-        let target = now_ms() + delay.as_millis() as i64;
+        let delay = Duration::from_secs(secs);
+        let target = now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         self.cooldown_until_ms.fetch_max(target, Ordering::Relaxed);
         delay
     }
@@ -856,7 +943,11 @@ fn parse_retry_after_secs(raw: &str) -> Option<u64> {
         return None;
     }
     if let Ok(s) = trimmed.parse::<u64>() {
-        return (s > 0).then_some(s);
+        // Honor the complete provider cooldown, including long outages.
+        // A delay beyond the HTTP date range (year 9999) isn't a valid
+        // dispatch deadline. Treat it as malformed rather than saturating.
+        let latest = 253_402_300_799 - chrono::Utc::now().timestamp();
+        return (s > 0 && s <= latest as u64).then_some(s);
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
         let delta = dt.timestamp() - chrono::Utc::now().timestamp();
@@ -881,33 +972,6 @@ pub fn sign_file_url(
     md5_hex(&payload)
 }
 
-pub(super) fn cache_key_for_req(path: &str, params: &[(&str, &str)]) -> String {
-    let mut pairs: Vec<(String, String)> = params
-        .iter()
-        .filter(|(k, _)| *k != "app_id")
-        .map(|(k, v)| {
-            let val = if *k == "query" {
-                v.trim().to_ascii_lowercase()
-            } else {
-                (*v).to_string()
-            };
-            ((*k).to_string(), val)
-        })
-        .collect();
-    pairs.sort_unstable();
-    let mut out = String::from(path);
-    out.push('?');
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push('&');
-        }
-        out.push_str(k);
-        out.push('=');
-        out.push_str(v);
-    }
-    out
-}
-
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -917,6 +981,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use super::metadata::cache_key_for_req;
     use super::*;
     use crate::library::Track;
     use crate::qobuz::types::FORMAT_MP3_320;
@@ -946,12 +1011,18 @@ mod tests {
     fn cache_key_sorts_params_excludes_app_id_and_lowercases_query() {
         assert_eq!(
             cache_key_for_req("/x", &[("z", "1"), ("a", "2")]),
-            "/x?a=2&z=1"
+            cache_key_for_req("/x", &[("a", "2"), ("app_id", "9"), ("z", "1")])
         );
-        assert_eq!(cache_key_for_req("/x", &[("app_id", "9")]), "/x?");
-        assert_eq!(
-            cache_key_for_req("/s", &[("query", "  Jazz ")]),
-            "/s?query=jazz"
+        let key = cache_key_for_req("/s", &[("query", "  Jazz ")]);
+        assert_eq!(key, cache_key_for_req("/s", &[("query", "jazz")]));
+        assert!(!key.contains("jazz"));
+        assert_ne!(
+            cache_key_for_req("/s", &[("a", "x&b=y")]),
+            cache_key_for_req("/s", &[("a", "x"), ("b", "y")])
+        );
+        assert_ne!(
+            cache_key_for_req("/s", &[("a", "x"), ("a", "y")]),
+            cache_key_for_req("/s", &[("a", "y"), ("a", "x")])
         );
     }
 
@@ -960,6 +1031,8 @@ mod tests {
         assert_eq!(parse_retry_after_secs("5"), Some(5));
         assert_eq!(parse_retry_after_secs(" 7 "), Some(7));
         assert_eq!(parse_retry_after_secs("0"), None);
+        assert_eq!(parse_retry_after_secs("18446744073709551615"), None);
+        assert_eq!(parse_retry_after_secs("3600"), Some(3600));
         assert_eq!(parse_retry_after_secs(""), None);
         assert_eq!(parse_retry_after_secs("abc"), None);
         let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc2822();
@@ -977,6 +1050,7 @@ mod tests {
         assert_eq!(c.note_rate_limit(""), Duration::from_secs(4));
         // An explicit retry-after header wins over the backoff schedule.
         assert_eq!(c.note_rate_limit("9"), Duration::from_secs(9));
+        assert_eq!(c.note_rate_limit("600"), Duration::from_secs(600));
     }
 
     #[tokio::test]
@@ -1053,14 +1127,14 @@ mod tests {
         assert!(c.has_cached_json("/page", warm));
 
         // On a miss, validation runs after the HTTP response but before the KV write.
-        let old_page: String = c
-            .get_cached_json_valid("/page", late, ttl, |_| {
-                c.set_credentials("", "", "second");
+        let switch = c.clone();
+        let old_page: Result<String> = c
+            .get_cached_json_valid("/page", late, ttl, move |_| {
+                switch.set_credentials("", "", "second");
                 true
             })
-            .await
-            .unwrap();
-        assert_eq!(old_page, "tok");
+            .await;
+        assert!(matches!(old_page, Err(QobuzError::Unauthenticated)));
         for params in [warm, late] {
             assert!(!c.has_cached_json("/page", params));
             assert_eq!(
@@ -1078,7 +1152,8 @@ mod tests {
         let c = Client::new(Config::default());
         let gen0 = c.auth_gen();
         c.set_credentials("100", "sec", "tokA");
-        assert_eq!(c.auth_gen(), gen0);
+        assert_eq!(c.auth_gen(), gen0 + 1);
+        let gen0 = c.auth_gen();
         c.set_credentials("", "", "tokB");
         assert_eq!(c.auth_gen(), gen0 + 1);
         // Same token or empty token does not count as a switch.
@@ -1087,6 +1162,183 @@ mod tests {
         c.set_credentials("", "", "  ");
         assert_eq!(c.auth_gen(), gen0 + 1);
         assert!(c.is_connected());
+    }
+
+    #[test]
+    fn failed_session_commit_keeps_old_credentials_and_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let catalog = Catalog::open(db.to_str().unwrap(), vec![]).unwrap();
+        let c = Client::new(Config {
+            auth_token: "override".into(),
+            ..Default::default()
+        });
+        c.reconcile_library_session(&catalog, "").unwrap();
+        let before = serde_json::to_value(c.status()).unwrap();
+        let prefs = catalog.list_prefs().unwrap();
+        let album = crate::library::Album {
+            id: "qobuz:a".into(),
+            available: true,
+            ..Default::default()
+        };
+        catalog
+            .store()
+            .replace_provider(SOURCE_QOBUZ, "remote", &[album], &[], true)
+            .unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_change BEFORE DELETE ON app_prefs
+             WHEN OLD.key = 'qobuz.environment_session'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+        let login = PersistedCredentials {
+            auth_token: "other".into(),
+            ..Default::default()
+        };
+        assert!(c.commit_library_session(&catalog, Some(login)).is_err());
+        assert_eq!(c.export_credentials().auth_token, "override");
+        assert_eq!(serde_json::to_value(c.status()).unwrap(), before);
+        assert_eq!(catalog.list_prefs().unwrap(), prefs);
+        assert!(catalog.has_album("qobuz:a"));
+        assert!(
+            catalog
+                .get_provider_credentials::<PersistedCredentials>(SOURCE_QOBUZ)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn epoch_environment_login_commits_only_the_issued_token() {
+        let app = axum::Router::new().route(
+            "/user/login",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"user_auth_token": "issued"}))
+            }),
+        );
+        let (base_url, server) = spawn_mock(app).await;
+        let catalog = Catalog::open(":memory:", vec![]).unwrap();
+        let c = client(&base_url);
+        c.reconcile_library_session(&catalog, "").unwrap();
+        let previous = c.cache_epoch();
+        c.commit_library_session(&catalog, Some(c.export_credentials()))
+            .unwrap();
+        assert!(
+            catalog
+                .get_provider_credentials::<PersistedCredentials>(SOURCE_QOBUZ)
+                .unwrap()
+                .is_none()
+        );
+        let status = c
+            .login_library_session(&catalog, "name", "host-password")
+            .await
+            .unwrap();
+        server.abort();
+        assert_ne!(status.cache_epoch, previous);
+        assert_eq!(status.cache_epoch, c.cache_epoch());
+        assert!(catalog.get_pref(SESSION_OVERRIDE).unwrap().is_none());
+        let saved = catalog
+            .get_provider_credentials::<PersistedCredentials>(SOURCE_QOBUZ)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.auth_token, "issued");
+        assert!(saved.app_secret.is_empty());
+        let restarted = Client::new(Config::default());
+        restarted.restore_credentials(saved);
+        restarted
+            .reconcile_library_session(&catalog, "issued")
+            .unwrap();
+        assert_eq!(restarted.cache_epoch(), status.cache_epoch);
+        let logged_out = restarted.commit_library_session(&catalog, None).unwrap();
+        assert_ne!(logged_out.cache_epoch, status.cache_epoch);
+        assert_eq!(
+            catalog.get_pref(SESSION_EPOCH).unwrap(),
+            Some(logged_out.cache_epoch)
+        );
+    }
+
+    #[test]
+    fn epoch_is_opaque_and_isolates_unreconciled_clients() {
+        let epoch = |token: &str| {
+            let c = Client::new(Config {
+                auth_token: token.into(),
+                ..Default::default()
+            });
+            serde_json::to_value(c.status()).unwrap()["cacheEpoch"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first = epoch("first");
+        assert!(!first.is_empty() && !first.contains("first"));
+        assert_ne!(first, epoch("second"));
+        assert_ne!(first, epoch("first"));
+    }
+
+    #[test]
+    fn epoch_restart_and_switch_fence_ram_and_match_caches() {
+        let clock = Arc::new(AtomicI64::new(1));
+        let now = clock.clone();
+        let cache = Cache::open(
+            ":memory:",
+            CacheOptions {
+                now_fn: Some(Arc::new(move || now.load(Ordering::Relaxed))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let catalog = Catalog::open(":memory:", vec![]).unwrap();
+        let open = |token: &str| {
+            let c = Client::new(Config {
+                cache: Some(cache.clone()),
+                app_id: "100".into(),
+                auth_token: token.into(),
+                ..Default::default()
+            });
+            c.reconcile_library_session(&catalog, "saved").unwrap();
+            c
+        };
+        let c = open("env");
+        let epoch = c.cache_epoch();
+        let tr = Track {
+            qobuz_track_id: 123,
+            ..Default::default()
+        };
+        c.cache_track(tr.clone());
+        assert!(c.cached_track(123).is_some());
+        clock.fetch_add(TRACK_RAM_TTL.as_millis() as i64, Ordering::Relaxed);
+        assert!(c.cached_track(123).is_none());
+        c.cache_artist_name("Artist", 42, true);
+        c.put_cached_album_match("Artist", "Title", "id");
+        drop(c);
+        let c = open("env");
+        assert_eq!(c.cache_epoch(), epoch);
+        assert_eq!(c.cached_artist_id("Artist"), Some(42));
+        assert_eq!(
+            c.get_cached_album_match("Artist", "Title").as_deref(),
+            Some("id")
+        );
+        let generation = c.auth_gen();
+        c.set_credentials("", "", "other");
+        assert!(c.cache_session_tracks(generation, &[tr]).is_err());
+        assert!(
+            c.cache_session_artist_name(generation, "Artist", 42, true)
+                .is_err()
+        );
+        assert!(
+            c.put_session_album_match(generation, "Artist", "Title", "id")
+                .is_err()
+        );
+        assert!(c.cached_track(123).is_none());
+        assert!(c.cached_artist_id("Artist").is_none());
+        assert!(c.get_cached_album_match("Artist", "Title").is_none());
+        catalog.delete_pref(SESSION_OVERRIDE).unwrap();
+        let recovered = open("env");
+        assert_ne!(recovered.cache_epoch(), epoch);
+        assert!(recovered.cached_artist_id("Artist").is_none());
+        assert_ne!(open("saved").cache_epoch(), recovered.cache_epoch());
     }
 
     #[test]
@@ -1117,6 +1369,7 @@ mod tests {
         catalog
             .set_provider_credentials(SOURCE_QOBUZ, &saved.export_credentials())
             .unwrap();
+        saved.reconcile_library_session(&catalog, "saved").unwrap();
         seed(&catalog);
         drop(catalog);
         // Missing application credentials do not change the saved account.
@@ -1239,3 +1492,6 @@ mod tests {
         assert!(c.cached_track(MAX_TRACK_CACHE_ENTRIES as i64 + 1).is_some());
     }
 }
+
+#[cfg(test)]
+mod metadata_tests;

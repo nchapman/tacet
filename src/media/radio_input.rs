@@ -350,7 +350,9 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         )
 }
 
-fn checked_answers(answers: impl IntoIterator<Item = SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+pub(super) fn checked_answers(
+    answers: impl IntoIterator<Item = SocketAddr>,
+) -> io::Result<Vec<SocketAddr>> {
     let mut checked = Vec::new();
     for (index, addr) in answers.into_iter().enumerate() {
         if index == MAX_DNS_ANSWERS {
@@ -370,7 +372,7 @@ fn checked_answers(answers: impl IntoIterator<Item = SocketAddr>) -> io::Result<
     Ok(checked)
 }
 
-struct NoDnsFallback;
+pub(super) struct NoDnsFallback;
 
 impl dns::Resolve for NoDnsFallback {
     fn resolve(&self, _: dns::Name) -> dns::Resolving {

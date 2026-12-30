@@ -146,19 +146,36 @@ async fn media_handler_serves_range_wav_cover_art_and_rejects_symlink_and_ssrf()
         assert_eq!(r_sym.status(), StatusCode::NOT_FOUND);
     }
 
-    // Remote art SSRF allowlist rejects non-Qobuz hosts & non-HTTP schemes
-    let q_evil = std::collections::HashMap::from([(
-        "url".to_string(),
-        "https://evil.example.com/a.jpg".to_string(),
-    )]);
-    let r_evil = mh.serve_remote_art(&q_evil, &empty_hdrs).await;
-    assert_eq!(r_evil.status(), StatusCode::FORBIDDEN);
-    let q_scheme =
-        std::collections::HashMap::from([("url".to_string(), "file:///etc/passwd".to_string())]);
-    let r_scheme = mh.serve_remote_art(&q_scheme, &empty_hdrs).await;
-    assert_eq!(r_scheme.status(), StatusCode::FORBIDDEN);
+    assert_public_art_registration(&mh, dir.path()).await;
 
     assert_seekable_wav_ranges(&mh, &t1.id).await;
+}
+
+async fn assert_public_art_registration(mh: &MediaHandler, dir: &std::path::Path) {
+    use axum::http::{HeaderMap, StatusCode};
+    let empty_q = std::collections::HashMap::new();
+    let empty_hdrs = HeaderMap::new();
+    mh.set_art_cache_dir(dir.join("art"));
+    for url in [
+        "https://evil.example.com/a.jpg",
+        "file:///etc/passwd",
+        "https://static.qobuz.com@evil.example.com/a.jpg",
+        "https://static.qobuz.com/a.jpg?token=secret",
+    ] {
+        assert!(mh.register_qobuz_art(url).is_none());
+    }
+    let url = "https://static.qobuz.com/images/covers/1.jpg";
+    assert!(
+        mh.register_qobuz_art(url)
+            .unwrap()
+            .starts_with("/media/art/qobuz/")
+    );
+    assert_eq!(
+        mh.serve_qobuz_art("unknown", &empty_q, &empty_hdrs)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 async fn assert_seekable_wav_ranges(mh: &MediaHandler, track_id: &str) {

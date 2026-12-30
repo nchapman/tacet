@@ -587,17 +587,33 @@ fn forget_manual_renderer(st: &AppState, loc: &str) -> ApiResult<bool> {
     deny_unknown_fields
 )]
 enum QueueSource {
-    Album { album_id: String },
-    Playlist { playlist_id: String },
-    Mix { mix_id: String },
-    Tracks { track_ids: Vec<String> },
-    Radio { station_id: String },
+    Album {
+        album_id: String,
+    },
+    Playlist {
+        playlist_id: String,
+    },
+    QobuzPlaylist {
+        playlist_id: i64,
+        snapshot_revision: String,
+    },
+    Mix {
+        mix_id: String,
+    },
+    Tracks {
+        track_ids: Vec<String>,
+    },
+    Radio {
+        station_id: String,
+    },
 }
 
 impl QueueSource {
     fn context(&self, replacing: bool) -> Option<PlayContext> {
         match self {
-            Self::Playlist { .. } if replacing => Some(PlayContext::Playlist),
+            Self::Playlist { .. } | Self::QobuzPlaylist { .. } if replacing => {
+                Some(PlayContext::Playlist)
+            }
             // Mixes are seeded radio stations, not user-curated playlists.
             Self::Mix { .. } => Some(PlayContext::Radio),
             _ => None,
@@ -612,7 +628,7 @@ impl QueueSource {
     }
 }
 
-async fn resolve_playlist_source(
+fn resolve_playlist_source(
     st: &AppState,
     playlist_id: &str,
     default_start: i32,
@@ -621,40 +637,9 @@ async fn resolve_playlist_source(
     if id.is_empty() {
         return Err(ApiError::bad_request("source.playlistId is required"));
     }
-    let detail = match st.catalog.get_playlist(id)? {
-        Some(detail) => detail,
-        None => {
-            // A `qobuz:<id>` that is not synced locally may still be a public
-            // Qobuz playlist — stream it straight from the catalog.
-            let Some(rest) = id.strip_prefix("qobuz:") else {
-                return Err(ApiError::not_found(
-                    "PLAYLIST_NOT_FOUND",
-                    format!("playlist {id:?} not found"),
-                ));
-            };
-            let num: i64 = rest
-                .parse()
-                .map_err(|_| ApiError::bad_request(format!("invalid playlist id {id:?}")))?;
-            if num <= 0 {
-                return Err(ApiError::bad_request(format!("invalid playlist id {id:?}")));
-            }
-            let qb = st.qobuz.as_ref().ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "QOBUZ_UNAVAILABLE",
-                    "qobuz not configured",
-                    false,
-                )
-            })?;
-            let items = qb.get_qobuz_playlist_tracks(num).await?;
-            return playable_playlist_tracks(
-                items
-                    .into_iter()
-                    .map(|item| item.track.available.then_some(item.track)),
-                default_start,
-            );
-        }
-    };
+    let detail = st.catalog.get_playlist(id)?.ok_or_else(|| {
+        ApiError::not_found("PLAYLIST_NOT_FOUND", format!("playlist {id:?} not found"))
+    })?;
     let qobuz_connected = st.qobuz.as_ref().is_some_and(|q| q.is_connected());
     let tracks = detail.items.into_iter().map(|item| {
         if !item.available || (item.track_id.starts_with("qobuz:") && !qobuz_connected) {
@@ -759,14 +744,78 @@ fn playable_mix_tracks(
     Ok((playable, start))
 }
 
-async fn resolve_source(
-    st: &AppState,
+async fn resolve_tracks(st: &AppState, track_ids: Vec<String>) -> ApiResult<Vec<Track>> {
+    if track_ids.is_empty() {
+        return Err(ApiError::bad_request("source.trackIds must not be empty"));
+    }
+    if track_ids.len() > 500 {
+        return Err(ApiError::bad_request(
+            "source.trackIds exceeds maximum of 500 tracks",
+        ));
+    }
+    let mut out = Vec::with_capacity(track_ids.len());
+    for raw in track_ids {
+        let id = raw.trim();
+        if let Some(tr) = st.catalog.track(id) {
+            out.push(tr);
+            continue;
+        }
+        if let Some(rest) = id.strip_prefix("qobuz:") {
+            let qb = st.qobuz.as_ref().ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "QOBUZ_UNAVAILABLE",
+                    "qobuz not configured",
+                    false,
+                )
+            })?;
+            let num: i64 = rest
+                .parse()
+                .map_err(|_| ApiError::bad_request(format!("invalid qobuz trackId {id:?}")))?;
+            let tr = qb.resolve_track(num).await?;
+            out.push(tr);
+            continue;
+        }
+        return Err(ApiError::not_found(
+            "TRACK_NOT_FOUND",
+            format!("track {id:?} not found"),
+        ));
+    }
+    Ok(out)
+}
+
+async fn resolve_source<'a>(
+    st: &'a AppState,
     zone_id: &str,
     src: QueueSource,
     start_index: Option<i32>,
-) -> ApiResult<(Vec<Track>, i32)> {
+) -> ApiResult<(Vec<Track>, i32, Option<tokio::sync::MutexGuard<'a, ()>>)> {
+    let generation = st.qobuz.as_ref().map(|q| q.auth_gen());
+    let (tracks, start, mut guard) = resolve_source_inner(st, zone_id, src, start_index).await?;
+    // Don't hold the account-transition lock while resolving potentially
+    // large metadata reads. Fence only the final queue publication.
+    if guard.is_none()
+        && tracks
+            .iter()
+            .any(|t| t.source == crate::library::SOURCE_QOBUZ)
+        && let Some(qb) = &st.qobuz
+    {
+        guard = Some(st.qobuz_playlist_lock.lock().await);
+        if Some(qb.auth_gen()) != generation || !qb.is_connected() {
+            return Err(crate::qobuz::types::QobuzError::Unauthenticated.into());
+        }
+    }
+    Ok((tracks, start, guard))
+}
+
+async fn resolve_source_inner<'a>(
+    st: &'a AppState,
+    zone_id: &str,
+    src: QueueSource,
+    start_index: Option<i32>,
+) -> ApiResult<(Vec<Track>, i32, Option<tokio::sync::MutexGuard<'a, ()>>)> {
     let default_start = start_index.unwrap_or(0);
-    match src {
+    let (tracks, start) = match src {
         QueueSource::Album { album_id } => {
             let id = album_id.trim();
             if id.is_empty() {
@@ -776,7 +825,7 @@ async fn resolve_source(
                 && !alb.tracks.is_empty()
                 && !alb.is_partial
             {
-                return Ok((alb.tracks, default_start));
+                return Ok((alb.tracks, default_start, None));
             }
             if id.starts_with("qobuz:") {
                 let qb = st.qobuz.as_ref().ok_or_else(|| {
@@ -787,8 +836,8 @@ async fn resolve_source(
                         false,
                     )
                 })?;
-                let alb = qb.get_album(id).await?;
-                return Ok((alb.tracks, default_start));
+                let alb = qb.read_album(id, true).await?;
+                return Ok((alb.tracks, default_start, None));
             }
             let alb = st.catalog.album(id).ok_or_else(|| {
                 ApiError::not_found("ALBUM_NOT_FOUND", format!("album {id:?} not found"))
@@ -796,7 +845,23 @@ async fn resolve_source(
             Ok((alb.tracks, default_start))
         }
         QueueSource::Playlist { playlist_id } => {
-            resolve_playlist_source(st, &playlist_id, default_start).await
+            resolve_playlist_source(st, &playlist_id, default_start)
+        }
+        QueueSource::QobuzPlaylist {
+            playlist_id,
+            snapshot_revision,
+        } => {
+            let (_, tracks, guard) = super::handlers_playlists::confirmed_public_playlist(
+                st,
+                playlist_id,
+                &snapshot_revision,
+            )
+            .await?;
+            let (tracks, start) = playable_playlist_tracks(
+                tracks.into_iter().map(|t| t.available.then_some(t)),
+                default_start,
+            )?;
+            return Ok((tracks, start, Some(guard)));
         }
         QueueSource::Mix { mix_id } => resolve_mix_source(st, &mix_id, default_start).await,
         QueueSource::Radio { station_id } => {
@@ -808,45 +873,10 @@ async fn resolve_source(
             Ok((vec![track], 0))
         }
         QueueSource::Tracks { track_ids } => {
-            if track_ids.is_empty() {
-                return Err(ApiError::bad_request("source.trackIds must not be empty"));
-            }
-            if track_ids.len() > 500 {
-                return Err(ApiError::bad_request(
-                    "source.trackIds exceeds maximum of 500 tracks",
-                ));
-            }
-            let mut out = Vec::with_capacity(track_ids.len());
-            for raw in track_ids {
-                let id = raw.trim();
-                if let Some(tr) = st.catalog.track(id) {
-                    out.push(tr);
-                    continue;
-                }
-                if let Some(rest) = id.strip_prefix("qobuz:") {
-                    let qb = st.qobuz.as_ref().ok_or_else(|| {
-                        ApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "QOBUZ_UNAVAILABLE",
-                            "qobuz not configured",
-                            false,
-                        )
-                    })?;
-                    let num: i64 = rest.parse().map_err(|_| {
-                        ApiError::bad_request(format!("invalid qobuz trackId {id:?}"))
-                    })?;
-                    let tr = qb.resolve_track(num).await?;
-                    out.push(tr);
-                    continue;
-                }
-                return Err(ApiError::not_found(
-                    "TRACK_NOT_FOUND",
-                    format!("track {id:?} not found"),
-                ));
-            }
-            Ok((out, default_start))
+            Ok((resolve_tracks(st, track_ids).await?, default_start))
         }
-    }
+    }?;
+    Ok((tracks, start, None))
 }
 
 #[derive(Deserialize)]
@@ -865,7 +895,7 @@ pub async fn replace_queue(
     let req: ReplaceQueueReq = parse_strict_json(&body)?;
     let playlist_id = req.source.playlist_id();
     let context = req.source.context(true);
-    let (tracks, start_index) =
+    let (tracks, start_index, _playlist_guard) =
         resolve_source(&st, &zone_id, req.source, Some(req.start_index)).await?;
     let snap = st
         .manager
@@ -909,7 +939,7 @@ pub async fn add_queue_items(
     }
     let playlist_id = req.source.playlist_id();
     let context = req.source.context(false);
-    let (tracks, _) = resolve_source(&st, &zone_id, req.source, None).await?;
+    let (tracks, _, _playlist_guard) = resolve_source(&st, &zone_id, req.source, None).await?;
     let autoplay = req.autoplay.unwrap_or(true);
     let snap = if pos.eq_ignore_ascii_case("next") {
         st.manager
@@ -1217,16 +1247,19 @@ pub async fn set_zone_repeat(
 
 // --- Live SSE Events (/api/v2/events) ---
 
-pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQuery) -> Response {
-    let zone_filters: Vec<String> = raw_q
-        .as_deref()
+fn event_zone_filters(raw_q: Option<&str>) -> Vec<String> {
+    raw_q
         .map(|qs| {
             url::form_urlencoded::parse(qs.as_bytes())
                 .filter(|(k, v)| k == "zone" && !v.trim().is_empty())
                 .map(|(_, v)| v.trim().to_string())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQuery) -> Response {
+    let zone_filters = event_zone_filters(raw_q.as_deref());
     let rx = st.manager.subscribe();
     // Hidden devices must be "unreachable, not cosmetic": drop their per-zone events
     // at the SSE boundary so a hidden-but-still-playing device does not leak its
@@ -1253,7 +1286,7 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
                 max_quality: crate::qobuz::quality_label(crate::qobuz::FORMAT_FLAC_192).into(),
                 ..Default::default()
             });
-    let init_payload = serde_json::json!({
+    let mut init_payload = serde_json::json!({
         "serverTime": chrono::Utc::now(),
         "zones": zones,
         "settings": st.current_settings(),
@@ -1263,6 +1296,7 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
         "recommendations": st.recommend().map(|r| r.status()),
         "groups": st.groups.list(),
     });
+    super::artwork::project(&mgr, &mut init_payload);
     let init_event = SseEvent::default()
         .retry(Duration::from_secs(3))
         .event("snapshot")
@@ -1291,7 +1325,9 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
                                 {
                                     continue;
                                 }
-                                let data_str = filter_sse_event_data(&ev, &filters);
+                                let mut data = filter_sse_event_data(ev.data, &ev.event_type, &filters);
+                                super::artwork::project(&mgr,&mut data);
+                                let data_str = data.to_string();
                                 let sse_ev = SseEvent::default()
                                     .id(ev.id.to_string())
                                     .event(ev.event_type)
@@ -1326,10 +1362,14 @@ pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQue
     resp
 }
 
-fn filter_sse_event_data(ev: &crate::queue::Event, filters: &[String]) -> String {
+fn filter_sse_event_data(
+    data: serde_json::Value,
+    event_type: &str,
+    filters: &[String],
+) -> serde_json::Value {
     if !filters.is_empty()
-        && ev.event_type == "zones.updated"
-        && let Some(arr) = ev.data.get("zones").and_then(|v| v.as_array())
+        && event_type == "zones.updated"
+        && let Some(arr) = data.get("zones").and_then(|v| v.as_array())
     {
         let kept: Vec<&serde_json::Value> = arr
             .iter()
@@ -1339,9 +1379,9 @@ fn filter_sse_event_data(ev: &crate::queue::Event, filters: &[String]) -> String
                     .is_some_and(|id| filters.iter().any(|f| f == id))
             })
             .collect();
-        serde_json::json!({ "zones": kept }).to_string()
+        serde_json::json!({ "zones": kept })
     } else {
-        ev.data.to_string()
+        data
     }
 }
 
@@ -1603,6 +1643,7 @@ pub async fn player_commands_sse(
     });
     if let Some(z) = zone_snap {
         connected_payload["zone"] = serde_json::to_value(z).unwrap_or_default();
+        super::artwork::project(&st.manager, &mut connected_payload);
     }
     let connected = SseEvent::default()
         .retry(Duration::from_secs(3))

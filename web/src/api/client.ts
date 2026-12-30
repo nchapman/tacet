@@ -392,7 +392,7 @@ export class TacetClient {
     }
 
     try {
-      const res = await this.fetchImpl(this.url(path, query), { ...init, headers, signal });
+      const res = await this.fetchImpl(this.url(path, query), { cache: "no-cache", ...init, headers, signal });
       const text = await res.text();
       let payload: unknown = undefined;
       let parseErr: unknown = undefined;
@@ -1119,10 +1119,10 @@ export class TacetClient {
   }
 
   /** Save a public Qobuz playlist into the library as an editable local playlist. */
-  importQobuzPlaylist(playlistId: number, opts?: RequestOptions): Promise<PlaylistDetail> {
+  importQobuzPlaylist(playlistId: number, snapshotRevision: string, opts?: RequestOptions): Promise<PlaylistDetail> {
     return this.request(
       "/api/v2/playlists/import-qobuz",
-      { method: "POST", body: JSON.stringify({ playlistId }) },
+      { method: "POST", body: JSON.stringify({ playlistId, snapshotRevision }) },
       undefined,
       opts,
     );

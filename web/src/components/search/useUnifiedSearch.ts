@@ -2,8 +2,8 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { tacetClient } from "@/api/client";
 import {
-  QOBUZ_SEARCH_GC_TIME_MS,
-  QOBUZ_SEARCH_STALE_TIME_MS,
+  DEFAULT_GC_TIME_MS,
+  DEFAULT_STALE_TIME_MS,
   queryErrorMessage,
   queryKeys,
   useDebouncedValue,
@@ -25,8 +25,8 @@ export function useUnifiedSearch(trimmed: string, qobuzConnected: boolean) {
     queryKey: queryKeys.qobuz.search(debouncedQobuz),
     queryFn: ({ signal }) => tacetClient.getUnifiedSearch(debouncedQobuz, "all", 8, { signal }),
     enabled: Boolean(debouncedQobuz && qobuzConnected),
-    staleTime: (query) => query.state.data?.remoteError ? 0 : QOBUZ_SEARCH_STALE_TIME_MS,
-    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
+    staleTime: (query) => query.state.data?.remoteError ? 0 : DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
   });
 
   const normalizedTrimmed = trimmed.toLowerCase();

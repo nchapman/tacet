@@ -64,6 +64,15 @@ function makeZone(overrides: Partial<ZoneSnapshot> = {}): ZoneSnapshot {
 }
 
 describe("buildMediaStateUpdate", () => {
+  it("routes versioned Qobuz covers to the selected server, never to the provider", () => {
+    const zone = makeZone();
+    zone.currentTrack!.artworkUrl = "/media/art/qobuz/id?v=1";
+    expect(buildMediaStateUpdate(zone, 0, path => `https://nas${path}`).coverUrl)
+      .toBe("https://nas/media/art/qobuz/id?v=1&w=400");
+    zone.currentTrack!.artworkUrl = "https://static.qobuz.com/old";
+    expect(buildMediaStateUpdate(zone).coverUrl).toBeUndefined();
+  });
+
   it("returns stopped when there is no active zone or current track", () => {
     expect(buildMediaStateUpdate(null)).toEqual({ status: "stopped" });
     expect(buildMediaStateUpdate(makeZone({ currentTrack: undefined }))).toEqual({

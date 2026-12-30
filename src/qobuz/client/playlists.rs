@@ -1,3 +1,6 @@
+mod snapshot;
+pub(super) use snapshot::SnapshotCache;
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -57,6 +60,8 @@ struct UserPlaylistsList {
 #[derive(Deserialize, Default, Clone)]
 struct QPlaylistMeta {
     #[serde(default)]
+    is_public: bool,
+    #[serde(default)]
     id: i64,
     #[serde(default)]
     name: String,
@@ -90,36 +95,7 @@ impl QPlaylistMeta {
 #[derive(Deserialize, Default)]
 struct PlaylistDetailResp {
     #[serde(default)]
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    images300: Vec<String>,
-    #[serde(default)]
-    images150: Vec<String>,
-    #[serde(default)]
-    image_rectangle: Vec<String>,
-    #[serde(default)]
     tracks: Option<PlaylistTracksList>,
-}
-
-impl QPlaylistMeta {
-    fn from_detail(
-        name: &str,
-        description: &str,
-        i300: &[String],
-        i150: &[String],
-        rect: &[String],
-    ) -> QPlaylistMeta {
-        QPlaylistMeta {
-            name: name.to_string(),
-            description: description.to_string(),
-            images300: i300.to_vec(),
-            images150: i150.to_vec(),
-            image_rectangle: rect.to_vec(),
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Deserialize, Default)]
@@ -172,7 +148,7 @@ impl Client {
                 playlist_id: p.id,
                 name: p.name.trim().to_string(),
                 description: p.description.trim().to_string(),
-                artwork_url: p.best_artwork(),
+                artwork_url: self.public_art(p.best_artwork()),
                 track_count: p.tracks_count.max(0),
             })
             .collect())
@@ -221,6 +197,7 @@ impl Client {
         playlist_id: i64,
     ) -> Result<Vec<QobuzSyncedPlaylistTrack>> {
         let mut out = Vec::new();
+        let generation = self.auth_gen();
         let mut seen_ptids = HashSet::new();
         let mut cached = Vec::new();
         let mut offset = 0usize;
@@ -228,6 +205,9 @@ impl Client {
         for page in 0..MAX_PLAYLIST_PAGES {
             let lim = PAGE_SIZE.to_string();
             let off = offset.to_string();
+            if self.auth_gen() != generation {
+                return Err(QobuzError::Unauthenticated);
+            }
             let resp: PlaylistDetailResp = self
                 .get_json(
                     "/playlist/get",
@@ -257,7 +237,7 @@ impl Client {
                 if item.playlist_track_id > 0 && !seen_ptids.insert(item.playlist_track_id) {
                     continue;
                 }
-                let tr = item.track.to_library_track(None);
+                let tr = self.public_track(item.track.to_library_track(None));
                 cached.push(tr.clone());
                 out.push(QobuzSyncedPlaylistTrack {
                     playlist_track_id: item.playlist_track_id,
@@ -272,39 +252,8 @@ impl Client {
                 break;
             }
         }
-        if !cached.is_empty() {
-            self.cache_tracks(&cached);
-        }
+        self.cache_session_tracks(generation, &cached)?;
         Ok(out)
-    }
-
-    /// Metadata for any public playlist (not just the user's own).
-    pub async fn get_playlist_meta(&self, playlist_id: i64) -> Result<QobuzPlaylistSummary> {
-        self.require_auth()?;
-        let pid = playlist_id.to_string();
-        let resp: PlaylistDetailResp = self
-            .get_json("/playlist/get", &[("playlist_id", pid.as_str())], true)
-            .await?;
-        if resp.name.trim().is_empty() {
-            return Err(QobuzError::Api {
-                status: 502,
-                body: "qobuz playlist/get response missing playlist name".into(),
-            });
-        }
-        let meta = QPlaylistMeta::from_detail(
-            &resp.name,
-            &resp.description,
-            &resp.images300,
-            &resp.images150,
-            &resp.image_rectangle,
-        );
-        Ok(QobuzPlaylistSummary {
-            playlist_id,
-            name: meta.name.trim().to_string(),
-            description: meta.description.trim().to_string(),
-            artwork_url: meta.best_artwork(),
-            track_count: 0,
-        })
     }
 
     /// Fetch all owned (editable) and subscribed (read-only) Qobuz playlists with their tracks.
@@ -342,7 +291,11 @@ impl Client {
                 id: meta.id,
                 name: meta.name.trim().to_string(),
                 description: meta.description.trim().to_string(),
-                artwork_url: meta.best_artwork(),
+                artwork_url: if meta.is_public {
+                    self.public_art(meta.best_artwork())
+                } else {
+                    String::new()
+                },
                 is_read_only,
                 created_at: meta.created_at,
                 updated_at: meta.updated_at,
@@ -352,12 +305,18 @@ impl Client {
         Ok(synced)
     }
 
-    async fn post_playlist_form(&self, path: &str, fields: Vec<(String, String)>) -> Result<()> {
+    async fn post_playlist_form(
+        &self,
+        playlist_id: i64,
+        path: &str,
+        fields: Vec<(String, String)>,
+    ) -> Result<()> {
         self.require_auth()?;
         let borrowed: Vec<(&str, &str)> = fields
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        let _write = self.playlist_write(playlist_id);
         let _: serde_json::Value = self.post_form_json(path, &borrowed, true).await?;
         Ok(())
     }
@@ -386,6 +345,7 @@ impl Client {
                 body: "qobuz playlist/create response missing playlist id".into(),
             });
         }
+        let _write = self.playlist_write(resp.id);
         Ok(resp.id)
     }
 
@@ -402,12 +362,14 @@ impl Client {
         if let Some(d) = description {
             fields.push(("description".into(), d.trim().to_string()));
         }
-        self.post_playlist_form("/playlist/update", fields).await?;
+        self.post_playlist_form(playlist_id, "/playlist/update", fields)
+            .await?;
         Ok(())
     }
 
     pub async fn delete_qobuz_playlist(&self, playlist_id: i64) -> Result<()> {
         self.post_playlist_form(
+            playlist_id,
             "/playlist/delete",
             vec![("playlist_id".into(), playlist_id.to_string())],
         )
@@ -437,7 +399,7 @@ impl Client {
             if no_duplicate {
                 fields.push(("no_duplicate".into(), "true".into()));
             }
-            self.post_playlist_form("/playlist/addTracks", fields)
+            self.post_playlist_form(playlist_id, "/playlist/addTracks", fields)
                 .await?;
         }
         Ok(())
@@ -458,6 +420,7 @@ impl Client {
                 .collect::<Vec<_>>()
                 .join(",");
             self.post_playlist_form(
+                playlist_id,
                 "/playlist/deleteTracks",
                 vec![
                     ("playlist_id".into(), playlist_id.to_string()),
@@ -476,6 +439,7 @@ impl Client {
         insert_before: usize,
     ) -> Result<()> {
         self.post_playlist_form(
+            playlist_id,
             "/playlist/updateTracksPosition",
             vec![
                 ("playlist_id".into(), playlist_id.to_string()),
@@ -602,6 +566,292 @@ mod api_tests {
             auth_token: "tok".into(),
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn public_playlist_stale_browse_and_fresh_action_share_one_refresh() {
+        use crate::cache::{Cache, CacheOptions};
+        use std::sync::atomic::AtomicI64;
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let released = Arc::new(Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/playlist/get",
+            get({
+                let started = started.clone();
+                let released = released.clone();
+                let hits = hits.clone();
+                move || {
+                    let started = started.clone();
+                    let released = released.clone();
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 1 {
+                            started.notify_one();
+                            released.notified().await;
+                        }
+                        axum::Json(serde_json::json!({
+                            "name":"mix", "tracks":{"total":1,"items":[{"id":5,"streamable":n==0}]}
+                        }))
+                    }
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let clock = Arc::new(AtomicI64::new(1000));
+        let now = clock.clone();
+        let cache = Cache::open(
+            ":memory:",
+            CacheOptions {
+                now_fn: Some(Arc::new(move || now.load(Ordering::SeqCst))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = Client::new(Config {
+            base_url: base,
+            app_id: "100".into(),
+            auth_token: "tok".into(),
+            cache: Some(cache),
+            ..Default::default()
+        });
+        let first = c.public_playlist(3, true).await.unwrap();
+        clock.fetch_add(15 * 60_000, Ordering::SeqCst);
+        for _ in 0..4 {
+            let stale = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                c.public_playlist(3, true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(stale.revision, first.revision);
+        }
+        started.notified().await;
+        let action = tokio::spawn({
+            let c = c.clone();
+            async move { c.public_playlist(3, false).await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!action.is_finished());
+        released.notify_one();
+        let fresh = action.await.unwrap();
+        assert_ne!(fresh.revision, first.revision);
+        assert!(!fresh.tracks[0].available);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        clock.fetch_add(24 * 3_600_000, Ordering::SeqCst);
+        c.public_playlist(3, true).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_playlist_reuses_complete_snapshot_across_restart_but_not_sync() {
+        use crate::cache::{Cache, CacheOptions};
+        use crate::library::Catalog;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().route(
+            "/playlist/get",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let offset = q["offset"].parse::<i64>().unwrap();
+                    axum::Json(serde_json::json!({
+                        "name":"mix", "id":3, "updated_at":123,
+                        "tracks":{"offset":offset,"total":2,"items":[
+                            {"id":7,"playlist_track_id":123+offset,"title":"Repeat"}
+                        ]}
+                    }))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let cache = Cache::open(
+                dir.path().join("cache.db").to_str().unwrap(),
+                CacheOptions::default(),
+            )
+            .unwrap();
+            let c = Client::new(Config {
+                base_url: base.clone(),
+                app_id: "100".into(),
+                auth_token: "tok".into(),
+                cache: Some(cache),
+                ..Default::default()
+            });
+            let catalog =
+                Catalog::open(dir.path().join("library.db").to_str().unwrap(), vec![]).unwrap();
+            c.reconcile_library_session(&catalog, "tok").unwrap();
+            c
+        };
+        let c = open();
+        let opens =
+            futures_util::future::join_all((0..4).map(|_| c.public_playlist(3, true))).await;
+        let revision = opens[0].as_ref().unwrap().revision.clone();
+        assert!(
+            opens
+                .iter()
+                .all(|r| r.as_ref().unwrap().revision == revision)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        drop(c);
+        let c = open();
+        let snapshot = c.public_playlist(3, false).await.unwrap();
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(snapshot.tracks.len(), 2);
+        assert!(snapshot.tracks.iter().all(|t| t.qobuz_track_id == 7));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        c.get_qobuz_playlist_tracks(3).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        c.set_credentials("", "", "other");
+        assert_ne!(
+            c.public_playlist(3, false).await.unwrap().revision,
+            revision
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_playlist_account_switch_stops_pagination() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/playlist/get",
+            get({
+                let started = started.clone();
+                let released = released.clone();
+                let hits = hits.clone();
+                move || {
+                    let started = started.clone();
+                    let released = released.clone();
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            started.notify_one();
+                            released.notified().await;
+                        }
+                        axum::Json(serde_json::json!({
+                            "name":"mix", "tracks":{"total":2,"items":[{"id":n+1}]}
+                        }))
+                    }
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let pending = tokio::spawn({
+            let c = c.clone();
+            async move { c.public_playlist(3, true).await }
+        });
+        started.notified().await;
+        c.set_credentials("", "", "other");
+        released.notify_one();
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            c.public_playlist(3, true).await.unwrap().tracks[0].id,
+            "qobuz:2"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_playlist_rejects_incomplete_or_conflicting_pages() {
+        let app = Router::new().route(
+            "/playlist/get",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let page = q["offset"].parse::<i64>().unwrap();
+                let id = q["playlist_id"].as_str();
+                let occurrence = if id == "3" { 1 } else { page + 1 };
+                let total = match id {
+                    "2" => 2 + page,
+                    "5" => MAX_PLAYLIST_PAGES as i64 + 1,
+                    _ => 2,
+                };
+                let mut body = serde_json::json!({
+                    "name":"mix", "updated_at":1,
+                    "tracks":{"total":total,"offset":page,"items":[
+                        {"id":page+1,"playlist_track_id":occurrence}
+                    ]}
+                });
+                if page > 0 {
+                    match id {
+                        "1" => body["tracks"] = serde_json::Value::Null,
+                        "4" => body["updated_at"] = 2.into(),
+                        "6" => body["tracks"]["items"] = serde_json::json!([]),
+                        "7" => body["tracks"]["offset"] = 0.into(),
+                        _ => {}
+                    }
+                }
+                axum::Json(body)
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        for id in 1..=7 {
+            assert!(c.public_playlist(id, true).await.is_err(), "playlist {id}");
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_playlist_write_fences_a_delayed_read() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/playlist/get",
+                get({
+                    let started = started.clone();
+                    let released = released.clone();
+                    let hits = hits.clone();
+                    move || {
+                        let started = started.clone();
+                        let released = released.clone();
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if n == 0 {
+                                started.notify_one();
+                                released.notified().await;
+                            }
+                            axum::Json(serde_json::json!({
+                                "name":format!("mix {n}"),"tracks":{"total":0,"items":[]}
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/playlist/update",
+                post(|| async { axum::Json(serde_json::json!({})) }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let pending = tokio::spawn({
+            let c = c.clone();
+            async move { c.public_playlist(3, true).await }
+        });
+        started.notified().await;
+        c.update_qobuz_playlist(3, Some("mix 1"), None)
+            .await
+            .unwrap();
+        assert_eq!(c.public_playlist(3, true).await.unwrap().meta.name, "mix 1");
+        released.notify_one();
+        assert!(pending.await.unwrap().is_err());
+        assert_eq!(c.public_playlist(3, true).await.unwrap().meta.name, "mix 1");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 
     #[tokio::test]
@@ -826,7 +1076,10 @@ mod api_tests {
         assert_eq!(synced.len(), 1);
         assert_eq!(synced[0].name, "Owned");
         assert_eq!(synced[0].description, "d");
-        assert_eq!(synced[0].artwork_url, "https://img/300.jpg");
+        assert!(
+            synced[0].artwork_url.is_empty(),
+            "a private playlist must not expose its cover"
+        );
         assert!(!synced[0].is_read_only);
         assert_eq!(synced[0].tracks.len(), 1);
         srv.abort();

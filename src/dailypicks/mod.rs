@@ -616,11 +616,103 @@ async fn fetch_qobuz_similar_cands(
     out
 }
 
+/// Home rows are durable only within an epoch. Include the process-local generation
+/// in memory, but never derive a storage key from credentials or a generation.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct HomeSession {
+    pub(crate) scope: String,
+    generation: u64,
+}
+
+impl HomeSession {
+    pub(crate) fn capture(qobuz: Option<&crate::qobuz::Client>) -> Self {
+        match qobuz {
+            Some(q) => {
+                // One credentials read lock snapshots both components.
+                let status = q.status();
+                Self {
+                    generation: status.auth_gen,
+                    scope: format!("qb:{}", status.cache_epoch),
+                }
+            }
+            None => Self {
+                scope: "local".into(),
+                generation: 0,
+            },
+        }
+    }
+
+    pub(crate) fn current(&self, svc: &RecommendService) -> bool {
+        *self == Self::capture(svc.qobuz.as_deref())
+    }
+
+    fn recent_picks(&self, catalog: &Catalog, since: i64, before: i64) -> Vec<(String, i64)> {
+        let prefix = format!("v2:{}:", self.scope);
+        catalog
+            .recent_picks(since, before)
+            .into_iter()
+            .filter_map(|(id, timestamp)| Some((id.strip_prefix(&prefix)?.to_owned(), timestamp)))
+            .collect()
+    }
+}
+
+fn empty_picks(today: NaiveDate) -> DailyPicksResponse {
+    DailyPicksResponse {
+        date: today.to_string(),
+        items: Vec::new(),
+        signals: Vec::new(),
+    }
+}
+
 /// Build one day's picks. Returns items plus which signals contributed.
 pub async fn build_daily_picks(
     svc: &RecommendService,
     limit: usize,
     today: NaiveDate,
+) -> DailyPicksResponse {
+    let session = HomeSession::capture(svc.qobuz.as_deref());
+    build_for_session(svc, limit, today, &session).await
+}
+
+async fn build_for_session(
+    svc: &RecommendService,
+    limit: usize,
+    today: NaiveDate,
+    session: &HomeSession,
+) -> DailyPicksResponse {
+    let row = select_row(svc, limit, today, session).await;
+    if !session.current(svc) {
+        return empty_picks(today);
+    }
+    if !row.items.is_empty() {
+        // The seen table is keyed by a string. Scope those keys too, so an old
+        // account's presentations can never suppress the new account's picks.
+        let ids = row
+            .items
+            .iter()
+            .map(|a| format!("v2:{}:{}", session.scope, a.id))
+            .collect::<Vec<_>>();
+        let now = Utc::now();
+        let since = now - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
+        if let Err(e) = svc
+            .catalog
+            .record_daily_picks(&ids, now.timestamp(), since.timestamp())
+        {
+            tracing::warn!(error = %e, "failed to record daily pick seen state");
+        }
+    }
+    if session.current(svc) {
+        row
+    } else {
+        empty_picks(today)
+    }
+}
+
+async fn select_row(
+    svc: &RecommendService,
+    limit: usize,
+    today: NaiveDate,
+    session: &HomeSession,
 ) -> DailyPicksResponse {
     let date = today.format("%Y-%m-%d").to_string();
     let engine = svc.engine();
@@ -630,7 +722,13 @@ pub async fn build_daily_picks(
 
     // No recommender: fall back to a daily-sampled library rediscovery row.
     let Some(engine) = engine else {
-        return library_rediscovery_fallback(catalog, &seeds.suppressed_album_ids, limit, &date);
+        return library_rediscovery_fallback(
+            session,
+            catalog,
+            &seeds.suppressed_album_ids,
+            limit,
+            &date,
+        );
     };
 
     let Some((query, taste_signal)) = resolve_taste_query(svc, &engine, &seeds) else {
@@ -651,7 +749,7 @@ pub async fn build_daily_picks(
     let mut hard_excluded = seeds.suppressed_album_ids.clone();
     // Only picks presented *before today* suppress: recording today's row must not
     // reshuffle it on mid-day rebuilds (restarts, rescans, different limits).
-    let seen_rows = catalog.recent_picks(seen_since.timestamp(), day_start_unix(today));
+    let seen_rows = session.recent_picks(catalog, seen_since.timestamp(), day_start_unix(today));
     let soft_excluded: HashSet<String> = seen_rows.iter().map(|(id, _)| id.clone()).collect();
     // Relaxation order: oldest presentation first, so repeats can't keep favoring
     // yesterday's lane while the rest of the library ages out.
@@ -713,17 +811,11 @@ pub async fn build_daily_picks(
     // Absolute last resort: every exclusion tier covered the library (tiny library whose
     // albums were all recently played). Never ship an empty row while content exists.
     if picks.is_empty() {
-        return library_rediscovery_fallback(catalog, &HashSet::new(), limit, &date);
+        return library_rediscovery_fallback(session, catalog, &HashSet::new(), limit, &date);
     }
 
     // One album per artist where possible; backfill repeats rather than ship short.
     let items = space_and_select(&picks, limit);
-
-    // Remember today's picks so the repeat window can exclude them.
-    let pick_ids: Vec<String> = items.iter().map(|a| a.id.clone()).collect();
-    if let Err(e) = catalog.record_daily_picks(&pick_ids, now.timestamp(), seen_since.timestamp()) {
-        tracing::warn!(error = %e, "failed to record daily pick seen state");
-    }
 
     DailyPicksResponse {
         date,
@@ -960,9 +1052,10 @@ fn union_hard_soft(a: &HashSet<String>, b: &HashSet<String>) -> HashSet<String> 
 
 /// No-engine fallback: uniformly score the library with date-seeded pseudo-scores so the
 /// sampled pool spans the whole library instead of degenerating into album-id order.
-/// Applies and records the same repeat-suppression window as the main path so mode
+/// Applies the same repeat-suppression window as the main path so mode
 /// switches do not leak repeats.
 fn library_rediscovery_fallback(
+    session: &HomeSession,
     catalog: &Catalog,
     suppressed: &HashSet<String>,
     limit: usize,
@@ -977,8 +1070,8 @@ fn library_rediscovery_fallback(
     let now = Utc::now();
     let seen_since = now - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
     let soft: HashSet<String> = match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
-        Ok(d) => catalog
-            .recent_picks(seen_since.timestamp(), day_start_unix(d))
+        Ok(d) => session
+            .recent_picks(catalog, seen_since.timestamp(), day_start_unix(d))
             .into_iter()
             .map(|(id, _)| id)
             .collect(),
@@ -1009,10 +1102,6 @@ fn library_rediscovery_fallback(
             }
             items.push(a);
         }
-    }
-    let pick_ids: Vec<String> = items.iter().map(|a| a.id.clone()).collect();
-    if let Err(e) = catalog.record_daily_picks(&pick_ids, now.timestamp(), seen_since.timestamp()) {
-        tracing::warn!(error = %e, "failed to record daily pick seen state");
     }
     DailyPicksResponse {
         date: date.to_string(),
@@ -1051,6 +1140,7 @@ pub struct DailyPicksService {
 }
 
 struct CachedPicks {
+    session: HomeSession,
     date: String,
     generation: u64,
     limit: usize,
@@ -1070,20 +1160,24 @@ impl DailyPicksService {
     }
 
     /// Key of the persisted row for `date` at `limit` inside the `home` namespace.
-    fn persistent_key(&self, date: &str, limit: usize) -> String {
-        format!("daily-picks:{limit}:{date}")
+    fn persistent_key(session: &HomeSession, date: &str, limit: usize) -> String {
+        format!("daily-picks:v2:{}:{limit}:{date}", session.scope)
     }
 
     /// Reads the persisted row for `date`, but only when it was built under the
     /// same engine-readiness state and genuinely belongs to `date`.
     fn persistent_hit(
         &self,
+        session: &HomeSession,
         date: &str,
         limit: usize,
         engine_ready: bool,
     ) -> Option<Arc<DailyPicksResponse>> {
         let ns = self.persistent.as_ref()?;
-        let bytes = ns.get(&self.persistent_key(date, limit)).ok().flatten()?;
+        let bytes = ns
+            .get(&Self::persistent_key(session, date, limit))
+            .ok()
+            .flatten()?;
         let row: PersistedPicks = serde_json::from_slice(&bytes).ok()?;
         if row.engine_ready != engine_ready || row.resp.date != date {
             return None;
@@ -1094,6 +1188,7 @@ impl DailyPicksService {
     /// Best-effort write of a built row; failures log and never block serving.
     fn persist_picks(
         &self,
+        session: &HomeSession,
         date: &str,
         limit: usize,
         engine_ready: bool,
@@ -1102,6 +1197,9 @@ impl DailyPicksService {
         let Some(ns) = self.persistent.as_ref() else {
             return;
         };
+        if !session.current(&self.recommend) {
+            return;
+        }
         let row = PersistedPicks {
             engine_ready,
             resp: resp.clone(),
@@ -1109,7 +1207,7 @@ impl DailyPicksService {
         match serde_json::to_vec(&row) {
             Ok(bytes) => {
                 if let Err(e) = ns.set(
-                    &self.persistent_key(date, limit),
+                    &Self::persistent_key(session, date, limit),
                     &bytes,
                     Ttl::After(PERSIST_TTL),
                 ) {
@@ -1121,17 +1219,18 @@ impl DailyPicksService {
     }
 
     pub async fn picks(&self, limit: usize) -> Arc<DailyPicksResponse> {
-        // Serialize the build of this one cached shelf, including its seen-state write.
-        // Waiters check current state after acquiring the lock; other shelves are independent.
+        let session = HomeSession::capture(self.recommend.qobuz.as_deref());
+        // Serialize the build, including the seen-state write, but fence waiters too.
         let mut cache = self.cache.lock().await;
-        // Local calendar: the row rotates at local midnight, matching the day boundary
-        // used for repeat suppression so a single calendar defines "today".
         let today = Local::now().date_naive();
-        let date = today.format("%Y-%m-%d").to_string();
+        let date = today.to_string();
         let generation = self.recommend.catalog.catalog_generation();
         let engine_ready = self.recommend.engine().is_some();
-
+        if !session.current(&self.recommend) {
+            return Arc::new(empty_picks(today));
+        }
         if let Some(hit) = cache.as_ref()
+            && hit.session == session
             && hit.date == date
             && hit.generation == generation
             && hit.limit == limit
@@ -1140,29 +1239,23 @@ impl DailyPicksService {
             return Arc::clone(&hit.resp);
         }
 
-        // Persistent layer: today's row, built by any earlier process, is served
-        // without a rebuild. Generation is deliberately not part of the match —
-        // shelves refresh on the daily cycle (see `home_warmup`), not on every
-        // scan — and the republished entry carries the current generation so the
-        // in-memory fast path stays pure.
-        if let Some(resp) = self.persistent_hit(&date, limit, engine_ready) {
-            *cache = Some(CachedPicks {
-                date,
-                generation,
-                limit,
-                engine_ready,
-                resp: Arc::clone(&resp),
-            });
-            return resp;
-        }
-
-        let resp = Arc::new(build_daily_picks(&self.recommend, limit, today).await);
-        if engine_ready {
-            // A row produced before the bundle loaded must not outlive the process
-            // (same rule as the in-memory slot): only engine-ready rows persist.
-            self.persist_picks(&date, limit, engine_ready, &resp);
+        // Same-account persisted shelves deliberately survive mid-day scans.
+        let resp = match self.persistent_hit(&session, &date, limit, engine_ready) {
+            Some(row) => row,
+            None => {
+                let row =
+                    Arc::new(build_for_session(&self.recommend, limit, today, &session).await);
+                if engine_ready {
+                    self.persist_picks(&session, &date, limit, engine_ready, &row);
+                }
+                row
+            }
+        };
+        if !session.current(&self.recommend) {
+            return Arc::new(empty_picks(today));
         }
         *cache = Some(CachedPicks {
+            session,
             date,
             generation,
             limit,
@@ -1212,7 +1305,7 @@ mod tests {
         resp: &DailyPicksResponse,
     ) {
         home.set(
-            &format!("daily-picks:{limit}:{date}"),
+            &format!("daily-picks:v2:local:{limit}:{date}"),
             &serde_json::to_vec(&PersistedPicks {
                 engine_ready,
                 resp: resp.clone(),
@@ -1221,6 +1314,114 @@ mod tests {
             crate::cache::Ttl::Never,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_switch_isolates_daily_picks_in_memory_and_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = mem_cache();
+        let home = cache.namespace("home");
+        let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+            app_id: "app".into(),
+            auth_token: "first".into(),
+            ..Default::default()
+        });
+        let service = || {
+            DailyPicksService::new(
+                RecommendService::new(
+                    Catalog::new_in_memory(vec![]),
+                    Some(qb.clone()),
+                    tmp.path().into(),
+                    Default::default(),
+                ),
+                Some(home.clone()),
+            )
+        };
+        let svc = service();
+        let date = Local::now().date_naive().to_string();
+        svc.persist_picks(
+            &HomeSession::capture(Some(&qb)),
+            &date,
+            6,
+            false,
+            &DailyPicksResponse {
+                date: date.clone(),
+                items: vec![mk_album("first", "First")],
+                signals: vec![],
+            },
+        );
+        let old = HomeSession::capture(Some(&qb));
+        let first = svc.picks(6).await;
+        assert_eq!(first.items[0].id, "first");
+        assert_eq!(service().picks(6).await.items[0].id, "first");
+        let guard = svc.cache.lock().await;
+        let mut late = Box::pin(svc.picks(6));
+        assert!(futures_util::poll!(&mut late).is_pending());
+        qb.set_credentials("", "", "second");
+        drop(guard);
+        assert!(late.await.items.is_empty());
+        svc.persist_picks(&old, &date, 7, false, &first);
+        assert!(svc.persistent_hit(&old, &date, 7, false).is_none());
+        assert!(svc.picks(6).await.items.is_empty());
+        assert!(service().picks(6).await.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_reuses_only_a_verified_epoch_and_scoped_seen_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let date = Local::now().date_naive().to_string();
+        let open = |token: &str| {
+            let cat =
+                Catalog::open(tmp.path().join("library.db").to_str().unwrap(), vec![]).unwrap();
+            let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+                app_id: "app".into(),
+                auth_token: token.into(),
+                ..Default::default()
+            });
+            qb.reconcile_library_session(&cat, token).unwrap();
+            let cache = crate::cache::Cache::open(
+                tmp.path().join("cache.db").to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+            let svc = DailyPicksService::new(
+                RecommendService::new(cat, Some(qb.clone()), tmp.path().into(), Default::default()),
+                Some(cache.namespace("home")),
+            );
+            (svc, HomeSession::capture(Some(&qb)), cache)
+        };
+        {
+            let (svc, session, _cache) = open("first");
+            let response = DailyPicksResponse {
+                date: date.clone(),
+                items: vec![mk_album("first", "Artist")],
+                signals: vec![],
+            };
+            svc.persist_picks(&session, &date, 6, false, &response);
+            svc.recommend
+                .catalog
+                .record_daily_picks(
+                    &[format!("v2:{}:first", session.scope), "unscoped".into()],
+                    2,
+                    1,
+                )
+                .unwrap();
+        }
+        {
+            let (svc, session, _cache) = open("first");
+            assert_eq!(svc.picks(6).await.items[0].id, "first");
+            assert_eq!(
+                session.recent_picks(&svc.recommend.catalog, 1, 3),
+                [("first".into(), 2)]
+            );
+        }
+        let (svc, session, _cache) = open("second");
+        assert!(svc.picks(6).await.items.is_empty());
+        assert!(
+            session
+                .recent_picks(&svc.recommend.catalog, 1, 3)
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1344,6 +1545,7 @@ mod tests {
         // Engine-less test environment: the read gate only serves rows whose
         // engine-readiness matches, so the written row must carry `false`.
         writer.persist_picks(
+            &HomeSession::capture(None),
             &today,
             6,
             false,
@@ -1355,7 +1557,7 @@ mod tests {
         );
 
         let bytes = home
-            .get(&format!("daily-picks:6:{today}"))
+            .get(&format!("daily-picks:v2:local:6:{today}"))
             .unwrap()
             .expect("persist_picks must write the shelf row");
         let back: PersistedPicks = serde_json::from_slice(&bytes).unwrap();

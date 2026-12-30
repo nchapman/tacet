@@ -89,6 +89,8 @@ pub struct Status {
     pub authenticated: bool,
     #[serde(default)]
     pub auth_gen: u64,
+    #[serde(default)]
+    pub cache_epoch: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -341,9 +343,9 @@ pub(crate) struct QImage {
 impl QImage {
     pub fn best(&self) -> String {
         for cand in [
-            &self.large,
             &self.extralarge,
             &self.mega,
+            &self.large,
             &self.small,
             &self.thumbnail,
         ] {
@@ -988,7 +990,7 @@ mod tests {
             extralarge: "x".into(),
             mega: "m".into(),
         };
-        assert_eq!(full.best(), "l");
+        assert_eq!(full.best(), "x");
         let no_large = QImage {
             extralarge: "x".into(),
             small: "s".into(),
@@ -1242,6 +1244,7 @@ mod tests {
             configured: true,
             authenticated: true,
             auth_gen: 1,
+            cache_epoch: "test-epoch".into(),
             user_name: "u".into(),
             subscription: String::new(),
             max_format_id: FORMAT_MP3_320,
@@ -1251,6 +1254,7 @@ mod tests {
         let back: Status = serde_json::from_str(&json).unwrap();
         assert_eq!(back.user_name, "u");
         assert_eq!(back.auth_gen, 1);
+        assert_eq!(back.cache_epoch, "test-epoch");
         assert_eq!(back.max_format_id, FORMAT_MP3_320);
         assert!(!json.contains("subscription"));
 

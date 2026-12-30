@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::LibraryStore;
+use super::{LibraryStore, SessionCredentials};
 use crate::library::types::{LibraryError, Result};
 
 #[derive(Debug, Clone)]
@@ -71,6 +71,56 @@ impl LibraryStore {
             out.insert(k, v);
         }
         Ok(out)
+    }
+
+    pub(crate) fn commit_remote_session(
+        &self,
+        provider: &str,
+        credentials: SessionCredentials<'_>,
+        prefs: &[(&str, Option<&str>)],
+        reset: bool,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let tx = conn.transaction()?;
+        if reset {
+            Self::set_provider_available_tx(&tx, provider, false)?;
+            Self::clear_remote_playlists_tx(&tx, provider)?;
+        }
+        let now = Utc::now().timestamp();
+        match credentials {
+            SessionCredentials::Keep => (),
+            SessionCredentials::Set(json) => {
+                tx.execute(
+                    "INSERT INTO provider_credentials(provider, data_json, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(provider) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at",
+                    params![provider, json, now],
+                )?;
+            }
+            SessionCredentials::Delete => {
+                tx.execute(
+                    "DELETE FROM provider_credentials WHERE provider = ?1",
+                    [provider],
+                )?;
+            }
+        }
+        for &(key, value) in prefs {
+            if let Some(value) = value {
+                tx.execute(
+                    "INSERT INTO app_prefs(key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, value, now],
+                )?;
+            } else {
+                tx.execute("DELETE FROM app_prefs WHERE key = ?1", [key])?;
+            }
+        }
+        tx.commit()?;
+        if reset {
+            inner.generation += 1;
+            inner.catalog_generation += 1;
+        }
+        Ok(())
     }
 
     pub fn get_provider_credentials<T: DeserializeOwned>(

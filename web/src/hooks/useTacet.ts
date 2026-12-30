@@ -20,7 +20,7 @@ import type {
   TransportAction,
   ZoneSnapshot,
 } from "../api/types";
-import { queryKeys } from "../lib/query";
+import { playlistConflict, queryKeys } from "../lib/query";
 import { canonicalServerKey } from "../lib/serverConnection";
 
 export type ConnectionStatus = "connecting" | "live" | "reconnecting";
@@ -357,13 +357,13 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onHistoryUpdated: refreshHistory,
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onPlaylistsUpdated: (ev) => {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.list() });
+        if (ev?.playlistId) void refreshFeed(queryKeys.playlists.list());
         if (ev?.playlistId && ev.deleted) {
           queryClient.removeQueries({ queryKey: queryKeys.playlists.detail(ev.playlistId) });
         } else if (ev?.playlistId) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.detail(ev.playlistId) });
+          void refreshFeed(queryKeys.playlists.detail(ev.playlistId));
         } else {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.playlists.all });
+          void refreshFeed(queryKeys.playlists.all);
         }
       },
       onEnrichmentStatus: (st) => queryClient.setQueryData(queryKeys.enrichment.status, st),
@@ -530,15 +530,21 @@ export function useTacet(options?: UseTacetOptions | string | null) {
 
   const activeZoneId = activeZone?.zoneId ?? "";
 
+  const queueAction = useCallback((source: QueueSource, action: () => Promise<ZoneSnapshot>) =>
+    runAction(() => action().catch(error => {
+      if (source.type === "qobuzPlaylist") throw playlistConflict(queryClient, source.playlistId, error) ?? error;
+      throw error;
+    }), upsertZone), [queryClient, runAction, upsertZone]);
+
   const playSource = useCallback(
     (source: QueueSource, startIndex = 0) => {
       if (!activeZoneId) {
         setError("No playback device selected — choose a device in the player bar");
         return Promise.resolve(undefined);
       }
-      return runAction(() => tacetClient.zone(activeZoneId).play(source, startIndex), upsertZone);
+      return queueAction(source, () => tacetClient.zone(activeZoneId).play(source, startIndex));
     },
-    [activeZoneId, runAction, upsertZone],
+    [activeZoneId, queueAction],
   );
 
   const addSource = useCallback(
@@ -547,9 +553,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         setError("No playback device selected — choose a device in the player bar");
         return Promise.resolve(undefined);
       }
-      return runAction(() => tacetClient.zone(activeZoneId).addItems(source, { position, autoplay }), upsertZone);
+      return queueAction(source, () => tacetClient.zone(activeZoneId).addItems(source, { position, autoplay }));
     },
-    [activeZoneId, runAction, upsertZone],
+    [activeZoneId, queueAction],
   );
 
   const startRadio = useCallback(

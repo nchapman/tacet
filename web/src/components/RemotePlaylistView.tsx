@@ -1,16 +1,15 @@
 import { ArrowLeft, ListMusic, Loader2, Play, Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fmtCount, fmtTotalDuration } from "@/api/format";
-import type { QueueSource } from "@/api/types";
+import type { QueuePosition, QueueSource } from "@/api/types";
 import { tacetClient } from "@/api/client";
 import { qobuzPlaylistQueryOptions } from "@/lib/prefetch";
-import { queryErrorMessage, queryKeys } from "@/lib/query";
+import { playlistConflict, queryErrorMessage, queryKeys } from "@/lib/query";
 import { AlbumArt } from "@/components/ui/artwork";
 import { Button } from "@/components/ui/button";
 
 /**
- * Read-only browser for a public Qobuz playlist that is not in the library.
- * Reached when /playlists/qobuz-<id> has no local copy; "Save to Library"
+ * Read-only browser for a public Qobuz playlist. "Save to Library"
  * imports it as an editable local playlist and opens it.
  */
 export function RemotePlaylistView({
@@ -18,17 +17,21 @@ export function RemotePlaylistView({
   onBack,
   onOpenPlaylist,
   onPlay,
+  onAdd,
 }: {
   remoteId: number;
   onBack: () => void;
   onOpenPlaylist: (playlistId: string) => void;
+  onAdd: (source: QueueSource, position: QueuePosition) => void;
   onPlay?: (source: QueueSource, startIndex?: number) => void;
 }) {
   const qc = useQueryClient();
-  const { data, isLoading, error } = useQuery(qobuzPlaylistQueryOptions(remoteId));
+  const { data, isLoading, isFetching, error } = useQuery(qobuzPlaylistQueryOptions(remoteId));
 
   const importMutation = useMutation({
-    mutationFn: () => tacetClient.importQobuzPlaylist(remoteId),
+    mutationFn: (revision: string) => tacetClient.importQobuzPlaylist(remoteId, revision).catch(error => {
+      throw playlistConflict(qc, remoteId, error) ?? error;
+    }),
     onSuccess: (detail) => {
       void qc.invalidateQueries({ queryKey: queryKeys.playlists.all });
       onOpenPlaylist(detail.id);
@@ -44,7 +47,7 @@ export function RemotePlaylistView({
     );
   }
 
-  if (error || !data) {
+  if (error || typeof data?.snapshotRevision !== "string" || !data.snapshotRevision.trim() || data.playlistId !== remoteId) {
     return (
       <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
         <p className="text-sm text-red-300">
@@ -59,6 +62,8 @@ export function RemotePlaylistView({
   }
 
   const saving = importMutation.isPending;
+  const playable = data.items.some(item => item.available);
+  const source: QueueSource = { type: "qobuzPlaylist", playlistId: remoteId, snapshotRevision: data.snapshotRevision };
 
   return (
     <div className="h-full overflow-y-auto">
@@ -76,7 +81,7 @@ export function RemotePlaylistView({
         <div className="flex flex-col sm:flex-row items-center sm:items-end gap-6 sm:gap-8">
           <div className="h-44 w-44 sm:h-52 sm:w-52 shrink-0 overflow-hidden rounded-2xl ring-1 ring-white/15 shadow-2xl bg-white/[0.06]">
             {data.artworkUrl ? (
-              <AlbumArt artworkUrl={data.artworkUrl} alt={data.name} className="h-full w-full" />
+              <AlbumArt artworkUrl={data.artworkUrl} alt={data.name} size="lg" className="h-full w-full" />
             ) : (
               <div className="flex h-full w-full items-center justify-center text-muted-foreground/60">
                 <ListMusic className="h-14 w-14" />
@@ -102,25 +107,29 @@ export function RemotePlaylistView({
               </span>
             </div>
             <div className="pt-1 flex items-center justify-center sm:justify-start gap-2">
-              {onPlay && data.items.some((item) => item.available) && (
+              {onPlay && playable && (
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() =>
-                    onPlay({ type: "playlist", playlistId: `qobuz:${data.playlistId}` }, 0)
-                  }
+                  disabled={isFetching}
+                  onClick={() => onPlay(source, 0)}
                   className="rounded-full bg-white text-black hover:bg-white/90 px-4"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   Play
                 </Button>
               )}
+              {playable && (
+                <Button type="button" variant="outline" size="sm" disabled={isFetching} onClick={() => onAdd(source, "end")}>
+                  Add to Queue
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={saving}
-                onClick={() => importMutation.mutate()}
+                disabled={saving || isFetching}
+                onClick={() => importMutation.mutate(data.snapshotRevision)}
                 className="rounded-full px-4"
               >
                 {saving ? (
@@ -156,12 +165,8 @@ export function RemotePlaylistView({
                     <button
                       type="button"
                       aria-label={`Play ${item.title || item.trackId}`}
-                      onClick={() =>
-                        onPlay(
-                          { type: "playlist", playlistId: `qobuz:${data.playlistId}` },
-                          idx,
-                        )
-                      }
+                      disabled={isFetching}
+                      onClick={() => onPlay(source, idx)}
                       className="absolute inset-0 flex items-center justify-center rounded bg-zinc-900/90 text-white opacity-0 group-hover:opacity-100 cursor-pointer transition-opacity"
                     >
                       <Play className="h-3 w-3 fill-current" />

@@ -92,7 +92,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
   let createdCount = 1;
   const settings = { streamMode: "relay", qobuzMaxQuality: "flac_24_192", transcodeAvailable: true,
     libraryWatchEnabled: true, libraryScanIntervalMin: 60 };
-  const qobuz = { configured: false, authenticated: false, maxFormatId: 8, maxQuality: "flac_24_192" };
+  const qobuz = { configured: false, authenticated: false, cacheEpoch: "", maxFormatId: 8, maxQuality: "flac_24_192" };
   const library = { configured: true, scanning: false, tracks: 2, albums: 1, localTracks: 2, localAlbums: 1,
     remoteTracks: 0, remoteAlbums: 0, etag: "fixture-v1" };
   const radioStation = { id: "rb-jazz", name: "Test Jazz", countryCode: "US", region: "", genres: ["Jazz"],
@@ -176,7 +176,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
       });
     }
     if (method === "GET" && path === "/api/v2/info") return response({ name: "Test server", version: "test",
-      apiVersion: 2, capabilities: { localLibrary: true, qobuz: true, gena: false } });
+      apiVersion: 2, contractRevision: 2, capabilities: { localLibrary: true, qobuz: true, gena: false } });
     if (method === "GET" && path === "/api/v2/settings") return response(settings);
     if (method === "GET" && path === "/api/v2/home") {
       return response({ libraryEmpty: false, sections: [

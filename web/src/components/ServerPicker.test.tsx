@@ -66,7 +66,7 @@ describe("ServerPicker", () => {
         JSON.stringify({
           name: "tacet",
           version: "0.11.0",
-          apiVersion: 2,
+          apiVersion: 2, contractRevision: 2,
           tailscaleUrl: "https://music-nas.tail123.ts.net",
           capabilities: { localLibrary: true, qobuz: false, gena: false },
         }),

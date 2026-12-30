@@ -534,6 +534,24 @@ impl Manager {
         .await;
     }
 
+    /// An arbitrary stored URL is not proof of public artwork provenance.
+    pub(crate) fn project_artwork(&self, path: &str) -> String {
+        if path.starts_with("/media/art/qobuz/") {
+            return self
+                .qobuz
+                .as_ref()
+                .and_then(|client| client.current_art(path))
+                .unwrap_or_default();
+        }
+        if path.starts_with('/')
+            && !path.starts_with("//")
+            && !path.starts_with("/media/art/remote")
+        {
+            return path.to_owned();
+        }
+        String::new()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events_tx.subscribe()
     }
@@ -1207,10 +1225,11 @@ impl Manager {
         let (eff_q, container) =
             resolve_track_quality(requested_quality, track, &info, tc.available());
         let base = self.media_base_url_for(ctrl.as_ref());
-        let artwork_url = if track.artwork_url.starts_with('/') {
-            format!("{base}{}", track.artwork_url)
+        let path = self.project_artwork(&track.artwork_url);
+        let artwork_url = if path.is_empty() {
+            path
         } else {
-            track.artwork_url.clone()
+            format!("{base}{path}")
         };
 
         let resolved = self

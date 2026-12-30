@@ -1,7 +1,7 @@
 import { Volume2 } from "lucide-react";
-import { type ComponentProps, useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentProps, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router";
-import type { Album, QueueItem, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
+import type { Album, QobuzStatus, QueueItem, QueuePosition, QueueSource, RadioSeedKind, RadioStartOptions } from "@/api/types";
 import { AlbumsView } from "@/components/AlbumsView";
 import { AppTitlebar } from "@/components/AppTitlebar";
 import { ConnectModal } from "@/components/ConnectModal";
@@ -50,6 +50,7 @@ import {
 const EMPTY_QUEUE: QueueItem[] = [];
 
 export interface AppProps {
+  onAccountStatus?: (status: QobuzStatus) => void;
   onChangeServer?: () => void;
   onConnectionChange?: (connection: ConnectionStatus) => void;
   onPlaybackActiveChange?: (active: boolean) => void;
@@ -61,7 +62,7 @@ function MixRouteElement(props: Omit<ComponentProps<typeof MixView>, "mixId">) {
   return <MixView {...props} mixId={mixIdFromRoute(artistSlug ?? "", variation ?? "")} />;
 }
 
-export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange }: AppProps) {
+export function App({ onAccountStatus, onChangeServer, onConnectionChange, onPlaybackActiveChange }: AppProps) {
   const { nativePlayer, browserPlayer, tacet } = useLocalPlayer();
   const {
     groupVersions,
@@ -70,6 +71,9 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
     setDiscoverGenreIds: handleDiscoverGenreIdsChange,
   } = usePersistedPrefs();
 
+  useLayoutEffect(() => {
+    if (tacet.qobuzStatus) onAccountStatus?.(tacet.qobuzStatus);
+  }, [onAccountStatus, tacet.qobuzStatus]);
   useServerSyncEffects(tacet.libraryStatus?.etag, tacet.qobuzStatus);
 
   const location = useLocation();
@@ -184,7 +188,7 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
         const noun =
           src.type === "album"
             ? "Album"
-            : src.type === "playlist"
+            : src.type === "playlist" || src.type === "qobuzPlaylist"
               ? "Playlist"
               : src.type === "tracks" && src.trackIds.length > 1
                 ? `${src.trackIds.length} tracks`

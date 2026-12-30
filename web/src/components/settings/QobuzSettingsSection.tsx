@@ -6,7 +6,7 @@ import { fmtCount } from "@/api/format";
 import type { LibraryStatus, QobuzStatus, StreamMode } from "@/api/types";
 import { SettingsCard, SettingsSectionHeader } from "@/components/settings/SettingsSection";
 import { Button } from "@/components/ui/button";
-import { invalidateQobuzLogout, QOBUZ_SEARCH_GC_TIME_MS, QOBUZ_SEARCH_STALE_TIME_MS, queryKeys } from "@/lib/query";
+import { invalidateQobuzLogout, DEFAULT_GC_TIME_MS, DEFAULT_STALE_TIME_MS, queryKeys } from "@/lib/query";
 import { cn } from "@/lib/utils";
 
 interface QobuzSettingsSectionProps {
@@ -41,8 +41,8 @@ export function QobuzSettingsSection({
     queryKey: queryKeys.discover.feed([]),
     queryFn: ({ signal }) => tacetClient.getDiscover(undefined, { signal }),
     enabled: Boolean(qobuzStatus?.authenticated),
-    staleTime: QOBUZ_SEARCH_STALE_TIME_MS,
-    gcTime: QOBUZ_SEARCH_GC_TIME_MS,
+    staleTime: DEFAULT_STALE_TIME_MS,
+    gcTime: DEFAULT_GC_TIME_MS,
   });
   const discoverGenres = discoverQuery.data?.genres ?? [];
 

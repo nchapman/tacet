@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -8,13 +8,22 @@ use crate::library::{Album, SOURCE_QOBUZ, SOURCE_TYPE_REMOTE, Track};
 
 use super::{
     ALBUM_CACHE_TTL, ARTIST_CACHE_TTL, Client, MAX_URL_CACHE_ENTRIES, SEARCH_CACHE_TTL,
-    cache_key_for_req, sign_file_url,
+    sign_file_url,
 };
 use crate::qobuz::types::{
     Artist, ArtistDetail, QAlbum, QArtist, QDiscoverAudioInfo, QDiscoverRights, QImage, QTrack,
     QobuzError, Result, SearchResult, StreamInfo, clamp_format, decode_qobuz_json,
     is_primary_artist_album_or_ep, norm_match_key, normalize_sample_rate_hz,
 };
+
+pub(super) fn artist_album_params(artist_id: &str) -> [(&str, &str); 4] {
+    [
+        ("artist_id", artist_id),
+        ("extra", "albums"),
+        ("limit", "200"),
+        ("offset", "0"),
+    ]
+}
 
 #[derive(Default)]
 struct ArtistPageExtras {
@@ -23,16 +32,54 @@ struct ArtistPageExtras {
     similar_artists: Vec<Artist>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StreamKey {
+    generation: u64,
+    quality_gen: u64,
+    track_id: i64,
+    format_id: i32,
+}
+
+pub(super) struct StreamFlights {
+    owner: Weak<Client>,
+    flights: crate::singleflight::SingleFlight<StreamKey, StreamInfo, Arc<QobuzError>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl StreamFlights {
+    pub(super) fn new(owner: Weak<Client>) -> Self {
+        Self {
+            owner,
+            flights: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(64)),
+        }
+    }
+}
+
 impl Client {
+    pub(crate) fn check_catalog_generation(&self, generation: u64) -> Result<()> {
+        self.check_catalog_scope(generation, &self.cache_epoch())
+    }
+
+    fn check_catalog_scope(&self, generation: u64, epoch: &str) -> Result<()> {
+        if generation != self.auth_gen()
+            || self.metadata.shutdown.is_cancelled()
+            || self.metadata_session_rejected(epoch)
+        {
+            return Err(QobuzError::Unauthenticated);
+        }
+        Ok(())
+    }
+
     pub async fn search(&self, query: &str, limit: i32, offset: i32) -> Result<SearchResult> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(SearchResult::default());
         }
+        let generation = self.auth_gen();
         self.require_auth()?;
         let limit = if limit <= 0 || limit > 100 { 25 } else { limit };
         let offset = offset.max(0);
-        let auth_gen = self.auth_gen.load(Ordering::Relaxed);
         let lim_s = limit.to_string();
         let off_s = offset.to_string();
 
@@ -62,10 +109,11 @@ impl Client {
         }
 
         let resp: Resp = self
-            .get_cached_json(
+            .get_cached_json_valid(
                 "/catalog/search",
                 &[("query", query), ("limit", &lim_s), ("offset", &off_s)],
                 SEARCH_CACHE_TTL,
+                |r: &Resp| r.artists.is_some() || r.tracks.is_some() || r.albums.is_some(),
             )
             .await?;
 
@@ -75,14 +123,14 @@ impl Client {
             .unwrap_or_default()
             .into_iter()
             .filter(|qa| qa.id > 0 && !qa.name.trim().is_empty())
-            .map(|qa| qa.to_artist())
+            .map(|qa| self.public_artist(qa.to_artist()))
             .collect();
         let tracks: Vec<Track> = resp
             .tracks
             .map(|w| w.items)
             .unwrap_or_default()
             .into_iter()
-            .map(|qt| qt.to_library_track(None))
+            .map(|qt| self.public_track(qt.to_library_track(None)))
             .collect();
         let albums: Vec<Album> = resp
             .albums
@@ -90,14 +138,13 @@ impl Client {
             .unwrap_or_default()
             .into_iter()
             .filter(|qa| qa.streamable != Some(false))
-            .map(|qa| qa.to_library_album(false))
+            .map(|qa| self.public_album(qa.to_library_album(false)))
             .collect();
 
-        if self.auth_gen.load(Ordering::Relaxed) == auth_gen {
-            for a in &artists {
-                self.cache_artist_name(&a.name, a.id, false);
-            }
-            self.cache_tracks(&tracks);
+        self.check_catalog_generation(generation)?;
+        self.cache_session_tracks(generation, &tracks)?;
+        for a in &artists {
+            self.cache_session_artist_name(generation, &a.name, a.id, false)?;
         }
 
         Ok(SearchResult {
@@ -109,6 +156,10 @@ impl Client {
     }
 
     pub async fn get_album(&self, album_id: &str) -> Result<Album> {
+        self.read_album(album_id, false).await
+    }
+
+    pub(crate) async fn read_album(&self, album_id: &str, require_fresh: bool) -> Result<Album> {
         let generation = self.auth_gen();
         self.require_auth()?;
         let raw_id = album_id
@@ -118,70 +169,71 @@ impl Client {
         if raw_id.is_empty() {
             return Err(QobuzError::NotFound);
         }
-        let qa: QAlbum = self
-            .get_cached_json_valid(
-                "/album/get",
-                &[("album_id", raw_id), ("limit", "500")],
-                ALBUM_CACHE_TTL,
-                |a: &QAlbum| !a.id.is_empty() && !a.tracks.items.is_empty(),
-            )
-            .await
-            .map_err(|e| match e {
-                QobuzError::Api { status: 404, .. } => QobuzError::NotFound,
-                other => other,
-            })?;
-        if qa.id.is_empty() {
-            return Err(QobuzError::NotFound);
+        let params = [("album_id", raw_id), ("limit", "500")];
+        let expected = raw_id.to_string();
+        let valid = move |a: &QAlbum| a.id == expected && !a.tracks.items.is_empty();
+        let qa: QAlbum = if require_fresh {
+            self.get_fresh_json_valid("/album/get", &params, ALBUM_CACHE_TTL, valid)
+                .await
+        } else {
+            self.get_cached_json_valid("/album/get", &params, ALBUM_CACHE_TTL, valid)
+                .await
         }
-        let alb = qa.to_library_album(true);
+        .map_err(|e| match e {
+            QobuzError::Api { status: 404, .. } => QobuzError::NotFound,
+            other => other,
+        })?;
+        let alb = self.public_album(qa.to_library_album(true));
+        self.check_catalog_generation(generation)?;
         self.cache_session_tracks(generation, &alb.tracks)?;
         Ok(alb)
     }
 
     pub async fn get_track(&self, track_id: i64) -> Result<Track> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         if track_id <= 0 {
             return Err(QobuzError::NotFound);
         }
         let tid_s = track_id.to_string();
         let qt: QTrack = self
-            .get_cached_json("/track/get", &[("track_id", &tid_s)], ALBUM_CACHE_TTL)
+            .get_fresh_json_valid(
+                "/track/get",
+                &[("track_id", &tid_s)],
+                ALBUM_CACHE_TTL,
+                move |t: &QTrack| t.id == track_id,
+            )
             .await
             .map_err(|e| match e {
                 QobuzError::Api { status: 404, .. } => QobuzError::NotFound,
                 other => other,
             })?;
-        if qt.id == 0 {
-            return Err(QobuzError::NotFound);
-        }
-        let tr = qt.to_library_track(None);
-        self.cache_track(tr.clone());
+        let tr = self.public_track(qt.to_library_track(None));
+        self.check_catalog_generation(generation)?;
+        self.cache_session_tracks(generation, std::slice::from_ref(&tr))?;
         Ok(tr)
     }
 
     pub async fn resolve_track(&self, track_id: i64) -> Result<Track> {
-        if let Some(tr) = self
-            .inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .track_cache
-            .get(&track_id)
-            .cloned()
-        {
+        let generation = self.auth_gen();
+        self.require_auth()?;
+        if let Some(tr) = self.cached_track(track_id) {
+            self.check_catalog_generation(generation)?;
             return Ok(tr);
         }
-        self.get_track(track_id).await
+        let track = self.get_track(track_id).await?;
+        self.check_catalog_generation(generation)?;
+        Ok(track)
     }
 
     pub async fn get_artist(&self, artist_id: i64, limit: i32) -> Result<ArtistDetail> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         if artist_id <= 0 {
             return Err(QobuzError::NotFound);
         }
         let limit = if limit <= 0 || limit > 200 { 50 } else { limit };
-        let auth_gen = self.auth_gen.load(Ordering::Relaxed);
         let aid_s = artist_id.to_string();
-        let lim_s = limit.to_string();
 
         #[derive(Deserialize)]
         struct AlbumsWrap {
@@ -196,30 +248,26 @@ impl Client {
             albums: Option<AlbumsWrap>,
         }
 
-        let artist_params = [
-            ("artist_id", aid_s.as_str()),
-            ("extra", "albums"),
-            ("limit", lim_s.as_str()),
-            ("offset", "0"),
-        ];
+        let artist_params = artist_album_params(&aid_s);
         let artist_fut = self.get_cached_json_valid::<Resp, _>(
             "/artist/get",
             &artist_params,
             ARTIST_CACHE_TTL,
-            |r| r.artist.id > 0 || !r.artist.name.trim().is_empty(),
+            move |r| {
+                r.artist.id == artist_id || (r.artist.id == 0 && !r.artist.name.trim().is_empty())
+            },
         );
         let page_fut = self.fetch_artist_page_extras(artist_id);
         let (resp_res, page_res) = tokio::join!(artist_fut, page_fut);
 
+        self.check_catalog_generation(generation)?;
+        self.require_auth()?;
         let resp = resp_res.map_err(|e| match e {
             QobuzError::Api { status: 404, .. } => QobuzError::NotFound,
             other => other,
         })?;
-        if resp.artist.id == 0 && resp.artist.name.trim().is_empty() {
-            return Err(QobuzError::NotFound);
-        }
 
-        let mut art = resp.artist.to_artist();
+        let mut art = self.public_artist(resp.artist.to_artist());
         if art.id == 0 {
             art.id = artist_id;
         }
@@ -233,8 +281,9 @@ impl Client {
                 qa.streamable != Some(false)
                     && is_primary_artist_album_or_ep(qa, art.id, &want_artist_key)
             })
+            .take(limit as usize)
             .map(|qa| {
-                let mut a = qa.to_library_album(false);
+                let mut a = self.public_album(qa.to_library_album(false));
                 if a.artist.is_empty() {
                     a.artist = art.name.clone();
                 }
@@ -251,17 +300,18 @@ impl Client {
                 t.album_artist = art.name.clone();
             }
         }
-        self.cache_tracks(&tracks);
+        self.check_catalog_generation(generation)?;
+        self.cache_session_tracks(generation, &tracks)?;
         if art.artwork_url.is_empty() && !page_res.portrait_url.is_empty() {
-            art.artwork_url = page_res.portrait_url;
+            art.artwork_url = self.public_art(page_res.portrait_url);
         }
         if art.artwork_url.is_empty()
             && let Some(first) = albums.first()
         {
             art.artwork_url = first.artwork_url.clone();
         }
-        if self.auth_gen.load(Ordering::Relaxed) == auth_gen && !art.name.is_empty() {
-            self.cache_artist_name(&art.name, art.id, true);
+        if !art.name.is_empty() {
+            self.cache_session_artist_name(generation, &art.name, art.id, true)?;
         }
 
         Ok(ArtistDetail {
@@ -282,6 +332,8 @@ impl Client {
         limit: i32,
         allow_accents: bool,
     ) -> Result<ArtistDetail> {
+        let generation = self.auth_gen();
+        self.require_auth()?;
         let name = name.trim();
         if name.is_empty() {
             return Err(QobuzError::NotFound);
@@ -292,25 +344,30 @@ impl Client {
             if cached_id == 0 {
                 return Err(QobuzError::NotFound);
             }
-            return self.get_artist(cached_id, limit).await;
+            return self.artist_for_session(generation, cached_id, limit).await;
         }
-        #[derive(Default, Deserialize)]
+        #[derive(Deserialize)]
         struct ArtistsWrap {
-            #[serde(default)]
             items: Vec<QArtist>,
         }
         #[derive(Deserialize)]
         struct ArtistSearchResp {
-            #[serde(default)]
             artists: ArtistsWrap,
         }
         let resp: ArtistSearchResp = self
-            .get_cached_json(
+            .get_fresh_json_valid(
                 "/artist/search",
                 &[("query", name), ("limit", "10"), ("offset", "0")],
-                ARTIST_CACHE_TTL,
+                SEARCH_CACHE_TTL,
+                |r: &ArtistSearchResp| {
+                    r.artists
+                        .items
+                        .iter()
+                        .all(|a| a.id > 0 && !a.name.trim().is_empty())
+                },
             )
             .await?;
+        self.check_catalog_generation(generation)?;
         let picked = resp
             .artists
             .items
@@ -329,21 +386,35 @@ impl Client {
             if let Some(art) = matches.next()
                 && matches.next().is_none()
             {
-                return self.get_artist(art.id, limit).await;
+                return self.artist_for_session(generation, art.id, limit).await;
             }
         }
         let Some(art) = picked else {
             // Never overwrite a previously cached positive artist ID on a search miss.
-            self.cache_artist_name(name, 0, false);
+            self.cache_session_artist_name(generation, name, 0, false)?;
             return Err(QobuzError::NotFound);
         };
-        self.cache_artist_name(name, art.id, true);
-        self.get_artist(art.id, limit).await
+        self.cache_session_artist_name(generation, name, art.id, true)?;
+        self.artist_for_session(generation, art.id, limit).await
     }
 
-    /// Resolves `(artist, title)` to a raw Qobuz album ID using the shared `amatch2` cache
+    async fn artist_for_session(
+        &self,
+        generation: u64,
+        artist_id: i64,
+        limit: i32,
+    ) -> Result<ArtistDetail> {
+        self.check_catalog_generation(generation)?;
+        let detail = self.get_artist(artist_id, limit).await?;
+        self.check_catalog_generation(generation)?;
+        Ok(detail)
+    }
+
+    /// Resolves `(artist, title)` to a raw Qobuz album ID using the shared match cache
     /// (0 HTTP calls when warm), falling back to artist discography and cleaned-title search.
     pub async fn match_album_id(&self, artist: &str, title: &str) -> Result<String> {
+        let generation = self.auth_gen();
+        self.require_auth()?;
         let artist = artist.trim();
         let title = title.trim();
         if artist.is_empty() || title.is_empty() {
@@ -353,6 +424,7 @@ impl Client {
             if cached_id.is_empty() {
                 return Err(QobuzError::NotFound);
             }
+            self.check_catalog_generation(generation)?;
             return Ok(cached_id);
         }
 
@@ -361,7 +433,12 @@ impl Client {
         let clean_title = strip_bracketed_suffix(title);
         let want_title_base = norm_match_key(clean_title);
 
-        if let Ok(detail) = self.get_artist_by_name(artist, 50).await
+        let detail = match self.get_artist_by_name(artist, 200).await {
+            Err(e @ (QobuzError::Unauthenticated | QobuzError::RateLimited)) => return Err(e),
+            result => result,
+        };
+        self.check_catalog_generation(generation)?;
+        if let Ok(detail) = &detail
             && let Some(id) = pick_matching_album_id(
                 &detail.albums,
                 &want_artist,
@@ -370,7 +447,7 @@ impl Client {
                 false,
             )
         {
-            self.put_cached_album_match(artist, title, &id);
+            self.put_session_album_match(generation, artist, title, &id)?;
             return Ok(id);
         }
 
@@ -384,54 +461,45 @@ impl Client {
             true,
         );
         let Some(id) = matched else {
-            self.put_cached_album_match(artist, title, "");
+            if matches!(detail, Ok(_) | Err(QobuzError::NotFound)) {
+                self.put_session_album_match(generation, artist, title, "")?;
+            }
             return Err(QobuzError::NotFound);
         };
-        self.put_cached_album_match(artist, title, &id);
+        self.put_session_album_match(generation, artist, title, &id)?;
         Ok(id)
     }
 
     pub async fn match_album(&self, artist: &str, title: &str) -> Result<Album> {
+        let generation = self.auth_gen();
         let id = self.match_album_id(artist, title).await?;
-        self.get_album(&id).await
+        self.check_catalog_generation(generation)?;
+        let album = self.get_album(&id).await?;
+        self.check_catalog_generation(generation)?;
+        Ok(album)
     }
 
     pub fn cached_artist_portrait(&self, name: &str) -> String {
-        let Some(id) = self.get_cached_artist_name(name) else {
-            return String::new();
-        };
-        if id <= 0 {
-            return String::new();
-        }
-        let Some(kv) = &self.kv else {
+        let generation = self.auth_gen();
+        let Some(id) = self.cached_artist_id(name) else {
             return String::new();
         };
         let aid_s = id.to_string();
-        let page_key = cache_key_for_req(
-            "/artist/page",
-            &[("artist_id", &aid_s), ("sort", "relevant")],
-        );
-        if let Ok(Some(raw)) = kv.get(&page_key)
-            && let Ok(page) = decode_qobuz_json::<QArtistPagePortraitOnly>(&raw)
-            && let Some(url) = page.portrait_url()
-        {
-            return url;
+        let portrait = self
+            .peek_cached_json::<QArtistPagePortraitOnly>(
+                "/artist/page",
+                &[("artist_id", &aid_s), ("sort", "relevant")],
+            )
+            .and_then(|page| page.portrait_url())
+            .or_else(|| {
+                self.peek_cached_json::<QArtist>("/artist/get", &artist_album_params(&aid_s))
+                    .map(|qa| qa.to_artist().artwork_url)
+            });
+        if self.check_catalog_generation(generation).is_ok() {
+            self.public_art(portrait.unwrap_or_default())
+        } else {
+            String::new()
         }
-        let key = cache_key_for_req(
-            "/artist/get",
-            &[
-                ("artist_id", &aid_s),
-                ("extra", "albums"),
-                ("limit", "50"),
-                ("offset", "0"),
-            ],
-        );
-        if let Ok(Some(raw)) = kv.get(&key)
-            && let Ok(qa) = decode_qobuz_json::<QArtist>(&raw)
-        {
-            return qa.to_artist().artwork_url;
-        }
-        String::new()
     }
 
     /// Stream URL at the configured max quality.
@@ -439,81 +507,124 @@ impl Client {
         self.stream_url_as(track_id, 0).await
     }
 
-    /// Stream URL for a specific requested format, clamped so it never exceeds the
-    /// configured max quality. `requested_format <= 0` selects the configured max.
+    /// A nonpositive request selects the configured maximum. Share only the
+    /// effective format; a change away and back still invalidates old flights.
     pub async fn stream_url_as(&self, track_id: i64, requested_format: i32) -> Result<StreamInfo> {
+        let generation = self.auth_gen();
         self.require_auth()?;
-        let now = Instant::now();
-        let (format_id, secrets) = {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let key = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            self.check_catalog_scope(generation, &g.cache_epoch)?;
             let format_id = clamp_format(requested_format, g.format_id);
-            let cache_key = (track_id, format_id);
-            if let Some(cached) = g.url_cache.get(&cache_key) {
-                if now < cached.expires_at {
-                    return Ok(cached.clone());
-                }
-                g.url_cache.remove(&cache_key);
+            if let Some(cached) = g
+                .url_cache
+                .get(&(track_id, format_id))
+                .filter(|v| Instant::now() < v.expires_at)
+            {
+                return Ok(cached.clone());
             }
-            let mut secrets = Vec::with_capacity(1 + g.alt_secrets.len());
-            if !g.app_secret.is_empty() {
-                secrets.push(g.app_secret.clone());
+            StreamKey {
+                generation,
+                quality_gen: g.quality_gen,
+                track_id,
+                format_id,
             }
-            for s in &g.alt_secrets {
-                if !s.is_empty() && *s != g.app_secret {
-                    secrets.push(s.clone());
-                }
-            }
-            (format_id, secrets)
         };
-
-        if secrets.is_empty() {
-            return Err(QobuzError::Other(
-                "qobuz app_secret is not configured".into(),
-            ));
+        let client = self
+            .streams
+            .owner
+            .upgrade()
+            .ok_or(QobuzError::Unauthenticated)?;
+        let (_, waiter) = self.streams.flights.try_start(key, || {
+            let slot = self.streams.slots.clone().try_acquire_owned().ok()?;
+            Some(async move {
+                let _slot = slot;
+                tokio::select! {
+                    _ = client.metadata.shutdown.cancelled() => Err(QobuzError::Unauthenticated),
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => Err(QobuzError::Other("stream URL request timed out".into())),
+                    result = client.produce_stream_url(key) => result,
+                }.map_err(Arc::new)
+            })
+        }).ok_or(QobuzError::RateLimited)?;
+        let result = waiter.await;
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        self.check_stream_key(key, &g)?;
+        // Do not propagate a signed request URL or provider response body to logs.
+        let info = result.map_err(|err| match err.as_ref() {
+            QobuzError::Unauthenticated => QobuzError::Unauthenticated,
+            QobuzError::RateLimited => QobuzError::RateLimited,
+            QobuzError::NotFound => QobuzError::NotFound,
+            QobuzError::Api { status, .. } => QobuzError::Api {
+                status: *status,
+                body: String::new(),
+            },
+            QobuzError::Other(message) => QobuzError::Other(message.clone()),
+            _ => QobuzError::Other("stream URL request failed".into()),
+        })?;
+        if Instant::now() >= info.expires_at {
+            return Err(QobuzError::Other("stream URL expired".into()));
         }
+        Ok(info)
+    }
 
-        let mut last_err = QobuzError::Other("no secrets".into());
-        let mut primary_auth_failed = false;
-        for (i, secret) in secrets.iter().enumerate() {
-            match self.fetch_file_url(track_id, format_id, secret).await {
+    fn check_stream_key(&self, key: StreamKey, session: &super::ClientInner) -> Result<()> {
+        self.check_catalog_scope(key.generation, &session.cache_epoch)?;
+        if session.quality_gen != key.quality_gen {
+            return Err(QobuzError::Other("stream quality changed".into()));
+        }
+        Ok(())
+    }
+
+    async fn produce_stream_url(&self, key: StreamKey) -> Result<StreamInfo> {
+        let cache_key = (key.track_id, key.format_id);
+        let secrets = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            self.check_stream_key(key, &g)?;
+            if let Some(cached) = g
+                .url_cache
+                .get(&cache_key)
+                .filter(|v| Instant::now() < v.expires_at)
+            {
+                return Ok(cached.clone());
+            }
+            std::iter::once(&g.app_secret)
+                .chain(g.alt_secrets.iter().filter(|s| **s != g.app_secret))
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut last_err = QobuzError::Other("qobuz app_secret is not configured".into());
+        for secret in secrets {
+            let result = self.fetch_file_url(key, &secret).await;
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            self.check_stream_key(key, &g)?;
+            match result {
                 Ok(info) => {
-                    let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-                    if i == 0 || primary_auth_failed {
-                        g.app_secret = secret.clone();
-                    }
-                    put_url_cache_locked(&mut g.url_cache, (track_id, format_id), info.clone());
+                    g.app_secret = secret;
+                    put_url_cache_locked(&mut g.url_cache, cache_key, info.clone());
                     return Ok(info);
                 }
-                Err(e) => {
-                    // HTTP 401 is normalized to Unauthenticated by get_raw_json, so it
-                    // must be counted as a signature failure too or the backup-secret
-                    // fallback would never trigger.
-                    let is_sig = matches!(
-                        e,
-                        QobuzError::Api {
-                            status: 400 | 401 | 403,
-                            ..
-                        } | QobuzError::Unauthenticated
-                    );
-                    last_err = e;
-                    if !is_sig {
-                        return Err(last_err);
+                // A 401 may indicate a bad signature, so try the backup secret.
+                Err(
+                    e @ (QobuzError::Api {
+                        status: 400 | 401 | 403,
+                        ..
                     }
-                    if i == 0 {
-                        primary_auth_failed = true;
-                    }
-                }
+                    | QobuzError::Unauthenticated),
+                ) => last_err = e,
+                Err(e) => return Err(e),
             }
         }
         Err(last_err)
     }
 
-    async fn fetch_file_url(
-        &self,
-        track_id: i64,
-        format_id: i32,
-        secret: &str,
-    ) -> Result<StreamInfo> {
+    async fn fetch_file_url(&self, key: StreamKey, secret: &str) -> Result<StreamInfo> {
+        let StreamKey {
+            track_id,
+            format_id,
+            generation,
+            ..
+        } = key;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -529,6 +640,8 @@ impl Client {
             #[serde(default)]
             url: String,
             #[serde(default)]
+            expires_at: Option<u64>,
+            #[serde(default)]
             mime_type: String,
             #[serde(default)]
             bit_depth: i32,
@@ -540,8 +653,8 @@ impl Client {
             format_id: i32,
         }
 
-        let resp: Resp = self
-            .get_json(
+        let raw = self
+            .get_raw_json(
                 "/track/getFileUrl",
                 &[
                     ("track_id", &tid_s),
@@ -551,8 +664,10 @@ impl Client {
                     ("request_sig", &sig),
                 ],
                 true,
+                generation,
             )
             .await?;
+        let resp: Resp = decode_qobuz_json(&raw)?;
 
         if resp.url.is_empty() {
             return Err(QobuzError::Other(
@@ -561,6 +676,26 @@ impl Client {
             ));
         }
 
+        let url = url::Url::parse(&resp.url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "https" | "http") && u.has_host())
+            .ok_or_else(|| QobuzError::Other("invalid stream URL".into()))?;
+        let received = Instant::now();
+        let mut ttl = Duration::from_secs(5 * 60);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        for expiry in url
+            .query_pairs()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("expires") || k.eq_ignore_ascii_case("exp"))
+            .filter_map(|(_, v)| v.parse::<u64>().ok())
+            .chain(resp.expires_at)
+        {
+            ttl = ttl.min(Duration::from_secs(expiry).saturating_sub(now));
+        }
+        if ttl.is_zero() {
+            return Err(QobuzError::Other("stream URL expired".into()));
+        }
         let mut mime = resp.mime_type.trim().to_string();
         if mime.is_empty() || mime == "audio/x-flac" {
             mime = "audio/flac".into();
@@ -572,7 +707,7 @@ impl Client {
             bit_depth: resp.bit_depth,
             duration: Duration::from_secs(resp.duration.max(0) as u64),
             format_id: resp.format_id,
-            expires_at: Instant::now() + Duration::from_secs(5 * 60),
+            expires_at: received + ttl,
         })
     }
 
@@ -606,6 +741,7 @@ impl Client {
             .filter(|pt| pt.id > 0 && pt.rights.streamable != Some(false))
             .take(MAX_POPULAR_TRACKS)
             .map(QPageTopTrack::into_library_track)
+            .map(|track| self.public_track(track))
             .collect();
 
         let similar_artists = resp
@@ -614,6 +750,7 @@ impl Client {
             .unwrap_or_default()
             .into_iter()
             .filter_map(QPageSimilarArtist::into_artist)
+            .map(|artist| self.public_artist(artist))
             .collect();
 
         ArtistPageExtras {
@@ -970,6 +1107,230 @@ mod api_tests {
     }
 
     #[tokio::test]
+    async fn favorite_hydration_waits_for_fresh_album_detail() {
+        use crate::cache::{Cache, CacheOptions};
+        use std::sync::atomic::AtomicI64;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new()
+            .route(
+                "/album/get",
+                get(move || async move {
+                    let fetched = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(serde_json::json!({
+                        "id": "aa", "title": fetched.to_string(),
+                        "tracks": {"items":[{"id": 5,"title":"Track"}]}
+                    }))
+                }),
+            )
+            .route(
+                "/favorite/getUserFavorites",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "albums": {"total": 1, "items":[{"id":"aa"}]},
+                        "tracks": {"total": 0,"items":[]}
+                    }))
+                }),
+            );
+        let (base_url, srv) = spawn_mock(app).await;
+        let clock = Arc::new(AtomicI64::new(1000));
+        let now = clock.clone();
+        let cache = Cache::open(
+            ":memory:",
+            CacheOptions {
+                now_fn: Some(Arc::new(move || now.load(Ordering::SeqCst))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = Client::new(Config {
+            base_url,
+            cache: Some(cache),
+            app_id: "100".into(),
+            auth_token: "token".into(),
+            ..Default::default()
+        });
+        assert_eq!(c.get_album("aa").await.unwrap().title, "1");
+        clock.fetch_add(ALBUM_CACHE_TTL.as_millis() as i64 + 1, Ordering::SeqCst);
+        assert_eq!(c.sync_favorites().await.unwrap().albums[0].title, "2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_url_survives_leader_cancellation_and_rejects_expired_response() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let app = Router::new().route(
+            "/track/getFileUrl",
+            get(move || async move {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ready.notify_one();
+                    gate.notified().await;
+                    axum::Json(serde_json::json!({"url":"https://stream.example/first"}))
+                } else {
+                    axum::Json(serde_json::json!({"url":"https://stream.example/second?Expires=1"}))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let leader = c.clone();
+        let task = tokio::spawn(async move { leader.stream_url(1).await });
+        started.notified().await;
+        task.abort();
+        release.notify_one();
+        assert_eq!(
+            c.stream_url(1).await.unwrap().url,
+            "https://stream.example/first"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(c.stream_url(2).await.is_err());
+        assert_eq!(c.inner.read().unwrap().url_cache.len(), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn canonical_artist_window_is_shared_and_sliced_after_filtering() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new()
+            .route(
+                "/artist/get",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let items: Vec<_> = (0..q["limit"].parse::<usize>().unwrap())
+                        .map(|n| {
+                            serde_json::json!({
+                                "id": n.to_string(), "title": "Album", "streamable": n != 0
+                            })
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({
+                        "id": 7, "name": "Seven", "picture": "https://example.org/seven.jpg",
+                        "albums": {"items": items}
+                    }))
+                }),
+            )
+            .route(
+                "/artist/page",
+                get(|| async { axum::Json(serde_json::json!({"top_tracks": []})) }),
+            );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let (small, large) = tokio::join!(c.get_artist(7, 40), c.get_artist(7, 200));
+        assert_eq!(small.unwrap().albums.len(), 40);
+        assert_eq!(large.unwrap().albums.len(), 199);
+        assert_eq!(
+            c.get_artist_by_name("Seven", 50)
+                .await
+                .unwrap()
+                .albums
+                .len(),
+            50
+        );
+        assert!(
+            c.cached_artist_portrait("Seven").is_empty(),
+            "no registry, no public URL"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_url_shares_effective_format_and_caps_expiry() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().route(
+            "/track/getFileUrl",
+            get(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let expiry = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 60;
+                axum::Json(serde_json::json!({
+                    "url": format!("https://stream.example/file?Expires={expiry}")
+                }))
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        let (a, b) = tokio::join!(c.stream_url(1), c.stream_url_as(1, FORMAT_FLAC_192));
+        let info = a.unwrap();
+        assert_eq!(info.url, b.unwrap().url);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(info.expires_at <= Instant::now() + Duration::from_secs(60));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_session_cannot_replay_signed_url() {
+        let app = Router::new()
+            .route(
+                "/track/getFileUrl",
+                get(|| async {
+                    axum::Json(serde_json::json!({"url": "https://stream.example/track"}))
+                }),
+            )
+            .route("/album/get", get(|| async { StatusCode::UNAUTHORIZED }));
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        c.stream_url(1).await.unwrap();
+        assert!(matches!(
+            c.get_album("a").await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        assert!(matches!(
+            c.stream_url(1).await,
+            Err(QobuzError::Unauthenticated)
+        ));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_url_rejects_account_or_quality_changes_during_fetch() {
+        for change_account in [true, false] {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let ready = started.clone();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let gate = release.clone();
+            let app = Router::new().route(
+                "/track/getFileUrl",
+                get(move || async move {
+                    ready.notify_one();
+                    gate.notified().await;
+                    axum::Json(serde_json::json!({"url":"https://stream.example/old"}))
+                }),
+            );
+            let (base, srv) = spawn_mock(app).await;
+            let c = client(&base);
+            let (_, result) = tokio::join!(
+                async {
+                    started.notified().await;
+                    if change_account {
+                        c.set_credentials("100", "sec", "other");
+                    } else {
+                        c.set_max_quality("flac_16_44").unwrap();
+                        c.set_max_quality("flac_24_192").unwrap();
+                    }
+                    release.notify_one();
+                },
+                c.stream_url(1)
+            );
+            assert!(result.is_err());
+            assert!(c.inner.read().unwrap().url_cache.is_empty());
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn search_requires_auth_but_skips_blank_query_without_http() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_c = Arc::clone(&hits);
@@ -1110,7 +1471,10 @@ mod api_tests {
         assert!(matches!(c.get_track(-7).await, Err(QobuzError::NotFound)));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        assert!(matches!(c.get_track(2).await, Err(QobuzError::NotFound)));
+        // A malformed successful response isn't evidence of a confirmed removal.
+        assert!(matches!(c.get_track(2).await, Err(QobuzError::Other(_))));
+        assert!(!c.has_cached_json("/track/get", &[("track_id", "2")]));
+        assert!(c.cached_track(2).is_none());
         let tr = c.get_track(1).await.unwrap();
         assert_eq!(tr.title, "My Funny Valentine");
         assert!(c.cached_track(1).is_some());

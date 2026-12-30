@@ -17,6 +17,7 @@ export interface ServerInfo {
   name: string;
   version: string;
   apiVersion: number;
+  contractRevision: number;
   hostname?: string;
   serverId?: string;
   tailscaleUrl?: string;
@@ -450,6 +451,7 @@ export interface UpdateDeviceRequest {
 export type QueueSource =
   | { type: "album"; albumId: string }
   | { type: "playlist"; playlistId: string }
+  | { type: "qobuzPlaylist"; playlistId: number; snapshotRevision: string }
   | { type: "mix"; mixId: string }
   | { type: "tracks"; trackIds: string[] }
   | { type: "radio"; stationId: string };
@@ -564,8 +566,10 @@ export interface PagedResponse<T> {
 }
 
 export interface QobuzStatus {
-  authGen?: number;
   configured: boolean;
+  /** Non-empty for a configured provider, even when signed out. */
+  cacheEpoch: string;
+  authGen?: number;
   authenticated: boolean;
   userName?: string;
   subscription?: string;
@@ -606,6 +610,7 @@ export interface QobuzPlaylistSummary {
 
 /** Read-only detail of a public Qobuz playlist (GET /qobuz/playlists/{id}). */
 export interface RemotePlaylistDetail {
+  snapshotRevision: string;
   playlistId: number;
   name: string;
   description?: string;
