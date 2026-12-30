@@ -481,6 +481,18 @@ CREATE INDEX IF NOT EXISTS idx_radio_library_order ON radio_library(kind, added_
         name: "radio_directory_snapshots",
         sql: "ALTER TABLE radio_library ADD COLUMN directory_entry TEXT;",
     },
+    Migration {
+        version: 13,
+        name: "individual_track_favorites",
+        // Only partial albums prove track provenance in existing libraries.
+        // The next favorites sync recovers overlaps with full albums.
+        sql: r#"
+ALTER TABLE tracks ADD COLUMN saved_individually INTEGER NOT NULL DEFAULT 0;
+UPDATE tracks SET saved_individually = 1
+WHERE source_type = 'remote' AND missing_since = 0
+  AND album_id IN (SELECT id FROM albums WHERE is_partial = 1);
+"#,
+    },
 ];
 
 /// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).

@@ -276,13 +276,40 @@ describe("useBrowserPlayer (hook)", () => {
     await sendCommand(setUriCommand("cmd_1"));
     expect(tacetClient.reportPlayerState).toHaveBeenCalledWith(
       "player:abc",
-      expect.objectContaining({ cmdId: "cmd_1", ok: true, state: "buffering" }),
+      expect.objectContaining({ streamId: 1, cmdId: "cmd_1", ok: true, state: "buffering" }),
       "tok-1",
     );
     await sendCommand({ id: "cmd_2", type: "play" });
     expect(tacetClient.reportPlayerState).toHaveBeenCalledWith(
       "player:abc",
       expect.objectContaining({ cmdId: "cmd_2", ok: true, state: "playing" }),
+      "tok-1",
+    );
+  });
+
+  it("never retags a late play ack on EventSource reconnect", async () => {
+    await render();
+    await sendCommand(setUriCommand("before"));
+    expect(tacetClient.reportPlayerState).not.toHaveBeenCalled();
+    await connectSession();
+    await sendCommand(setUriCommand("first"));
+    let finish!: () => void;
+    vi.mocked(HTMLMediaElement.prototype.play).mockImplementationOnce(
+      () => new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await sendCommand({ id: "pending", type: "play" });
+    await act(async () => {
+      cmdHandlers.onError?.();
+      cmdHandlers.onConnected?.({ zoneId: "player:abc", streamId: 2 });
+      finish();
+    });
+    await sendCommand(setUriCommand("second"));
+    expect(tacetClient.reportPlayerState).toHaveBeenCalledTimes(2);
+    expect(tacetClient.reportPlayerState).toHaveBeenLastCalledWith(
+      "player:abc",
+      expect.objectContaining({ streamId: 2, cmdId: "second" }),
       "tok-1",
     );
   });
@@ -469,6 +496,21 @@ describe("useBrowserPlayer (hook)", () => {
       state!.reconnectNow();
     });
     expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops reports and cancels the pending reconnect when deferred to another tab", async () => {
+    await render();
+    await connectSession();
+    await act(async () => {
+      cmdHandlers.onError?.();
+      cmdHandlers.onViewer?.({ zoneId: "player:abc" });
+      cmdHandlers.onConnected?.({ zoneId: "player:abc", streamId: 2 });
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    await sendCommand(setUriCommand("late"));
+    expect(state!.status).toBe("viewer");
+    expect(tacetClient.registerPlayer).toHaveBeenCalledTimes(1);
+    expect(tacetClient.reportPlayerState).not.toHaveBeenCalled();
   });
 
   it("promote() re-attaches the engine from viewer state", async () => {

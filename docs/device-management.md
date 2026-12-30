@@ -97,7 +97,7 @@ survive protocol-projection swaps and reboots.
   `device_settings(id).hidden`.
 - **Recovery is LAN-visible:** since hidden devices vanish from every listing, a
   device could otherwise never be un-hidden from the UI. `GET
-  /api/v1/devices/hidden` returns the hidden rows **to every peer** — hiding is
+  /api/v2/devices/hidden` returns the hidden rows **to every peer** — hiding is
   LAN-writable (§5), so hidden devices are no longer a secret worth withholding,
   and any viewer must be able to unhide what it sees. The settings panel
   surfaces them with an **Unhide** action. (Hidden *private* devices are the
@@ -127,7 +127,7 @@ survive protocol-projection swaps and reboots.
   `X-Forwarded-For` / `Forwarded` is treated as **remote**.
 - **The flags protect themselves — except `hidden`:** if any LAN peer could flip
   `private` off, they could simply un-private a device and then control it, so
-  changing `private` via `PATCH /api/v1/devices/{id}` is restricted to the host
+  changing `private` via `PATCH /api/v2/devices/{id}` is restricted to the host
   (`peer_is_local`), 403 otherwise — a patch bundling `private` with any other
   field is rejected whole. This is what makes `private` an actual boundary
   rather than a hint for honest clients. `hidden` is **not** a control boundary
@@ -196,7 +196,7 @@ startup restore resolve through the device id instead of zone id. The global
   (null when there is none). The raw overrides let the panel seed from what the
   user actually set — seeding from the *effective* value would pin a derived
   name/icon as a permanent override on any unrelated save.
-- `PATCH /api/v1/devices/{id}` — body `{ hidden?, private?, name?, icon?,
+- `PATCH /api/v2/devices/{id}` — body `{ hidden?, private?, name?, icon?,
   audioQuality? }`; **omitted = leave, `null` = clear** (name/icon/quality).
   Upserts one `device_settings` row. Emit `zones.updated` so open sessions
   refresh (always, even when quality is bundled with a rename). A changed
@@ -206,7 +206,7 @@ startup restore resolve through the device id instead of zone id. The global
   so the device endpoint cannot drive a private/hidden device's live state
   around the zone-route gate.
   `hidden` is LAN-writable (§5); `private` is host-only (403 to remote peers).
-- `GET /api/v1/devices/hidden` — recovery list of hidden devices, readable by
+- `GET /api/v2/devices/hidden` — recovery list of hidden devices, readable by
   every peer (§4).
 
 ---
@@ -218,7 +218,7 @@ holding name, icon, private and quality. Hiding is **not** in the panel: it's a
 direct row action (an eye-off button next to the pencil) so a device can be
 hidden — or unhidden from the recovery list — without opening anything. The
 panel and the row actions are the two writers of `PATCH
-/api/v1/devices/{id}`. Reuses the existing Settings section styling.
+/api/v2/devices/{id}`. Reuses the existing Settings section styling.
 
 ---
 

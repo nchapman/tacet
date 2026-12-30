@@ -102,7 +102,7 @@ export function RemotePlaylistView({
               </span>
             </div>
             <div className="pt-1 flex items-center justify-center sm:justify-start gap-2">
-              {onPlay && data.items.length > 0 && (
+              {onPlay && data.items.some((item) => item.available) && (
                 <Button
                   type="button"
                   size="sm"
@@ -146,13 +146,13 @@ export function RemotePlaylistView({
             return (
               <div
                 key={`${item.trackId}:${idx}`}
-                className="group flex items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-white/[0.04]"
+                className={`group flex items-center gap-3 rounded-lg px-2 py-1.5 ${item.available ? "hover:bg-white/[0.04]" : "opacity-50"}`}
               >
                 <span className="relative w-6 shrink-0">
                   <span className="block text-right text-xs tabular-nums text-muted-foreground/70">
                     {idx + 1}
                   </span>
-                  {onPlay && (
+                  {onPlay && item.available && (
                     <button
                       type="button"
                       aria-label={`Play ${item.title || item.trackId}`}
@@ -174,6 +174,7 @@ export function RemotePlaylistView({
                     {[item.artist, item.album].filter(Boolean).join(" · ")}
                   </div>
                 </div>
+                {!item.available && <span className="text-xs text-muted-foreground">Unavailable</span>}
                 {dur && (
                   <span className="shrink-0 text-xs tabular-nums text-muted-foreground/70">
                     {dur}

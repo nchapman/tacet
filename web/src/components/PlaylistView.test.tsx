@@ -924,8 +924,8 @@ describe("PlaylistView edge cases", () => {
       trackCount: 2,
       remote: true,
       items: [
-        { trackId: "qobuz:10", title: "Track A", artist: "Artist", durationSec: 180 },
-        { trackId: "qobuz:20", title: "Track B", artist: "Artist", durationSec: 200 },
+        { trackId: "qobuz:10", title: "Track A", artist: "Artist", durationSec: 180, available: false },
+        { trackId: "qobuz:20", title: "Track B", artist: "Artist", durationSec: 200, available: true },
       ],
     });
     const importSpy = vi.spyOn(tacetClient, "importQobuzPlaylist").mockResolvedValue(
@@ -933,14 +933,17 @@ describe("PlaylistView edge cases", () => {
     );
 
     const onOpenPlaylist = vi.fn();
-    await renderView(
-      <PlaylistView {...baseProps({ playlistId: "qobuz:777", onOpenPlaylist })} />,
-      qc,
-    );
+    const props = baseProps({ playlistId: "qobuz:777", onOpenPlaylist });
+    await renderView(<PlaylistView {...props} />, qc);
 
     expect(remoteSpy).toHaveBeenCalledWith(777, expect.anything());
     expect(container.textContent).toContain("Public Jazz Mix");
     expect(container.textContent).toContain("Track B");
+
+    expect(byAria("Play Track A")).toBeNull();
+    expect(container.textContent).toContain("Unavailable");
+    await click(byAria("Play Track B")!);
+    expect(props.onPlay).toHaveBeenCalledWith({ type: "playlist", playlistId: "qobuz:777" }, 1);
 
     const saveBtn = buttonByText("Save to Library");
     expect(saveBtn).toBeDefined();

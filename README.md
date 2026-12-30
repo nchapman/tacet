@@ -13,7 +13,7 @@ A headless, self-hosted music server and control point for lossless hi-res playb
 - **Bit-perfect by default, transcode when needed** — serves original `.flac`, `.wav`, `.aiff`, `.m4a`/ALAC, `.dsf`, `.mp3`, `.ogg`, and `.opus` files over HTTP with `Range` support, plus optional per-zone `ffmpeg` transcoding to WAV, Opus (96–256 kbps), or AAC-LC. Completed lossy transcodes land in an LRU disk cache so replays are served instantly (and seekable) without re-encoding, and Qobuz streams request only the format a transcode actually needs instead of always pulling hi-res masters.
 - **Unified local + Qobuz library** — indexes local folders into SQLite (`library.db`) with live filesystem watching and scheduled incremental rescans, merged alongside synced Qobuz favorites, search, and artist discographies.
 - **Two Qobuz delivery modes** — `direct` hands signed HTTPS CDN URLs straight to your renderer (zero audio traffic through the server), or `relay` terminates TLS on the server and forwards untouched FLAC over plain LAN HTTP.
-- **Embedded web UI & REST/SSE API** — responsive React web remote served at `/`, backed by a versioned `/api/v1` API, live Server-Sent Events (`/api/v1/events`), and an OpenAPI 3.1 spec (`/api/v1/openapi.yaml`).
+- **Embedded web UI & REST/SSE API** — responsive React web remote served at `/`, backed by a versioned `/api/v2` API, live Server-Sent Events (`/api/v2/events`), and an OpenAPI 3.1 spec (`/api/v2/openapi.yaml`).
 
 ## Quick Start (Docker)
 
@@ -189,7 +189,9 @@ To run the Vite dev server with hot reload against a running Rust server on `:43
 cd web && npm run dev
 ```
 
-The OpenAPI 3.1 specification is stored at [`src/api/openapi.yaml`](src/api/openapi.yaml) and served at `GET /api/v1/openapi.yaml`.
+**API v2 requires matching clients.** Upgrade desktop and mobile with the server and reload browser tabs. See the [upgrade notes](docs/api-client-parity.md) for library migration and Qobuz sync.
+
+The OpenAPI 3.1 specification is stored at [`src/api/openapi.yaml`](src/api/openapi.yaml) and served at `GET /api/v2/openapi.yaml`.
 
 Architecture and design notes live in [`docs/`](docs/README.md): unified recommendations, device management, and multi-room (Songcast/Cast/Linkplay grouping) research.
 

@@ -54,7 +54,7 @@ WiiM Ultra) is not achievable and must not be promised.
 ### tacet server
 - **Zero Songcast references** in `src/` (`openhome-songcast` is not a dep).
 - **No group/multi-device playback path at all**: every route is
-  `/api/v1/zones/{zoneId}/...`; the only multi-zone op is
+  `/api/v2/zones/{zoneId}/...`; the only multi-zone op is
   `/zones/{id}/transfer` (move playback). No "play to N devices" code.
 - **Cast**: per-device zones only (`cast:{uuid}`); no mDNS group modeling.
 - **Linkplay**: per-device SOAP queue control only; no multiroom commands.
@@ -194,7 +194,7 @@ control point can create/manage/dissolve groups without the WiiM app.
 - Cast groups: discovery-only projection; membership is read-only.
 
 ### API shape (sketch)
-- `GET /api/v1/groups`, `POST /api/v1/groups`, `DELETE /api/v1/groups/{id}`
+- `GET /api/v2/groups`, `POST /api/v2/groups`, `DELETE /api/v2/groups/{id}`
 - Group transport mirrors zone transport (play/pause/queue on the leader;
   followers follow automatically per technology).
 - Existing per-zone routes stay untouched — groups layer on top.

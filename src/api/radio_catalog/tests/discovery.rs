@@ -47,7 +47,7 @@ async fn app() -> Router {
 }
 
 async fn read(app: &Router, path: &str) -> Value {
-    let response = media_request(app, Method::GET, &format!("/api/v1/radio/{path}")).await;
+    let response = media_request(app, Method::GET, &format!("/api/v2/radio/{path}")).await;
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let data = to_bytes(response.into_body(), 8192).await.unwrap();
@@ -87,7 +87,7 @@ async fn home_and_station_details_are_projections_not_the_raw_catalog() {
     assert_eq!(read(&app, &format!("stations/rb-{UUID}")).await, station);
     assert_eq!(station["aliases"], json!([format!("rb-{UUID}")]));
     assert_eq!(
-        media_request(&app, Method::GET, "/api/v1/radio/catalog")
+        media_request(&app, Method::GET, "/api/v2/radio/catalog")
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -105,7 +105,7 @@ async fn filters_before_paging_and_preserves_collection_order_and_privacy() {
     assert_eq!(page["total"], 2);
     assert_eq!(page["stations"].as_array().unwrap().len(), 1);
     assert_eq!(page["stations"][0]["id"], "cafe");
-    let page = read(&app, "stations?query=france+cafe&language=English").await;
+    let page = read(&app, "stations?q=france+cafe&language=English").await;
     assert_eq!(page["total"], 1);
     assert_eq!(page["stations"][0]["id"], "cafe");
     let group = read(&app, "stations?collection=test").await;
@@ -113,7 +113,7 @@ async fn filters_before_paging_and_preserves_collection_order_and_privacy() {
     assert_eq!(group["collection"]["name"], "Test");
     let local = read(
         &app,
-        "stations?collection=test&query=River&includeDirectory=true",
+        "stations?collection=test&q=River&includeDirectory=true",
     )
     .await;
     assert_eq!(local["total"], 0);
@@ -125,8 +125,8 @@ async fn filters_before_paging_and_preserves_collection_order_and_privacy() {
 #[tokio::test]
 async fn directory_is_opt_in_and_merges_by_claim_before_paging() {
     let app = app().await;
-    assert_eq!(read(&app, "stations?query=river").await["total"], 0);
-    let page = read(&app, "stations?query=river&includeDirectory=true").await;
+    assert_eq!(read(&app, "stations?q=river").await["total"], 0);
+    let page = read(&app, "stations?q=river&includeDirectory=true").await;
     assert_eq!(page["total"], 2);
     assert_eq!(page["stations"][0]["id"], "cafe");
     assert_eq!(page["stations"][1]["name"], "River FM");
@@ -181,7 +181,7 @@ async fn shared_claims_never_merge_stations_and_ambiguous_pins_do_not_match() {
     for station in read(&app, "stations").await["stations"].as_array().unwrap() {
         assert_eq!(station["aliases"], json!([]));
     }
-    let alias = format!("/api/v1/radio/stations/rb-{UUID}");
+    let alias = format!("/api/v2/radio/stations/rb-{UUID}");
     assert_eq!(
         media_request(&app, Method::GET, &alias).await.status(),
         StatusCode::NOT_FOUND
@@ -196,15 +196,11 @@ async fn shared_claims_never_merge_stations_and_ambiguous_pins_do_not_match() {
 async fn failed_live_lookups_leave_local_matches_intact() {
     let upstream = Router::new().route("/catalog.json", get(|| async { FIXTURE }));
     let app = mock_app(upstream, listener().await, FETCH_TIMEOUT).await;
-    let local = read(&app, "stations?query=Test&includeDirectory=true").await;
+    let local = read(&app, "stations?q=Test&includeDirectory=true").await;
     assert_eq!(local["directoryUnavailable"], true);
     assert_eq!(local["total"], 1);
     for query in ["", "x", &"q".repeat(121)] {
-        let page = read(
-            &app,
-            &format!("stations?query={query}&includeDirectory=true"),
-        )
-        .await;
+        let page = read(&app, &format!("stations?q={query}&includeDirectory=true")).await;
         assert_eq!(page["directoryUnavailable"], false);
     }
 }
@@ -225,8 +221,8 @@ async fn nearby_prefers_catalog_pins_then_live_updates_then_saved_snapshots() {
                 axum::Json(json!([{"name":"River", "stationuuid":UUID, "geo_lat":lat, "geo_long":10, "url":"https://radio.example.org/private-token"}]))
             }));
         let app = mock_app(upstream, listener().await, FETCH_TIMEOUT).await;
-        read(&app, "stations?query=River&includeDirectory=true").await;
-        let save = format!("/api/v1/radio/favorites/rb-{UUID}");
+        read(&app, "stations?q=River&includeDirectory=true").await;
+        let save = format!("/api/v2/radio/favorites/rb-{UUID}");
         assert_eq!(
             media_request(&app, Method::PUT, &save).await.status(),
             StatusCode::OK
@@ -255,6 +251,7 @@ async fn nearby_distance_excludes_network_duplicates() {
 async fn invalid_discovery_parameters_are_rejected() {
     let app = app().await;
     for path in [
+        "stations?query=River",
         "stations?limit=0",
         "stations?limit=101",
         "stations?country=invalid",
@@ -266,11 +263,11 @@ async fn invalid_discovery_parameters_are_rejected() {
         "nearby?lat=45&lon=200",
         "nearby?country=CA&limit=0",
     ] {
-        let res = media_request(&app, Method::GET, &format!("/api/v1/radio/{path}")).await;
+        let res = media_request(&app, Method::GET, &format!("/api/v2/radio/{path}")).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");
     }
     for path in ["stations?collection=unknown", "stations/unknown"] {
-        let res = media_request(&app, Method::GET, &format!("/api/v1/radio/{path}")).await;
+        let res = media_request(&app, Method::GET, &format!("/api/v2/radio/{path}")).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -38,8 +38,8 @@ use super::sources::recommender::{rec_z_to_radio_score, rescore_candidates_with_
 use super::types::{Candidate, CandidateSource, RadioScope};
 use super::{COOLDOWN_WINDOW_SECS, FEEDBACK_WINDOW_SECS};
 
-const PLAYLIST_SUGGEST_DEFAULT_LIMIT: usize = 12;
-const PLAYLIST_SUGGEST_MAX_LIMIT: usize = 30;
+pub(crate) const PLAYLIST_SUGGEST_DEFAULT_LIMIT: usize = 12;
+pub(crate) const PLAYLIST_SUGGEST_MAX_LIMIT: usize = 30;
 const PLAYLIST_QOBUZ_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
 const PLAYLIST_QOBUZ_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REC_SEED_TRACKS: usize = 120;

@@ -66,7 +66,8 @@ pub struct Catalog {
     pub(super) store: Arc<LibraryStore>,
     remotes: RwLock<HashMap<String, Arc<dyn RemoteSource>>>,
     pub(super) scan_state: Mutex<ScanState>,
-    pub(super) syncing_provs: Mutex<HashMap<String, bool>>,
+    // A previous account can still be draining requests while the new one syncs.
+    pub(super) syncing_provs: Mutex<HashMap<(String, u64), usize>>,
     on_change: RwLock<Option<OnChangeFn>>,
     on_history_change: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     local_lookup: RwLock<LocalLookupCache>,
@@ -127,7 +128,7 @@ impl Catalog {
         *self.on_change.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
-    pub(super) fn notify_change(&self) {
+    pub(crate) fn notify_change(&self) {
         let cb = self
             .on_change
             .read()
@@ -168,12 +169,11 @@ impl Catalog {
             .unwrap_or_else(|e| e.into_inner())
             .scanning;
 
-        let (syncing_copy, any_remote_syncing) = {
-            let map = self.syncing_provs.lock().unwrap_or_else(|e| e.into_inner());
-            let any = map.values().any(|&v| v);
-            (map.clone(), any)
-        };
-
+        let syncing = self
+            .syncing_provs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let counts = self.store.counts_and_providers();
         let has_roots = !self
             .roots
@@ -206,14 +206,14 @@ impl Catalog {
                 ps.provider = id.clone();
                 ps.source_type = SOURCE_TYPE_REMOTE.into();
                 ps.connected = src.is_connected();
-                ps.syncing = syncing_copy.get(&id).copied().unwrap_or(false);
+                ps.syncing = ps.connected && syncing.contains_key(&(id, src.auth_gen()));
                 providers.push(ps);
             }
         }
 
         Status {
             configured: has_roots || !remotes.is_empty(),
-            scanning: local_scanning || any_remote_syncing,
+            scanning: local_scanning || providers.iter().any(|p| p.syncing),
             tracks: counts.total_tracks,
             albums: counts.total_albums,
             local_tracks: counts.local_tracks,
@@ -509,6 +509,26 @@ impl Catalog {
         }
     }
 
+    /// Refresh badges without changing the identity or order of a cached shelf.
+    pub(crate) fn refresh_album_membership(&self, albums: &mut [Album]) {
+        for album in albums {
+            album.in_library = self.has_album(&album.id);
+            for track in &mut album.tracks {
+                self.refresh_track_membership(track);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_track_membership(&self, track: &mut Track) {
+        let current = self.track(&track.id);
+        track.in_library = current.as_ref().is_some_and(|t| t.in_library);
+        track.saved_individually = current.as_ref().is_some_and(|t| t.saved_individually);
+        if let Some(current) = current {
+            track.play_count = current.play_count;
+            track.last_played_at = current.last_played_at;
+        }
+    }
+
     pub fn prefer_local_albums(&self, albums: Vec<Album>) -> Vec<Album> {
         if albums.is_empty() {
             return albums;
@@ -519,7 +539,7 @@ impl Catalog {
             .into_iter()
             .map(|mut a| {
                 if a.source == SOURCE_LOCAL {
-                    a.in_library = true;
+                    self.refresh_album_membership(std::slice::from_mut(&mut a));
                     return a;
                 }
                 let upc_key = normalize_upc(&a.upc);
@@ -537,7 +557,7 @@ impl Catalog {
                     }
                     return matched;
                 }
-                a.in_library = self.has_album(&a.id);
+                self.refresh_album_membership(std::slice::from_mut(&mut a));
                 a
             })
             .collect()
@@ -555,7 +575,7 @@ impl Catalog {
             .into_iter()
             .map(|mut tr| {
                 if tr.source == SOURCE_LOCAL {
-                    tr.in_library = true;
+                    self.refresh_track_membership(&mut tr);
                     return tr;
                 }
                 let isrc_key = normalize_isrc(&tr.isrc);
@@ -581,11 +601,7 @@ impl Catalog {
                     }
                     return best;
                 }
-                if let Some(lib_tr) = self.track(&tr.id) {
-                    tr.in_library = lib_tr.available;
-                    tr.play_count = lib_tr.play_count;
-                    tr.last_played_at = lib_tr.last_played_at;
-                }
+                self.refresh_track_membership(&mut tr);
                 tr
             })
             .collect()
@@ -597,6 +613,10 @@ impl Catalog {
 
     pub fn set_pref(&self, key: &str, value: &str) -> Result<()> {
         self.store.set_pref(key, value)
+    }
+
+    pub(crate) fn set_prefs(&self, prefs: &[(&str, &str)]) -> Result<()> {
+        self.store.set_prefs(prefs)
     }
 
     pub fn delete_pref(&self, key: &str) -> Result<()> {

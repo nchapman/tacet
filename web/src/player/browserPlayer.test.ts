@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PlayerCommand, PlayerMediaPayload, PlayerStateReport } from "../api/types";
+import type { PlayerCommand, PlayerMediaPayload, PlayerStateUpdate } from "../api/types";
 import {
   BrowserAudioEngine,
   defaultBrowserPlayerName,
@@ -93,7 +93,7 @@ function makeMedia(id: string, overrides: Partial<PlayerMediaPayload> = {}): Pla
 
 function makeEngine(onAutoplayBlocked?: (blocked: boolean) => void) {
   const audios: FakeAudio[] = [];
-  const reports: PlayerStateReport[] = [];
+  const reports: PlayerStateUpdate[] = [];
   const engine = new BrowserAudioEngine({
     audioFactory: () => {
       const a = new FakeAudio();
@@ -143,7 +143,7 @@ describe("BrowserAudioEngine", () => {
 
   it("handles set_uri, play, volume, mute, seek, and gapless set_next_uri swap", async () => {
     const audios: FakeAudio[] = [];
-    const reports: PlayerStateReport[] = [];
+    const reports: PlayerStateUpdate[] = [];
     const engine = new BrowserAudioEngine({
       audioFactory: () => {
         const a = new FakeAudio();
@@ -236,7 +236,7 @@ describe("BrowserAudioEngine", () => {
 
   it("reports AUTOPLAY_BLOCKED and triggers onAutoplayBlocked when browser rejects play()", async () => {
     const audios: FakeAudio[] = [];
-    const reports: PlayerStateReport[] = [];
+    const reports: PlayerStateUpdate[] = [];
     const onAutoplayBlocked = vi.fn();
 
     const engine = new BrowserAudioEngine({

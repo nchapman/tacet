@@ -234,7 +234,7 @@ describe("Radio route", () => {
     await advance(1100);
     await advance(10);
     expect(plays()).toEqual(["Play Public FM"]);
-    expect(request.mock.calls.map(([url]) => url)).toEqual(["/api/v1/radio/home", "/api/v1/radio/home"]);
+    expect(request.mock.calls.map(([url]) => url)).toEqual(["/api/v2/radio/home", "/api/v2/radio/home"]);
   });
 
   it("colors the featured illustration and generated station mark from the same station", async () => {
@@ -261,7 +261,7 @@ describe("Radio route", () => {
   });
 
   it("uses server artwork, ordered collections, all sounds and secondary aliases after home warms the library", async () => {
-    const artworkUrl = `/api/v1/radio/artwork/${"a".repeat(64)}.png`;
+    const artworkUrl = `/api/v2/radio/artwork/${"a".repeat(64)}.png`;
     const station = { ...jazz, genres: ["Jazz", "Soul"], aliases: ["rb-one", "rb-two"], artworkUrl };
     vi.mocked(tacetClient.getRadioLibrary).mockResolvedValueOnce({ favorites: ["rb-two"], recent: [] })
       .mockResolvedValue({ favorites: ["rb-two"], recent: [], stations: [station] });
@@ -291,7 +291,7 @@ describe("Radio route", () => {
     expect(sidebar().getAttribute("aria-current")).toBe("page");
     expect(stage().querySelector("h1")?.textContent).toBe("Radio");
     expect(stage().textContent).toContain("Loading radio catalog");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/radio/home", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/v2/radio/home", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     await act(() => respond(Response.json(home)));
     await waitForText("Jazz FM");
     expect(stage().textContent).toContain("Around the world");
@@ -311,7 +311,7 @@ describe("Radio route", () => {
     getStations.mockResolvedValue(page([jazz]));
     await act(() => setFilter("  JAZZ france  "));
     await waitForText("1 station");
-    expect(getStations.mock.lastCall?.[0]).toMatchObject({ query: "JAZZ france", limit: 36, offset: 0 });
+    expect(getStations.mock.lastCall?.[0]).toMatchObject({ q: "JAZZ france", limit: 36, offset: 0 });
     expect(stage().textContent).not.toContain("Public FM");
     getStations.mockResolvedValue(page([]));
     await act(() => setGenre("Folk"));
@@ -336,9 +336,9 @@ describe("Radio route", () => {
       });
     }
     await act(() => setGenre("Folk"));
-    expect(request.mock.lastCall?.[0]).toMatchObject({ country: "FR", language: "french", genre: "Folk", query: "fm" });
+    expect(request.mock.lastCall?.[0]).toMatchObject({ country: "FR", language: "french", genre: "Folk", q: "fm" });
     await act(() => button("Clear filters").click());
-    expect(request.mock.lastCall?.[0]).toMatchObject({ country: "", language: "", genre: "", query: "" });
+    expect(request.mock.lastCall?.[0]).toMatchObject({ country: "", language: "", genre: "", q: "" });
   });
 
   it("refreshes presets when another controller saves or a delayed start is confirmed", async () => {
@@ -366,9 +366,9 @@ describe("Radio route", () => {
     const den = makeZone("uuid:den", "Den");
     saveZoneId(den.zoneId);
     let respond!: (response: Response) => void;
-    const queuePath = "/api/v1/zones/uuid%3Aden/queue";
+    const queuePath = "/api/v2/zones/uuid%3Aden/queue";
     const fetchMock = vi.fn<typeof fetch>().mockImplementation((url) => {
-      if (url === "/api/v1/radio/home") return Promise.resolve(Response.json(home));
+      if (url === "/api/v2/radio/home") return Promise.resolve(Response.json(home));
       if (url === queuePath) return new Promise((resolve) => { respond = resolve; });
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -415,7 +415,7 @@ describe("Radio route", () => {
     await waitForText("Public FM");
     expect(stationButton("Play Public FM").disabled).toBe(false);
     await act(() => stationButton("Play Public FM").click());
-    expect(fetchMock).toHaveBeenLastCalledWith("/api/v1/zones/uuid%3Aden/queue", expect.objectContaining({
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/v2/zones/uuid%3Aden/queue", expect.objectContaining({
       method: "PUT",
       body: JSON.stringify({ source: { type: "radio", stationId: "public-fm" }, startIndex: 0 }),
     }));
@@ -440,7 +440,7 @@ describe("Radio route", () => {
 
   it.each(["sidebar", "Home shortcut"])("navigates from the %s without adding bottom tabs", async (entry) => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (url) => Response.json(
-      url === "/api/v1/radio/home" ? home : { items: [], mixes: [] },
+      url === "/api/v2/radio/home" ? home : { items: [], mixes: [] },
     )));
     await render("/");
     expect(container.querySelector('nav[aria-label="Mobile navigation"] a[href="/radio"]')).toBeNull();
@@ -482,7 +482,7 @@ describe("Radio Browser", () => {
     await act(() => setFilter("Next"));
     await waitForText("Next station");
     await act(() => stationButton("Add Next station to favorites").click());
-    expect(request).toHaveBeenLastCalledWith(`/api/v1/radio/favorites/${next.id}`, expect.objectContaining({ method: "PUT" }));
+    expect(request).toHaveBeenLastCalledWith(`/api/v2/radio/favorites/${next.id}`, expect.objectContaining({ method: "PUT" }));
     await act(() => button("Radio home").click());
     await waitForText("Next station");
     expect(stationButton("Remove Next station from favorites").getAttribute("aria-busy")).toBe("true");
@@ -509,7 +509,7 @@ describe("Radio Browser", () => {
     expect(stage().textContent).not.toContain(alias.name);
     const player = container.querySelector<HTMLButtonElement>('footer [aria-label="Remove Jazz FM from favorites"]')!;
     await act(() => player.click());
-    expect(request).toHaveBeenLastCalledWith(`/api/v1/radio/favorites/${alias.id}`, expect.objectContaining({ method: "DELETE" }));
+    expect(request).toHaveBeenLastCalledWith(`/api/v2/radio/favorites/${alias.id}`, expect.objectContaining({ method: "DELETE" }));
   });
 
   it("plays a cold-loaded directory station by ID and removes it using the existing favorite API", async () => {
@@ -524,11 +524,11 @@ describe("Radio Browser", () => {
     await act(() => events.onZonesUpdated?.({ zones: [zone] }));
     await waitForText("Cloud radio");
     await act(() => stationButton("Play Cloud radio").click());
-    expect(request).toHaveBeenLastCalledWith("/api/v1/zones/uuid%3Aden/queue", expect.objectContaining({
+    expect(request).toHaveBeenLastCalledWith("/api/v2/zones/uuid%3Aden/queue", expect.objectContaining({
       method: "PUT", body: JSON.stringify({ source: { type: "radio", stationId: station.id }, startIndex: 0 }),
     }));
     await act(() => stationButton("Remove Cloud radio from favorites").click());
-    expect(request).toHaveBeenLastCalledWith(`/api/v1/radio/favorites/${station.id}`, expect.objectContaining({ method: "DELETE" }));
+    expect(request).toHaveBeenLastCalledWith(`/api/v2/radio/favorites/${station.id}`, expect.objectContaining({ method: "DELETE" }));
     await vi.waitFor(() => expect(stage().textContent).not.toContain("Cloud radio"));
   });
 
@@ -538,8 +538,8 @@ describe("Radio Browser", () => {
     let finish!: (page: RadioStationsResponse) => void;
     const request = vi.spyOn(tacetClient, "getRadioStations").mockImplementation(async params => {
       if (!params?.includeDirectory) return page([jazz]);
-      if (params.query === "jaz") return new Promise(resolve => { finish = resolve; });
-      if (params.query === "france") return page([jazz], { directoryUnavailable: true });
+      if (params.q === "jaz") return new Promise(resolve => { finish = resolve; });
+      if (params.q === "france") return page([jazz], { directoryUnavailable: true });
       return page([remote, jazz], { filters: { ...home.filters, countries: ["FR", "CA"] } });
     });
     await render("/radio?browse=all");
@@ -550,7 +550,7 @@ describe("Radio Browser", () => {
       await act(() => setFilter(value));
       await advance(500);
     }
-    expect(request.mock.lastCall?.[0]?.query).toHaveLength(512);
+    expect(request.mock.lastCall?.[0]?.q).toHaveLength(512);
     await act(() => setFilter("ja"));
     await advance(200);
     await act(() => setFilter("jaz"));
@@ -566,7 +566,7 @@ describe("Radio Browser", () => {
     expect(signal.aborted).toBe(true);
     await advance(300);
     await advance(10);
-    expect(live()[1][0]).toMatchObject({ query: "Jazz", sort: "relevance", offset: 0, limit: 36 });
+    expect(live()[1][0]).toMatchObject({ q: "Jazz", sort: "relevance", offset: 0, limit: 36 });
     expect(plays()).toEqual(["Play A Jazz station", "Play Jazz FM"]);
     expect(stage().querySelector('[aria-label="A Jazz station website"]')).toBeNull();
     expect(stationButton("Play A Jazz station").querySelector("img")).toBeNull();
@@ -621,7 +621,7 @@ describe("Radio Browser", () => {
     expect(plays()).toEqual(["Play Jazz FM", "Play A Jazz station"]);
     await act(() => button("Relevance").click());
     await waitForText("A Jazz station");
-    expect(request.mock.lastCall?.[0]).toMatchObject({ query: "Jazz", sort: "asc", includeDirectory: true });
+    expect(request.mock.lastCall?.[0]).toMatchObject({ q: "Jazz", sort: "asc", includeDirectory: true });
     expect(plays()).toEqual(["Play A Jazz station", "Play Jazz FM"]);
   });
 
@@ -637,7 +637,7 @@ describe("Radio Browser", () => {
     await act(() => ready({ ...home, collections: published ? [collection] : [] }));
     await advance(10);
     await advance(500);
-    expect(request.mock.calls.map(([p]) => [p?.collection, p?.query, p?.sort, p?.includeDirectory])).toEqual(published ? [
+    expect(request.mock.calls.map(([p]) => [p?.collection, p?.q, p?.sort, p?.includeDirectory])).toEqual(published ? [
       ["slow", "jazz", undefined, undefined],
     ] : [[undefined, "", "relevance", undefined]]);
     expect(plays()).toEqual(["Play Jazz FM"]);
@@ -654,7 +654,7 @@ describe("Radio Browser", () => {
     await act(() => client.invalidateQueries({ queryKey: ["radio", "home"] }));
     await advance(10);
     await advance(500);
-    expect(request.mock.calls.some(([p]) => p?.query === "private filter" && !p.collection)).toBe(false);
+    expect(request.mock.calls.some(([p]) => p?.q === "private filter" && !p.collection)).toBe(false);
   });
 
   it("does not reuse a private collection search after navigating directly to radio home", async () => {
@@ -747,13 +747,13 @@ describe("Radio Browser", () => {
   it("queries only the chosen country when there is no region or coordinate estimate", async () => {
     saveArea(readGeoIp({ country_code: "CA" }));
     const request = vi.fn<typeof fetch>().mockImplementation(async url => Response.json(
-      url === "/api/v1/radio/home" ? home : { ...page([directoryStation(1, "Northern radio")]), level: "country" },
+      url === "/api/v2/radio/home" ? home : { ...page([directoryStation(1, "Northern radio")]), level: "country" },
     ));
     vi.stubGlobal("fetch", request);
     await render("/radio");
     await waitForText("Northern radio");
     expect(request.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
-      "/api/v1/radio/home", "/api/v1/radio/nearby?country=CA&offset=0&limit=6&includeDirectory=true",
+      "/api/v2/radio/home", "/api/v2/radio/nearby?country=CA&offset=0&limit=6&includeDirectory=true",
     ]));
     expect(request).toHaveBeenCalledTimes(2);
     expect(stage().textContent).toContain("From Canada");
@@ -770,7 +770,7 @@ describe("Radio Browser", () => {
     vi.stubGlobal("fetch", request);
     await render("/radio");
     await waitForText("Station 6");
-    const path = `/api/v1/radio/nearby?lat=${latitude}&lon=${longitude}&country=US&region=California`;
+    const path = `/api/v2/radio/nearby?lat=${latitude}&lon=${longitude}&country=US&region=California`;
     expect(request).toHaveBeenCalledWith(`${path}&offset=0&limit=6&includeDirectory=true`, expect.anything());
     expect(plays()).toEqual([6, 5, 4, 3, 2, 1].map(i => `Play Station ${i}`));
     expect(stage().textContent).toContain("Around San Francisco");

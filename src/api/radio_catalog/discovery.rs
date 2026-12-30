@@ -194,7 +194,7 @@ enum Sort {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::api) struct Params {
-    query: String,
+    q: String,
     collection: Option<String>,
     genre: String,
     country: String,
@@ -275,9 +275,7 @@ pub(in crate::api) async fn list(
     let Query(p) =
         params.map_err(|_| ApiError::bad_request("invalid station filters or paging"))?;
     let limit = limit(p.limit)?;
-    if (!p.country.is_empty() && !browser::valid_country(&p.country))
-        || p.query.chars().count() > 512
-    {
+    if (!p.country.is_empty() && !browser::valid_country(&p.country)) || p.q.chars().count() > 512 {
         return Err(ApiError::bad_request(
             "expected a two-letter country or query up to 512 characters",
         ));
@@ -302,7 +300,7 @@ pub(in crate::api) async fn list(
                 })
         })
         .transpose()?;
-    let query = p.query.trim();
+    let query = p.q.trim();
     let mut overlay = if collection.is_some() {
         Overlay::default()
     } else {

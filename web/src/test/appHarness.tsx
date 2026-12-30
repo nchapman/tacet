@@ -68,7 +68,7 @@ class FakeEventSource {
 }
 
 interface FixtureOptions {
-  legacyHistory?: boolean;
+  historyUnavailable?: boolean;
   zone?: ZoneSnapshot;
   zones?: ZoneSnapshot[];
   /** Zone id the browser player registration should map to (defaults to the fixture zone). */
@@ -130,7 +130,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
     requests.push({ method, path, body });
     // Zone-scoped routes accept either the active or connected zone id instead of
     // hardcoding one, so fixture overrides ({ zone, zones, playerZoneId }) work.
-    const zoneMatch = /^\/api\/v1\/zones\/([^/]+)\/(.+)$/.exec(path);
+    const zoneMatch = /^\/api\/v2\/zones\/([^/]+)\/(.+)$/.exec(path);
     const zoneSuffix = zoneMatch &&
       (decodeURIComponent(zoneMatch[1]) === activeZone.zoneId ||
        decodeURIComponent(zoneMatch[1]) === connectedZone.zoneId)
@@ -140,11 +140,11 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
       failNextRequest = null;
       return response(failure(body), 503);
     }
-    if (method === "GET" && path === "/api/v1/zones") return response({ zones: currentZones() });
-    if (method === "GET" && path === "/api/v1/zones/connect") return response({ savedRenderers: [] });
-    if (method === "GET" && path === "/api/v1/devices/hidden") return response(hiddenDevices);
-    if (method === "PATCH" && /^\/api\/v1\/devices\/[^/]+$/.test(path)) {
-      const id = decodeURIComponent(path.slice("/api/v1/devices/".length));
+    if (method === "GET" && path === "/api/v2/zones") return response({ zones: currentZones() });
+    if (method === "GET" && path === "/api/v2/zones/connect") return response({ savedRenderers: [] });
+    if (method === "GET" && path === "/api/v2/devices/hidden") return response(hiddenDevices);
+    if (method === "PATCH" && /^\/api\/v2\/devices\/[^/]+$/.test(path)) {
+      const id = decodeURIComponent(path.slice("/api/v2/devices/".length));
       const all = fixtureZones ?? [connectedZone];
       const target = id === "hidden" ? undefined : all.find((z) => deviceKey(z) === id);
       if (!target) throw new Error(`Unknown device ${id}`);
@@ -175,44 +175,43 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
         updatedAt: 0,
       });
     }
-    if (method === "GET" && path === "/api/v1/info") return response({ name: "Test server", version: "test",
-      apiVersion: 1, capabilities: { localLibrary: true, qobuz: true, gena: false } });
-    if (method === "GET" && path === "/api/v1/settings") return response(settings);
-    if (method === "GET" && path === "/api/v1/home") {
-      if (options.legacyHistory) return response({ error: { code: "NOT_FOUND", message: "endpoint not found", retryable: false } }, 404);
+    if (method === "GET" && path === "/api/v2/info") return response({ name: "Test server", version: "test",
+      apiVersion: 2, capabilities: { localLibrary: true, qobuz: true, gena: false } });
+    if (method === "GET" && path === "/api/v2/settings") return response(settings);
+    if (method === "GET" && path === "/api/v2/home") {
       return response({ libraryEmpty: false, sections: [
-        { id: "recently-played", title: "Recently Played", kind: "albums", path: "/api/v1/library/recently-played?limit=24" },
-        { id: "recently-added", title: "Recently Added", kind: "albums", path: "/api/v1/library/albums?sort=added&groupVersions=true&limit=24" },
-        { id: "daily-picks", title: "Daily picks", kind: "albums", path: "/api/v1/daily-picks?limit=24" },
-        { id: "mixes", title: "Today's mixes", kind: "mixes", path: "/api/v1/mixes" },
+        { id: "recently-played", title: "Recently Played", kind: "albums", path: "/api/v2/library/recently-played?limit=24" },
+        { id: "recently-added", title: "Recently Added", kind: "albums", path: "/api/v2/library/albums?sort=added&groupVersions=true&limit=24" },
+        { id: "daily-picks", title: "Daily picks", kind: "albums", path: "/api/v2/daily-picks?limit=24" },
+        { id: "mixes", title: "Today's mixes", kind: "mixes", path: "/api/v2/mixes" },
       ] });
     }
-    if (method === "GET" && path === "/api/v1/library/status") return response(library);
-    if (method === "GET" && path === "/api/v1/library/artists") return response({
+    if (method === "GET" && path === "/api/v2/library/status") return response(library);
+    if (method === "GET" && path === "/api/v2/library/artists") return response({
       items: [{ name: "Test Artist", albumCount: 1, trackCount: 2, providers: ["local"] }], total: 1, limit: 100, offset: 0,
     });
-    if (method === "GET" && path === "/api/v1/library/albums") return response({
+    if (method === "GET" && path === "/api/v2/library/albums") return response({
       items: [suite], total: 1, limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 200, offset: 0,
     });
-    if (method === "GET" && path === "/api/v1/library/tracks") return response({ items: tracks, total: 2, limit: 100, offset: 0 });
-    if (method === "GET" && path === "/api/v1/library/genres") return response({ items: [{ name: "Jazz", trackCount: 2 }] });
-    if (method === "GET" && path === "/api/v1/library/recently-played") {
-      if (options.legacyHistory) return response({ error: { code: "NOT_FOUND", message: "endpoint not found", retryable: false } }, 404);
+    if (method === "GET" && path === "/api/v2/library/tracks") return response({ items: tracks, total: 2, limit: 100, offset: 0 });
+    if (method === "GET" && path === "/api/v2/library/genres") return response({ items: [{ name: "Jazz", albumCount: 1, trackCount: 2 }], offset: 0, limit: 200, total: 1 });
+    if (method === "GET" && path === "/api/v2/library/recently-played") {
+      if (options.historyUnavailable) return response({ error: { code: "STORE_ERROR", message: "history unavailable", retryable: true } }, 500);
       return response({ items: recentlyPlayed });
     }
-    if (method === "GET" && path === "/api/v1/search") return response({
+    if (method === "GET" && path === "/api/v2/search") return response({
       library: { query: url.searchParams.get("q"), artists: [], albums: [suite], tracks, playlists: [playlist] }, remote: null,
     });
-    if (method === "GET" && path === "/api/v1/library/enrichment") return response({
+    if (method === "GET" && path === "/api/v2/library/enrichment") return response({
       enabled: false, running: false, totalAlbums: 1, matchedAlbums: 1, partialAlbums: 0, unmatchedAlbums: 0, failedAlbums: 0, pendingAlbums: 0,
     });
-    if (method === "GET" && path === "/api/v1/daily-picks") return response({ date: "2026-01-01", items: [suite], signals: [] });
-    if (method === "GET" && path === "/api/v1/mixes") return response({ date: "2026-01-01", mixes: [dailyMix] });
-    if (method === "GET" && path === "/api/v1/mixes/daily%3A2026-01-01%3A1") return response({ ...dailyMix, tracks });
-    if (method === "GET" && path === "/api/v1/library/albums/local%3Asuite") return response(suite);
-    if (method === "POST" && /^\/api\/v1\/library\/albums\/[^/]+\/primary$/.test(path)) return response(suite);
-    if (method === "GET" && path === "/api/v1/playlists") return response({ playlists, total: playlists.length });
-    if (method === "POST" && path === "/api/v1/playlists") {
+    if (method === "GET" && path === "/api/v2/daily-picks") return response({ date: "2026-01-01", items: [suite], signals: [] });
+    if (method === "GET" && path === "/api/v2/mixes") return response({ date: "2026-01-01", mixes: [dailyMix] });
+    if (method === "GET" && path === "/api/v2/mixes/daily%3A2026-01-01%3A1") return response({ ...dailyMix, tracks });
+    if (method === "GET" && path === "/api/v2/library/albums/local%3Asuite") return response(suite);
+    if (method === "POST" && /^\/api\/v2\/library\/albums\/[^/]+\/primary$/.test(path)) return response(suite);
+    if (method === "GET" && path === "/api/v2/playlists") return response({ playlists, total: playlists.length });
+    if (method === "POST" && path === "/api/v2/playlists") {
       const created = {
         ...playlist,
         id: `local:list-${createdCount++}`,
@@ -232,22 +231,22 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
       playlists.push(created);
       return response(created);
     }
-    if (method === "GET" && /^\/api\/v1\/playlists\/[^/]+$/.test(path)) {
+    if (method === "GET" && /^\/api\/v2\/playlists\/[^/]+$/.test(path)) {
       // GET playlist detail
-      const found = playlists.find(p => p.id === decodeURIComponent(path.slice("/api/v1/playlists/".length)));
+      const found = playlists.find(p => p.id === decodeURIComponent(path.slice("/api/v2/playlists/".length)));
       return found ? response(found) : response({ code: "NOT_FOUND", message: "Playlist not found" }, 404);
     }
-    if (method === "POST" && path === "/api/v1/qobuz/login") return response(qobuz);
-    if (method === "GET" && path === "/api/v1/qobuz/status") return response(qobuz);
-    if (method === "GET" && path === "/api/v1/qobuz/discover") return response({ shelves: [], genres: [] });
-    if (method === "GET" && path === "/api/v1/radio/home") return response({ stationCount: 1, featured: [], world: [],
+    if (method === "POST" && path === "/api/v2/qobuz/login") return response(qobuz);
+    if (method === "GET" && path === "/api/v2/qobuz/status") return response(qobuz);
+    if (method === "GET" && path === "/api/v2/qobuz/discover") return response({ shelves: [], genres: [] });
+    if (method === "GET" && path === "/api/v2/radio/home") return response({ stationCount: 1, featured: [], world: [],
       collections: [], filters: { genres: ["Jazz"], countries: ["US"], languages: ["english"] }, popularGenres: ["Jazz"] });
-    if (method === "GET" && path === "/api/v1/radio/library") return response(radioLibrary);
-    if (method === "PUT" && path === "/api/v1/radio/favorites/rb-jazz") {
+    if (method === "GET" && path === "/api/v2/radio/library") return response(radioLibrary);
+    if (method === "PUT" && path === "/api/v2/radio/favorites/rb-jazz") {
       radioLibrary.favorites = [...radioLibrary.favorites, radioStation.id];
       return response(radioLibrary);
     }
-    if (method === "POST" && path === "/api/v1/players") {
+    if (method === "POST" && path === "/api/v2/players") {
       // The app's browser player becomes the fixture's active zone, whatever
       // player id the hook generated for this tab. An empty token keeps the
       // command stream on the injected EventSource (no fetch-based stream).
@@ -258,7 +257,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
         renderer: connectedZone.renderer,
       });
     }
-    if (method === "POST" && /^\/api\/v1\/zones\/[^/]+\/transport\/(play|pause)$/.test(path)) {
+    if (method === "POST" && /^\/api\/v2\/zones\/[^/]+\/transport\/(play|pause)$/.test(path)) {
       const playing = url.pathname.endsWith("/play");
       activeZone = { ...activeZone, state: playing ? "playing" : "paused" };
       stream().emit("zone.playback", { zoneId: activeZone.zoneId, revision: activeZone.revision,
@@ -313,7 +312,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
       return response(activeZone);
     }
     if (method === "GET" && path.endsWith("/state")) return response(undefined, 204);
-    if (method === "PATCH" && path.startsWith("/api/v1/players/")) {
+    if (method === "PATCH" && path.startsWith("/api/v2/players/")) {
       return response({ zoneId: decodeURIComponent(path.split("/")[3]), renderer: connectedZone.renderer });
     }
     if (method === "PUT" && zoneSuffix === "/volume") {
@@ -408,7 +407,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
     <BrowserRouter><App /></BrowserRouter>
   </QueryClientProvider>);
   await vi.waitFor(() => {
-    const stream = FakeEventSource.streams.find(item => item.url.includes("/api/v1/events") && !item.closed);
+    const stream = FakeEventSource.streams.find(item => item.url.includes("/api/v2/events") && !item.closed);
     if (!stream) throw new Error("Server connection not established");
     stream.emit("snapshot", { zones: currentZones(), settings, qobuz, library,
       serverTime: new Date().toISOString(), groups: [] });
@@ -423,7 +422,7 @@ export async function mountApp(path = "/", options: FixtureOptions = {}) {
     expect(page.getByRole("heading", { name: expected, exact: true }).elements().length).toBeGreaterThan(0);
   });
   const stream = () => {
-    const open = FakeEventSource.streams.filter(item => !item.closed && item.url.includes("/api/v1/events"));
+    const open = FakeEventSource.streams.filter(item => !item.closed && item.url.includes("/api/v2/events"));
     if (open.length !== 1) throw new Error(`Expected one live event stream, got ${open.length}`);
     return open[0];
   };

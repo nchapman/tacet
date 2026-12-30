@@ -57,7 +57,7 @@ async fn resolve_track_seed(
     let mut track = catalog.track(clean);
     if track.is_none()
         && let Some(q) = qobuz
-        && let Ok(qid) = parse_qobuz_numeric_id(clean)
+        && let Some(qid) = parse_qobuz_numeric_id(clean)
         && let Ok(t) = q.get_track(qid).await
     {
         track = Some(t);
@@ -204,12 +204,8 @@ async fn resolve_artist_seed(
         return Err(RadioError::InvalidRequest("artist id is required".into()));
     }
 
-    let numeric_qid = parse_qobuz_numeric_id(clean).ok();
-    let mut artist_name = if numeric_qid.is_none() {
-        clean.to_string()
-    } else {
-        String::new()
-    };
+    let numeric_qid = parse_qobuz_numeric_id(clean);
+    let mut artist_name = String::new();
     let mut qobuz_artist_id = numeric_qid.unwrap_or(0);
     let mut seed_tracks: Vec<Track> = Vec::new();
 
@@ -221,6 +217,10 @@ async fn resolve_artist_seed(
             artist_name = detail.artist.name;
         }
         seed_tracks.extend(detail.tracks);
+    }
+
+    if artist_name.is_empty() {
+        artist_name = local_artist_name(catalog, clean, numeric_qid).unwrap_or_default();
     }
 
     // Look up local library tracks by artist name (exact or prefix-safe via TrackFilter.artist).
@@ -246,7 +246,10 @@ async fn resolve_artist_seed(
         }
     }
 
-    if artist_name.is_empty() && seed_tracks.is_empty() {
+    // An unmapped bare number is only a plausible artist name if it matched tracks.
+    if seed_tracks.is_empty()
+        && (artist_name.is_empty() || (numeric_qid.is_some() && artist_name == clean))
+    {
         return Err(RadioError::SeedNotFound(clean.into()));
     }
     if artist_name.is_empty() {
@@ -291,9 +294,15 @@ async fn resolve_artist_seed(
     })
 }
 
-fn parse_qobuz_numeric_id(id: &str) -> Result<i64, ()> {
+pub(super) fn parse_qobuz_numeric_id(id: &str) -> Option<i64> {
     let raw = id.strip_prefix("qobuz:").unwrap_or(id);
-    raw.parse::<i64>().ok().filter(|&v| v > 0).ok_or(())
+    raw.trim().parse::<i64>().ok().filter(|&v| v > 0)
+}
+
+pub(super) fn local_artist_name(catalog: &Catalog, raw: &str, qid: Option<i64>) -> Option<String> {
+    qid.and_then(|id| catalog.artist_name_by_qobuz_id(id))
+        // Bare numbers can also be artist names, unlike explicit Qobuz IDs.
+        .or_else(|| (!raw.starts_with("qobuz:")).then(|| raw.to_owned()))
 }
 
 fn first_non_empty(vals: &[&str]) -> String {

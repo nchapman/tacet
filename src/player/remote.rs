@@ -282,9 +282,13 @@ impl RemotePlayer {
         }
     }
 
-    pub fn report_state(&self, rep: StateReport) {
+    /// Returns false if the report did not originate on the attached stream.
+    pub fn report_state(&self, rep: StateReport) -> bool {
         let (ev, ack_tx) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.cmd_tx.is_none() || st.stream_id != rep.stream_id {
+                return false;
+            }
             st.last_alive_at = Instant::now();
             let mut ev = DeviceEvent {
                 renderer_id: st.info.id.clone(),
@@ -364,6 +368,7 @@ impl RemotePlayer {
         {
             cb(ev);
         }
+        true
     }
 
     async fn send_command(&self, mut cmd: Command) -> UpnpResult<()> {

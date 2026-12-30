@@ -91,7 +91,7 @@ export function useLocalPlayer() {
   // Any zone ID belonging to this machine that is not currently connected as
   // the live local endpoint (e.g. yesterday's stale desktop OpenHome zone on
   // the server, or a browser player still within the server's grace period
-  // before POST /api/v1/players completes) must be ignored during active-zone
+  // before POST /api/v2/players completes) must be ignored during active-zone
   // resolution so we never select a dead/unattached local endpoint.
   const staleLocalZoneIds = useMemo(() => {
     // A viewer tab mirrors an actively playing owner, so its zone is live too;

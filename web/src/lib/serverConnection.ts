@@ -56,7 +56,7 @@ export function normalizeTailscaleUrl(input?: string | null): string | null {
 }
 
 function isCompatibleInfo(info: ServerInfo | null | undefined): info is ServerInfo {
-  return info?.name === "tacet" && info.apiVersion === 1;
+  return info?.name === "tacet" && info.apiVersion === 2;
 }
 
 export async function probeServerInfo(
@@ -77,7 +77,7 @@ export async function connectToServer(input: string, signal: AbortSignal) {
   const client = new TacetClient({ baseUrl });
   const info = await client.info({ signal, timeoutMs: 5000 });
   if (!isCompatibleInfo(info)) {
-    throw new Error("This address did not return a compatible Tacet server (API v1).");
+    throw new Error("This address did not return a compatible Tacet server (API v2).");
   }
   const tailscaleUrl = normalizeTailscaleUrl(info.tailscaleUrl);
   return { baseUrl, tailscaleUrl: tailscaleUrl && tailscaleUrl !== baseUrl ? tailscaleUrl : null, client };

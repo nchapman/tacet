@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult};
+use super::handlers_library::{check_keys, parse_page};
 use crate::library::{Catalog, UnifiedSearchResult, normalize_isrc};
 use crate::qobuz::{Client, SearchResult};
 
@@ -23,16 +24,13 @@ pub async fn search(
     State(st): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<SearchResponse>> {
+    check_keys(&params, &["q", "tier", "limit"])?;
     let tier = params.get("tier").map(String::as_str).unwrap_or("all");
     if !matches!(tier, "library" | "all") {
         return Err(ApiError::bad_request("tier must be library or all"));
     }
     let query = params.get("q").map(|s| s.trim()).unwrap_or_default();
-    let limit = params
-        .get("limit")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(8)
-        .clamp(1, 50);
+    let (limit, _) = parse_page(&params, 8, 50)?;
     let mut response = SearchResponse {
         library: st.catalog.unified_search(query, limit)?,
         remote: None,

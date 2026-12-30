@@ -109,6 +109,7 @@ impl Client {
     }
 
     pub async fn get_album(&self, album_id: &str) -> Result<Album> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         let raw_id = album_id
             .trim()
@@ -133,7 +134,7 @@ impl Client {
             return Err(QobuzError::NotFound);
         }
         let alb = qa.to_library_album(true);
-        self.cache_tracks(&alb.tracks);
+        self.cache_session_tracks(generation, &alb.tracks)?;
         Ok(alb)
     }
 

@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use super::client::Client;
-use super::types::{QobuzError, Result, Status, WEB_PLAYER_LOGIN, md5_hex};
+use super::types::{PersistedCredentials, QobuzError, Result, Status, WEB_PLAYER_LOGIN, md5_hex};
 
 static RE_BUNDLE_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<script src="(/resources/\d+\.\d+\.\d+-[a-z]\d+/bundle\.js)"></script>"#).unwrap()
@@ -63,6 +63,14 @@ impl Client {
     }
 
     pub async fn exchange_oauth_code(&self, code: &str) -> Result<Status> {
+        let credentials = self.prepare_exchange_oauth_code(code).await?;
+        Ok(self.apply_login(credentials))
+    }
+
+    pub(crate) async fn prepare_exchange_oauth_code(
+        &self,
+        code: &str,
+    ) -> Result<PersistedCredentials> {
         let code = code.trim();
         if code.is_empty() {
             return Err(QobuzError::Other("missing OAuth authorization code".into()));
@@ -95,10 +103,18 @@ impl Client {
                 "qobuz oauth exchange returned empty token".into(),
             ));
         }
-        self.login_with_token(&resp.token).await
+        self.prepare_login_with_token(&resp.token).await
     }
 
     pub async fn login_with_token(&self, token: &str) -> Result<Status> {
+        let credentials = self.prepare_login_with_token(token).await?;
+        Ok(self.apply_login(credentials))
+    }
+
+    pub(crate) async fn prepare_login_with_token(
+        &self,
+        token: &str,
+    ) -> Result<PersistedCredentials> {
         let token = token.trim();
         if token.is_empty() {
             return Err(QobuzError::Other("user_auth_token is required".into()));
@@ -116,11 +132,24 @@ impl Client {
         } else {
             resp.user_auth_token
         };
-        self.apply_login(final_token, name, sub);
-        Ok(self.status())
+        Ok(PersistedCredentials {
+            auth_token: final_token,
+            user_name: name,
+            subscription: sub,
+            ..self.export_credentials()
+        })
     }
 
     pub async fn login(&self, email: &str, password: &str) -> Result<Status> {
+        let credentials = self.prepare_login(email, password).await?;
+        Ok(self.apply_login(credentials))
+    }
+
+    pub(crate) async fn prepare_login(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<PersistedCredentials> {
         let email = email.trim();
         if email.is_empty() || password.is_empty() {
             return Err(QobuzError::Other("email and password are required".into()));
@@ -141,8 +170,12 @@ impl Client {
             ));
         }
         let (name, sub) = extract_user_info(resp.user);
-        self.apply_login(resp.user_auth_token, name, sub);
-        Ok(self.status())
+        Ok(PersistedCredentials {
+            auth_token: resp.user_auth_token,
+            user_name: name,
+            subscription: sub,
+            ..self.export_credentials()
+        })
     }
 
     pub(crate) async fn ensure_app_credentials(&self) -> Result<()> {

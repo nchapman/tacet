@@ -11,7 +11,7 @@ import { SimilarAlbumsShelf } from "@/components/album/SimilarAlbumsShelf";
 import { Button } from "@/components/ui/button";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
 import { SignalBadge } from "@/components/ui/SignalBadge";
-import { queryKeys } from "@/lib/query";
+import { invalidateLibraryQueries } from "@/lib/query";
 
 interface AlbumViewProps {
   album: Album;
@@ -51,7 +51,6 @@ export function AlbumView({
   const queryClient = useQueryClient();
   const [busyLibrary, setBusyLibrary] = useState(false);
   const [busyPrimary, setBusyPrimary] = useState(false);
-  const [trackLibraryOverrides, setTrackLibraryOverrides] = useState<Record<string, boolean>>({});
   const [busyTrackIds, setBusyTrackIds] = useState<Record<string, boolean>>({});
   const [actionErr, setActionErr] = useState("");
 
@@ -71,19 +70,12 @@ export function AlbumView({
     try {
       if (album.inLibrary) {
         await tacetClient.removeRemoteAlbum(album.id);
-        onAlbumUpdated?.({
-          ...album,
-          inLibrary: false,
-          versions: undefined,
-          versionCount: 1,
-          tracks: album.tracks?.map((t) => ({ ...t, inLibrary: false })),
-        });
         onNotify?.("Removed from Library", album.title);
       } else {
-        const saved = await tacetClient.addRemoteAlbum(provider, externalId);
-        onAlbumUpdated?.({ ...album, ...saved, inLibrary: true });
+        await tacetClient.addRemoteAlbum(provider, externalId);
         onNotify?.("Added to Library", album.title);
       }
+      invalidateLibraryQueries(queryClient);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err));
     } finally {
@@ -105,22 +97,20 @@ export function AlbumView({
     }
   };
 
-  const handleToggleRemoteTrack = async (trackId: string, inLibrary: boolean, trackExtId?: string) => {
+  const handleToggleRemoteTrack = async (trackId: string, savedIndividually: boolean, trackExtId?: string) => {
     if (busyTrackIds[trackId]) return;
     setBusyTrackIds((prev) => ({ ...prev, [trackId]: true }));
     setActionErr("");
     try {
       const title = album.tracks?.find((t) => t.id === trackId)?.title;
-      if (inLibrary) {
+      if (savedIndividually) {
         await tacetClient.removeRemoteTrack(trackId);
-        setTrackLibraryOverrides((prev) => ({ ...prev, [trackId]: false }));
-        onNotify?.("Removed from Library", title);
+        onNotify?.("Removed from favorites", title);
       } else {
         await tacetClient.addRemoteTrack(provider, trackExtId || trackId.replace(`${provider}:`, ""));
-        setTrackLibraryOverrides((prev) => ({ ...prev, [trackId]: true }));
-        onNotify?.("Added to Library", title);
+        onNotify?.("Added to favorites", title);
       }
-      void queryClient.invalidateQueries({ queryKey: queryKeys.library.all });
+      invalidateLibraryQueries(queryClient);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err));
     } finally {
@@ -174,15 +164,12 @@ export function AlbumView({
             loadingTracks={loadingTracks}
             currentTrackId={activeZone?.currentTrack?.id}
             isPlaying={activeZone?.state === "playing"}
-            trackLibraryOverrides={trackLibraryOverrides}
             busyTrackIds={busyTrackIds}
             onOpenArtist={onOpenArtist}
             onPlay={onPlay}
             onTogglePlayPause={onTogglePlayPause}
             onAdd={onAdd}
-            onToggleRemoteTrack={(trackId, inLibrary, trackExtId) =>
-              void handleToggleRemoteTrack(trackId, inLibrary, trackExtId)
-            }
+            onToggleRemoteTrack={handleToggleRemoteTrack}
             onStartRadio={onStartRadio}
             radioLoadingKey={radioLoadingKey}
           />

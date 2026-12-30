@@ -38,10 +38,10 @@ Update the tag here, the pinned digests and edition checks in `src/api/radio_cat
 
 ## Discovery and privacy
 
-All paths below are relative to `/api/v1/radio`. Discovery returns display metadata, not raw catalog records, stream URLs or claims about stream quality. It never opens a stream.
+All paths below are relative to `/api/v2/radio`. Discovery returns display metadata, not raw catalog records, stream URLs or claims about stream quality. It never opens a stream.
 
 - `GET /home` returns the public station count, featured and world shelves, collection summaries, filters and popular genres. The server picks a daily fallback for featured stations. Refresh daily without persisting the response.
-- `GET /stations` accepts `query` (up to 512 characters), `collection`, `genre`, `country` (two-letter code), `language` and `sort` (`relevance`, `asc` or `desc`). The default is relevance, or editorial order within a collection. The response includes global filters covering saved and live stations and, when selected, the collection summary.
+- `GET /stations` accepts `q` (up to 512 characters), `collection`, `genre`, `country` (two-letter code), `language` and `sort` (`relevance`, `asc` or `desc`). The default is relevance, or editorial order within a collection. The response includes global filters covering saved and live stations and, when selected, the collection summary.
 - `GET /stations/{id}` resolves a catalog ID, known alias or cached or saved directory ID. It never triggers a Radio Browser lookup.
 
 The web app requests local matches immediately. After **300 ms** without typing, it can repeat the request with `includeDirectory=true` for merged [Radio Browser](https://www.radio-browser.info/) results. Only trimmed queries of 2–120 characters qualify, never empty searches or collection searches. Wait for home to validate a selected collection before sending its ID or filters; don't issue an unscoped search while waiting. An unknown collection returns 404. Only unambiguous Radio Browser UUIDs link directory results to catalog stations, never names alone.
@@ -58,7 +58,7 @@ Do not persist search queries or nearby coordinates. The server caches directory
 
 - `GET /library`, `PUT /favorites/{stationId}` and `DELETE /favorites/{stationId}` return shared `favorites` and `recent` ID lists plus optional `stations` with the same `RadioStation` metadata as discovery. The library works without the catalog, including saved directory snapshots. Invalidate the library cache after home loads to pick up catalog metadata. Resolve favorite hearts using known library metadata: either list may contain a station's `id` or one of its `aliases`.
 - Only favorites and confirmed playback starts persist private station snapshots. Discovery, probes and media requests alone never add a recent.
-- `GET /directory` remains available for direct Radio Browser lookups, but the web app doesn't use it. Supply one of `?query=CBC`, `?lat=49.88&lon=-119.49&radiusKm=80` (1–250 km), or `?country=CA&region=British%20Columbia` (region optional).
+- `GET /directory` remains available for direct Radio Browser lookups, but the web app doesn't use it. Supply one of `?q=CBC`, `?lat=49.88&lon=-119.49&radiusKm=80` (1–250 km), or `?country=CA&region=British%20Columbia` (region optional).
 - Use an existing catalog ID or `rb-<lowercase UUID>` as `source.stationId` with `source.type` set to `radio` in the zone queue. No client-provided stream URL is accepted. The server reuses a recent result or looks up the UUID, falling back to a saved record if the directory is unavailable.
 - For a directory station, Tacet inspects the actual source before choosing the renderer format. A stale resolved URL can fall back to the original URL. Directory codec, HLS and bitrate fields are not required or trusted. The media relay checks the response again, including public addresses, redirects, playlist targets and content. `HEAD` does not open a stream.
 - Direct audio normally passes through. Only a qualifying direct `icy-br` above the requested lossy preset permits encoding. Supported live HLS uses FFmpeg in copy mode with pipe input. Explicit AAC variants are ranked by bandwidth, not treated as bitrate evidence. Encrypted, discontinuous and partial-segment HLS are unsupported. A listing is not a playback guarantee.

@@ -28,7 +28,25 @@ describe("format helpers", () => {
   });
 });
 
-describe("TacetClient v1", () => {
+describe("TacetClient v2", () => {
+  it("rejects implausible genre counts before requesting more", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ items: [{ name: "Jazz" }], limit: 1, offset: 0, total: 2147483647 }));
+    const client = new TacetClient({ fetchImpl });
+    await expect(client.listLibraryGenres()).rejects.toThrow("Invalid genre page");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the complete genre filter across library pages", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ items: [{ name: "Jazz" }], limit: 1, offset: 0, total: 2 }))
+      .mockResolvedValueOnce(Response.json({ items: [{ name: "Soul" }], limit: 1, offset: 1, total: 2 }));
+    const client = new TacetClient({ fetchImpl });
+    const genres = await client.listLibraryGenres({ provider: "local" });
+    expect(genres.items.map(g => g.name)).toEqual(["Jazz", "Soul"]);
+    expect(fetchImpl.mock.calls[1][0]).toBe("/api/v2/library/genres?provider=local&offset=1");
+  });
+
   it("resolves server-relative media paths while preserving absolute URLs", () => {
     const client = new TacetClient({ baseUrl: "http://nas.local:8080/" });
     expect(client.resolveUrl("/media/art/local:abc")).toBe("http://nas.local:8080/media/art/local:abc");
@@ -52,28 +70,28 @@ describe("TacetClient v1", () => {
     await zone.setVolume(140.4);
     await zone.seek(-12);
 
-    expect(fetchMock.mock.calls[0][0]).toBe("http://localhost:8080/api/v1/zones/uuid%3Awiim/queue");
+    expect(fetchMock.mock.calls[0][0]).toBe("http://localhost:8080/api/v2/zones/uuid%3Awiim/queue");
     expect(fetchMock.mock.calls[0][1]?.method).toBe("PUT");
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
       source: { type: "album", albumId: "local:abc" },
       startIndex: 2,
     });
 
-    expect(fetchMock.mock.calls[1][0]).toBe("http://localhost:8080/api/v1/zones/uuid%3Awiim/queue/items");
+    expect(fetchMock.mock.calls[1][0]).toBe("http://localhost:8080/api/v2/zones/uuid%3Awiim/queue/items");
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
       source: { type: "tracks", trackIds: ["qobuz:123"] },
       position: "next",
       autoplay: false,
     });
 
-    expect(fetchMock.mock.calls[2][0]).toBe("http://localhost:8080/api/v1/zones/uuid%3Awiim/queue/items/qi_9");
+    expect(fetchMock.mock.calls[2][0]).toBe("http://localhost:8080/api/v2/zones/uuid%3Awiim/queue/items/qi_9");
     expect(fetchMock.mock.calls[2][1]?.method).toBe("DELETE");
 
-    expect(fetchMock.mock.calls[3][0]).toBe("http://localhost:8080/api/v1/zones/uuid%3Awiim/volume");
+    expect(fetchMock.mock.calls[3][0]).toBe("http://localhost:8080/api/v2/zones/uuid%3Awiim/volume");
     expect(fetchMock.mock.calls[3][1]?.method).toBe("PUT");
     expect(JSON.parse(String(fetchMock.mock.calls[3][1]?.body))).toEqual({ volume: 100 });
 
-    expect(fetchMock.mock.calls[4][0]).toBe("http://localhost:8080/api/v1/zones/uuid%3Awiim/transport/seek");
+    expect(fetchMock.mock.calls[4][0]).toBe("http://localhost:8080/api/v2/zones/uuid%3Awiim/transport/seek");
     expect(JSON.parse(String(fetchMock.mock.calls[4][1]?.body))).toEqual({ positionSec: 0 });
   });
 
@@ -90,9 +108,9 @@ describe("TacetClient v1", () => {
     await expect(client.setRadioFavorite("rock/pop", true)).resolves.toEqual(saved);
     await expect(client.setRadioFavorite("rock/pop", false)).resolves.toEqual(initial);
     expect(fetchMock.mock.calls.map(([url, opts]) => [url, opts?.method ?? "GET"])).toEqual([
-      ["/api/v1/radio/library", "GET"],
-      ["/api/v1/radio/favorites/rock%2Fpop", "PUT"],
-      ["/api/v1/radio/favorites/rock%2Fpop", "DELETE"],
+      ["/api/v2/radio/library", "GET"],
+      ["/api/v2/radio/favorites/rock%2Fpop", "PUT"],
+      ["/api/v2/radio/favorites/rock%2Fpop", "DELETE"],
     ]);
   });
 
@@ -102,7 +120,7 @@ describe("TacetClient v1", () => {
 
     await client.zone("uuid:wiim").play({ type: "radio", stationId: "jazz-fm" });
 
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/v1/zones/uuid%3Awiim/queue", expect.objectContaining({
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/v2/zones/uuid%3Awiim/queue", expect.objectContaining({
       method: "PUT",
       body: JSON.stringify({ source: { type: "radio", stationId: "jazz-fm" }, startIndex: 0 }),
     }));
@@ -142,9 +160,9 @@ describe("TacetClient v1", () => {
     await client.qobuzSearch("miles davis & coltrane", { limit: 20, offset: 40 }, { signal: ac.signal });
     await client.getLocalAlbum("local:a/b");
 
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/qobuz/search?q=miles+davis+%26+coltrane&limit=20&offset=40");
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v2/qobuz/search?q=miles+davis+%26+coltrane&limit=20&offset=40");
     expect(fetchMock.mock.calls[0][1]?.signal).toBe(ac.signal);
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/library/albums/local%3Aa%2Fb");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/v2/library/albums/local%3Aa%2Fb");
   });
 
   it("reads radio home and station details without requesting streams", async () => {
@@ -155,7 +173,7 @@ describe("TacetClient v1", () => {
     const client = new TacetClient({ fetchImpl: fetchMock });
     await expect(client.getRadioHome()).resolves.toEqual(home);
     await expect(client.getRadioStation(station.id)).resolves.toEqual(station);
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/v1/radio/home", "/api/v1/radio/stations/jazz%2Ffm"]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/v2/radio/home", "/api/v2/radio/stations/jazz%2Ffm"]);
   });
 
   it("encodes paged radio filters and sends only the permitted nearby fields without browser caching", async () => {
@@ -163,16 +181,16 @@ describe("TacetClient v1", () => {
     const client = new TacetClient({ fetchImpl: fetchMock });
     const { signal } = new AbortController();
     await client.getRadioStations({}, { signal });
-    await client.getRadioStations({ query: "R&B FM", collection: "easy/listening", genre: "Soul", country: "US",
+    await client.getRadioStations({ q: "R&B FM", collection: "easy/listening", genre: "Soul", country: "US",
       language: "english", sort: "desc", offset: 36, limit: 36 }, { signal });
-    await client.getRadioStations({ query: "jazz", includeDirectory: true }, { signal });
+    await client.getRadioStations({ q: "jazz", includeDirectory: true }, { signal });
     const location = { lat: 0, lon: -1.23, country: "GB", region: "South East", city: "Oxford", radius: 8, includeDirectory: true };
     await client.getRadioNearby(location, { signal });
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/v1/radio/stations",
-      "/api/v1/radio/stations?query=R%26B+FM&collection=easy%2Flistening&genre=Soul&country=US&language=english&sort=desc&offset=36&limit=36",
-      "/api/v1/radio/stations?query=jazz&includeDirectory=true",
-      "/api/v1/radio/nearby?lat=0&lon=-1.23&country=GB&region=South+East&includeDirectory=true",
+      "/api/v2/radio/stations",
+      "/api/v2/radio/stations?q=R%26B+FM&collection=easy%2Flistening&genre=Soul&country=US&language=english&sort=desc&offset=36&limit=36",
+      "/api/v2/radio/stations?q=jazz&includeDirectory=true",
+      "/api/v2/radio/nearby?lat=0&lon=-1.23&country=GB&region=South+East&includeDirectory=true",
     ]);
     for (const [, options] of fetchMock.mock.calls) expect(options).toMatchObject({ signal, cache: "no-store" });
   });
@@ -191,8 +209,8 @@ describe("TacetClient v1", () => {
     await client.searchLibrary("al green", 8);
     await client.qobuzArtist({ name: "Al Green", limit: 50 });
 
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/library/search?q=al+green&limit=8");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/qobuz/artist?name=Al+Green&limit=50");
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v2/library/search?q=al+green&limit=8");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/v2/qobuz/artist?name=Al+Green&limit=50");
   });
 
   it("rejects empty or non-JSON 2xx responses with TacetAPIError", async () => {
@@ -237,7 +255,7 @@ describe("TacetClient v1", () => {
 
     const onVolume = vi.fn();
     const unsub = client.subscribeEvents({ onVolume }, ["uuid:living", "uuid:office"]);
-    expect(capturedURL).toBe("http://localhost:8080/api/v1/events?zone=uuid%3Aliving&zone=uuid%3Aoffice");
+    expect(capturedURL).toBe("http://localhost:8080/api/v2/events?zone=uuid%3Aliving&zone=uuid%3Aoffice");
 
     listeners.get("zone.volume")?.({
       data: JSON.stringify({ zoneId: "uuid:living", revision: 5, volume: 42, muted: false }),
@@ -255,14 +273,14 @@ describe("TacetClient v1", () => {
     try {
       await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
       const [url, init] = fetchMock.mock.calls[0];
-      expect(String(url)).toBe("http://nas.local:4320/api/v1/players/player%3Atest/commands");
+      expect(String(url)).toBe("http://nas.local:4320/api/v2/players/player%3Atest/commands");
       expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer player-token");
     } finally {
       close();
     }
   });
 
-  it("attaches the browser player token to /api/v1/ calls, and omits it when unset or overridden", async () => {
+  it("attaches the browser player token to /api/v2/ calls, and omits it when unset or overridden", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(
       async () => new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
     );
@@ -273,14 +291,14 @@ describe("TacetClient v1", () => {
     await client.listZones();
     expect(headerOf(0).get("x-player-token")).toBeNull();
 
-    // Once set, /api/v1/ calls present the token so the server can authorize control
+    // Once set, /api/v2/ calls present the token so the server can authorize control
     // of the tab's own (private-by-default) zone.
     client.setPlayerToken("browser-token");
     await client.listZones();
     expect(headerOf(1).get("x-player-token")).toBe("browser-token");
 
     // An explicit Authorization header wins; the ambient token is not layered on top.
-    await client.request("/api/v1/zones", { headers: { Authorization: "Bearer other" } });
+    await client.request("/api/v2/zones", { headers: { Authorization: "Bearer other" } });
     expect(headerOf(2).get("Authorization")).toBe("Bearer other");
     expect(headerOf(2).get("x-player-token")).toBeNull();
 
@@ -307,18 +325,18 @@ describe("TacetClient v1", () => {
     await client.syncLibrary("qobuz", true);
 
     expect(fetchMock.mock.calls[0][0]).toBe(
-      "http://localhost:8080/api/v1/library/albums?q=miles&source=remote&sort=plays&groupVersions=true&limit=50",
+      "http://localhost:8080/api/v2/library/albums?q=miles&source=remote&sort=plays&groupVersions=true&limit=50",
     );
     expect(fetchMock.mock.calls[1][0]).toBe(
-      "http://localhost:8080/api/v1/library/tracks?artist=Miles+Davis&genre=Jazz&sort=quality&dir=desc",
+      "http://localhost:8080/api/v2/library/tracks?artist=Miles+Davis&genre=Jazz&sort=quality&dir=desc",
     );
     expect(fetchMock.mock.calls[2][0]).toBe(
-      "http://localhost:8080/api/v1/library/heavy-rotation?days=30&limit=12",
+      "http://localhost:8080/api/v2/library/heavy-rotation?days=30&limit=12",
     );
-    expect(fetchMock.mock.calls[3][0]).toBe("http://localhost:8080/api/v1/library/remote/albums");
+    expect(fetchMock.mock.calls[3][0]).toBe("http://localhost:8080/api/v2/library/remote/albums");
     expect(JSON.parse(String(fetchMock.mock.calls[3][1]?.body))).toEqual({ provider: "qobuz", externalId: "alb-99" });
-    expect(fetchMock.mock.calls[4][0]).toBe("http://localhost:8080/api/v1/library/albums/local%3Aabc/primary");
-    expect(fetchMock.mock.calls[5][0]).toBe("http://localhost:8080/api/v1/library/sync?provider=qobuz&wait=true");
+    expect(fetchMock.mock.calls[4][0]).toBe("http://localhost:8080/api/v2/library/albums/local%3Aabc/primary");
+    expect(fetchMock.mock.calls[5][0]).toBe("http://localhost:8080/api/v2/library/sync?provider=qobuz&wait=true");
   });
 
   it("starts zone radio with track, album, or artist seed", async () => {
@@ -334,7 +352,7 @@ describe("TacetClient v1", () => {
     const client = new TacetClient({ fetchImpl: fetchMock });
 
     const res = await client.zone("player:web").startRadio({ kind: "track", id: "local:t1", scope: "local" });
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/zones/player%3Aweb/radio");
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v2/zones/player%3Aweb/radio");
     expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
       kind: "track",
@@ -363,7 +381,7 @@ describe("TacetClient v1", () => {
       exclude: "qobuz:1,local:2",
     });
     expect(fetchMock.mock.calls[0][0]).toBe(
-      "/api/v1/playlists/local%3Ap1/suggestions?limit=12&scope=qobuz&exclude=qobuz%3A1%2Clocal%3A2",
+      "/api/v2/playlists/local%3Ap1/suggestions?limit=12&scope=qobuz&exclude=qobuz%3A1%2Clocal%3A2",
     );
     expect(res.tracks).toHaveLength(1);
     expect(res.signalsUsed).toEqual(["recommender", "qobuz"]);

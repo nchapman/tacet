@@ -46,7 +46,7 @@ function useStations(params: RadioStationsQuery, enabled: boolean) {
 }
 
 export function useRadioDirectory(params: RadioStationsQuery) {
-  const query = params.query ?? "";
+  const query = params.q ?? "";
   const length = [...query].length;
   const eligible = !params.collection && length >= 2 && length <= 120;
   const [settled, setSettled] = useState("");

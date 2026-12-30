@@ -1151,3 +1151,165 @@ fn recent_picks_upper_bound_keeps_same_day_rows_stable() {
     let picks = cat.recent_picks(window_start, day_start + 86_400);
     assert_eq!(picks, vec![("local:a".to_string(), recorded_at)]);
 }
+
+struct Favorites;
+
+#[async_trait::async_trait]
+impl RemoteSource for Favorites {
+    fn provider_id(&self) -> &str {
+        SOURCE_QOBUZ
+    }
+    fn is_connected(&self) -> bool {
+        true
+    }
+    fn auth_gen(&self) -> u64 {
+        0
+    }
+    fn publish_sync(
+        &self,
+        _: u64,
+        publish: Box<dyn FnOnce() -> Result<usize> + '_>,
+    ) -> Result<usize> {
+        publish()
+    }
+    async fn sync_collection(&self) -> Result<RemoteCollection> {
+        Ok(RemoteCollection {
+            albums: vec![self.get_album("a").await?],
+            tracks: vec![self.get_track("1").await?],
+        })
+    }
+    async fn get_album(&self, _: &str) -> Result<Album> {
+        Ok(Album {
+            id: "qobuz:a".into(),
+            title: "Aurora".into(),
+            artist: "Orbit".into(),
+            tracks: vec![self.get_track("1").await?, self.get_track("2").await?],
+            ..Default::default()
+        })
+    }
+    async fn get_track(&self, id: &str) -> Result<Track> {
+        Ok(Track {
+            id: format!("qobuz:{id}"),
+            album_id: "qobuz:a".into(),
+            title: format!("Song {id}"),
+            album: "Aurora".into(),
+            artist: "Orbit".into(),
+            duration_sec: 42,
+            ..Default::default()
+        })
+    }
+    async fn add_favorite(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn remove_favorite(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn favorite_membership_independent_after_sync_and_edits() {
+    let cat = Catalog::new_in_memory(vec![]);
+    cat.register_remote_source(std::sync::Arc::new(Favorites));
+    assert_eq!(cat.sync_remote(SOURCE_QOBUZ).await.unwrap(), 2);
+    let check = |id: &str, saved: bool| {
+        let track = cat.track(id).unwrap();
+        assert!(track.in_library);
+        assert_eq!(
+            serde_json::to_value(track).unwrap()["savedIndividually"],
+            saved
+        );
+    };
+    check("qobuz:1", true);
+    check("qobuz:2", false);
+    cat.remove_remote_track(SOURCE_QOBUZ, "1").await.unwrap();
+    check("qobuz:1", false);
+    cat.add_remote_track(SOURCE_QOBUZ, "2").await.unwrap();
+    check("qobuz:2", true);
+    cat.remove_remote_album(SOURCE_QOBUZ, "a").await.unwrap();
+    let partial = cat.album("qobuz:a").unwrap();
+    assert!(partial.is_partial && !partial.in_library);
+    assert_eq!((partial.track_count, partial.duration_sec), (1, 42));
+    assert!(cat.track("qobuz:1").is_none());
+    check("qobuz:2", true);
+    cat.add_remote_album(SOURCE_QOBUZ, "a").await.unwrap();
+    check("qobuz:2", true);
+    cat.sync_remote(SOURCE_QOBUZ).await.unwrap();
+    check("qobuz:2", false);
+    cat.remove_remote_album(SOURCE_QOBUZ, "a").await.unwrap();
+    check("qobuz:1", true);
+    cat.remove_remote_track(SOURCE_QOBUZ, "1").await.unwrap();
+    assert!(cat.album("qobuz:a").is_none());
+}
+
+#[tokio::test]
+async fn favorite_membership_partial_is_not_a_saved_album() {
+    let cat = Catalog::new_in_memory(vec![]);
+    cat.register_remote_source(std::sync::Arc::new(Favorites));
+    let track = cat.add_remote_track(SOURCE_QOBUZ, "1").await.unwrap();
+    cat.record_play(&track);
+    let remote = Favorites.get_album("a").await.unwrap();
+    assert!(!cat.prefer_local_albums(vec![remote.clone()])[0].in_library);
+    assert!(cat.unified_search("Aurora", 10).unwrap().albums.is_empty());
+    assert!(cat.unified_search("Orbit", 10).unwrap().artists.is_empty());
+    assert_eq!(cat.unified_search("Song", 10).unwrap().tracks.len(), 1);
+    let mut additional = vec![remote];
+    cat.search_identity()
+        .unwrap()
+        .additional_albums(&mut additional, 10);
+    assert_eq!(additional.len(), 1);
+    assert!(!cat.recently_played_albums(10).unwrap()[0].in_library);
+    assert!(!cat.heavy_rotation(30, 10).unwrap()[0].album.in_library);
+}
+
+#[tokio::test]
+async fn favorite_membership_migration_keeps_library_and_infers_only_partial_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy_v12.db");
+    {
+        let cat = Catalog::open(&db.to_string_lossy(), vec![]).unwrap();
+        cat.register_remote_source(std::sync::Arc::new(Favorites));
+        cat.sync_remote(SOURCE_QOBUZ).await.unwrap();
+        cat.set_pref("preserve", "yes").unwrap();
+        cat.record_play(&cat.track("qobuz:1").unwrap());
+    }
+    // Simulate a pre-provenance database with both a full album and a track-only container.
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "ALTER TABLE tracks DROP COLUMN saved_individually;
+         DELETE FROM schema_migrations WHERE version = 13;
+         INSERT INTO albums(id, source_type, provider, external_id, title, sort_title, artist, sort_artist, is_partial, added_at, updated_at)
+             VALUES('qobuz:b', 'remote', 'qobuz', 'b', 'B', 'b', 'Orbit', 'orbit', 1, 1, 1);
+         UPDATE tracks SET album_id = 'qobuz:b' WHERE id = 'qobuz:2';"
+    ).unwrap();
+    let cat = Catalog::open(&db.to_string_lossy(), vec![]).unwrap();
+    assert_eq!(cat.get_pref("preserve").unwrap().as_deref(), Some("yes"));
+    let one = cat.track("qobuz:1").unwrap();
+    assert!(one.in_library && !one.saved_individually);
+    assert_eq!(one.play_count, 1);
+    let two = cat.track("qobuz:2").unwrap();
+    assert!(two.in_library && two.saved_individually);
+}
+
+#[tokio::test]
+async fn favorite_membership_cached_shelves_follow_sync_without_resurrecting_missing_rows() {
+    let cat = Catalog::new_in_memory(vec![]);
+    cat.register_remote_source(std::sync::Arc::new(Favorites));
+    let mut albums = vec![Favorites.get_album("a").await.unwrap()];
+    let mut track = Favorites.get_track("1").await.unwrap();
+    cat.sync_remote(SOURCE_QOBUZ).await.unwrap();
+    cat.refresh_album_membership(&mut albums);
+    cat.refresh_track_membership(&mut track);
+    assert!(albums[0].in_library && track.in_library && track.saved_individually);
+    assert!(albums[0].tracks[0].saved_individually);
+    cat.store()
+        .replace_provider(SOURCE_QOBUZ, SOURCE_TYPE_REMOTE, &[], &[], true)
+        .unwrap();
+    cat.set_provider_available(SOURCE_QOBUZ, true).unwrap();
+    cat.refresh_album_membership(&mut albums);
+    cat.refresh_track_membership(&mut track);
+    assert!(!albums[0].in_library && !track.in_library && !track.saved_individually);
+    assert!(!albums[0].tracks[0].saved_individually);
+    cat.add_remote_track(SOURCE_QOBUZ, "2").await.unwrap();
+    assert!(!cat.has_album("qobuz:a"));
+    cat.remove_remote_track(SOURCE_QOBUZ, "2").await.unwrap();
+    assert!(cat.album("qobuz:a").is_none());
+}

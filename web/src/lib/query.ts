@@ -16,8 +16,8 @@ import type { QobuzStatus, RadioNearbyQuery, RadioStationsQuery } from "@/api/ty
 import { TacetAPIError } from "@/api/client";
 
 export const QUERY_PERSIST_STORAGE_KEY = "tacet.queryCache";
-// Discard v1 snapshots that may contain paused favorites and their private library context.
-export const QUERY_PERSIST_BUSTER = "v2";
+// API v2 changes membership semantics and the paths in Home manifests.
+export const QUERY_PERSIST_BUSTER = "api-v2";
 export const QUERY_PERSIST_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export const DEFAULT_STALE_TIME_MS = 30_000;
@@ -200,8 +200,9 @@ export const queryKeys = {
   },
 };
 
-/** Marks library, album, and Qobuz queries stale after an SSE library ETag change (mounted views refetch in background; Qobuz overlays fresh inLibrary flags from Go catalogCache). */
+/** Marks library, album, and Qobuz queries stale after an SSE library ETag change (mounted views refetch in the background). */
 export function invalidateLibraryQueries(client: QueryClient = queryClient): void {
+  void client.invalidateQueries({ queryKey: ["daily-picks"] });
   void client.invalidateQueries({ queryKey: queryKeys.library.all });
   void client.invalidateQueries({ queryKey: queryKeys.albums });
   void client.invalidateQueries({ queryKey: queryKeys.qobuz.all });
@@ -216,6 +217,7 @@ export function invalidateQobuzLogout(client: QueryClient = queryClient, previou
   client.removeQueries({ queryKey: queryKeys.discover.all });
   client.removeQueries({ queryKey: queryKeys.playlists.all });
   void client.invalidateQueries({ queryKey: queryKeys.recommendations.all });
+  void client.invalidateQueries({ queryKey: ["daily-picks"] });
   void client.invalidateQueries({ queryKey: queryKeys.library.all });
   void client.invalidateQueries({ queryKey: queryKeys.albums });
   if (client === queryClient) {

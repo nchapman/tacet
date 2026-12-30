@@ -14,6 +14,7 @@ use crate::library::{
 };
 use crate::qobuz::{Client as QobuzClient, QobuzError, QobuzSyncedPlaylistTrack};
 use crate::radio::PlaylistSuggestScope;
+use crate::radio::playlist::{PLAYLIST_SUGGEST_DEFAULT_LIMIT, PLAYLIST_SUGGEST_MAX_LIMIT};
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
@@ -53,7 +54,7 @@ fn track_to_input(t: &Track) -> PlaylistTrackInput {
     }
 }
 
-/// GET /api/v1/qobuz/playlists/{id} — read-only view of a public Qobuz playlist.
+/// GET /api/v2/qobuz/playlists/{id} — read-only view of a public Qobuz playlist.
 pub async fn qobuz_playlist_detail(
     State(st): State<Arc<AppState>>,
     Path(raw_id): Path<String>,
@@ -66,7 +67,19 @@ pub async fn qobuz_playlist_detail(
         .ok_or_else(|| ApiError::bad_request("invalid playlist id"))?;
     let qb = require_qobuz_connected(&st)?;
     let (meta, tracks) = fetch_public_playlist(qb, playlist_id).await?;
-    let items: Vec<PlaylistTrackInput> = tracks.iter().map(track_to_input).collect();
+    #[derive(serde::Serialize)]
+    struct PublicPlaylistItem {
+        #[serde(flatten)]
+        track: PlaylistTrackInput,
+        available: bool,
+    }
+    let items: Vec<_> = tracks
+        .iter()
+        .map(|track| PublicPlaylistItem {
+            track: track_to_input(track),
+            available: track.available,
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "playlistId": meta.playlist_id,
         "name": meta.name,
@@ -78,7 +91,7 @@ pub async fn qobuz_playlist_detail(
     })))
 }
 
-/// POST /api/v1/playlists/import-qobuz — save a public Qobuz playlist locally.
+/// POST /api/v2/playlists/import-qobuz — save a public Qobuz playlist locally.
 pub async fn import_qobuz_playlist(
     State(st): State<Arc<AppState>>,
     body: Bytes,
@@ -946,17 +959,6 @@ pub async fn move_playlist_track(
     Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaylistSuggestionsQuery {
-    #[serde(default)]
-    limit: usize,
-    #[serde(default)]
-    scope: Option<String>,
-    #[serde(default)]
-    exclude: Option<String>,
-}
-
 fn resolve_item_tracks(catalog: &crate::library::Catalog, detail: &PlaylistDetail) -> Vec<Track> {
     detail
         .items
@@ -983,9 +985,14 @@ fn resolve_item_tracks(catalog: &crate::library::Catalog, detail: &PlaylistDetai
 pub async fn playlist_suggestions(
     State(st): State<Arc<AppState>>,
     Path(playlist_id): Path<String>,
-    Query(q): Query<PlaylistSuggestionsQuery>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let scope = match q.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let (limit, _) = super::handlers_library::parse_page(
+        &q,
+        PLAYLIST_SUGGEST_DEFAULT_LIMIT as i32,
+        PLAYLIST_SUGGEST_MAX_LIMIT as i32,
+    )?;
+    let scope = match q.get("scope").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         None | Some("all") => PlaylistSuggestScope::All,
         Some("local") => PlaylistSuggestScope::Local,
         Some("qobuz") => PlaylistSuggestScope::Qobuz,
@@ -996,8 +1003,8 @@ pub async fn playlist_suggestions(
         }
     };
     let extra_exclude_ids: Vec<String> = q
-        .exclude
-        .as_deref()
+        .get("exclude")
+        .map(String::as_str)
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
@@ -1030,7 +1037,7 @@ pub async fn playlist_suggestions(
         })?;
     let radio = st.radio.read().unwrap_or_else(|e| e.into_inner()).clone();
     let suggestions = radio
-        .suggest_for_playlist(&tracks, q.limit, scope, &extra_exclude_ids)
+        .suggest_for_playlist(&tracks, limit as usize, scope, &extra_exclude_ids)
         .await;
     Ok(Json(serde_json::to_value(suggestions).unwrap_or_default()))
 }

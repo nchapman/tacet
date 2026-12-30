@@ -58,11 +58,11 @@ describe("query config and helpers", () => {
     client.setQueryData(queryKeys.library.albums({ sort: "added" }), { items: [] });
     client.setQueryData(queryKeys.album("qobuz:123"), { id: "qobuz:123" });
 
-    client.setQueryData(queryKeys.recentReleases("/api/v1/releases/for-you?limit=6", "0:alice"), { items: [] });
-    client.setQueryData(queryKeys.popularReleases("/api/v1/releases/popular?limit=10", "0:alice"), { items: [] });
+    client.setQueryData(queryKeys.recentReleases("/api/v2/releases/for-you?limit=6", "0:alice"), { items: [] });
+    client.setQueryData(queryKeys.popularReleases("/api/v2/releases/popular?limit=10", "0:alice"), { items: [] });
     invalidateQobuzLogout(client);
-    expect(client.getQueryData(queryKeys.recentReleases("/api/v1/releases/for-you?limit=6", "0:alice"))).toBeUndefined();
-    expect(client.getQueryData(queryKeys.popularReleases("/api/v1/releases/popular?limit=10", "0:alice"))).toBeUndefined();
+    expect(client.getQueryData(queryKeys.recentReleases("/api/v2/releases/for-you?limit=6", "0:alice"))).toBeUndefined();
+    expect(client.getQueryData(queryKeys.popularReleases("/api/v2/releases/popular?limit=10", "0:alice"))).toBeUndefined();
 
     expect(client.getQueryData(queryKeys.qobuz.search("miles"))).toBeUndefined();
     expect(client.getQueryState(queryKeys.library.albums({ sort: "added" }))?.isInvalidated).toBe(true);
@@ -72,12 +72,12 @@ describe("query config and helpers", () => {
   it("removes only the previous session’s release rows on an account switch", () => {
     const client = createQueryClient();
     for (const shelf of [queryKeys.recentReleases, queryKeys.popularReleases]) {
-      for (const session of ["0:alice", "1:bob"]) client.setQueryData(shelf("/api/v1/releases/test?limit=6", session), { items: [] });
+      for (const session of ["0:alice", "1:bob"]) client.setQueryData(shelf("/api/v2/releases/test?limit=6", session), { items: [] });
     }
     invalidateQobuzLogout(client, "0:alice");
     for (const shelf of [queryKeys.recentReleases, queryKeys.popularReleases]) {
-      expect(client.getQueryState(shelf("/api/v1/releases/test?limit=6", "0:alice"))).toBeUndefined();
-      expect(client.getQueryData(shelf("/api/v1/releases/test?limit=6", "1:bob"))).toEqual({ items: [] });
+      expect(client.getQueryState(shelf("/api/v2/releases/test?limit=6", "0:alice"))).toBeUndefined();
+      expect(client.getQueryData(shelf("/api/v2/releases/test?limit=6", "1:bob"))).toEqual({ items: [] });
     }
   });
 
@@ -138,7 +138,7 @@ describe("query config and helpers", () => {
     writer.setQueryData(queryKeys.library.search("miles"), { albums: [], artists: [], tracks: [] }, { updatedAt });
     writer.setQueryData(queryKeys.qobuz.search("miles"), { albums: [], artists: [], tracks: [] }, { updatedAt });
 
-    const radio = [queryKeys.radio.home(1), queryKeys.radio.library, queryKeys.radio.stations({ query: "private" }),
+    const radio = [queryKeys.radio.home(1), queryKeys.radio.library, queryKeys.radio.stations({ q: "private" }),
       queryKeys.radio.nearby({ lat: 42, lon: 12 })];
     for (const key of radio) writer.setQueryData(key, { stations: [] });
     await persistQueryClientSave({ ...persistOpts, queryClient: writer });

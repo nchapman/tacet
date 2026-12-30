@@ -137,7 +137,7 @@ pub(super) fn parse_station(station: &Value, id: &str) -> ApiResult<Station> {
     let artwork_url = station["artwork"]
         .as_str()
         .and_then(super::release::artwork_name)
-        .map(|name| format!("/api/v1/radio/artwork/{name}"))
+        .map(|name| format!("/api/v2/radio/artwork/{name}"))
         .unwrap_or_default();
     let track = Track {
         id: format!("radio:{id}"),

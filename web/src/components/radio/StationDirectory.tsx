@@ -28,7 +28,7 @@ export function StationDirectory({ filters, collection, controls, scope, genre, 
   const [sort, setSort] = useState<"relevance" | "asc" | "desc">("relevance");
   const query = filter.trim();
   const { results, eligible, searching, unavailable } = useRadioDirectory({
-    query, collection: collection?.id, genre, country, language,
+    q: query, collection: collection?.id, genre, country, language,
     sort: collection ? undefined : sort,
   });
   const relevance = eligible && sort === "relevance";

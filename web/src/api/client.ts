@@ -154,7 +154,7 @@ export class ZoneClient {
   }
 
   private zonePath(suffix = ""): string {
-    return `/api/v1/zones/${encodeURIComponent(this.zoneId)}${suffix}`;
+    return `/api/v2/zones/${encodeURIComponent(this.zoneId)}${suffix}`;
   }
 
   get(opts?: RequestOptions): Promise<ZoneSnapshot> {
@@ -373,7 +373,7 @@ export class TacetClient {
     // tab's own (private) zone. Skipped when a caller already set an explicit token.
     if (
       this.playerToken &&
-      path.startsWith("/api/v1/") &&
+      path.startsWith("/api/v2/") &&
       !headers.has("Authorization") &&
       !headers.has("x-player-token")
     ) {
@@ -431,11 +431,11 @@ export class TacetClient {
 
   // System & Settings
   info(opts?: RequestOptions): Promise<ServerInfo> {
-    return this.request("/api/v1/info", {}, undefined, opts);
+    return this.request("/api/v2/info", {}, undefined, opts);
   }
 
   getSettings(opts?: RequestOptions): Promise<Settings> {
-    return this.request("/api/v1/settings", {}, undefined, opts);
+    return this.request("/api/v2/settings", {}, undefined, opts);
   }
 
   patchSettings(
@@ -447,7 +447,7 @@ export class TacetClient {
     },
     opts?: RequestOptions,
   ): Promise<Settings> {
-    return this.request("/api/v1/settings", { method: "PATCH", body: JSON.stringify(patch) }, undefined, opts);
+    return this.request("/api/v2/settings", { method: "PATCH", body: JSON.stringify(patch) }, undefined, opts);
   }
 
   updateDevice(
@@ -456,7 +456,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<DeviceSettings> {
     return this.request(
-      `/api/v1/devices/${encodeURIComponent(id)}`,
+      `/api/v2/devices/${encodeURIComponent(id)}`,
       { method: "PATCH", body: JSON.stringify(patch) },
       undefined,
       opts,
@@ -465,60 +465,60 @@ export class TacetClient {
 
   /** List devices flagged hidden so they can be un-hidden from the UI (any viewer). */
   listHiddenDevices(opts?: RequestOptions): Promise<HiddenDevice[]> {
-    return this.request("/api/v1/devices/hidden", { method: "GET" }, undefined, opts);
+    return this.request("/api/v2/devices/hidden", { method: "GET" }, undefined, opts);
   }
 
   // Zones & discovery
   listZones(opts?: RequestOptions): Promise<ZonesResponse> {
-    return this.request("/api/v1/zones", {}, undefined, opts);
+    return this.request("/api/v2/zones", {}, undefined, opts);
   }
 
   discoverZones(opts?: RequestOptions): Promise<DiscoverZonesResponse> {
-    return this.request("/api/v1/zones/discover", { method: "POST" }, undefined, opts);
+    return this.request("/api/v2/zones/discover", { method: "POST" }, undefined, opts);
   }
 
   connectZone(url: string, opts?: RequestOptions): Promise<ConnectZoneResponse> {
-    return this.request("/api/v1/zones/connect", { method: "POST", body: JSON.stringify({ url }) }, undefined, opts);
+    return this.request("/api/v2/zones/connect", { method: "POST", body: JSON.stringify({ url }) }, undefined, opts);
   }
 
   listSavedRenderers(opts?: RequestOptions): Promise<SavedRenderersResponse> {
-    return this.request("/api/v1/zones/connect", {}, undefined, opts);
+    return this.request("/api/v2/zones/connect", {}, undefined, opts);
   }
 
   /** Forget a manually added renderer by URL, whether or not it is currently reachable. */
   forgetSavedRenderer(url: string, opts?: RequestOptions): Promise<{ forgot: string; savedRenderers: SavedRenderer[]; zones: ZoneSnapshot[] }> {
-    return this.request("/api/v1/zones/connect", { method: "DELETE", body: JSON.stringify({ url }) }, undefined, opts);
+    return this.request("/api/v2/zones/connect", { method: "DELETE", body: JSON.stringify({ url }) }, undefined, opts);
   }
 
   removeZone(zoneId: string, opts?: RequestOptions): Promise<{ removed: boolean; zoneId: string }> {
-    return this.request(`/api/v1/zones/${encodeURIComponent(zoneId)}`, { method: "DELETE" }, undefined, opts);
+    return this.request(`/api/v2/zones/${encodeURIComponent(zoneId)}`, { method: "DELETE" }, undefined, opts);
   }
 
   // Multi-room groups (Songcast)
   listGroups(opts?: RequestOptions): Promise<GroupsResponse> {
-    return this.request("/api/v1/groups", {}, undefined, opts);
+    return this.request("/api/v2/groups", {}, undefined, opts);
   }
 
   createGroup(body: CreateGroupRequest, opts?: RequestOptions): Promise<GroupResponse> {
-    return this.request("/api/v1/groups", { method: "POST", body: JSON.stringify(body) }, undefined, opts);
+    return this.request("/api/v2/groups", { method: "POST", body: JSON.stringify(body) }, undefined, opts);
   }
 
   deleteGroup(groupId: string, opts?: RequestOptions): Promise<GroupResponse> {
-    return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }, undefined, opts);
+    return this.request(`/api/v2/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" }, undefined, opts);
   }
 
   patchGroup(groupId: string, body: PatchGroupRequest, opts?: RequestOptions): Promise<GroupResponse> {
-    return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(body) }, undefined, opts);
+    return this.request(`/api/v2/groups/${encodeURIComponent(groupId)}`, { method: "PATCH", body: JSON.stringify(body) }, undefined, opts);
   }
 
   relinkGroup(groupId: string, opts?: RequestOptions): Promise<GroupsResponse> {
-    return this.request(`/api/v1/groups/${encodeURIComponent(groupId)}/relink`, { method: "POST" }, undefined, opts);
+    return this.request(`/api/v2/groups/${encodeURIComponent(groupId)}/relink`, { method: "POST" }, undefined, opts);
   }
 
   // Live SSE stream
   subscribeEvents(handlers: EventHandlers, zoneIds?: string[]): () => void {
     const ES = this.eventSourceImpl ?? globalThis.EventSource;
-    const es = new ES(this.url("/api/v1/events", zoneIds?.length ? { zone: zoneIds } : undefined));
+    const es = new ES(this.url("/api/v2/events", zoneIds?.length ? { zone: zoneIds } : undefined));
     es.onopen = () => handlers.onOpen?.();
     es.onerror = () => handlers.onError?.();
 
@@ -564,7 +564,7 @@ export class TacetClient {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     return this.request<PlayerRegistration>(
-      "/api/v1/players",
+      "/api/v2/players",
       {
         method: "POST",
         headers,
@@ -584,7 +584,7 @@ export class TacetClient {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     return this.request<{ zoneId: string; renderer: PlayerRegistration["renderer"] }>(
-      `/api/v1/players/${encodeURIComponent(zoneId)}`,
+      `/api/v2/players/${encodeURIComponent(zoneId)}`,
       {
         method: "PATCH",
         headers,
@@ -604,7 +604,7 @@ export class TacetClient {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     return this.request<void>(
-      `/api/v1/players/${encodeURIComponent(zoneId)}/state`,
+      `/api/v2/players/${encodeURIComponent(zoneId)}/state`,
       {
         method: "POST",
         headers,
@@ -623,7 +623,7 @@ export class TacetClient {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     return this.request<{ unregistered: boolean; zoneId: string }>(
-      `/api/v1/players/${encodeURIComponent(zoneId)}`,
+      `/api/v2/players/${encodeURIComponent(zoneId)}`,
       { method: "DELETE", headers },
       undefined,
       opts,
@@ -644,7 +644,7 @@ export class TacetClient {
     token?: string,
   ): () => void {
     const Ctor = this.eventSourceImpl ?? globalThis.EventSource;
-    const url = this.url(`/api/v1/players/${encodeURIComponent(zoneId)}/commands`);
+    const url = this.url(`/api/v2/players/${encodeURIComponent(zoneId)}/commands`);
     // A separately hosted client cannot rely on the player's SameSite cookie.
     const es = this.baseUrl && token
       ? new FetchEventSource(url, {
@@ -685,7 +685,7 @@ export class TacetClient {
 
   // Unified multi-source library (local NAS + remote providers)
   libraryStatus(opts?: RequestOptions): Promise<LibraryStatus> {
-    return this.request("/api/v1/library/status", {}, undefined, opts);
+    return this.request("/api/v2/library/status", {}, undefined, opts);
   }
 
   listLibraryAlbums(query: LibraryAlbumsQuery = {}, opts?: RequestOptions): Promise<PagedResponse<Album>> {
@@ -700,15 +700,15 @@ export class TacetClient {
       limit: query.limit,
       offset: query.offset,
     };
-    return this.request("/api/v1/library/albums", {}, params, opts);
+    return this.request("/api/v2/library/albums", {}, params, opts);
   }
 
   listLocalAlbums(query: PageQuery = {}, opts?: RequestOptions): Promise<PagedResponse<Album>> {
-    return this.request("/api/v1/library/albums", {}, { ...query }, opts);
+    return this.request("/api/v2/library/albums", {}, { ...query }, opts);
   }
 
   getLibraryAlbum(id: string, opts?: RequestOptions): Promise<Album> {
-    return this.request(`/api/v1/library/albums/${encodeURIComponent(id)}`, {}, undefined, opts);
+    return this.request(`/api/v2/library/albums/${encodeURIComponent(id)}`, {}, undefined, opts);
   }
 
   getLocalAlbum(id: string, opts?: RequestOptions): Promise<Album> {
@@ -729,11 +729,11 @@ export class TacetClient {
       limit: query.limit,
       offset: query.offset,
     };
-    return this.request("/api/v1/library/tracks", {}, params, opts);
+    return this.request("/api/v2/library/tracks", {}, params, opts);
   }
 
   listLocalTracks(query: Pick<PageQuery, "q" | "limit" | "offset"> = {}, opts?: RequestOptions): Promise<PagedResponse<Track>> {
-    return this.request("/api/v1/library/tracks", {}, { ...query }, opts);
+    return this.request("/api/v2/library/tracks", {}, { ...query }, opts);
   }
 
   listLibraryArtists(query: LibraryArtistsQuery = {}, opts?: RequestOptions): Promise<PagedResponse<ArtistSummary>> {
@@ -745,10 +745,10 @@ export class TacetClient {
       limit: query.limit,
       offset: query.offset,
     };
-    return this.request("/api/v1/library/artists", {}, params, opts);
+    return this.request("/api/v2/library/artists", {}, params, opts);
   }
 
-  listLibraryGenres(
+  async listLibraryGenres(
     query: Pick<LibraryArtistsQuery, "source" | "provider"> = {},
     opts?: RequestOptions,
   ): Promise<{ items: GenreSummary[] }> {
@@ -756,7 +756,19 @@ export class TacetClient {
       source: query.source && query.source !== "all" ? query.source : undefined,
       provider: query.provider,
     };
-    return this.request("/api/v1/library/genres", {}, params, opts);
+    // The filter needs the complete facet list, not just the first page.
+    const items: GenreSummary[] = [];
+    for (let count = 0; ; count++) {
+      const page = await this.request<PagedResponse<GenreSummary>>("/api/v2/library/genres", {}, params, opts);
+      if (!page.items.length) return { items };
+      if (page.offset !== items.length || !Number.isInteger(page.limit) || page.limit < page.items.length ||
+          page.limit > 500 || !Number.isInteger(page.total) || page.total > 100_000 || count >= 500) {
+        throw new Error("Invalid genre page");
+      }
+      items.push(...page.items);
+      if (items.length >= page.total) return { items };
+      params.offset = items.length;
+    }
   }
 
   getHeavyRotation(
@@ -764,61 +776,47 @@ export class TacetClient {
     limit = 20,
     opts?: RequestOptions,
   ): Promise<{ days: number; items: HeavyRotationAlbum[] }> {
-    return this.request("/api/v1/library/heavy-rotation", {}, { days, limit }, opts);
+    return this.request("/api/v2/library/heavy-rotation", {}, { days, limit }, opts);
   }
 
   getRecentlyPlayed(opts?: RequestOptions): Promise<{ items: Album[] }> {
-    return this.request("/api/v1/library/recently-played", {}, {}, opts);
+    return this.request("/api/v2/library/recently-played", {}, {}, opts);
   }
 
   getHistory(
     limit = 50,
     opts?: RequestOptions,
   ): Promise<{ items: PlayHistoryEntry[]; total: number; limit: number; offset: number }> {
-    return this.request("/api/v1/library/history", {}, { limit }, opts);
+    return this.request("/api/v2/library/history", {}, { limit }, opts);
   }
 
   getDailyPicks(limit = 6, opts?: RequestOptions): Promise<DailyPicksResponse> {
-    return this.request("/api/v1/daily-picks", {}, { limit }, opts);
+    return this.request("/api/v2/daily-picks", {}, { limit }, opts);
   }
 
   getMixes(opts?: RequestOptions): Promise<MixesResponse> {
-    return this.request("/api/v1/mixes", {}, {}, opts);
+    return this.request("/api/v2/mixes", {}, {}, opts);
   }
 
   getRecentReleases(limit = 10, opts?: RequestOptions): Promise<RecentReleasesResponse> {
-    return this.request("/api/v1/releases/for-you", {}, { limit }, opts);
+    return this.request("/api/v2/releases/for-you", {}, { limit }, opts);
   }
 
   getPopularReleases(limit = 6, opts?: RequestOptions): Promise<RecentReleasesResponse> {
-    return this.request("/api/v1/releases/popular", {}, { limit }, opts);
+    return this.request("/api/v2/releases/popular", {}, { limit }, opts);
   }
 
   getMix(mixId: string, opts?: RequestOptions): Promise<MixDetail> {
-    return this.request(`/api/v1/mixes/${encodeURIComponent(mixId)}`, {}, {}, opts);
+    return this.request(`/api/v2/mixes/${encodeURIComponent(mixId)}`, {}, {}, opts);
   }
 
-  async getUnifiedSearch(
+  getUnifiedSearch(
     query: string,
     tier: "library" | "all" = "all",
     limit = 8,
     opts?: RequestOptions,
   ): Promise<{ library: LibrarySearchResult; remote: QobuzSearchResult | null; remoteError?: string }> {
-    try {
-      return await this.request("/api/v1/search", {}, { q: query, tier, limit }, opts);
-    } catch (err) {
-      if (!(err instanceof TacetAPIError && err.status === 404)) throw err;
-      // Older servers expose only the independent feeds. Show them as-is rather
-      // than guessing which releases are the same on the client.
-      const library = await this.searchLibrary(query, limit, opts);
-      if (tier === "library") return { library, remote: null };
-      try {
-        return { library, remote: await this.qobuzSearch(query, { limit }, opts) };
-      } catch (error) {
-        if (opts?.signal?.aborted) throw error;
-        return { library, remote: null, remoteError: error instanceof Error ? error.message : String(error) };
-      }
-    }
+    return this.request("/api/v2/search", {}, { q: query, tier, limit }, opts);
   }
 
   searchLibrary(
@@ -826,16 +824,16 @@ export class TacetClient {
     limit = 8,
     opts?: RequestOptions,
   ): Promise<LibrarySearchResult> {
-    return this.request("/api/v1/library/search", {}, { q: query, limit }, opts);
+    return this.request("/api/v2/library/search", {}, { q: query, limit }, opts);
   }
 
   rescanLibrary(wait = false, opts?: RequestOptions): Promise<LibraryStatus> {
-    return this.request("/api/v1/library/rescan", { method: "POST" }, wait ? { wait: "true" } : undefined, opts);
+    return this.request("/api/v2/library/rescan", { method: "POST" }, wait ? { wait: "true" } : undefined, opts);
   }
 
   syncLibrary(provider = "all", wait = false, opts?: RequestOptions): Promise<LibraryStatus> {
     return this.request(
-      "/api/v1/library/sync",
+      "/api/v2/library/sync",
       { method: "POST" },
       { provider, ...(wait ? { wait: "true" } : {}) },
       opts,
@@ -844,7 +842,7 @@ export class TacetClient {
 
   addRemoteAlbum(provider: string, externalId: string, opts?: RequestOptions): Promise<Album> {
     return this.request(
-      "/api/v1/library/remote/albums",
+      "/api/v2/library/remote/albums",
       { method: "POST", body: JSON.stringify({ provider, externalId }) },
       undefined,
       opts,
@@ -852,12 +850,12 @@ export class TacetClient {
   }
 
   removeRemoteAlbum(id: string, opts?: RequestOptions): Promise<{ removed: boolean; id: string }> {
-    return this.request(`/api/v1/library/remote/albums/${encodeURIComponent(id)}`, { method: "DELETE" }, undefined, opts);
+    return this.request(`/api/v2/library/remote/albums/${encodeURIComponent(id)}`, { method: "DELETE" }, undefined, opts);
   }
 
   addRemoteTrack(provider: string, externalId: string, opts?: RequestOptions): Promise<Track> {
     return this.request(
-      "/api/v1/library/remote/tracks",
+      "/api/v2/library/remote/tracks",
       { method: "POST", body: JSON.stringify({ provider, externalId }) },
       undefined,
       opts,
@@ -865,16 +863,16 @@ export class TacetClient {
   }
 
   removeRemoteTrack(id: string, opts?: RequestOptions): Promise<{ removed: boolean; id: string }> {
-    return this.request(`/api/v1/library/remote/tracks/${encodeURIComponent(id)}`, { method: "DELETE" }, undefined, opts);
+    return this.request(`/api/v2/library/remote/tracks/${encodeURIComponent(id)}`, { method: "DELETE" }, undefined, opts);
   }
 
   setPrimaryVersion(albumId: string, opts?: RequestOptions): Promise<Album> {
-    return this.request(`/api/v1/library/albums/${encodeURIComponent(albumId)}/primary`, { method: "POST" }, undefined, opts);
+    return this.request(`/api/v2/library/albums/${encodeURIComponent(albumId)}/primary`, { method: "POST" }, undefined, opts);
   }
 
   groupVersions(albumIds: string[], opts?: RequestOptions): Promise<{ versionGroupId: string }> {
     return this.request(
-      "/api/v1/library/versions/group",
+      "/api/v2/library/versions/group",
       { method: "POST", body: JSON.stringify({ albumIds }) },
       undefined,
       opts,
@@ -883,7 +881,7 @@ export class TacetClient {
 
   ungroupVersion(albumId: string, opts?: RequestOptions): Promise<Album> {
     return this.request(
-      `/api/v1/library/albums/${encodeURIComponent(albumId)}/version-group`,
+      `/api/v2/library/albums/${encodeURIComponent(albumId)}/version-group`,
       { method: "DELETE" },
       undefined,
       opts,
@@ -892,19 +890,19 @@ export class TacetClient {
 
   // Qobuz
   qobuzOAuthStartURL(): string {
-    return this.url("/api/v1/qobuz/oauth/start");
+    return this.url("/api/v2/qobuz/oauth/start");
   }
 
   qobuzStatus(opts?: RequestOptions): Promise<QobuzStatus> {
-    return this.request("/api/v1/qobuz/status", {}, undefined, opts);
+    return this.request("/api/v2/qobuz/status", {}, undefined, opts);
   }
 
   qobuzLogin(req: QobuzLoginRequest, opts?: RequestOptions): Promise<QobuzStatus> {
-    return this.request("/api/v1/qobuz/login", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
+    return this.request("/api/v2/qobuz/login", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
   }
 
   qobuzLogout(opts?: RequestOptions): Promise<QobuzStatus> {
-    return this.request("/api/v1/qobuz/session", { method: "DELETE" }, undefined, opts);
+    return this.request("/api/v2/qobuz/session", { method: "DELETE" }, undefined, opts);
   }
 
   qobuzSearch(
@@ -912,7 +910,7 @@ export class TacetClient {
     paging: { limit?: number; offset?: number } = {},
     opts?: RequestOptions,
   ): Promise<QobuzSearchResult> {
-    return this.request("/api/v1/qobuz/search", {}, { q: query, ...paging }, opts);
+    return this.request("/api/v2/qobuz/search", {}, { q: query, ...paging }, opts);
   }
 
   qobuzArtist(
@@ -920,7 +918,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<QobuzArtistDetail> {
     return this.request(
-      "/api/v1/qobuz/artist",
+      "/api/v2/qobuz/artist",
       {},
       { id: params.id, name: params.name, limit: params.limit, additionalOnly: params.additionalOnly ? "true" : undefined },
       opts,
@@ -928,12 +926,12 @@ export class TacetClient {
   }
 
   qobuzAlbum(id: string, opts?: RequestOptions): Promise<Album> {
-    return this.request(`/api/v1/qobuz/albums/${encodeURIComponent(id)}`, {}, undefined, opts);
+    return this.request(`/api/v2/qobuz/albums/${encodeURIComponent(id)}`, {}, undefined, opts);
   }
 
   getDiscover(genreIds?: number[], opts?: RequestOptions): Promise<DiscoverFeed> {
     const genreParam = genreIds && genreIds.length > 0 ? genreIds.join(",") : undefined;
-    return this.request("/api/v1/discover", {}, { genreIds: genreParam }, opts);
+    return this.request("/api/v2/discover", {}, { genreIds: genreParam }, opts);
   }
 
   getDiscoverShelf(
@@ -943,7 +941,7 @@ export class TacetClient {
   ): Promise<DiscoverShelfPage> {
     const genreParam = params.genreIds && params.genreIds.length > 0 ? params.genreIds.join(",") : undefined;
     return this.request(
-      `/api/v1/discover/shelves/${encodeURIComponent(slug)}`,
+      `/api/v2/discover/shelves/${encodeURIComponent(slug)}`,
       {},
       { genreIds: genreParam, limit: params.limit, offset: params.offset },
       opts,
@@ -957,7 +955,7 @@ export class TacetClient {
     mode?: SimilarMode,
   ): Promise<UnifiedAlbumsResponse> {
     return this.request(
-      `/api/v1/albums/${encodeURIComponent(albumId)}/similar`,
+      `/api/v2/albums/${encodeURIComponent(albumId)}/similar`,
       {},
       { limit, mode: mode && mode !== "personalized" ? mode : undefined },
       opts,
@@ -965,7 +963,7 @@ export class TacetClient {
   }
 
   getSimilarArtists(artistId: number, limit = 12, opts?: RequestOptions): Promise<{ items: QobuzArtist[] }> {
-    return this.request(`/api/v1/artists/${encodeURIComponent(String(artistId))}/similar`, {}, { limit }, opts);
+    return this.request(`/api/v2/artists/${encodeURIComponent(String(artistId))}/similar`, {}, { limit }, opts);
   }
 
   getUnifiedSimilarArtists(
@@ -976,7 +974,7 @@ export class TacetClient {
     mode?: SimilarMode,
   ): Promise<UnifiedArtistsResponse> {
     return this.request(
-      "/api/v1/artists/similar",
+      "/api/v2/artists/similar",
       {},
       {
         name,
@@ -988,23 +986,18 @@ export class TacetClient {
     );
   }
 
-  async getTrackSuggestions(
+  getTrackSuggestions(
     trackId: string,
     limit = 20,
     opts?: RequestOptions,
     mode?: SimilarMode,
-  ): Promise<TrackSuggestions | null> {
-    try {
-      return await this.request<TrackSuggestions>(
-        `/api/v1/tracks/${encodeURIComponent(trackId)}/suggestions`,
-        {},
-        { limit, mode },
-        opts,
-      );
-    } catch (err) {
-      if (err instanceof TacetAPIError && err.status === 404) return null;
-      throw err;
-    }
+  ): Promise<TrackSuggestions> {
+    return this.request(
+      `/api/v2/tracks/${encodeURIComponent(trackId)}/suggestions`,
+      {},
+      { limit, mode },
+      opts,
+    );
   }
 
   getUnifiedSimilarTracks(
@@ -1014,7 +1007,7 @@ export class TacetClient {
     mode?: SimilarMode,
   ): Promise<UnifiedTracksResponse> {
     return this.request(
-      `/api/v1/tracks/${encodeURIComponent(trackId)}/similar`,
+      `/api/v2/tracks/${encodeURIComponent(trackId)}/similar`,
       {},
       { limit, mode: mode && mode !== "personalized" ? mode : undefined },
       opts,
@@ -1022,7 +1015,7 @@ export class TacetClient {
   }
 
   getRecommendationsStatus(opts?: RequestOptions): Promise<RecommendStatus> {
-    return this.request("/api/v1/recommendations/status", {}, undefined, opts);
+    return this.request("/api/v2/recommendations/status", {}, undefined, opts);
   }
 
   setRecommendationsConfig(
@@ -1031,7 +1024,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<RecommendStatus> {
     return this.request(
-      "/api/v1/recommendations/config",
+      "/api/v2/recommendations/config",
       {
         method: "PUT",
         body: JSON.stringify(variant ? { enabled, variant } : { enabled }),
@@ -1042,38 +1035,38 @@ export class TacetClient {
   }
 
   getRadioStreamFacts(trace: string, opts?: RequestOptions): Promise<RadioStreamFacts> {
-    return this.request(`/api/v1/radio/streams/${encodeURIComponent(trace)}`, {}, undefined, opts);
+    return this.request(`/api/v2/radio/streams/${encodeURIComponent(trace)}`, {}, undefined, opts);
   }
 
   getRadioHome(opts?: RequestOptions): Promise<RadioHomeResponse> {
-    return this.request("/api/v1/radio/home", {}, undefined, opts);
+    return this.request("/api/v2/radio/home", {}, undefined, opts);
   }
 
   getRadioStations(params: RadioStationsQuery = {}, opts?: RequestOptions): Promise<RadioStationsResponse> {
-    const { query, collection, genre, country, language, sort, offset, limit, includeDirectory } = params;
-    return this.request("/api/v1/radio/stations", { cache: "no-store" }, {
-      query, collection, genre, country, language, sort, offset, limit, includeDirectory: includeDirectory?.toString(),
+    const { q, collection, genre, country, language, sort, offset, limit, includeDirectory } = params;
+    return this.request("/api/v2/radio/stations", { cache: "no-store" }, {
+      q, collection, genre, country, language, sort, offset, limit, includeDirectory: includeDirectory?.toString(),
     }, opts);
   }
 
   getRadioNearby(params: RadioNearbyQuery, opts?: RequestOptions): Promise<RadioNearbyResponse> {
     const { lat, lon, country, region, offset, limit, includeDirectory } = params;
-    return this.request("/api/v1/radio/nearby", { cache: "no-store" }, {
+    return this.request("/api/v2/radio/nearby", { cache: "no-store" }, {
       lat, lon, country, region, offset, limit, includeDirectory: includeDirectory?.toString(),
     }, opts);
   }
 
   getRadioStation(id: string, opts?: RequestOptions): Promise<RadioStation> {
-    return this.request(`/api/v1/radio/stations/${encodeURIComponent(id)}`, {}, undefined, opts);
+    return this.request(`/api/v2/radio/stations/${encodeURIComponent(id)}`, {}, undefined, opts);
   }
 
   getRadioLibrary(opts?: RequestOptions): Promise<RadioLibrary> {
-    return this.request("/api/v1/radio/library", {}, undefined, opts);
+    return this.request("/api/v2/radio/library", {}, undefined, opts);
   }
 
   setRadioFavorite(stationId: string, favorite: boolean, opts?: RequestOptions): Promise<RadioLibrary> {
     return this.request(
-      `/api/v1/radio/favorites/${encodeURIComponent(stationId)}`,
+      `/api/v2/radio/favorites/${encodeURIComponent(stationId)}`,
       { method: favorite ? "PUT" : "DELETE" },
       undefined,
       opts,
@@ -1081,26 +1074,26 @@ export class TacetClient {
   }
 
   previewRadio(req: StartRadioRequest, opts?: RequestOptions): Promise<RadioPreviewResponse> {
-    return this.request("/api/v1/radio/preview", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
+    return this.request("/api/v2/radio/preview", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
   }
 
   getEnrichmentStatus(opts?: RequestOptions): Promise<EnrichmentStatus> {
-    return this.request("/api/v1/library/enrichment", {}, undefined, opts);
+    return this.request("/api/v2/library/enrichment", {}, undefined, opts);
   }
 
   runEnrichment(retryFailed = false, opts?: RequestOptions): Promise<EnrichmentStatus> {
     const query = retryFailed ? { retryFailed: "true" } : undefined;
-    return this.request("/api/v1/library/enrichment/run", { method: "POST" }, query, opts);
+    return this.request("/api/v2/library/enrichment/run", { method: "POST" }, query, opts);
   }
 
   // Playlists
 
   listPlaylists(opts?: RequestOptions): Promise<PlaylistsResponse> {
-    return this.request("/api/v1/playlists", {}, undefined, opts);
+    return this.request("/api/v2/playlists", {}, undefined, opts);
   }
 
   syncPlaylists(opts?: RequestOptions): Promise<SyncPlaylistsResponse> {
-    return this.request("/api/v1/playlists/sync", { method: "POST" }, undefined, opts);
+    return this.request("/api/v2/playlists/sync", { method: "POST" }, undefined, opts);
   }
 
   copyPlaylist(
@@ -1109,7 +1102,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<PlaylistDetail> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}/copy`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}/copy`,
       { method: "POST", body: JSON.stringify(req ?? {}) },
       undefined,
       opts,
@@ -1117,18 +1110,18 @@ export class TacetClient {
   }
 
   getPlaylist(playlistId: string, opts?: RequestOptions): Promise<PlaylistDetail> {
-    return this.request(`/api/v1/playlists/${encodeURIComponent(playlistId)}`, {}, undefined, opts);
+    return this.request(`/api/v2/playlists/${encodeURIComponent(playlistId)}`, {}, undefined, opts);
   }
 
   /** Read-only detail of a public Qobuz playlist (any owner). */
   qobuzPlaylist(playlistId: number, opts?: RequestOptions): Promise<RemotePlaylistDetail> {
-    return this.request(`/api/v1/qobuz/playlists/${playlistId}`, {}, undefined, opts);
+    return this.request(`/api/v2/qobuz/playlists/${playlistId}`, {}, undefined, opts);
   }
 
   /** Save a public Qobuz playlist into the library as an editable local playlist. */
   importQobuzPlaylist(playlistId: number, opts?: RequestOptions): Promise<PlaylistDetail> {
     return this.request(
-      "/api/v1/playlists/import-qobuz",
+      "/api/v2/playlists/import-qobuz",
       { method: "POST", body: JSON.stringify({ playlistId }) },
       undefined,
       opts,
@@ -1145,7 +1138,7 @@ export class TacetClient {
     },
     opts?: RequestOptions,
   ): Promise<PlaylistDetail> {
-    return this.request("/api/v1/playlists", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
+    return this.request("/api/v2/playlists", { method: "POST", body: JSON.stringify(req) }, undefined, opts);
   }
 
   updatePlaylist(
@@ -1154,7 +1147,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<PlaylistDetail> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}`,
       { method: "PATCH", body: JSON.stringify(req) },
       undefined,
       opts,
@@ -1163,7 +1156,7 @@ export class TacetClient {
 
   deletePlaylist(playlistId: string, opts?: RequestOptions): Promise<{ removed: boolean; id: string }> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}`,
       { method: "DELETE" },
       undefined,
       opts,
@@ -1176,7 +1169,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<PlaylistAddTracksResponse> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}/tracks`,
       { method: "POST", body: JSON.stringify(req) },
       undefined,
       opts,
@@ -1185,7 +1178,7 @@ export class TacetClient {
 
   removePlaylistTrack(playlistId: string, itemId: string, opts?: RequestOptions): Promise<PlaylistDetail> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}`,
       { method: "DELETE" },
       undefined,
       opts,
@@ -1199,7 +1192,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<PlaylistDetail> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}/move`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(itemId)}/move`,
       { method: "POST", body: JSON.stringify({ toPosition }) },
       undefined,
       opts,
@@ -1212,7 +1205,7 @@ export class TacetClient {
     opts?: RequestOptions,
   ): Promise<PlaylistSuggestionsResponse> {
     return this.request(
-      `/api/v1/playlists/${encodeURIComponent(playlistId)}/suggestions`,
+      `/api/v2/playlists/${encodeURIComponent(playlistId)}/suggestions`,
       undefined,
       params,
       opts,

@@ -15,27 +15,96 @@ use crate::library::{AlbumFilter, FacetFilter, SOURCE_LOCAL, SOURCE_QOBUZ, Track
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
 
-pub(super) fn parse_page(q: &HashMap<String, String>, def_lim: i32, max_lim: i32) -> (i32, i32) {
-    let limit = q
-        .get("limit")
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(def_lim)
-        .min(max_lim);
-    let offset = q
-        .get("offset")
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|&v| v >= 0)
-        .unwrap_or(0);
-    (limit, offset)
+pub(super) fn parse_page(
+    q: &HashMap<String, String>,
+    default_limit: i32,
+    max_limit: i32,
+) -> ApiResult<(i32, i32)> {
+    let limit = match q.get("limit") {
+        None => default_limit,
+        Some(raw) => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|n| (1..=max_limit).contains(n))
+            .ok_or_else(|| {
+                ApiError::bad_request(format!("limit must be between 1 and {max_limit}"))
+            })?,
+    };
+    let offset = match q.get("offset") {
+        None => 0,
+        Some(raw) => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| ApiError::bad_request("offset must be a nonnegative integer"))?,
+    };
+    Ok((limit, offset))
 }
 
-fn parse_genre_ids(raw: Option<&str>) -> Vec<i64> {
-    raw.unwrap_or("")
-        .split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .filter(|&id| id > 0)
-        .collect()
+// A misspelled filter must not silently return the entire collection.
+pub(super) fn check_keys(query: &HashMap<String, String>, allowed: &[&str]) -> ApiResult<()> {
+    if let Some(key) = query.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(ApiError::bad_request(format!(
+            "unknown query parameter: {key}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_choice(query: &HashMap<String, String>, key: &str, values: &[&str]) -> ApiResult<()> {
+    if let Some(value) = query.get(key)
+        && !values.contains(&value.as_str())
+    {
+        return Err(ApiError::bad_request(format!(
+            "{key} must be one of: {}",
+            values.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn check_library_filters(query: &HashMap<String, String>, extra: &[&str]) -> ApiResult<()> {
+    let mut keys = vec![
+        "q",
+        "source",
+        "provider",
+        "includeUnavailable",
+        "limit",
+        "offset",
+    ];
+    keys.extend_from_slice(extra);
+    check_keys(query, &keys)?;
+    check_choice(query, "source", &["all", "local", "remote"])?;
+    check_choice(query, "includeUnavailable", &["true", "false"])
+}
+
+fn parse_days(q: &HashMap<String, String>, default: i32, max: i32) -> ApiResult<i32> {
+    match q.get("days") {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| ApiError::bad_request(format!("days must be between 1 and {max}"))),
+    }
+}
+
+fn discover_filters(q: &HashMap<String, String>) -> ApiResult<(Vec<i64>, bool)> {
+    check_choice(q, "personalized", &["true", "false"])?;
+    let personalized = q.get("personalized").is_none_or(|v| v == "true");
+    let ids = q
+        .get("genreIds")
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| {
+            s.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| ApiError::bad_request("genreIds must contain positive integers"))
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok((ids, personalized))
 }
 
 // --- Library ---
@@ -49,7 +118,10 @@ pub async fn library_albums(
     Query(qv): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (limit, offset) = parse_page(&qv, 200, 500);
+    check_library_filters(&qv, &["artist", "genre", "sort", "groupVersions"])?;
+    check_choice(&qv, "sort", &["artist", "title", "year", "added", "plays"])?;
+    check_choice(&qv, "groupVersions", &["true", "false"])?;
+    let (limit, offset) = parse_page(&qv, 200, 500)?;
     let q = qv
         .get("q")
         .map(|s| s.trim().to_string())
@@ -234,7 +306,16 @@ pub async fn library_tracks(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (limit, offset) = parse_page(&qv, 200, 1000);
+    check_library_filters(&qv, &["artist", "album", "albumId", "genre", "sort", "dir"])?;
+    check_choice(
+        &qv,
+        "sort",
+        &[
+            "album", "title", "artist", "year", "added", "plays", "duration", "quality",
+        ],
+    )?;
+    check_choice(&qv, "dir", &["asc", "desc"])?;
+    let (limit, offset) = parse_page(&qv, 200, 1000)?;
     let (items, total) = st.catalog.query_tracks(&TrackFilter {
         query: qv.get("q").cloned().unwrap_or_default(),
         source_type: qv.get("source").cloned().unwrap_or_default(),
@@ -261,7 +342,8 @@ pub async fn library_artists(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (limit, offset) = parse_page(&qv, 500, 1000);
+    check_library_filters(&qv, &["genre"])?;
+    let (limit, offset) = parse_page(&qv, 500, 1000)?;
     let (mut items, total) = st.catalog.list_artists(&FacetFilter {
         query: qv.get("q").cloned().unwrap_or_default(),
         source_type: qv.get("source").cloned().unwrap_or_default(),
@@ -291,7 +373,8 @@ pub async fn library_genres(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (limit, offset) = parse_page(&qv, 200, 500);
+    check_library_filters(&qv, &[])?;
+    let (limit, offset) = parse_page(&qv, 200, 500)?;
     let (items, total) = st.catalog.list_genres(&FacetFilter {
         query: qv.get("q").cloned().unwrap_or_default(),
         source_type: qv.get("source").cloned().unwrap_or_default(),
@@ -309,7 +392,7 @@ pub async fn library_genres(
     })))
 }
 
-/// GET /api/v1/daily-picks — one daily-rotating personalized album row.
+/// GET /api/v2/daily-picks — one daily-rotating personalized album row.
 ///
 /// Returns `{ date, items, signals }`; empty items when no recommender is attached or the
 /// library is empty. Cached per UTC day inside `DailyPicksService`.
@@ -321,7 +404,7 @@ pub async fn daily_picks(
         &qv,
         crate::dailypicks::DAILY_PICKS_DEFAULT_LIMIT as i32,
         crate::dailypicks::DAILY_PICKS_MAX_LIMIT as i32,
-    );
+    )?;
     let Some(svc) = st.daily_picks() else {
         return Ok(Json(serde_json::json!({
             "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
@@ -329,13 +412,15 @@ pub async fn daily_picks(
             "signals": [],
         })));
     };
-    let resp = svc.picks(limit as usize).await;
+    let mut resp = svc.picks(limit as usize).await;
+    st.catalog
+        .refresh_album_membership(&mut Arc::make_mut(&mut resp).items);
     Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
         ApiError::internal("serialize_error", e.to_string())
     })?))
 }
 
-/// GET /api/v1/mixes — the day's mix shelf (currently the daily auto-picked mixes).
+/// GET /api/v2/mixes — the day's mix shelf (currently the daily auto-picked mixes).
 ///
 /// Returns `{ date, mixes }`; empty mixes when no recommender is attached or no library
 /// artist has embeddings yet.
@@ -352,7 +437,7 @@ pub async fn list_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde
     })?))
 }
 
-/// GET /api/v1/releases/for-you — Qobuz new releases filtered through the user's taste,
+/// GET /api/v2/releases/for-you — Qobuz new releases filtered through the user's taste,
 /// newest first.
 ///
 /// Returns `{ items, updatedAt }`; empty items when Qobuz is disconnected, the
@@ -368,7 +453,7 @@ pub async fn recent_releases(
     .await
 }
 
-/// GET /api/v1/releases/popular — Qobuz's most-streamed chart filtered through the
+/// GET /api/v2/releases/popular — Qobuz's most-streamed chart filtered through the
 /// user's taste, keeping the chart's order. Same response shape as
 /// `/releases/for-you`.
 pub async fn popular_releases(
@@ -397,20 +482,22 @@ where
         qv,
         crate::releases::RELEASES_DEFAULT_LIMIT,
         crate::releases::RELEASES_MAX_LIMIT,
-    );
+    )?;
     let Some(svc) = st.releases() else {
         return Ok(Json(
             serde_json::to_value(crate::releases::RecentReleasesResponse::empty())
                 .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?,
         ));
     };
-    let resp = pick(svc, limit as usize).await;
+    let mut resp = pick(svc, limit as usize).await;
+    st.catalog
+        .refresh_album_membership(&mut Arc::make_mut(&mut resp).items);
     Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
         ApiError::internal("serialize_error", e.to_string())
     })?))
 }
 
-/// GET /api/v1/mixes/:id — one mix materialized into its tracklist via the radio engine.
+/// GET /api/v2/mixes/:id — one mix materialized into its tracklist via the radio engine.
 ///
 /// The tracklist is cached per mix id, so preview, playback, and save all see the same
 /// tracks.
@@ -426,7 +513,10 @@ pub async fn mix_detail(
     };
     let radio = st.radio();
     match svc.detail(&id, &radio).await {
-        Ok(detail) => {
+        Ok(mut detail) => {
+            for track in &mut Arc::make_mut(&mut detail).tracks {
+                st.catalog.refresh_track_membership(track);
+            }
             Ok(Json(serde_json::to_value(&*detail).map_err(|e| {
                 ApiError::internal("serialize_error", e.to_string())
             })?))
@@ -443,16 +533,9 @@ pub async fn heavy_rotation(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let days = qv
-        .get("days")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(30)
-        .clamp(1, 365);
-    let limit = qv
-        .get("limit")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(20)
-        .clamp(1, 100);
+    check_keys(&qv, &["days", "limit"])?;
+    let days = parse_days(&qv, 30, 365)?;
+    let (limit, _) = parse_page(&qv, 20, 100)?;
     let items = st.catalog.heavy_rotation(days, limit)?;
     Ok(Json(serde_json::json!({ "days": days, "items": items })))
 }
@@ -461,7 +544,7 @@ pub async fn recently_played(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (limit, _) = parse_page(&qv, crate::home_warmup::HOME_SHELF_LIMIT as i32, 100);
+    let (limit, _) = parse_page(&qv, crate::home_warmup::HOME_SHELF_LIMIT as i32, 100)?;
     let items = st.catalog.recently_played_albums(limit as usize)?;
     Ok(Json(serde_json::json!({ "items": items })))
 }
@@ -470,16 +553,8 @@ pub async fn library_history(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let limit = qv
-        .get("limit")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(50)
-        .clamp(1, 200);
-    let offset = qv
-        .get("offset")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0)
-        .max(0);
+    check_keys(&qv, &["zoneId", "outcome", "limit", "offset"])?;
+    let (limit, offset) = parse_page(&qv, 50, 200)?;
     let outcome = match qv
         .get("outcome")
         .map(|s| s.trim())
@@ -490,11 +565,7 @@ pub async fn library_history(
         })?),
         None => None,
     };
-    let zone_id = qv
-        .get("zoneId")
-        .or_else(|| qv.get("zone_id"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let zone_id = qv.get("zoneId").map(|s| s.trim()).filter(|s| !s.is_empty());
     let (items, total) = st.catalog.play_history(limit, offset, outcome, zone_id)?;
     Ok(Json(serde_json::json!({
         "items": items,
@@ -508,16 +579,9 @@ pub async fn library_stats(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let days = qv
-        .get("days")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(90)
-        .clamp(1, 3650);
-    let limit = qv
-        .get("limit")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(20)
-        .clamp(1, 100);
+    check_keys(&qv, &["days", "limit"])?;
+    let days = parse_days(&qv, 90, 3650)?;
+    let (limit, _) = parse_page(&qv, 20, 100)?;
     let stats = st.catalog.listening_stats(days, limit)?;
     Ok(Json(serde_json::to_value(stats).unwrap_or_default()))
 }
@@ -525,23 +589,11 @@ pub async fn library_stats(
 pub async fn library_search(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<crate::library::UnifiedSearchResult>> {
+    check_keys(&qv, &["q", "limit"])?;
+    let (limit, _) = parse_page(&qv, 8, 50)?;
     let q = qv.get("q").map(|s| s.trim()).unwrap_or("");
-    if q.is_empty() {
-        return Ok(Json(serde_json::json!({
-            "query": "",
-            "artists": [],
-            "albums": [],
-            "tracks": [],
-        })));
-    }
-    let limit = qv
-        .get("limit")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(8)
-        .clamp(1, 50);
-    let res = st.catalog.unified_search(q, limit)?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    Ok(Json(st.catalog.unified_search(q, limit)?))
 }
 
 pub async fn library_rescan(
@@ -888,7 +940,7 @@ pub async fn qobuz_oauth_start(
         }
         g.insert(state_tok.clone(), Instant::now());
     }
-    let callback = format!("{callback_base}/api/v1/qobuz/oauth/callback?state={state_tok}");
+    let callback = format!("{callback_base}/api/v2/qobuz/oauth/callback?state={state_tok}");
     let url = qb.oauth_url(&callback).await?;
     let parsed = url::Url::parse(&url).map_err(|_| {
         ApiError::new(
@@ -913,7 +965,7 @@ pub async fn qobuz_oauth_start(
         ""
     };
     let cookie = format!(
-        "{OAUTH_STATE_COOKIE}={state_tok}; HttpOnly; SameSite=Lax; Path=/api/v1/qobuz/oauth/callback; Max-Age=600{secure_attr}"
+        "{OAUTH_STATE_COOKIE}={state_tok}; HttpOnly; SameSite=Lax; Path=/api/v2/qobuz/oauth/callback; Max-Age=600{secure_attr}"
     );
     let mut resp = Redirect::to(&url).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
@@ -968,7 +1020,8 @@ pub async fn qobuz_oauth_callback(
     if code.trim().is_empty() {
         return Err(ApiError::bad_request("missing authorization code"));
     }
-    let status = qb.exchange_oauth_code(&code).await.map_err(|e| {
+    let _guard = st.qobuz_playlist_lock.lock().await;
+    let login = qb.prepare_exchange_oauth_code(&code).await.map_err(|e| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "QOBUZ_AUTH_FAILED",
@@ -976,20 +1029,10 @@ pub async fn qobuz_oauth_callback(
             false,
         )
     })?;
-    let _ = st
-        .catalog
-        .set_provider_credentials(SOURCE_QOBUZ, &qb.export_credentials());
-    let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, true);
-    st.manager.broadcast("qobuz.status", &status);
-    let st_bg = Arc::clone(&st);
-    tokio::spawn(async move {
-        let _ = st_bg.catalog.sync_remote(SOURCE_QOBUZ).await;
-        let _ = super::handlers_playlists::sync_qobuz_playlists_inner(&st_bg).await;
-        st_bg.prewarm_artists();
-    });
+    finish_qobuz_login(&st, qb, login)?;
 
     let clear_cookie = format!(
-        "{OAUTH_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/v1/qobuz/oauth/callback; Max-Age=0"
+        "{OAUTH_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/v2/qobuz/oauth/callback; Max-Age=0"
     );
     let mut resp = Redirect::to("/qobuz").into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
@@ -1026,34 +1069,37 @@ pub async fn qobuz_login(
         )
     })?;
     let req: QobuzLoginReq = parse_strict_json(&body)?;
+    let _guard = st.qobuz_playlist_lock.lock().await;
     if !req.app_id.trim().is_empty() || !req.app_secret.trim().is_empty() {
         qb.set_credentials(req.app_id.trim(), req.app_secret.trim(), "");
     }
-    let status = if !req.auth_token.trim().is_empty() {
-        qb.login_with_token(&req.auth_token).await?
+    let login = if !req.auth_token.trim().is_empty() {
+        qb.prepare_login_with_token(&req.auth_token).await?
     } else {
-        qb.login(&req.email, &req.password).await?
+        qb.prepare_login(&req.email, &req.password).await?
     };
-    let _ = st
-        .catalog
-        .set_provider_credentials(SOURCE_QOBUZ, &qb.export_credentials());
-    let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, true);
-    {
-        let _guard = st.qobuz_playlist_lock.lock().await;
-        let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
-    }
+    let status = finish_qobuz_login(&st, qb, login)?;
+    Ok(Json(serde_json::to_value(status).unwrap_or_default()))
+}
+
+fn finish_qobuz_login(
+    st: &Arc<AppState>,
+    qb: &crate::qobuz::Client,
+    login: crate::qobuz::PersistedCredentials,
+) -> ApiResult<crate::qobuz::Status> {
+    let status = qb.commit_library_session(&st.catalog, Some(login))?;
     st.manager.broadcast("qobuz.status", &status);
     st.manager.broadcast(
         "playlists.updated",
         &serde_json::json!({ "playlistId": "" }),
     );
-    let st_bg = Arc::clone(&st);
+    let st_bg = Arc::clone(st);
     tokio::spawn(async move {
         let _ = st_bg.catalog.sync_remote(SOURCE_QOBUZ).await;
         let _ = super::handlers_playlists::sync_qobuz_playlists_inner(&st_bg).await;
         st_bg.prewarm_artists();
     });
-    Ok(Json(serde_json::to_value(status).unwrap_or_default()))
+    Ok(status)
 }
 
 pub async fn qobuz_logout(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
@@ -1065,13 +1111,8 @@ pub async fn qobuz_logout(State(st): State<Arc<AppState>>) -> ApiResult<Json<ser
             false,
         )
     })?;
-    let status = qb.logout();
-    let _ = st.catalog.delete_provider_credentials(SOURCE_QOBUZ);
-    let _ = st.catalog.set_provider_available(SOURCE_QOBUZ, false);
-    {
-        let _guard = st.qobuz_playlist_lock.lock().await;
-        let _ = st.catalog.clear_remote_playlists(SOURCE_QOBUZ);
-    }
+    let _guard = st.qobuz_playlist_lock.lock().await;
+    let status = qb.commit_library_session(&st.catalog, None)?;
     st.manager.broadcast(
         "playlists.updated",
         &serde_json::json!({ "playlistId": "" }),
@@ -1084,6 +1125,8 @@ pub async fn qobuz_search(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    check_keys(&qv, &["q", "limit", "offset"])?;
+    let (limit, offset) = parse_page(&qv, 30, 100)?;
     let qb = st.qobuz.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1093,7 +1136,6 @@ pub async fn qobuz_search(
         )
     })?;
     let q = qv.get("q").cloned().unwrap_or_default();
-    let (limit, offset) = parse_page(&qv, 30, 100);
     let (search, playlist_search) = tokio::join!(
         qb.search(&q, limit, offset),
         qb.search_public_playlists(&q, 12),
@@ -1114,6 +1156,7 @@ pub async fn qobuz_artist(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let (limit, _) = parse_page(&qv, 50, 200)?;
     let qb = st.qobuz.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1122,7 +1165,6 @@ pub async fn qobuz_artist(
             false,
         )
     })?;
-    let (limit, _) = parse_page(&qv, 50, 200);
     let additional = qv
         .get("additionalOnly")
         .is_some_and(|v| v == "true" || v == "1");
@@ -1136,14 +1178,18 @@ pub async fn qobuz_artist(
             "id or name query parameter is required",
         ));
     }
-    // The catalog is an optional overlay, not a prerequisite for provider browsing.
+    // Plain provider browsing can proceed without the catalog. Never
+    // silently drop the exclusion filter when it was requested.
     let identity = if additional {
-        st.catalog
-            .search_identity()
-            .inspect_err(|err| {
-                tracing::warn!(%err, "artist catalog overlay unavailable");
-            })
-            .ok()
+        Some(st.catalog.search_identity().map_err(|err| {
+            tracing::warn!(%err, "artist catalog index unavailable");
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CATALOG_UNAVAILABLE",
+                "cannot exclude library matches while the catalog is unavailable",
+                true,
+            )
+        })?)
     } else {
         None
     };
@@ -1179,7 +1225,7 @@ pub async fn qobuz_album(
     let mut alb = qb.get_album(&id).await?;
     if let Some(lib_alb) = st.catalog.album(&alb.id) {
         if !lib_alb.is_partial {
-            alb.in_library = lib_alb.available;
+            alb.in_library = lib_alb.in_library;
             alb.version_group_id = lib_alb.version_group_id;
             alb.version_count = lib_alb.version_count;
             alb.is_primary = lib_alb.is_primary;
@@ -1191,7 +1237,8 @@ pub async fn qobuz_album(
             lib_alb.tracks.iter().map(|t| (t.id.as_str(), t)).collect();
         for tr in &mut alb.tracks {
             if let Some(lt) = lib_tracks.get(tr.id.as_str()) {
-                tr.in_library = lt.available;
+                tr.in_library = lt.in_library;
+                tr.saved_individually = lt.saved_individually;
                 tr.play_count = lt.play_count;
                 tr.last_played_at = lt.last_played_at;
             }
@@ -1210,6 +1257,8 @@ pub async fn discover_feed(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    check_keys(&qv, &["genreIds", "personalized"])?;
+    let (genre_ids, personalize) = discover_filters(&qv)?;
     let Some(qb) = st.qobuz.as_ref().filter(|q| q.is_connected()) else {
         return Ok(Json(serde_json::json!({
             "connected": false,
@@ -1217,17 +1266,6 @@ pub async fn discover_feed(
             "shelves": [],
         })));
     };
-    let genre_ids = parse_genre_ids(
-        qv.get("genreIds")
-            .or_else(|| qv.get("genre_ids"))
-            .map(String::as_str),
-    );
-    let personalize = !matches!(
-        qv.get("personalized")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "false" | "no")
-    );
     let mut feed = match tokio::time::timeout(DISCOVER_TIMEOUT, qb.discover(&genre_ids)).await {
         Ok(res) => res?,
         Err(_) => {
@@ -1258,7 +1296,9 @@ pub async fn discover_shelf(
     Path(slug): Path<String>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (limit, offset) = parse_page(&qv, 24, 100);
+    check_keys(&qv, &["genreIds", "personalized", "limit", "offset"])?;
+    let (genre_ids, personalize) = discover_filters(&qv)?;
+    let (limit, offset) = parse_page(&qv, 24, 100)?;
     let Some(qb) = st.qobuz.as_ref().filter(|q| q.is_connected()) else {
         return Ok(Json(serde_json::json!({
             "slug": slug,
@@ -1269,17 +1309,6 @@ pub async fn discover_shelf(
             "hasMore": false,
         })));
     };
-    let genre_ids = parse_genre_ids(
-        qv.get("genreIds")
-            .or_else(|| qv.get("genre_ids"))
-            .map(String::as_str),
-    );
-    let personalize = !matches!(
-        qv.get("personalized")
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "false" | "no")
-    );
     let mut page = match tokio::time::timeout(
         DISCOVER_TIMEOUT,
         qb.discover_shelf(&slug, &genre_ids, limit, offset),
@@ -1316,7 +1345,7 @@ pub async fn similar_albums(
     if id.is_empty() {
         return Err(ApiError::bad_request("album id is required"));
     }
-    let (limit, _) = parse_page(&qv, 12, 50);
+    let (limit, _) = parse_page(&qv, 12, 50)?;
     let mode = crate::recommend::SimilarMode::parse(qv.get("mode").map(String::as_str))
         .map_err(ApiError::bad_request)?;
 
@@ -1392,7 +1421,7 @@ pub async fn similar_artists(
         .ok()
         .filter(|&n| n > 0)
         .ok_or_else(|| ApiError::bad_request("invalid artist id"))?;
-    let (limit, _) = parse_page(&qv, 12, 50);
+    let (limit, _) = parse_page(&qv, 12, 50)?;
     let Some(qb) = st.qobuz.as_ref().filter(|q| q.is_connected()) else {
         return Ok(Json(serde_json::json!({ "items": [] })));
     };
@@ -1428,7 +1457,7 @@ pub async fn similar_artists_unified(
     if name.is_empty() && qobuz_id.is_none() {
         return Err(ApiError::bad_request("artist name or qobuzId is required"));
     }
-    let (limit, _) = parse_page(&qv, 12, 50);
+    let (limit, _) = parse_page(&qv, 12, 50)?;
     let mode = crate::recommend::SimilarMode::parse(qv.get("mode").map(String::as_str))
         .map_err(ApiError::bad_request)?;
     let Some(rec) = st.recommend() else {
@@ -1451,7 +1480,7 @@ pub async fn similar_tracks_unified(
     if id.is_empty() {
         return Err(ApiError::bad_request("track id is required"));
     }
-    let (limit, _) = parse_page(&qv, 16, 50);
+    let (limit, _) = parse_page(&qv, 16, 50)?;
     let mode = crate::recommend::SimilarMode::parse(qv.get("mode").map(String::as_str))
         .map_err(ApiError::bad_request)?;
     let Some(rec) = st.recommend() else {

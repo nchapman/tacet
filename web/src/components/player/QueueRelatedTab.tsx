@@ -77,9 +77,9 @@ export function QueueRelatedTab({ currentTrack, onAdd, onOpenArtist }: QueueRela
           <Loader2 className="h-4 w-4 animate-spin" />
           Finding suggested tracks…
         </div>
-      ) : isError || data === null ? (
+      ) : isError ? (
         <p className="py-12 text-center text-xs text-muted-foreground">
-          {isError ? "Could not load suggested tracks" : "Suggestions unavailable on this server"}
+          Could not load suggested tracks
         </p>
       ) : tracks.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-12 text-center">

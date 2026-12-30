@@ -96,7 +96,7 @@ impl Manager {
                 // A rejected live URL must not inherit the previous queue's playing state.
                 let _ = self.stop_locked(zone_id, z).await;
             }
-            result?;
+            result.map_err(QueueError::after_queue_commit)?;
         } else if start < 0 {
             let _ = ctrl.stop().await;
             let pb = {
@@ -250,7 +250,9 @@ impl Manager {
         };
 
         if was_paused {
-            let _ = self.play(zone_id).await;
+            self.play(zone_id)
+                .await
+                .map_err(QueueError::after_queue_commit)?;
         }
         Ok(self.snapshot_zone(zone_id, &z))
     }
@@ -304,7 +306,9 @@ impl Manager {
 
         if was_empty {
             if autoplay {
-                self.start_current_locked(zone_id, &z, &ctrl, true).await?;
+                self.start_current_locked(zone_id, &z, &ctrl, true)
+                    .await
+                    .map_err(QueueError::after_queue_commit)?;
             }
         } else if let Some(qc) = ctrl.as_queue_controller() {
             let already_dirty = z
@@ -392,7 +396,9 @@ impl Manager {
 
         if was_empty {
             if autoplay {
-                self.start_current_locked(zone_id, &z, &ctrl, true).await?;
+                self.start_current_locked(zone_id, &z, &ctrl, true)
+                    .await
+                    .map_err(QueueError::after_queue_commit)?;
             }
         } else if ctrl.as_queue_controller().is_some() {
             self.sync_native_play_next(zone_id, &z, &new_items, prev_len, insert_at)
@@ -861,9 +867,7 @@ impl Manager {
             self.start_current_locked(zone_id, &z, &ctrl, use_native)
                 .await?;
         } else {
-            ctrl.play()
-                .await
-                .map_err(|e| QueueError::Renderer(e.to_string()))?;
+            ctrl.play().await.map_err(QueueError::playback)?;
             let (pb, flushed) = {
                 let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
                 zi.user_stopped = false;
@@ -1423,6 +1427,7 @@ impl Manager {
         zi.revision += 1;
         let q_ev = Self::make_items_event(to_zone_id, &zi);
         let ctrl = Arc::clone(&zi.ctrl);
+        drop(zi);
         self.emit("zone.queue", to_zone_id, &q_ev);
         (ctrl, prev)
     }
@@ -1844,10 +1849,10 @@ impl Manager {
                 tracing::warn!(zone_id, %device_id, error = %e, "failed to persist device audio quality");
             }
         }
+        self.emit("zone.playback", zone_id, &pb_ev);
         if need_reload && ctrl.as_queue_controller().is_some() {
             let _ = self.start_current_locked(zone_id, &z, &ctrl, true).await;
         }
-        self.emit("zone.playback", zone_id, &pb_ev);
         Ok(self.snapshot_zone(zone_id, &z))
     }
 
@@ -1912,10 +1917,8 @@ impl Manager {
 
         ctrl.set_uri(&media_item)
             .await
-            .map_err(|e| QueueError::Renderer(e.to_string()))?;
-        ctrl.play()
-            .await
-            .map_err(|e| QueueError::Renderer(e.to_string()))?;
+            .map_err(QueueError::playback)?;
+        ctrl.play().await.map_err(QueueError::playback)?;
 
         if ctrl.as_queue_controller().is_some() {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());

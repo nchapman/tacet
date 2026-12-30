@@ -79,7 +79,7 @@ impl LibraryStore {
         let mut seen_tracks = HashSet::with_capacity(tracks.len());
         for t in tracks {
             seen_tracks.insert(t.id.clone());
-            upsert_track_row(&tx, t, provider, source_type, now)?;
+            upsert_track_row(&tx, t, provider, source_type, now, false)?;
         }
 
         reconcile_missing_rows(
@@ -140,20 +140,31 @@ impl LibraryStore {
             album.source_type.as_str()
         };
 
-        upsert_album_row(&tx, album, provider, source_type, now)?;
-        tx.execute(
-            "DELETE FROM albums_fts WHERE album_id = ?1",
-            params![album.id],
-        )?;
-        if album.available {
-            tx.execute(
-                "INSERT INTO albums_fts(album_id, title, artist, genre) VALUES (?1, ?2, ?3, ?4)",
-                params![album.id, album.title, album.artist, album.genre],
+        // A track add supplies only a fallback album. Never downgrade a saved
+        // album or replace its metadata with a track summary.
+        let use_existing = album.is_partial
+            && !tracks.is_empty()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM albums WHERE id = ?1 AND available = 1)",
+                [&album.id],
+                |r| r.get::<_, bool>(0),
             )?;
+        if !use_existing {
+            upsert_album_row(&tx, album, provider, source_type, now)?;
+            tx.execute(
+                "DELETE FROM albums_fts WHERE album_id = ?1",
+                params![album.id],
+            )?;
+            if album.available {
+                tx.execute(
+                    "INSERT INTO albums_fts(album_id, title, artist, genre)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![album.id, album.title, album.artist, album.genre],
+                )?;
+            }
         }
-
         for t in tracks {
-            upsert_track_row(&tx, t, provider, source_type, now)?;
+            upsert_track_row(&tx, t, provider, source_type, now, true)?;
             tx.execute("DELETE FROM tracks_fts WHERE track_id = ?1", params![t.id])?;
             if t.available {
                 tx.execute(
@@ -180,16 +191,26 @@ impl LibraryStore {
         let tx = conn.transaction()?;
 
         tx.execute(
-            "DELETE FROM tracks_fts WHERE track_id IN (SELECT id FROM tracks WHERE album_id = ?1)",
-            params![album_id],
+            "DELETE FROM tracks_fts WHERE track_id IN (
+                SELECT id FROM tracks WHERE album_id = ?1 AND (saved_individually = 0 OR available = 0))",
+            [album_id],
         )?;
         tx.execute(
-            "DELETE FROM albums_fts WHERE album_id = ?1",
-            params![album_id],
+            "DELETE FROM tracks WHERE album_id = ?1 AND (saved_individually = 0 OR available = 0)",
+            [album_id],
         )?;
-        let n = tx.execute("DELETE FROM albums WHERE id = ?1", params![album_id])?;
-        if n == 0 {
-            return Err(LibraryError::NotFound);
+        let retained = tx.execute(
+            "UPDATE albums SET is_partial = 1 WHERE id = ?1 AND EXISTS (
+                SELECT 1 FROM tracks WHERE album_id = ?1)",
+            [album_id],
+        )?;
+        if retained > 0 {
+            refresh_album_aggregates_tx(&tx, album_id)?;
+        } else {
+            tx.execute("DELETE FROM albums_fts WHERE album_id = ?1", [album_id])?;
+            if tx.execute("DELETE FROM albums WHERE id = ?1", [album_id])? == 0 {
+                return Err(LibraryError::NotFound);
+            }
         }
         recompute_versions_tx(&tx)?;
         tx.commit()?;
@@ -214,27 +235,34 @@ impl LibraryStore {
             return Err(LibraryError::NotFound);
         };
 
-        tx.execute(
-            "DELETE FROM tracks_fts WHERE track_id = ?1",
-            params![track_id],
+        // Removing a track favorite from a full remote album changes only its provenance.
+        let retained = tx.execute(
+            "UPDATE tracks SET saved_individually = 0 WHERE id = ?1 AND album_id IN (
+                SELECT id FROM albums WHERE id = ?2 AND source_type = 'remote' AND is_partial = 0 AND available = 1)",
+            params![track_id, album_id],
         )?;
-        tx.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
-
-        let remaining: i32 = tx.query_row(
-            "SELECT COUNT(*) FROM tracks WHERE album_id = ?1",
-            params![album_id],
-            |r| r.get(0),
-        )?;
-        if remaining == 0 {
+        if retained == 0 {
             tx.execute(
-                "DELETE FROM albums_fts WHERE album_id = ?1",
-                params![album_id],
+                "DELETE FROM tracks_fts WHERE track_id = ?1",
+                params![track_id],
             )?;
-            tx.execute("DELETE FROM albums WHERE id = ?1", params![album_id])?;
-        } else {
-            refresh_album_aggregates_tx(&tx, &album_id)?;
-        }
+            tx.execute("DELETE FROM tracks WHERE id = ?1", params![track_id])?;
 
+            let remaining: i32 = tx.query_row(
+                "SELECT COUNT(*) FROM tracks WHERE album_id = ?1 AND available = 1",
+                params![album_id],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                tx.execute(
+                    "DELETE FROM albums_fts WHERE album_id = ?1",
+                    params![album_id],
+                )?;
+                tx.execute("DELETE FROM albums WHERE id = ?1", params![album_id])?;
+            } else {
+                refresh_album_aggregates_tx(&tx, &album_id)?;
+            }
+        }
         recompute_versions_tx(&tx)?;
         tx.commit()?;
         inner.generation += 1;
@@ -247,15 +275,24 @@ impl LibraryStore {
         let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
         let tx = conn.transaction()?;
         let av = if available { 1 } else { 0 };
-        tx.execute(
-            "UPDATE albums SET available = ?1 WHERE provider = ?2",
+        let albums = tx.execute(
+            "UPDATE albums SET available = ?1 WHERE provider = ?2 AND available != ?1 AND (?1 = 0 OR missing_since = 0)",
             params![av, provider],
         )?;
-        tx.execute(
-            "UPDATE tracks SET available = ?1 WHERE provider = ?2",
+        let tracks = tx.execute(
+            "UPDATE tracks SET available = ?1 WHERE provider = ?2 AND available != ?1 AND (?1 = 0 OR missing_since = 0)",
             params![av, provider],
         )?;
-        recompute_versions_tx(&tx)?;
+        if !available {
+            tx.execute(
+                "DELETE FROM provider_state WHERE provider = ?1",
+                params![provider],
+            )?;
+        }
+        if albums + tracks > 0 {
+            rebuild_provider_fts(&tx, provider)?;
+            recompute_versions_tx(&tx)?;
+        }
         tx.commit()?;
         inner.generation += 1;
         inner.catalog_generation += 1;
@@ -284,8 +321,13 @@ fn reconcile_missing_rows(
         }
     }
     let del_sql = format!("DELETE FROM {table} WHERE id = ?1");
+    let clear_favorite = if table == "tracks" {
+        ", saved_individually = 0"
+    } else {
+        ""
+    };
     let soft_sql = format!(
-        "UPDATE {table} SET available = 0, missing_since = ?1, updated_at = ?1 WHERE id = ?2"
+        "UPDATE {table} SET available = 0, missing_since = ?1, updated_at = ?1{clear_favorite} WHERE id = ?2"
     );
     for (id, missing_since) in existing {
         if seen.contains(&id) {
@@ -441,7 +483,7 @@ const UPSERT_TRACK_SQL: &str = "INSERT INTO tracks(
             file_path, file_mtime_ns, folder_art, has_embed_art, qobuz_track_id,
             available, missing_since, added_at, updated_at,
             isrc, mb_recording_id, mb_artist_id, qobuz_artist_id, qobuz_genre_id, qobuz_label_id,
-            replaygain_gain, replaygain_peak, composer, performers
+            replaygain_gain, replaygain_peak, composer, performers, saved_individually
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
@@ -449,9 +491,10 @@ const UPSERT_TRACK_SQL: &str = "INSERT INTO tracks(
             ?25, ?26, ?27, ?28, ?29,
             ?30, 0, ?31, ?32,
             ?33, ?34, ?35, ?36, ?37, ?38,
-            ?39, ?40, ?41, ?42
+            ?39, ?40, ?41, ?42, ?43
         )
         ON CONFLICT(id) DO UPDATE SET
+            saved_individually = excluded.saved_individually OR (?44 AND tracks.available AND tracks.saved_individually),
             album_id = excluded.album_id,
             source_type = excluded.source_type,
             provider = excluded.provider,
@@ -500,6 +543,7 @@ fn upsert_track_row(
     provider: &str,
     source_type: &str,
     now: i64,
+    preserve_favorites: bool,
 ) -> Result<()> {
     let added = t.added_at.map(|dt| dt.timestamp()).unwrap_or(now);
     let s_title = sort_key(&t.title);
@@ -562,6 +606,8 @@ fn upsert_track_row(
             t.replaygain_peak,
             t.composer,
             t.performers,
+            t.saved_individually,
+            preserve_favorites,
         ],
     )?;
     Ok(())

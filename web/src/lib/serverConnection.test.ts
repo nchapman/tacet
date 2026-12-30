@@ -27,14 +27,14 @@ describe("React server selection", () => {
   });
 
   it("probes the chosen server and resolves subsequent media against the same address", async () => {
-    const fetch = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 1 }));
+    const fetch = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 2 }));
     vi.stubGlobal("fetch", fetch);
     const { client } = await connectToServer("http://nas.local:4320/", new AbortController().signal);
-    expect(fetch.mock.calls[0][0]).toBe("http://nas.local:4320/api/v1/info");
+    expect(fetch.mock.calls[0][0]).toBe("http://nas.local:4320/api/v2/info");
     expect(client.resolveUrl("/media/art/cover")).toBe("http://nas.local:4320/media/art/cover");
   });
 
-  it.each([{ name: "other", apiVersion: 1 }, { name: "tacet", apiVersion: 2 }])("rejects unrelated or incompatible endpoints", async (info) => {
+  it.each([{ name: "other", apiVersion: 2 }, { name: "tacet", apiVersion: 1 }])("rejects unrelated or incompatible endpoints", async (info) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(info)));
     await expect(connectToServer("http://nas", new AbortController().signal)).rejects.toThrow("compatible Tacet server");
   });
@@ -83,7 +83,7 @@ describe("React server selection", () => {
     const fetchLocalOk = vi.fn().mockResolvedValue(
       Response.json({
         name: "tacet",
-        apiVersion: 1,
+        apiVersion: 2,
         serverId: "srv-home",
         tailscaleUrl: "http://kamek.tail94dbe.ts.net:4320",
       }),
@@ -100,7 +100,7 @@ describe("React server selection", () => {
       .mockResolvedValueOnce(
         Response.json({
           name: "tacet",
-          apiVersion: 1,
+          apiVersion: 2,
           serverId: "srv-office",
           tailscaleUrl: "http://office.tail94dbe.ts.net:4320",
         }),
@@ -108,7 +108,7 @@ describe("React server selection", () => {
       .mockResolvedValueOnce(
         Response.json({
           name: "tacet",
-          apiVersion: 1,
+          apiVersion: 2,
           serverId: "srv-home",
           tailscaleUrl: "http://kamek.tail94dbe.ts.net:4320",
         }),
@@ -124,7 +124,7 @@ describe("React server selection", () => {
       .mockResolvedValueOnce(
         Response.json({
           name: "tacet",
-          apiVersion: 1,
+          apiVersion: 2,
           serverId: "srv-office",
           tailscaleUrl: "http://office.tail94dbe.ts.net:4320",
         }),
@@ -138,8 +138,8 @@ describe("React server selection", () => {
     // Different Tacet server on office LAN with no tailscaleUrl -> cross-check serverId rejects office LAN
     const fetchDifferentId = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1, serverId: "srv-office" }))
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1, serverId: "srv-home" }));
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, serverId: "srv-office" }))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2, serverId: "srv-home" }));
     vi.stubGlobal("fetch", fetchDifferentId);
     expect(
       await probeReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
@@ -161,7 +161,7 @@ describe("React server selection", () => {
     const fetchFallback = vi
       .fn()
       .mockRejectedValueOnce(new Error("timeout"))
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1 }));
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2 }));
     vi.stubGlobal("fetch", fetchFallback);
     expect(
       await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),
@@ -171,8 +171,8 @@ describe("React server selection", () => {
     // Primary returns an unrelated service on a different LAN -> falls back to Tailscale
     const fetchForeignLan = vi
       .fn()
-      .mockResolvedValueOnce(Response.json({ name: "other-app", apiVersion: 1 }))
-      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 1 }));
+      .mockResolvedValueOnce(Response.json({ name: "other-app", apiVersion: 2 }))
+      .mockResolvedValueOnce(Response.json({ name: "tacet", apiVersion: 2 }));
     vi.stubGlobal("fetch", fetchForeignLan);
     expect(
       await resolveReachableServer("http://192.168.1.42:4320", "http://kamek.tail94dbe.ts.net:4320"),

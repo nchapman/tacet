@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
@@ -59,6 +59,15 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg, false)
     }
 
+    pub(super) fn zone_private() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "ZONE_PRIVATE",
+            "private zone control requires the host machine or a matching player token",
+            false,
+        )
+    }
+
     pub fn internal(code: impl Into<String>, msg: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, code, msg, true)
     }
@@ -76,6 +85,35 @@ impl IntoResponse for ApiError {
         };
         (self.status, Json(env)).into_response()
     }
+}
+
+/// Axum's extractors and method router can reject a request before a handler
+/// returns an ApiError. Don't echo arbitrary rejection text (or request data).
+pub(super) fn normalize_error(mut response: Response) -> Response {
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error())
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v == "application/json")
+    {
+        return response;
+    }
+    let code = match status {
+        StatusCode::NOT_FOUND => "NOT_FOUND",
+        StatusCode::METHOD_NOT_ALLOWED => "METHOD_NOT_ALLOWED",
+        StatusCode::PAYLOAD_TOO_LARGE => "PAYLOAD_TOO_LARGE",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "UNSUPPORTED_MEDIA_TYPE",
+        _ if status.is_server_error() => "INTERNAL_ERROR",
+        _ => "INVALID_REQUEST",
+    };
+    let message = status.canonical_reason().unwrap_or("request failed");
+    let error = ApiError::new(status, code, message, status.is_server_error()).into_response();
+    // Keep Allow, challenges and any other protocol headers, not the old body's length.
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response.headers_mut().extend(error.headers().clone());
+    *response.body_mut() = error.into_body();
+    response
 }
 
 impl From<QueueError> for ApiError {
@@ -96,6 +134,13 @@ impl From<QueueError> for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "CAPABILITY_UNSUPPORTED",
                 m,
+                false,
+            ),
+            QueueError::PlaybackBlocked => PlayerError::PlaybackBlocked.into(),
+            QueueError::QueueAppliedPlaybackFailed(_) => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "QUEUE_APPLIED_PLAYBACK_FAILED",
+                e.to_string(),
                 false,
             ),
             QueueError::Renderer(m) => {

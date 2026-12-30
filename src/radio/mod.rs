@@ -317,6 +317,7 @@ mod tests {
                 title: title.into(),
                 artist: artist.into(),
                 album_artist: artist.into(),
+                qobuz_artist_id: if artist == "Miles Davis" { 77 } else { 0 },
                 album: album_title.into(),
                 genre: genre.into(),
                 year,
@@ -330,6 +331,25 @@ mod tests {
         }
 
         cat
+    }
+
+    #[tokio::test]
+    async fn offline_artist_seed_resolves_catalog_qobuz_ids() {
+        let cat = seed_local_library();
+        for (id, scope) in [("qobuz:77", RadioScope::Local), ("77", RadioScope::All)] {
+            let seed = RadioSeed::Artist { id: id.into() };
+            let resolved = resolve_seed(&seed, scope, &cat, None).await.unwrap();
+            assert_eq!(resolved.label, "Miles Davis");
+            assert_eq!(resolved.qobuz_artist_id, 77);
+            assert_eq!(resolved.seed_tracks[0].id, "local:t1");
+        }
+        for id in ["qobuz:999", "999"] {
+            let unknown = RadioSeed::Artist { id: id.into() };
+            assert!(matches!(
+                resolve_seed(&unknown, RadioScope::Local, &cat, None).await,
+                Err(RadioError::SeedNotFound(_))
+            ));
+        }
     }
 
     #[tokio::test]

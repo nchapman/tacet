@@ -20,7 +20,7 @@ use super::errors::{ApiError, ApiResult, parse_strict_json};
 struct RadioBody {
     kind: String,
     id: String,
-    #[serde(default)]
+    #[serde(default = "default_radio_limit")]
     limit: usize,
     #[serde(default)]
     scope: RadioScope,
@@ -48,8 +48,18 @@ pub struct StartRadioResponse {
     pub station: StationSummary,
 }
 
+fn default_radio_limit() -> usize {
+    crate::radio::DEFAULT_RADIO_LIMIT
+}
+
 fn parse_radio_request(body: Bytes) -> ApiResult<RadioRequest> {
     let req: RadioBody = parse_strict_json(&body)?;
+    if !(1..=crate::radio::MAX_RADIO_LIMIT).contains(&req.limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit must be between 1 and {}",
+            crate::radio::MAX_RADIO_LIMIT
+        )));
+    }
     let id = req.id.trim().to_string();
     if id.is_empty() {
         return Err(ApiError::bad_request("radio seed id is required"));

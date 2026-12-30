@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use crate::library::{Catalog, SOURCE_LOCAL, Track, TrackFilter};
 use crate::qobuz::Client as QobuzClient;
 use crate::radio::rank::source_base_weight;
+use crate::radio::seed::{local_artist_name, parse_qobuz_numeric_id};
 use crate::radio::types::{Candidate, CandidateSource, RadioScope};
 
 pub const MAX_SHELF_SEEDS: usize = 24;
@@ -37,15 +38,6 @@ fn dedup_trimmed(ids: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-fn parse_qobuz_artist_id(raw: &str) -> Option<i64> {
-    raw.strip_prefix("qobuz:")
-        .unwrap_or(raw)
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|&id| id > 0)
 }
 
 fn push_tracks_as_candidates(
@@ -166,13 +158,7 @@ pub async fn candidates_from_shelf_artists(
     // Always gather local tracks for shelf artists so local-only and offline radio work
     // immediately — including Qobuz artist IDs that map to an artist in the local catalog.
     for (idx, raw) in ids.iter().enumerate() {
-        let local_name = match parse_qobuz_artist_id(raw) {
-            Some(qid) => catalog
-                .artist_name_by_qobuz_id(qid)
-                .or_else(|| (!raw.starts_with("qobuz:")).then(|| raw.clone())),
-            None => Some(raw.clone()),
-        };
-        if let Some(name) = local_name
+        if let Some(name) = local_artist_name(catalog, raw, parse_qobuz_numeric_id(raw))
             && let Ok((tracks, _)) = catalog.query_tracks(&TrackFilter {
                 artist: name,
                 limit: ARTIST_TRACKS_PER_SEED,
@@ -193,7 +179,7 @@ pub async fn candidates_from_shelf_artists(
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return (idx, String::new(), Vec::new());
                 };
-                let res = if let Some(qid) = parse_qobuz_artist_id(&raw) {
+                let res = if let Some(qid) = parse_qobuz_numeric_id(&raw) {
                     q.get_artist(qid, ARTIST_TRACKS_PER_SEED).await
                 } else {
                     q.get_artist_by_name(&raw, ARTIST_TRACKS_PER_SEED).await

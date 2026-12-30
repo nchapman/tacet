@@ -31,14 +31,25 @@ impl LibraryStore {
     }
 
     pub fn set_pref(&self, key: &str, value: &str) -> Result<()> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        self.set_prefs(&[(key, value)])
+    }
+
+    pub(crate) fn set_prefs(&self, prefs: &[(&str, &str)]) -> Result<()> {
+        if prefs.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
-        conn.execute(
-            "INSERT INTO app_prefs(key, value, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![key, value, now],
-        )?;
+        for &(key, value) in prefs {
+            tx.execute(
+                "INSERT INTO app_prefs(key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -928,8 +928,8 @@ describe("useTacet (hook)", () => {
     const personalized = [
       queryKeys.dailyPicks(8),
       queryKeys.dailyPicks(20),
-      queryKeys.recentReleases("/api/v1/releases/for-you?limit=12"),
-      queryKeys.popularReleases("/api/v1/releases/popular?limit=12"),
+      queryKeys.recentReleases("/api/v2/releases/for-you?limit=12"),
+      queryKeys.popularReleases("/api/v2/releases/popular?limit=12"),
       queryKeys.mixes.list(),
     ];
     const unrelated = queryKeys.library.history(10);

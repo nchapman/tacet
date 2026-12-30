@@ -45,7 +45,7 @@ Uniform rerank via `tacet-rec` (`score_table_rows`) + whole-library `TasteProfil
 
 - `src/recommend/profile.rs` builds a multi-interest `TasteProfile` (spherical k-means clusters) from the entire unified library — local albums + synced Qobuz favorites, deduplicated to primary versions (`group_versions: true` / `is_primary = 1`).
 - Cached per `(catalog_generation, model_version)` (including empty/unmapped outcomes), automatically invalidating when library ingestion, Qobuz sync, or album enrichment updates metadata.
-- **Home Discover (`GET /api/v1/discover`)**: Reranks Qobuz editorial shelves in place with `rerank_albums_by_profile` at **zero extra Qobuz HTTP calls**.
+- **Home Discover (`GET /api/v2/discover`)**: Reranks Qobuz editorial shelves in place with `rerank_albums_by_profile` at **zero extra Qobuz HTTP calls**.
 
 ## 4. Radio (`src/radio/`)
 
@@ -70,11 +70,11 @@ Uniform rerank via `tacet-rec` (`score_table_rows`) + whole-library `TasteProfil
 ## 6. API & UI Surfaces
 
 ### Endpoints
-- `GET /api/v1/recommendations/status` — model/download/profile status (also pushed over SSE `recommendations.status` and included in initial snapshot).
-- `PUT /api/v1/recommendations/config` — enable/disable and switch bundle variant (`mini` / `lite` / `full`).
-- `GET /api/v1/albums/{id}/similar?mode=...` — unified Similar Albums (`personalized`, `smart`, `qobuz`).
-- `GET /api/v1/artists/similar?name=...&qobuzId=...&mode=...` — unified Similar Artists.
-- `GET /api/v1/tracks/{id}/similar?mode=...` — unified Similar Tracks (Queue → Suggested).
+- `GET /api/v2/recommendations/status` — model/download/profile status (also pushed over SSE `recommendations.status` and included in initial snapshot).
+- `PUT /api/v2/recommendations/config` — enable/disable and switch bundle variant (`mini` / `lite` / `full`).
+- `GET /api/v2/albums/{id}/similar?mode=...` — unified Similar Albums (`personalized`, `smart`, `qobuz`).
+- `GET /api/v2/artists/similar?name=...&qobuzId=...&mode=...` — unified Similar Artists.
+- `GET /api/v2/tracks/{id}/similar?mode=...` — unified Similar Tracks (Queue → Suggested).
 
 ### UI
 - **Settings → Recommendations** (`RecommendationsSettingsSection.tsx`): enable toggle in the card header, the taste profile as the body (one weighted row per discovered interest), a transient activity strip (`SettingsActivityStrip.tsx`), and a debug-gated model-size selector.

@@ -154,7 +154,7 @@ impl Record {
             artwork_colors: release::artwork_colors(row),
             artwork_url: text(&row["artwork"])
                 .and_then(release::artwork_name)
-                .map(|name| format!("/api/v1/radio/artwork/{name}")),
+                .map(|name| format!("/api/v2/radio/artwork/{name}")),
             aliases,
         };
         Self::new(station, pin, (0, 0))

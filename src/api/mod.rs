@@ -32,8 +32,8 @@ use crate::cache::Cache;
 use crate::dailypicks::DailyPicksService;
 use crate::groups::GroupManager;
 use crate::library::{
-    AutoScanConfig, AutoScanner, Catalog, PREF_LIBRARY_SCAN_INTERVAL_MIN,
-    PREF_LIBRARY_WATCH_ENABLED, PREF_QOBUZ_MAX_QUALITY, PREF_STREAM_MODE,
+    AutoScanner, Catalog, PREF_LIBRARY_SCAN_INTERVAL_MIN, PREF_LIBRARY_WATCH_ENABLED,
+    PREF_QOBUZ_MAX_QUALITY, PREF_STREAM_MODE,
 };
 use crate::media::{MediaHandler, detect_transcoder};
 use crate::mixes::MixService;
@@ -90,6 +90,7 @@ pub struct AppState {
     pub public_url: RwLock<String>,
     pub shutdown: CancellationToken,
     pub oauth_state: Mutex<HashMap<String, Instant>>,
+    settings_write_lock: Mutex<()>,
     pub qobuz_playlist_lock: tokio::sync::Mutex<()>,
     /// Last remote playlist fetch time, used to throttle on-demand sync requests.
     pub last_playlist_sync: Mutex<Option<Instant>>,
@@ -159,6 +160,7 @@ impl AppState {
             public_url: RwLock::new(String::new()),
             shutdown: CancellationToken::new(),
             oauth_state: Mutex::new(HashMap::new()),
+            settings_write_lock: Mutex::new(()),
             qobuz_playlist_lock: tokio::sync::Mutex::new(()),
             last_playlist_sync: Mutex::new(None),
         })
@@ -374,52 +376,48 @@ impl AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .route("/api/health", get(health))
-        .route("/api/v1/info", get(info))
-        .route("/api/v1/home", get(handlers_home::home))
-        .route("/api/v1/openapi.yaml", get(openapi_yaml))
-        .route("/api/v1/settings", get(get_settings).patch(patch_settings))
+        .route("/api/v2/info", get(info))
+        .route("/api/v2/home", get(handlers_home::home))
+        .route("/api/v2/openapi.yaml", get(openapi_yaml))
+        .route("/api/v2/settings", get(get_settings).patch(patch_settings))
         .route(
-            "/api/v1/devices/hidden",
+            "/api/v2/devices/hidden",
             get(handlers_zones::list_hidden_devices),
         )
-        .route("/api/v1/devices/{id}", patch(handlers_zones::update_device))
-        .route("/api/v1/events", get(handlers_zones::events_sse))
-        .route("/api/v1/radio/home", get(radio_catalog::discovery::home))
+        .route("/api/v2/devices/{id}", patch(handlers_zones::update_device))
+        .route("/api/v2/events", get(handlers_zones::events_sse))
+        .route("/api/v2/radio/home", get(radio_catalog::discovery::home))
         .route(
-            "/api/v1/radio/stations",
+            "/api/v2/radio/stations",
             get(radio_catalog::discovery::list),
         )
         .route(
-            "/api/v1/radio/stations/{id}",
+            "/api/v2/radio/stations/{id}",
             get(radio_catalog::discovery::detail),
         )
-        .route("/api/v1/radio/nearby", get(radio_catalog::nearby::get))
+        .route("/api/v2/radio/nearby", get(radio_catalog::nearby::get))
         .route(
-            "/api/v1/radio/artwork/{name}",
+            "/api/v2/radio/artwork/{name}",
             get(radio_catalog::get_artwork),
         )
         .route(
-            "/api/v1/radio/directory",
+            "/api/v2/radio/directory",
             get(radio_catalog::directory::get),
         )
-        .route("/api/v1/radio/library", get(radio_catalog::library::get))
+        .route("/api/v2/radio/library", get(radio_catalog::library::get))
         .route(
-            "/api/v1/radio/favorites/{stationId}",
+            "/api/v2/radio/favorites/{stationId}",
             put(radio_catalog::library::save).delete(radio_catalog::library::remove),
         )
         .route(
-            "/api/v1/radio/streams/{trace}",
+            "/api/v2/radio/streams/{trace}",
             get(radio_catalog::get_stream),
         )
         .merge(zone_and_player_routes(Arc::clone(&state)))
         .merge(library_routes())
         .merge(playlist_routes())
         .merge(qobuz_and_discover_routes())
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            cors_and_csrf_middleware,
-        ));
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
 
     Router::new()
         .merge(api_router)
@@ -436,6 +434,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/upnp/event/{token}", any(upnp_gena_notify))
         // Embedded React SPA fallback
         .fallback(serve_spa)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            cors_and_csrf_middleware,
+        ))
         .with_state(state)
 }
 
@@ -456,17 +458,17 @@ fn zone_and_player_routes(st: Arc<AppState>) -> Router<Arc<AppState>> {
 fn group_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/api/v1/groups",
+            "/api/v2/groups",
             get(handlers_groups::list_groups).post(handlers_groups::create_group),
         )
         .route(
-            "/api/v1/groups/{id}",
+            "/api/v2/groups/{id}",
             get(handlers_groups::get_group)
                 .patch(handlers_groups::patch_group)
                 .delete(handlers_groups::delete_group),
         )
         .route(
-            "/api/v1/groups/{id}/relink",
+            "/api/v2/groups/{id}/relink",
             post(handlers_groups::relink_group),
         )
 }
@@ -474,93 +476,93 @@ fn group_routes() -> Router<Arc<AppState>> {
 /// Zone discovery, queue editing, transport, and per-device settings routes.
 fn zone_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/v1/zones", get(handlers_zones::list_zones))
+        .route("/api/v2/zones", get(handlers_zones::list_zones))
         .route(
-            "/api/v1/zones/connect",
+            "/api/v2/zones/connect",
             get(handlers_zones::list_saved_renderers)
                 .post(handlers_zones::connect_zone)
                 .delete(handlers_zones::forget_saved_renderer),
         )
         .route(
-            "/api/v1/zones/discover",
+            "/api/v2/zones/discover",
             post(handlers_zones::discover_zones),
         )
         .route(
-            "/api/v1/zones/{zoneId}",
+            "/api/v2/zones/{zoneId}",
             get(handlers_zones::get_zone).delete(handlers_zones::delete_zone),
         )
         .route(
-            "/api/v1/zones/{zoneId}/external-art",
+            "/api/v2/zones/{zoneId}/external-art",
             get(handlers_zones::get_external_art),
         )
         .route(
-            "/api/v1/zones/{zoneId}/queue",
+            "/api/v2/zones/{zoneId}/queue",
             put(handlers_zones::replace_queue).delete(handlers_zones::clear_queue),
         )
         .route(
-            "/api/v1/zones/{zoneId}/radio",
+            "/api/v2/zones/{zoneId}/radio",
             post(handlers_radio::start_zone_radio),
         )
-        .route("/api/v1/radio/preview", post(handlers_radio::preview_radio))
+        .route("/api/v2/radio/preview", post(handlers_radio::preview_radio))
         .route(
-            "/api/v1/zones/{zoneId}/queue/items",
+            "/api/v2/zones/{zoneId}/queue/items",
             post(handlers_zones::add_queue_items),
         )
         .route(
-            "/api/v1/zones/{zoneId}/queue/jump",
+            "/api/v2/zones/{zoneId}/queue/jump",
             post(handlers_zones::jump_queue),
         )
         .route(
-            "/api/v1/zones/{zoneId}/queue/items/{itemId}",
+            "/api/v2/zones/{zoneId}/queue/items/{itemId}",
             delete(handlers_zones::remove_queue_item),
         )
         .route(
-            "/api/v1/zones/{zoneId}/queue/items/{itemId}/move",
+            "/api/v2/zones/{zoneId}/queue/items/{itemId}/move",
             post(handlers_zones::move_queue_item),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transport/play",
+            "/api/v2/zones/{zoneId}/transport/play",
             post(handlers_zones::transport_play),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transport/pause",
+            "/api/v2/zones/{zoneId}/transport/pause",
             post(handlers_zones::transport_pause),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transport/stop",
+            "/api/v2/zones/{zoneId}/transport/stop",
             post(handlers_zones::transport_stop),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transport/next",
+            "/api/v2/zones/{zoneId}/transport/next",
             post(handlers_zones::transport_next),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transport/prev",
+            "/api/v2/zones/{zoneId}/transport/prev",
             post(handlers_zones::transport_prev),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transport/seek",
+            "/api/v2/zones/{zoneId}/transport/seek",
             post(handlers_zones::transport_seek),
         )
         .route(
-            "/api/v1/zones/{zoneId}/transfer",
+            "/api/v2/zones/{zoneId}/transfer",
             post(handlers_zones::transfer_zone),
         )
         .route(
-            "/api/v1/zones/{zoneId}/volume",
+            "/api/v2/zones/{zoneId}/volume",
             put(handlers_zones::set_volume),
         )
-        .route("/api/v1/zones/{zoneId}/mute", put(handlers_zones::set_mute))
+        .route("/api/v2/zones/{zoneId}/mute", put(handlers_zones::set_mute))
         .route(
-            "/api/v1/zones/{zoneId}/quality",
+            "/api/v2/zones/{zoneId}/quality",
             put(handlers_zones::set_zone_quality),
         )
         .route(
-            "/api/v1/zones/{zoneId}/shuffle",
+            "/api/v2/zones/{zoneId}/shuffle",
             put(handlers_zones::set_zone_shuffle),
         )
         .route(
-            "/api/v1/zones/{zoneId}/repeat",
+            "/api/v2/zones/{zoneId}/repeat",
             put(handlers_zones::set_zone_repeat),
         )
 }
@@ -568,17 +570,17 @@ fn zone_routes() -> Router<Arc<AppState>> {
 /// Browser-player registration and state/command routes.
 fn player_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/v1/players", post(handlers_zones::register_player))
+        .route("/api/v2/players", post(handlers_zones::register_player))
         .route(
-            "/api/v1/players/{zoneId}",
+            "/api/v2/players/{zoneId}",
             patch(handlers_zones::update_player).delete(handlers_zones::unregister_player),
         )
         .route(
-            "/api/v1/players/{zoneId}/commands",
+            "/api/v2/players/{zoneId}/commands",
             get(handlers_zones::player_commands_sse),
         )
         .route(
-            "/api/v1/players/{zoneId}/state",
+            "/api/v2/players/{zoneId}/state",
             post(handlers_zones::player_state),
         )
 }
@@ -586,93 +588,93 @@ fn player_routes() -> Router<Arc<AppState>> {
 fn library_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/api/v1/library/status",
+            "/api/v2/library/status",
             get(handlers_library::library_status),
         )
         .route(
-            "/api/v1/library/albums",
+            "/api/v2/library/albums",
             get(handlers_library::library_albums),
         )
         .route(
-            "/api/v1/library/albums/{id}",
+            "/api/v2/library/albums/{id}",
             get(handlers_library::library_album),
         )
         .route(
-            "/api/v1/library/albums/{id}/primary",
+            "/api/v2/library/albums/{id}/primary",
             post(handlers_library::set_primary_version),
         )
         .route(
-            "/api/v1/library/albums/{id}/version-group",
+            "/api/v2/library/albums/{id}/version-group",
             delete(handlers_library::ungroup_version),
         )
         .route(
-            "/api/v1/library/versions/group",
+            "/api/v2/library/versions/group",
             post(handlers_library::group_versions),
         )
         .route(
-            "/api/v1/library/tracks",
+            "/api/v2/library/tracks",
             get(handlers_library::library_tracks),
         )
         .route(
-            "/api/v1/library/artists",
+            "/api/v2/library/artists",
             get(handlers_library::library_artists),
         )
         .route(
-            "/api/v1/library/genres",
+            "/api/v2/library/genres",
             get(handlers_library::library_genres),
         )
         .route(
-            "/api/v1/library/heavy-rotation",
+            "/api/v2/library/heavy-rotation",
             get(handlers_library::heavy_rotation),
         )
-        .route("/api/v1/daily-picks", get(handlers_library::daily_picks))
-        .route("/api/v1/mixes", get(handlers_library::list_mixes))
-        .route("/api/v1/mixes/{id}", get(handlers_library::mix_detail))
+        .route("/api/v2/daily-picks", get(handlers_library::daily_picks))
+        .route("/api/v2/mixes", get(handlers_library::list_mixes))
+        .route("/api/v2/mixes/{id}", get(handlers_library::mix_detail))
         .route(
-            "/api/v1/releases/for-you",
+            "/api/v2/releases/for-you",
             get(handlers_library::recent_releases),
         )
         .route(
-            "/api/v1/releases/popular",
+            "/api/v2/releases/popular",
             get(handlers_library::popular_releases),
         )
         .route(
-            "/api/v1/library/recently-played",
+            "/api/v2/library/recently-played",
             get(handlers_library::recently_played),
         )
         .route(
-            "/api/v1/library/history",
+            "/api/v2/library/history",
             get(handlers_library::library_history),
         )
         .route(
-            "/api/v1/library/stats",
+            "/api/v2/library/stats",
             get(handlers_library::library_stats),
         )
-        .route("/api/v1/search", get(handlers_search::search))
+        .route("/api/v2/search", get(handlers_search::search))
         .route(
-            "/api/v1/library/search",
+            "/api/v2/library/search",
             get(handlers_library::library_search),
         )
         .route(
-            "/api/v1/library/rescan",
+            "/api/v2/library/rescan",
             post(handlers_library::library_rescan),
         )
-        .route("/api/v1/library/sync", post(handlers_library::library_sync))
+        .route("/api/v2/library/sync", post(handlers_library::library_sync))
         .merge(intelligence_routes())
         .route(
-            "/api/v1/library/remote/albums",
+            "/api/v2/library/remote/albums",
             post(handlers_library::add_remote_album),
         )
         .route(
-            "/api/v1/library/remote/albums/{id}",
+            "/api/v2/library/remote/albums/{id}",
             delete(handlers_library::remove_remote_album),
         )
         .route(
-            "/api/v1/library/remote/tracks",
+            "/api/v2/library/remote/tracks",
             post(handlers_library::add_remote_track),
         )
         .route(
-            "/api/v1/library/remote/tracks/{id}",
+            "/api/v2/library/remote/tracks/{id}",
             delete(handlers_library::remove_remote_track),
         )
 }
@@ -680,11 +682,11 @@ fn library_routes() -> Router<Arc<AppState>> {
 fn intelligence_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/api/v1/library/enrichment",
+            "/api/v2/library/enrichment",
             get(handlers_library::library_enrichment_status),
         )
         .route(
-            "/api/v1/library/enrichment/run",
+            "/api/v2/library/enrichment/run",
             post(handlers_library::library_enrichment_run),
         )
 }
@@ -692,102 +694,102 @@ fn intelligence_routes() -> Router<Arc<AppState>> {
 fn playlist_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/api/v1/playlists",
+            "/api/v2/playlists",
             get(handlers_playlists::list_playlists).post(handlers_playlists::create_playlist),
         )
         .route(
-            "/api/v1/playlists/sync",
+            "/api/v2/playlists/sync",
             post(handlers_playlists::sync_playlists),
         )
         .route(
-            "/api/v1/playlists/import-qobuz",
+            "/api/v2/playlists/import-qobuz",
             post(handlers_playlists::import_qobuz_playlist),
         )
         .route(
-            "/api/v1/playlists/{playlistId}",
+            "/api/v2/playlists/{playlistId}",
             get(handlers_playlists::get_playlist)
                 .patch(handlers_playlists::update_playlist)
                 .delete(handlers_playlists::delete_playlist),
         )
         .route(
-            "/api/v1/playlists/{playlistId}/suggestions",
+            "/api/v2/playlists/{playlistId}/suggestions",
             get(handlers_playlists::playlist_suggestions),
         )
         .route(
-            "/api/v1/playlists/{playlistId}/copy",
+            "/api/v2/playlists/{playlistId}/copy",
             post(handlers_playlists::copy_playlist),
         )
         .route(
-            "/api/v1/playlists/{playlistId}/tracks",
+            "/api/v2/playlists/{playlistId}/tracks",
             post(handlers_playlists::add_playlist_tracks),
         )
         .route(
-            "/api/v1/playlists/{playlistId}/tracks/{itemId}",
+            "/api/v2/playlists/{playlistId}/tracks/{itemId}",
             delete(handlers_playlists::remove_playlist_track),
         )
         .route(
-            "/api/v1/playlists/{playlistId}/tracks/{itemId}/move",
+            "/api/v2/playlists/{playlistId}/tracks/{itemId}/move",
             post(handlers_playlists::move_playlist_track),
         )
 }
 
 fn qobuz_and_discover_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/v1/qobuz/status", get(handlers_library::qobuz_status))
+        .route("/api/v2/qobuz/status", get(handlers_library::qobuz_status))
         .route(
-            "/api/v1/qobuz/oauth/start",
+            "/api/v2/qobuz/oauth/start",
             get(handlers_library::qobuz_oauth_start),
         )
         .route(
-            "/api/v1/qobuz/oauth/callback",
+            "/api/v2/qobuz/oauth/callback",
             get(handlers_library::qobuz_oauth_callback),
         )
-        .route("/api/v1/qobuz/login", post(handlers_library::qobuz_login))
+        .route("/api/v2/qobuz/login", post(handlers_library::qobuz_login))
         .route(
-            "/api/v1/qobuz/session",
+            "/api/v2/qobuz/session",
             delete(handlers_library::qobuz_logout),
         )
-        .route("/api/v1/qobuz/search", get(handlers_library::qobuz_search))
+        .route("/api/v2/qobuz/search", get(handlers_library::qobuz_search))
         .route(
-            "/api/v1/qobuz/playlists/{id}",
+            "/api/v2/qobuz/playlists/{id}",
             get(handlers_playlists::qobuz_playlist_detail),
         )
-        .route("/api/v1/qobuz/artist", get(handlers_library::qobuz_artist))
+        .route("/api/v2/qobuz/artist", get(handlers_library::qobuz_artist))
         .route(
-            "/api/v1/qobuz/albums/{id}",
+            "/api/v2/qobuz/albums/{id}",
             get(handlers_library::qobuz_album),
         )
-        .route("/api/v1/discover", get(handlers_library::discover_feed))
+        .route("/api/v2/discover", get(handlers_library::discover_feed))
         .route(
-            "/api/v1/discover/shelves/{slug}",
+            "/api/v2/discover/shelves/{slug}",
             get(handlers_library::discover_shelf),
         )
         .route(
-            "/api/v1/albums/{id}/similar",
+            "/api/v2/albums/{id}/similar",
             get(handlers_library::similar_albums),
         )
         .route(
-            "/api/v1/artists/{id}/similar",
+            "/api/v2/artists/{id}/similar",
             get(handlers_library::similar_artists),
         )
         .route(
-            "/api/v1/artists/similar",
+            "/api/v2/artists/similar",
             get(handlers_library::similar_artists_unified),
         )
         .route(
-            "/api/v1/tracks/{id}/suggestions",
+            "/api/v2/tracks/{id}/suggestions",
             get(handlers_suggestions::track_suggestions),
         )
         .route(
-            "/api/v1/tracks/{id}/similar",
+            "/api/v2/tracks/{id}/similar",
             get(handlers_library::similar_tracks_unified),
         )
         .route(
-            "/api/v1/recommendations/status",
+            "/api/v2/recommendations/status",
             get(handlers_library::recommendations_status),
         )
         .route(
-            "/api/v1/recommendations/config",
+            "/api/v2/recommendations/config",
             put(handlers_library::recommendations_set_config),
         )
 }
@@ -800,7 +802,7 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut payload = serde_json::json!({
         "name": "tacet",
         "version": SERVER_VERSION,
-        "apiVersion": 1,
+        "apiVersion": 2,
         "hostname": st.hostname,
         "serverId": st.server_id,
         "capabilities": {
@@ -812,6 +814,8 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
             "unifiedSearch": true,
             "trackSuggestions": true,
             "mixQueueSource": true,
+            "groups": true,
+            "radioCatalog": true,
         },
     });
     if let Some(ts_url) = st.tailscale_url() {
@@ -852,13 +856,16 @@ async fn patch_settings(State(st): State<Arc<AppState>>, body: Bytes) -> ApiResu
         ));
     }
 
-    if let Some(sm) = req.stream_mode {
+    let mut prefs = Vec::new();
+    let mode = if let Some(sm) = req.stream_mode {
         let mode = StreamMode::parse(&sm)
             .ok_or_else(|| ApiError::bad_request(format!("invalid streamMode {sm:?}")))?;
-        st.manager.set_stream_mode(mode);
-        let _ = st.catalog.set_pref(PREF_STREAM_MODE, mode.as_str());
-    }
-    if let Some(q) = req.qobuz_max_quality {
+        prefs.push((PREF_STREAM_MODE, mode.as_str()));
+        Some(mode)
+    } else {
+        None
+    };
+    let quality = if let Some(q) = req.qobuz_max_quality {
         let qb = st.qobuz.as_ref().ok_or_else(|| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -867,44 +874,58 @@ async fn patch_settings(State(st): State<Arc<AppState>>, body: Bytes) -> ApiResu
                 false,
             )
         })?;
-        qb.set_max_quality(&q)?;
-        let normalized = qb.status().max_quality;
-        let _ = st.catalog.set_pref(PREF_QOBUZ_MAX_QUALITY, &normalized);
-        st.manager.broadcast("qobuz.status", &qb.status());
+        let format = crate::qobuz::parse_quality(&q)?;
+        prefs.push((PREF_QOBUZ_MAX_QUALITY, quality_label(format)));
+        Some((qb, format))
+    } else {
+        None
+    };
+    if let Some(watch) = req.library_watch_enabled {
+        prefs.push((
+            PREF_LIBRARY_WATCH_ENABLED,
+            if watch { "true" } else { "false" },
+        ));
     }
-    if req.library_watch_enabled.is_some() || req.library_scan_interval_min.is_some() {
-        let cur = st.current_settings();
-        let watch = req
-            .library_watch_enabled
-            .unwrap_or(cur.library_watch_enabled);
-        let interval_min = req
-            .library_scan_interval_min
-            .unwrap_or(cur.library_scan_interval_min);
-        if req.library_watch_enabled.is_some() {
-            let _ = st.catalog.set_pref(
-                PREF_LIBRARY_WATCH_ENABLED,
-                if watch { "true" } else { "false" },
-            );
-        }
-        if req.library_scan_interval_min.is_some() {
-            let _ = st
-                .catalog
-                .set_pref(PREF_LIBRARY_SCAN_INTERVAL_MIN, &interval_min.to_string());
-        }
-        if let Some(scanner) = st
+    let interval = req.library_scan_interval_min.map(|v| v.to_string());
+    if let Some(value) = interval.as_deref() {
+        prefs.push((PREF_LIBRARY_SCAN_INTERVAL_MIN, value));
+    }
+
+    // Keep concurrent patches in the same order on disk, in memory and on SSE.
+    // Nothing after the transaction commits can reject the patch.
+    let _guard = st
+        .settings_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    st.catalog.set_prefs(&prefs).map_err(|err| {
+        tracing::error!(error = %err, "settings persistence failed");
+        ApiError::internal("STORE_ERROR", "could not save settings")
+    })?;
+    if let Some(mode) = mode {
+        st.manager.set_stream_mode(mode);
+    }
+    if let Some((qb, format)) = quality {
+        qb.set_max_format(format);
+    }
+    if (req.library_watch_enabled.is_some() || req.library_scan_interval_min.is_some())
+        && let Some(scanner) = st
             .auto_scanner
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-        {
-            scanner.configure(AutoScanConfig {
-                watch_enabled: watch,
-                interval: Duration::from_secs((interval_min as u64) * 60),
-                debounce: Duration::from_secs(5),
-            });
+    {
+        let mut config = scanner.config();
+        if let Some(watch) = req.library_watch_enabled {
+            config.watch_enabled = watch;
         }
+        if let Some(minutes) = req.library_scan_interval_min {
+            config.interval = Duration::from_secs(minutes as u64 * 60);
+        }
+        scanner.configure(config);
     }
-
+    if let Some((qb, _)) = quality {
+        st.manager.broadcast("qobuz.status", &qb.status());
+    }
     let updated = st.current_settings();
     st.manager.broadcast("settings.updated", &updated);
     Ok(Json(updated))
@@ -1000,7 +1021,7 @@ fn is_allowed_origin(origin: &str, host: &str, custom_cors: &str) -> bool {
     false
 }
 
-/// Device-scoped zone guard. Resolves `{zoneId}` from `/api/v1/zones/{zoneId}/...`
+/// Device-scoped zone guard. Resolves `{zoneId}` from `/api/v2/zones/{zoneId}/...`
 /// and enforces per-device settings as a single security boundary:
 /// - **hidden** device -> 404 for any method (unreachable, not just hidden from lists).
 /// - **private** device -> 403 for control methods (anything but GET/HEAD/OPTIONS)
@@ -1041,7 +1062,7 @@ pub(crate) enum Access {
 /// control (mutating) one, and whether the peer is the zone's OWNER.
 ///
 /// - hidden → `NotFound` for ALL peers and methods (the host manages hidden devices
-///   through `PATCH /api/v1/devices/{id}`, not through the zone routes).
+///   through `PATCH /api/v2/devices/{id}`, not through the zone routes).
 /// - private → `Forbidden` only for control actions by a non-owner peer; reads and
 ///   owner control are allowed. `owner` = the host machine OR the holder of that
 ///   zone's player token, so a browser tab still drives its own (private) output from
@@ -1100,7 +1121,7 @@ async fn zone_visibility_guard(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    // /api/v1/zones/{zoneId}/... -> segments: "", "api", "v1", "zones", zoneId
+    // /api/v2/zones/{zoneId}/... -> segments: "", "api", "v2", "zones", zoneId
     let zone_id = {
         let mut segs = path.split('/');
         match (
@@ -1110,7 +1131,7 @@ async fn zone_visibility_guard(
             segs.next(),
             segs.next(),
         ) {
-            (Some(""), Some("api"), Some("v1"), Some("zones"), Some(z))
+            (Some(""), Some("api"), Some("v2"), Some("zones"), Some(z))
                 if !z.is_empty() && z != "discover" && z != "connect" =>
             {
                 Some(z)
@@ -1143,13 +1164,7 @@ async fn zone_visibility_guard(
             ApiError::not_found("ZONE_NOT_FOUND", format!("zone {zone_id:?} not found"))
                 .into_response()
         }
-        Access::Forbidden => ApiError::new(
-            StatusCode::FORBIDDEN,
-            "ZONE_PRIVATE",
-            "device is private to its host machine".to_string(),
-            false,
-        )
-        .into_response(),
+        Access::Forbidden => ApiError::zone_private().into_response(),
     }
 }
 
@@ -1158,6 +1173,11 @@ async fn cors_and_csrf_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // Include unmatched API paths, but leave the SPA, media and UPnP alone.
+    let path = req.uri().path();
+    if path != "/api" && !path.starts_with("/api/") {
+        return next.run(req).await;
+    }
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -1221,7 +1241,7 @@ async fn cors_and_csrf_middleware(
         .into_response();
     }
 
-    let mut resp = next.run(req).await;
+    let mut resp = errors::normalize_error(next.run(req).await);
     resp.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Origin"));
     if allowed && let Ok(hv) = HeaderValue::from_str(&origin) {

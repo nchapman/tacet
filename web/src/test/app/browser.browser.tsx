@@ -12,18 +12,18 @@ const navLink = (name: string) => page.getByRole("navigation", { name: "Main nav
 const settingsLink = () => page.getByRole("link", { name: "Settings", exact: true });
 
 describe("Home", () => {
-  it("keeps Recently Added usable on a server without the Played endpoint", async () => {
-    await mountApp("/", { legacyHistory: true });
+  it("keeps Recently Added usable when the Recently Played section fails", async () => {
+    await mountApp("/", { historyUnavailable: true });
     const recent = page.getByRole("region", { name: "Recently Added" });
     await expect.element(recent.getByRole("button", { name: "Play Suite", exact: true })).toBeVisible();
-    expect(page.getByRole("alert").elements()).toHaveLength(0);
+    await expect.element(page.getByRole("alert")).toHaveTextContent("Recently Played: history unavailable");
   });
 
   it("refreshes the server's Recently Played albums when history changes", async () => {
     const app = await mountApp();
     const recent = page.getByRole("region", { name: "Recently", exact: true });
     await expect.element(recent.getByRole("button", { name: "Play Suite", exact: true })).toBeVisible();
-    expect(app.requests.some(r => r.path === "/api/v1/library/history")).toBe(false);
+    expect(app.requests.some(r => r.path === "/api/v2/library/history")).toBe(false);
     app.historyUpdated([album({ id: "local:encore", title: "Encore" })]);
     await expect.element(recent.getByRole("button", { name: "Play Encore", exact: true })).toBeVisible();
   });
@@ -59,7 +59,7 @@ describe("application shell navigation", () => {
     await expect.element(searchInput).toBeVisible();
     await searchInput.fill("Fina");
     await app.vi.waitFor(() => expect(app.requests.some(r =>
-      r.method === "GET" && r.path === "/api/v1/search")).toBe(true));
+      r.method === "GET" && r.path === "/api/v2/search")).toBe(true));
     await expect.element(page.getByText("Finale", { exact: true }).first()).toBeVisible();
   });
 

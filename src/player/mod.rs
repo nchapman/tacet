@@ -131,6 +131,7 @@ pub struct Command {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateReport {
+    pub stream_id: u64,
     #[serde(default)]
     pub cmd_id: String,
     pub ok: Option<bool>,
@@ -500,6 +501,7 @@ mod tests {
             let cmd = stream.commands.recv().await.unwrap();
             assert_eq!(cmd.cmd_type, "play");
             rp_ack.report_state(StateReport {
+                stream_id: stream.id,
                 cmd_id: cmd.id,
                 ok: Some(true),
                 state: "PLAYING".into(),
@@ -541,6 +543,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replaced_stream_cannot_refresh_liveness_change_state_or_ack() {
+        let reg = Registry::new(None, None, None);
+        let r = reg
+            .register(
+                RegisterRequest {
+                    player_id: "takeover".into(),
+                    ..Default::default()
+                },
+                "",
+            )
+            .unwrap();
+        let rp = reg.get(&r.zone_id, &r.token).unwrap();
+        let old = rp.attach_stream();
+        let mut current = rp.attach_stream();
+        let play = tokio::spawn({
+            let rp = Arc::clone(&rp);
+            async move { rp.play().await }
+        });
+        let cmd = current.commands.recv().await.unwrap();
+        let alive = rp.state.lock().unwrap().last_alive_at;
+        let mut report = StateReport {
+            stream_id: old.id,
+            cmd_id: cmd.id,
+            state: "PLAYING".into(),
+            ..Default::default()
+        };
+        assert!(!rp.report_state(report.clone()));
+        {
+            let st = rp.state.lock().unwrap();
+            assert_eq!(st.last_alive_at, alive);
+            assert_eq!(st.status.state, "STOPPED");
+            assert!(st.pending.contains_key(&report.cmd_id));
+        }
+        report.stream_id = current.id;
+        assert!(rp.report_state(report));
+        play.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn stream_liveness_requires_recent_engine_activity() {
         let reg = Registry::new(None, None, None);
         let r = reg
@@ -557,7 +598,7 @@ mod tests {
         // No stream attached: nothing to defer to.
         assert!(!rp.has_live_stream(Duration::from_secs(15)));
 
-        let _stream = rp.attach_stream();
+        let stream = rp.attach_stream();
         // Attaching counts as a liveness proof.
         assert!(rp.has_live_stream(Duration::from_secs(15)));
         // A zero tolerance window treats even a just-attached stream as stale.
@@ -565,6 +606,7 @@ mod tests {
 
         // State reports keep the stream considered live.
         rp.report_state(crate::player::StateReport {
+            stream_id: stream.id,
             cmd_id: String::new(),
             ok: Some(true),
             state: "PLAYING".into(),

@@ -84,7 +84,7 @@ async fn register_device(app: &Router, name: &str, player_id: &str) -> (String, 
     let resp = send(
         app,
         Method::POST,
-        "/api/v1/players",
+        "/api/v2/players",
         &format!(r#"{{"name":"{name}","playerId":"{player_id}"}}"#),
     )
     .await;
@@ -94,7 +94,7 @@ async fn register_device(app: &Router, name: &str, player_id: &str) -> (String, 
     let token = reg["token"].as_str().unwrap().to_string();
     // deviceIdentity is a snapshot field; read it back from the zone.
     let snap =
-        json_body(send(app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     let dev = snap["deviceIdentity"].as_str().unwrap().to_string();
     (zone_id, dev, token)
 }
@@ -108,7 +108,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
     let (zone_id, dev, _token) = register_device(&app, "Hidden Dev", "hide_1").await;
 
     // Visible to start.
-    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    let listed = json_body(send(&app, Method::GET, "/api/v2/zones", "").await).await;
     assert!(
         listed["zones"]
             .as_array()
@@ -120,7 +120,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
     let hide = send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"hidden":true}"#,
     )
     .await;
@@ -128,7 +128,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
     assert_eq!(json_body(hide).await["hidden"], true);
 
     // Dropped from the collection list.
-    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    let listed = json_body(send(&app, Method::GET, "/api/v2/zones", "").await).await;
     assert!(
         !listed["zones"]
             .as_array()
@@ -140,7 +140,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
 
     // And unreachable by direct id, both read and control.
     assert_eq!(
-        send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "")
+        send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "")
             .await
             .status(),
         StatusCode::NOT_FOUND,
@@ -150,7 +150,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/zones/{zone_id}/transport/play"),
+            &format!("/api/v2/zones/{zone_id}/transport/play"),
             ""
         )
         .await
@@ -163,11 +163,11 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"hidden":false}"#,
     )
     .await;
-    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    let listed = json_body(send(&app, Method::GET, "/api/v2/zones", "").await).await;
     assert!(
         listed["zones"]
             .as_array()
@@ -179,7 +179,7 @@ async fn hidden_device_is_excluded_and_uncontrollable() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/zones/{zone_id}/transport/play"),
+            &format!("/api/v2/zones/{zone_id}/transport/play"),
             ""
         )
         .await
@@ -195,13 +195,13 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev, token) = register_device(&app, "Private Dev", "priv_1").await;
-    let play = format!("/api/v1/zones/{zone_id}/transport/play");
+    let play = format!("/api/v2/zones/{zone_id}/transport/play");
 
     // Opt in to private.
     let p = send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":true}"#,
     )
     .await;
@@ -210,7 +210,7 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
 
     // Still visible + readable to a remote peer (private blocks control only).
     assert_eq!(
-        send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "")
+        send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "")
             .await
             .status(),
         StatusCode::OK,
@@ -257,7 +257,7 @@ async fn private_zone_blocks_remote_control_but_allows_loopback_and_reads() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":false}"#,
     )
     .await;
@@ -277,9 +277,9 @@ async fn browser_players_are_private_on_registration_without_opt_in() {
     // A freshly registered browser player seeds a private row automatically: no explicit
     // opt-in. Remote (non-owner) control is 403, but the owner token still drives it.
     let (zone_id, _dev, token) = register_device(&app, "Auto Priv", "autopriv_1").await;
-    let play = format!("/api/v1/zones/{zone_id}/transport/play");
+    let play = format!("/api/v2/zones/{zone_id}/transport/play");
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["private"], true,
         "a new browser player must be private by default"
@@ -301,7 +301,7 @@ async fn browser_players_are_private_on_registration_without_opt_in() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{_dev}"),
+        &format!("/api/v2/devices/{_dev}"),
         r#"{"private":false}"#,
     )
     .await;
@@ -312,7 +312,7 @@ async fn browser_players_are_private_on_registration_without_opt_in() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/players")
+                .uri("/api/v2/players")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("authorization", format!("Bearer {token}"))
                 .extension(test_connect_info())
@@ -329,7 +329,7 @@ async fn browser_players_are_private_on_registration_without_opt_in() {
         "reload re-registration must succeed"
     );
     let snap2 =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap2["private"], false,
         "an explicit opt-out must survive re-registration (seed only when unset)"
@@ -348,7 +348,7 @@ async fn naming_precedence_hostname_then_ua_then_override() {
         send(
             &app,
             Method::POST,
-            "/api/v1/players",
+            "/api/v2/players",
             r#"{"name":"Mac Chrome","playerId":"name_1","hostname":"studio-mac"}"#,
         )
         .await,
@@ -356,7 +356,7 @@ async fn naming_precedence_hostname_then_ua_then_override() {
     .await;
     let zone_id = reg["zoneId"].as_str().unwrap().to_string();
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["renderer"]["name"].as_str().unwrap(),
         "studio-mac",
@@ -369,14 +369,14 @@ async fn naming_precedence_hostname_then_ua_then_override() {
         send(
             &app,
             Method::POST,
-            "/api/v1/players",
+            "/api/v2/players",
             r#"{"name":"Browser Person","playerId":"name_2"}"#,
         )
         .await,
     )
     .await;
     let z2 = reg2["zoneId"].as_str().unwrap().to_string();
-    let snap2 = json_body(send(&app, Method::GET, &format!("/api/v1/zones/{z2}"), "").await).await;
+    let snap2 = json_body(send(&app, Method::GET, &format!("/api/v2/zones/{z2}"), "").await).await;
     assert_eq!(
         snap2["renderer"]["name"].as_str().unwrap(),
         "Browser Person",
@@ -387,12 +387,12 @@ async fn naming_precedence_hostname_then_ua_then_override() {
     send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"name":"Living Room"}"#,
     )
     .await;
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["renderer"]["name"].as_str().unwrap(),
         "Living Room",
@@ -413,7 +413,7 @@ async fn icon_default_and_override() {
         "speaker", "tv", "desktop", "laptop", "phone", "cast", "home", "wifi",
     ];
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["icon"].as_str().unwrap(),
         "laptop",
@@ -424,12 +424,12 @@ async fn icon_default_and_override() {
     send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"icon":"phone"}"#,
     )
     .await;
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(snap["icon"].as_str().unwrap(), "phone");
     assert!(valid.contains(&snap["icon"].as_str().unwrap()));
 
@@ -437,7 +437,7 @@ async fn icon_default_and_override() {
     let bad = send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"icon":"totem"}"#,
     )
     .await;
@@ -449,12 +449,12 @@ async fn icon_default_and_override() {
     send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"icon":null}"#,
     )
     .await;
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["icon"].as_str().unwrap(),
         "laptop",
@@ -464,19 +464,19 @@ async fn icon_default_and_override() {
     send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"icon":"phone"}"#,
     )
     .await;
     send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"name":"Renamed"}"#,
     )
     .await;
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(snap["icon"].as_str().unwrap(), "phone");
     assert_eq!(snap["renderer"]["name"].as_str().unwrap(), "Renamed");
 }
@@ -495,7 +495,7 @@ async fn audio_quality_override_clears_via_null() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"audioQuality":"opus_256"}"#,
         )
         .await,
@@ -506,7 +506,7 @@ async fn audio_quality_override_clears_via_null() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"audioQuality":null}"#,
         )
         .await,
@@ -519,7 +519,7 @@ async fn audio_quality_override_clears_via_null() {
     send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"audioQuality":"opus_256"}"#,
     )
     .await;
@@ -527,7 +527,7 @@ async fn audio_quality_override_clears_via_null() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"name":"Renamed again"}"#,
         )
         .await,
@@ -550,7 +550,7 @@ async fn private_zone_blocks_percent_encoded_control() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":true}"#,
     )
     .await;
@@ -563,7 +563,7 @@ async fn private_zone_blocks_percent_encoded_control() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/zones/{enc}/transport/play"),
+            &format!("/api/v2/zones/{enc}/transport/play"),
             ""
         )
         .await
@@ -581,14 +581,14 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     let app = build_router(state);
     let (src_zone, _, src_token) = register_device(&app, "Source", "xfer_src").await;
     let (tgt_zone, tgt_dev, _tgt_token) = register_device(&app, "Target", "xfer_tgt").await;
-    let transfer = format!("/api/v1/zones/{src_zone}/transfer");
+    let transfer = format!("/api/v2/zones/{src_zone}/transfer");
     let body = format!(r#"{{"toZoneId":"{tgt_zone}"}}"#);
 
     // Private target: remote transfer is blocked, loopback is not.
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{tgt_dev}"),
+        &format!("/api/v2/devices/{tgt_dev}"),
         r#"{"private":true}"#,
     )
     .await;
@@ -611,7 +611,7 @@ async fn transfer_into_hidden_or_private_target_is_blocked() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{tgt_dev}"),
+        &format!("/api/v2/devices/{tgt_dev}"),
         r#"{"private":false,"hidden":true}"#,
     )
     .await;
@@ -631,7 +631,7 @@ async fn remote_cannot_bundle_hidden_with_other_fields() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev, _token) = register_device(&app, "Bundle Dev", "bundle_1").await;
-    let dev_uri = format!("/api/v1/devices/{dev}");
+    let dev_uri = format!("/api/v2/devices/{dev}");
     send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
 
     // Hiding must stay a pure visibility toggle for remote peers: bundling
@@ -650,7 +650,7 @@ async fn remote_cannot_bundle_hidden_with_other_fields() {
         "a remote bundle of hidden + another field must be rejected"
     );
     // Rejection is atomic: the device is neither hidden nor renamed.
-    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    let listed = json_body(send(&app, Method::GET, "/api/v2/zones", "").await).await;
     assert!(
         listed["zones"]
             .as_array()
@@ -690,8 +690,8 @@ async fn lan_peers_can_hide_and_unhide_ordinary_devices() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev, _token) = register_device(&app, "Flag Dev", "flag_1").await;
-    let play = format!("/api/v1/zones/{zone_id}/transport/play");
-    let dev_uri = format!("/api/v1/devices/{dev}");
+    let play = format!("/api/v2/zones/{zone_id}/transport/play");
+    let dev_uri = format!("/api/v2/devices/{dev}");
     // Browsers are private by default; hide/unhide hygiene is exercised on the
     // ordinary (non-private) path — private devices get their own test below.
     send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
@@ -705,7 +705,7 @@ async fn lan_peers_can_hide_and_unhide_ordinary_devices() {
         StatusCode::OK,
         "a LAN peer must be able to hide a device"
     );
-    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    let listed = json_body(send(&app, Method::GET, "/api/v2/zones", "").await).await;
     assert!(
         !listed["zones"]
             .as_array()
@@ -726,7 +726,7 @@ async fn lan_peers_can_hide_and_unhide_ordinary_devices() {
         StatusCode::OK,
         "a LAN peer must be able to unhide a device"
     );
-    let listed = json_body(send(&app, Method::GET, "/api/v1/zones", "").await).await;
+    let listed = json_body(send(&app, Method::GET, "/api/v2/zones", "").await).await;
     assert!(
         listed["zones"]
             .as_array()
@@ -744,8 +744,8 @@ async fn private_device_rules_stay_host_only() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (zone_id, dev, _token) = register_device(&app, "Private Dev", "priv_1").await;
-    let play = format!("/api/v1/zones/{zone_id}/transport/play");
-    let dev_uri = format!("/api/v1/devices/{dev}");
+    let play = format!("/api/v2/zones/{zone_id}/transport/play");
+    let dev_uri = format!("/api/v2/devices/{dev}");
 
     // `private` is the one real access-control boundary, so it stays host-only:
     // a remote peer can neither opt a device into it nor defeat it by opting out.
@@ -855,8 +855,8 @@ async fn concurrent_settings_writes_do_not_clobber_flags() {
         String::new(),
     ));
     let (zone_id, dev, _token) = register_device(&app, "Race Dev", "race_1").await;
-    let dev_uri = format!("/api/v1/devices/{dev}");
-    let quality_uri = format!("/api/v1/zones/{zone_id}/quality");
+    let dev_uri = format!("/api/v2/devices/{dev}");
+    let quality_uri = format!("/api/v2/zones/{zone_id}/quality");
     // Public device: LAN peers may write name/quality on it concurrently.
     send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
 
@@ -933,8 +933,8 @@ async fn device_settings_writes_serialize_under_the_lock() {
         String::new(),
     ));
     let (zone_id, dev, _token) = register_device(&app, "Lock Dev", "lock_1").await;
-    let dev_uri = format!("/api/v1/devices/{dev}");
-    let quality_uri = format!("/api/v1/zones/{zone_id}/quality");
+    let dev_uri = format!("/api/v2/devices/{dev}");
+    let quality_uri = format!("/api/v2/zones/{zone_id}/quality");
     send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
 
     // Hold the lock (as an in-flight write would) …
@@ -1022,7 +1022,7 @@ async fn loopback_behind_forwarding_proxy_counts_as_remote() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/api/v1/zones/{zone_id}/transport/play"))
+                .uri(format!("/api/v2/zones/{zone_id}/transport/play"))
                 .header("x-forwarded-for", "100.64.0.1")
                 .extension(loopback_info())
                 .body(Body::empty())
@@ -1043,13 +1043,13 @@ async fn loopback_behind_forwarding_proxy_counts_as_remote() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":false}"#,
     )
     .await;
     let proxied_patch = |body: String| {
         let app = app.clone();
-        let uri = format!("/api/v1/devices/{dev}");
+        let uri = format!("/api/v2/devices/{dev}");
         async move {
             app.oneshot(
                 Request::builder()
@@ -1082,7 +1082,7 @@ async fn loopback_behind_forwarding_proxy_counts_as_remote() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":true}"#,
     )
     .await;
@@ -1109,7 +1109,7 @@ async fn panel_quality_change_applies_to_live_zone() {
         send_owner(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"audioQuality":"wav"}"#,
             &token,
         )
@@ -1118,7 +1118,7 @@ async fn panel_quality_change_applies_to_live_zone() {
         StatusCode::OK,
     );
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["audioQuality"].as_str(),
         Some("wav"),
@@ -1133,7 +1133,7 @@ async fn hidden_devices_are_listable_and_unhidable_from_any_lan_peer() {
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
     let (_, dev, _) = register_device(&app, "Ghost", "ghost_1").await;
-    let dev_uri = format!("/api/v1/devices/{dev}");
+    let dev_uri = format!("/api/v2/devices/{dev}");
     // Browsers are private by default; recovery-list unhiding is exercised on the
     // ordinary (non-private) path.
     send_loopback(&app, Method::PATCH, &dev_uri, r#"{"private":false}"#).await;
@@ -1141,7 +1141,7 @@ async fn hidden_devices_are_listable_and_unhidable_from_any_lan_peer() {
 
     // Hiding is LAN-manageable, so the recovery list is LAN-readable too: any
     // viewer can see hidden devices and unhide them from the settings panel.
-    let hidden = json_body(send(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    let hidden = json_body(send(&app, Method::GET, "/api/v2/devices/hidden", "").await).await;
     let ids: Vec<&str> = hidden
         .as_array()
         .unwrap()
@@ -1162,7 +1162,7 @@ async fn hidden_devices_are_listable_and_unhidable_from_any_lan_peer() {
         StatusCode::OK,
         "a LAN peer must be able to unhide from the recovery list"
     );
-    let hidden = json_body(send(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    let hidden = json_body(send(&app, Method::GET, "/api/v2/devices/hidden", "").await).await;
     assert!(
         hidden.as_array().unwrap().iter().all(|d| d["id"] != dev),
         "unhidden device must leave the list"
@@ -1170,12 +1170,12 @@ async fn hidden_devices_are_listable_and_unhidable_from_any_lan_peer() {
 
     // The host sees the same list, so host-side recovery still works too.
     let hidden =
-        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+        json_body(send_loopback(&app, Method::GET, "/api/v2/devices/hidden", "").await).await;
     assert!(hidden.as_array().unwrap().is_empty());
 }
 
 async fn hidden_list(app: &Router) -> serde_json::Value {
-    let resp = send_loopback(app, Method::GET, "/api/v1/devices/hidden", "").await;
+    let resp = send_loopback(app, Method::GET, "/api/v2/devices/hidden", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     json_body(resp).await
 }
@@ -1196,7 +1196,7 @@ async fn hidden_display_name_survives_disconnect_without_pinning_override() {
     };
     let online = app();
     let (_, dev, _) = register_device(&online, "Studio", "studio_1").await;
-    let uri = format!("/api/v1/devices/{dev}");
+    let uri = format!("/api/v2/devices/{dev}");
     send_loopback(&online, Method::PATCH, &uri, r#"{"name":"Office"}"#).await;
     let saved = send_loopback(
         &online,
@@ -1223,7 +1223,7 @@ async fn hidden_display_name_survives_disconnect_without_pinning_override() {
     let resp = send(
         &restored,
         Method::POST,
-        "/api/v1/players",
+        "/api/v2/players",
         r#"{"name":"New Studio","playerId":"studio_1"}"#,
     )
     .await;
@@ -1239,7 +1239,7 @@ async fn hidden_device_without_known_name_falls_back_to_id() {
     send_loopback(
         &app,
         Method::PATCH,
-        "/api/v1/devices/missing",
+        "/api/v2/devices/missing",
         r#"{"hidden":true}"#,
     )
     .await;
@@ -1256,7 +1256,7 @@ async fn remote_quality_change_does_not_reach_private_zone_live() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":true}"#,
     )
     .await;
@@ -1266,7 +1266,7 @@ async fn remote_quality_change_does_not_reach_private_zone_live() {
     let r = send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"audioQuality":"wav"}"#,
     )
     .await;
@@ -1274,7 +1274,7 @@ async fn remote_quality_change_does_not_reach_private_zone_live() {
     // Persisted preference says wav, but the live zone (readable) is untouched.
     assert_eq!(json_body(r).await["audioQuality"].as_str(), Some("wav"));
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["audioQuality"].as_str(),
         Some("original"),
@@ -1293,7 +1293,7 @@ async fn patch_name_and_quality_apply_together_on_public_zone() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":false}"#,
     )
     .await;
@@ -1302,13 +1302,13 @@ async fn patch_name_and_quality_apply_together_on_public_zone() {
     let r = send(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"name":"Den","audioQuality":"wav"}"#,
     )
     .await;
     assert_eq!(r.status(), StatusCode::OK);
     let snap =
-        json_body(send(&app, Method::GET, &format!("/api/v1/zones/{zone_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/zones/{zone_id}"), "").await).await;
     assert_eq!(
         snap["renderer"]["name"].as_str(),
         Some("Den"),
@@ -1329,12 +1329,12 @@ async fn hidden_private_devices_stay_off_the_lan_recovery_list() {
     let app = build_router(state);
     // Browsers are private by default: this is the host's own locked-down player.
     let (_, dev, _) = register_device(&app, "Private Ghost", "pghost_1").await;
-    let dev_uri = format!("/api/v1/devices/{dev}");
+    let dev_uri = format!("/api/v2/devices/{dev}");
     send_loopback(&app, Method::PATCH, &dev_uri, r#"{"hidden":true}"#).await;
 
     // Remote peers get nothing: a hidden private device must not resurface
     // (identity, name, flags) on a LAN-readable list, matching the zone guard.
-    let hidden = json_body(send(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+    let hidden = json_body(send(&app, Method::GET, "/api/v2/devices/hidden", "").await).await;
     assert!(
         hidden.as_array().unwrap().iter().all(|d| d["id"] != dev),
         "hidden private devices must stay off the remote recovery list"
@@ -1342,7 +1342,7 @@ async fn hidden_private_devices_stay_off_the_lan_recovery_list() {
 
     // The host still sees it, and can bring it back.
     let host_view =
-        json_body(send_loopback(&app, Method::GET, "/api/v1/devices/hidden", "").await).await;
+        json_body(send_loopback(&app, Method::GET, "/api/v2/devices/hidden", "").await).await;
     assert!(
         host_view.as_array().unwrap().iter().any(|d| d["id"] == dev),
         "host must see hidden private devices"
@@ -1367,14 +1367,14 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":false}"#,
     )
     .await;
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"hidden":true}"#,
     )
     .await;
@@ -1385,7 +1385,7 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"name":"Hijack"}"#
         )
         .await
@@ -1397,7 +1397,7 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"hidden":false,"name":"Sneaky"}"#
         )
         .await
@@ -1412,7 +1412,7 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"hidden":false}"#
         )
         .await
@@ -1425,14 +1425,14 @@ async fn hidden_device_unreachable_via_patch_for_remote() {
     send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"hidden":true}"#,
     )
     .await;
     let un = send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"hidden":false}"#,
     )
     .await;
@@ -1524,12 +1524,22 @@ pub(super) async fn register_ack_player(
     name: &str,
     player_id: &str,
 ) -> (String, String, tokio::task::JoinHandle<()>) {
+    let (zone, token, _, ack) = register_ack_player_stream(app, players, name, player_id).await;
+    (zone, token, ack)
+}
+
+pub(super) async fn register_ack_player_stream(
+    app: &Router,
+    players: &Arc<PlayerRegistry>,
+    name: &str,
+    player_id: &str,
+) -> (String, String, u64, tokio::task::JoinHandle<()>) {
     let reg_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/players")
+                .uri("/api/v2/players")
                 .header(header::CONTENT_TYPE, "application/json")
                 .extension(test_connect_info())
                 .body(Body::from(format!(
@@ -1549,6 +1559,7 @@ pub(super) async fn register_ack_player(
     let ack_handle = tokio::spawn(async move {
         while let Some(cmd) = pstream.commands.recv().await {
             rp_ack.report_state(crate::player::StateReport {
+                stream_id: pstream.id,
                 cmd_id: cmd.id,
                 ok: Some(true),
                 state: "PLAYING".into(),
@@ -1556,7 +1567,34 @@ pub(super) async fn register_ack_player(
             });
         }
     });
-    (zone_id, token, ack_handle)
+    (zone_id, token, pstream.id, ack_handle)
+}
+
+#[tokio::test]
+async fn player_state_requires_the_active_command_stream() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let app = build_router(Arc::clone(&state));
+    let (zone, _, token) = register_device(&app, "Browser", "fence").await;
+    let rp = state.players.get(&zone, &token).unwrap();
+    let uri = format!("/api/v2/players/{zone}/state");
+    let old = rp.attach_stream();
+    let current = rp.attach_stream();
+    let report = |id| serde_json::json!({"streamId": id, "state": "PLAYING"}).to_string();
+    let stale = send_owner(&app, Method::POST, &uri, &report(old.id), &token).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(stale).await["error"]["code"],
+        "STALE_PLAYER_STREAM"
+    );
+    let missing = send_owner(&app, Method::POST, &uri, "{}", &token).await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let valid = send_owner(&app, Method::POST, &uri, &report(current.id), &token).await;
+    assert_eq!(valid.status(), StatusCode::NO_CONTENT);
+    state.players.detach_stream(&rp, current.id);
+    let detached = send_owner(&app, Method::POST, &uri, &report(current.id), &token).await;
+    assert_eq!(detached.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -1571,7 +1609,7 @@ async fn player_registration_records_peer_ip_as_host() {
     let resp = send(
         &app,
         Method::POST,
-        "/api/v1/players",
+        "/api/v2/players",
         r#"{"name":"Phone Browser","playerId":"ip_1"}"#,
     )
     .await;
@@ -1585,7 +1623,7 @@ async fn player_registration_records_peer_ip_as_host() {
 async fn player_registration_works_over_real_socket_connect_info() {
     // Pins the production wiring that oneshot tests bypass: the router must be served
     // with into_make_service_with_connect_info, or the ConnectInfo extractor rejects
-    // every POST /api/v1/players with a 500 while the rest of the suite stays green.
+    // every POST /api/v2/players with a 500 while the rest of the suite stays green.
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
@@ -1603,7 +1641,7 @@ async fn player_registration_works_over_real_socket_connect_info() {
     });
 
     let resp = reqwest::Client::new()
-        .post(format!("http://{addr}/api/v1/players"))
+        .post(format!("http://{addr}/api/v2/players"))
         .json(&serde_json::json!({ "name": "Socket Player", "playerId": "sock_1" }))
         .send()
         .await
@@ -1641,7 +1679,7 @@ async fn health_info_and_csrf_guard() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/library/rescan")
+                .uri("/api/v2/library/rescan")
                 .header(header::HOST, "localhost:4320")
                 .header(header::ORIGIN, "https://evil.example.com")
                 .body(Body::empty())
@@ -1656,7 +1694,7 @@ async fn health_info_and_csrf_guard() {
         .oneshot(
             Request::builder()
                 .method(Method::OPTIONS)
-                .uri("/api/v1/zones")
+                .uri("/api/v2/zones")
                 .header(header::HOST, "localhost:4320")
                 .header(header::ORIGIN, "tauri://localhost")
                 .body(Body::empty())
@@ -1673,8 +1711,8 @@ async fn health_info_and_csrf_guard() {
     );
 }
 
-#[tokio::test]
-async fn api_wire_contract_regression() {
+#[test]
+fn opus_quality_wire_names() {
     assert_eq!(
         serde_json::to_string(&AudioQuality::Opus96).unwrap(),
         "\"opus_96\""
@@ -1683,22 +1721,30 @@ async fn api_wire_contract_regression() {
         serde_json::to_string(&AudioQuality::Opus256).unwrap(),
         "\"opus_256\""
     );
+}
 
+#[tokio::test]
+async fn api_wire_contract_regression() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(cat, None, mgr, None, String::new());
     let app = build_router(state);
 
-    let resp = send_loopback(&app, Method::GET, "/api/v1/info", "").await;
+    let resp = send_loopback(&app, Method::GET, "/api/v2/info", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let info_json = json_body(resp).await;
-    assert_eq!(info_json["apiVersion"], 1);
+    assert_eq!(info_json["apiVersion"], 2);
+    let old = send_loopback(&app, Method::GET, "/api/v1/info", "").await;
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(old).await["error"]["code"], "NOT_FOUND");
     for feature in [
         "recentlyPlayed",
         "home",
         "unifiedSearch",
         "trackSuggestions",
         "mixQueueSource",
+        "radioCatalog",
+        "groups",
     ] {
         assert_eq!(info_json["capabilities"][feature], true, "{feature}");
     }
@@ -1706,7 +1752,7 @@ async fn api_wire_contract_regression() {
     let reg_resp = send_loopback(
         &app,
         Method::POST,
-        "/api/v1/players",
+        "/api/v2/players",
         r#"{"name":"Test Browser","playerId":"test_1"}"#,
     )
     .await;
@@ -1720,14 +1766,14 @@ async fn api_wire_contract_regression() {
     assert!(
         set_cookies
             .iter()
-            .any(|c| c.contains("Path=/api/v1/players;") && c.contains("Max-Age=0")),
-        "expected legacy /api/v1/players cookie to be cleared: {set_cookies:?}"
+            .any(|c| c.contains("Path=/api/v2/players;") && c.contains("Max-Age=0")),
+        "expected legacy /api/v2/players cookie to be cleared: {set_cookies:?}"
     );
     assert!(
         set_cookies
             .iter()
             .any(|c| c.starts_with("tacet_player_session=")
-                && c.contains("Path=/api/v1/players/player%3Atest_1;")),
+                && c.contains("Path=/api/v2/players/player%3Atest_1;")),
         "expected per-zone scoped cookie: {set_cookies:?}"
     );
     let reg_json = json_body(reg_resp).await;
@@ -1736,11 +1782,11 @@ async fn api_wire_contract_regression() {
 
     for (uri, body) in [
         (
-            format!("/api/v1/zones/{zone_id}/shuffle"),
+            format!("/api/v2/zones/{zone_id}/shuffle"),
             r#"{"enabled":true}"#,
         ),
         (
-            format!("/api/v1/zones/{zone_id}/repeat"),
+            format!("/api/v2/zones/{zone_id}/repeat"),
             r#"{"mode":"all"}"#,
         ),
     ] {
@@ -1754,7 +1800,7 @@ async fn api_wire_contract_regression() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/v1/players/{zone_id}/commands"))
+                .uri(format!("/api/v2/players/{zone_id}/commands"))
                 .header(header::COOKIE, format!("tacet_player_session={token}"))
                 .header("sec-fetch-site", "cross-site")
                 .body(Body::empty())
@@ -1768,7 +1814,7 @@ async fn api_wire_contract_regression() {
         .oneshot(
             Request::builder()
                 .method(Method::DELETE)
-                .uri(format!("/api/v1/players/{zone_id}"))
+                .uri(format!("/api/v2/players/{zone_id}"))
                 .header(header::COOKIE, format!("tacet_player_session={token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -1798,17 +1844,17 @@ async fn library_settings_and_qobuz_oauth_handlers() {
     let app = build_router(state);
 
     for uri in [
-        "/api/v1/openapi.yaml",
-        "/api/v1/library/status",
-        "/api/v1/library/albums",
-        "/api/v1/library/albums/local:alb1",
-        "/api/v1/library/tracks",
-        "/api/v1/library/artists",
-        "/api/v1/library/genres",
-        "/api/v1/library/heavy-rotation",
-        "/api/v1/daily-picks",
-        "/api/v1/library/search?q=Miles",
-        "/api/v1/qobuz/status",
+        "/api/v2/openapi.yaml",
+        "/api/v2/library/status",
+        "/api/v2/library/albums",
+        "/api/v2/library/albums/local:alb1",
+        "/api/v2/library/tracks",
+        "/api/v2/library/artists",
+        "/api/v2/library/genres",
+        "/api/v2/library/heavy-rotation",
+        "/api/v2/daily-picks",
+        "/api/v2/library/search?q=Miles",
+        "/api/v2/qobuz/status",
     ] {
         assert_eq!(
             send(&app, Method::GET, uri, "").await.status(),
@@ -1821,7 +1867,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
         send(
             &app,
             Method::GET,
-            "/api/v1/library/albums/local:missing",
+            "/api/v2/library/albums/local:missing",
             ""
         )
         .await
@@ -1829,7 +1875,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        send(&app, Method::POST, "/api/v1/library/rescan?wait=true", "")
+        send(&app, Method::POST, "/api/v2/library/rescan?wait=true", "")
             .await
             .status(),
         StatusCode::OK
@@ -1838,7 +1884,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
     let patch_ok = send(
         &app,
         Method::PATCH,
-        "/api/v1/settings",
+        "/api/v2/settings",
         r#"{"streamMode":"direct"}"#,
     )
     .await;
@@ -1849,7 +1895,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
         send(
             &app,
             Method::PATCH,
-            "/api/v1/settings",
+            "/api/v2/settings",
             r#"{"unknownField":123}"#
         )
         .await
@@ -1861,7 +1907,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/qobuz/oauth/start")
+                .uri("/api/v2/qobuz/oauth/start")
                 .header(header::HOST, "evil.com/foo@bar")
                 .body(Body::empty())
                 .unwrap(),
@@ -1870,7 +1916,7 @@ async fn library_settings_and_qobuz_oauth_handlers() {
         .unwrap();
     assert_eq!(bad_host.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        send(&app, Method::DELETE, "/api/v1/qobuz/session", "")
+        send(&app, Method::DELETE, "/api/v2/qobuz/session", "")
             .await
             .status(),
         StatusCode::OK
@@ -1894,7 +1940,7 @@ async fn qobuz_oauth_host_and_state_guards() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/qobuz/oauth/start")
+                .uri("/api/v2/qobuz/oauth/start")
                 .header(header::HOST, "evil.example.com")
                 .body(Body::empty())
                 .unwrap(),
@@ -1906,7 +1952,7 @@ async fn qobuz_oauth_host_and_state_guards() {
     let bad_cb = send(
         &app,
         Method::GET,
-        "/api/v1/qobuz/oauth/callback?state=invalid&code=abc",
+        "/api/v2/qobuz/oauth/callback?state=invalid&code=abc",
         "",
     )
     .await;
@@ -1931,7 +1977,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
     let rep = send_loopback(
         &app,
         Method::POST,
-        &format!("/api/v1/zones/{zone_id}/queue/items"),
+        &format!("/api/v2/zones/{zone_id}/queue/items"),
         r#"{"source":{"type":"tracks","trackIds":["local:t1","local:t2"]},"position":"end"}"#,
     )
     .await;
@@ -1942,7 +1988,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
     let item0 = items[0]["itemId"].as_str().unwrap().to_string();
     let item1 = items[1]["itemId"].as_str().unwrap().to_string();
 
-    let z_url = format!("/api/v1/zones/{zone_id}");
+    let z_url = format!("/api/v2/zones/{zone_id}");
     assert_eq!(
         send_loopback(
             &app,
@@ -1977,7 +2023,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
         json_body(rm_missing).await["error"]["code"],
         "QUEUE_ITEM_NOT_FOUND"
     );
-    // Remote player zones cannot be deleted via DELETE /api/v1/zones/{id}.
+    // Remote player zones cannot be deleted via DELETE /api/v2/zones/{id}.
     let del_player = send_loopback(&app, Method::DELETE, &z_url, "").await;
     assert_eq!(del_player.status(), StatusCode::CONFLICT);
     assert_eq!(
@@ -1985,7 +2031,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
         "PLAYER_MANAGED_ZONE"
     );
     assert_eq!(
-        send_loopback(&app, Method::GET, "/api/v1/zones/zone:nonexistent", "")
+        send_loopback(&app, Method::GET, "/api/v2/zones/zone:nonexistent", "")
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -2012,7 +2058,7 @@ async fn zone_queue_by_id_transport_and_sse_shutdown() {
     let sse_resp = send_loopback(
         &app,
         Method::GET,
-        &format!("/api/v1/events?zone={zone_id}"),
+        &format!("/api/v2/events?zone={zone_id}"),
         "",
     )
     .await;
@@ -2041,7 +2087,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     let rep = send_loopback(
         &app,
         Method::PUT,
-        &format!("/api/v1/zones/{phone_id}/queue"),
+        &format!("/api/v2/zones/{phone_id}/queue"),
         r#"{"source":{"type":"tracks","trackIds":["local:t1","local:t2"]},"startIndex":1}"#,
     )
     .await;
@@ -2049,7 +2095,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     send_loopback(
         &app,
         Method::POST,
-        &format!("/api/v1/zones/{phone_id}/transport/seek"),
+        &format!("/api/v2/zones/{phone_id}/transport/seek"),
         r#"{"positionSec":25}"#,
     )
     .await;
@@ -2057,7 +2103,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     let resp = send_loopback(
         &app,
         Method::POST,
-        &format!("/api/v1/zones/{phone_id}/transfer"),
+        &format!("/api/v2/zones/{phone_id}/transfer"),
         &format!(r#"{{"toZoneId":"{kitchen_id}"}}"#),
     )
     .await;
@@ -2076,7 +2122,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
 
     // Source is stopped with its queue intact.
     let src =
-        json_body(send_loopback(&app, Method::GET, &format!("/api/v1/zones/{phone_id}"), "").await)
+        json_body(send_loopback(&app, Method::GET, &format!("/api/v2/zones/{phone_id}"), "").await)
             .await;
     assert_eq!(src["state"], "stopped");
     assert_eq!(src["queue"].as_array().unwrap().len(), 2);
@@ -2085,7 +2131,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     let bad = send_loopback(
         &app,
         Method::POST,
-        &format!("/api/v1/zones/{phone_id}/transfer"),
+        &format!("/api/v2/zones/{phone_id}/transfer"),
         r#"{"toZoneId":""}"#,
     )
     .await;
@@ -2093,7 +2139,7 @@ async fn transfer_zone_endpoint_moves_playback_between_zones() {
     let missing = send_loopback(
         &app,
         Method::POST,
-        &format!("/api/v1/zones/{phone_id}/transfer"),
+        &format!("/api/v2/zones/{phone_id}/transfer"),
         r#"{"toZoneId":"upnp:nope"}"#,
     )
     .await;
@@ -2108,18 +2154,18 @@ async fn similar_endpoints_degrade_gracefully_without_qobuz() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
 
-    let alb = send(&app, Method::GET, "/api/v1/albums/local:1/similar", "").await;
+    let alb = send(&app, Method::GET, "/api/v2/albums/local:1/similar", "").await;
     assert_eq!(alb.status(), StatusCode::OK);
     assert_eq!(json_body(alb).await["items"], serde_json::json!([]));
 
-    let art = send(&app, Method::GET, "/api/v1/artists/123/similar", "").await;
+    let art = send(&app, Method::GET, "/api/v2/artists/123/similar", "").await;
     assert_eq!(art.status(), StatusCode::OK);
     assert_eq!(json_body(art).await["items"], serde_json::json!([]));
 
-    let bad = send(&app, Method::GET, "/api/v1/artists/notanumber/similar", "").await;
+    let bad = send(&app, Method::GET, "/api/v2/artists/notanumber/similar", "").await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    let disc = send(&app, Method::GET, "/api/v1/discover", "").await;
+    let disc = send(&app, Method::GET, "/api/v2/discover", "").await;
     assert_eq!(disc.status(), StatusCode::OK);
     let disc_j = json_body(disc).await;
     assert_eq!(disc_j["connected"], false);
@@ -2128,7 +2174,7 @@ async fn similar_endpoints_degrade_gracefully_without_qobuz() {
     let shelf = send(
         &app,
         Method::GET,
-        "/api/v1/discover/shelves/new-releases",
+        "/api/v2/discover/shelves/new-releases",
         "",
     )
     .await;
@@ -2144,13 +2190,13 @@ async fn enrichment_endpoints_report_status_and_trigger_worker() {
     let app = build_router(Arc::clone(&state));
 
     // Without worker attached, status reports disabled and run returns 503.
-    let st_resp = send(&app, Method::GET, "/api/v1/library/enrichment", "").await;
+    let st_resp = send(&app, Method::GET, "/api/v2/library/enrichment", "").await;
     assert_eq!(st_resp.status(), StatusCode::OK);
     let st_j = json_body(st_resp).await;
     assert_eq!(st_j["enabled"], false);
     assert_eq!(st_j["totalAlbums"], 0);
 
-    let run_resp = send(&app, Method::POST, "/api/v1/library/enrichment/run", "").await;
+    let run_resp = send(&app, Method::POST, "/api/v2/library/enrichment/run", "").await;
     assert_eq!(run_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Attach an enabled worker; status reports enabled and run returns 202.
@@ -2161,14 +2207,14 @@ async fn enrichment_endpoints_report_status_and_trigger_worker() {
     );
     state.set_enrichment(worker);
 
-    let st_resp2 = send(&app, Method::GET, "/api/v1/library/enrichment", "").await;
+    let st_resp2 = send(&app, Method::GET, "/api/v2/library/enrichment", "").await;
     assert_eq!(st_resp2.status(), StatusCode::OK);
     assert_eq!(json_body(st_resp2).await["enabled"], true);
 
     let run_resp2 = send(
         &app,
         Method::POST,
-        "/api/v1/library/enrichment/run?retryFailed=true",
+        "/api/v2/library/enrichment/run?retryFailed=true",
         "",
     )
     .await;
@@ -2224,10 +2270,13 @@ async fn offline_responses_match_openapi_fixtures() {
     let fixtures: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/responses.json")).unwrap();
     for (name, path) in [
-        ("home", "/api/v1/home"),
-        ("info", "/api/v1/info"),
-        ("search", "/api/v1/search?q=Miles"),
-        ("suggestions", "/api/v1/tracks/missing/suggestions"),
+        ("home", "/api/v2/home"),
+        ("info", "/api/v2/info"),
+        ("emptySearch", "/api/v2/library/search"),
+        ("emptySearch", "/api/v2/library/search?q=%20"),
+        ("genres", "/api/v2/library/genres?limit=2&offset=3"),
+        ("search", "/api/v2/search?q=Miles"),
+        ("suggestions", "/api/v2/tracks/missing/suggestions"),
     ] {
         let response = send(&app, Method::GET, path, "").await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -2240,6 +2289,37 @@ async fn offline_responses_match_openapi_fixtures() {
         }
         assert_eq!(body, fixtures[name], "{path}");
     }
+}
+
+#[tokio::test]
+async fn event_and_error_responses_match_openapi_fixtures() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let state = AppState::new(cat, None, mgr, None, String::new());
+    let shutdown = state.shutdown.clone();
+    let app = build_router(state);
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/responses.json")).unwrap();
+    let resp = send(&app, Method::GET, "/api/v2/events", "").await;
+    shutdown.cancel();
+    let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
+    let data = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let mut snapshot: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert!(snapshot["serverTime"].is_string());
+    snapshot["serverTime"] = "2026-01-01T00:00:00Z".into();
+    assert!(snapshot["library"]["etag"].is_string());
+    snapshot["library"]["etag"] = "test".into();
+    assert!(snapshot["settings"]["transcodeAvailable"].is_boolean());
+    snapshot["settings"]["transcodeAvailable"] = true.into();
+    assert_eq!(snapshot, fixtures["snapshot"]);
+
+    let resp = send(&app, Method::GET, "/api/v2/search?tier=bogus&q=artist", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await, fixtures["invalidSearch"]);
 }
 
 #[tokio::test]
@@ -2258,7 +2338,7 @@ async fn home_reports_library_counts_not_recent_activity_or_provider_readiness()
         send(
             &app,
             Method::GET,
-            "/api/v1/home?include=heavy-rotation,discover",
+            "/api/v2/home?include=heavy-rotation,discover",
             "",
         )
         .await,
@@ -2312,7 +2392,7 @@ async fn recording_a_play_notifies_clients_to_refresh_history() {
 
     let app = build_router(state);
     let shelf =
-        json_body(send(&app, Method::GET, "/api/v1/library/recently-played", "").await).await;
+        json_body(send(&app, Method::GET, "/api/v2/library/recently-played", "").await).await;
     assert_eq!(shelf["items"][0]["id"], "local:a1");
     assert_eq!(shelf["items"][0]["title"], "Test Album");
     assert_eq!(shelf["items"][0]["inLibrary"], true);
@@ -2324,7 +2404,7 @@ async fn recently_played_limits_distinct_albums_not_track_events() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
     let app = build_router(state);
-    let uri = "/api/v1/library/recently-played";
+    let uri = "/api/v2/library/recently-played";
     let empty = send(&app, Method::GET, uri, "").await;
     assert_eq!(empty.status(), StatusCode::OK);
     assert_eq!(json_body(empty).await["items"], serde_json::json!([]));
@@ -2401,7 +2481,98 @@ async fn manual_play_only_notifies_for_an_inserted_event() {
 }
 
 #[tokio::test]
-async fn recently_played_defaults_invalid_limits_and_caps_large_requests() {
+async fn invalid_filters_never_return_unfiltered_pages() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    for path in [
+        "library/albums?query=artist",
+        "library/albums?groupVersions=1",
+        "library/albums?sort=quality",
+        "library/tracks?dir=up",
+        "library/genres?includeUnavailable=yes",
+        "library/artists?source=streaming",
+        "library/history?zone_id=studio",
+        "library/stats?days=-1",
+        "library/heavy-rotation?days=abc",
+        "discover?genre_ids=3",
+        "discover/shelves/new?genreIds=3,abc",
+        "search?query=artist",
+        "qobuz/search?query=artist",
+        "library/search?query=artist",
+    ] {
+        let uri = format!("/api/v2/{path}");
+        let resp = send(&app, Method::GET, &uri, "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(json_body(resp).await["error"]["code"], "INVALID_REQUEST");
+    }
+}
+
+#[tokio::test]
+async fn invalid_paging_returns_json_before_provider_or_resource_lookup() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    for (path, max) in [
+        ("library/albums", 500),
+        ("library/tracks", 1000),
+        ("library/artists", 1000),
+        ("library/genres", 500),
+        ("library/heavy-rotation", 100),
+        ("library/recently-played", 100),
+        ("library/history", 200),
+        ("library/stats", 100),
+        ("library/search", 50),
+        ("search", 50),
+        ("daily-picks", 24),
+        ("releases/for-you", 50),
+        ("releases/popular", 50),
+        ("qobuz/search", 100),
+        ("qobuz/artist", 200),
+        ("discover/shelves/new", 100),
+        ("albums/1/similar", 50),
+        ("artists/1/similar", 50),
+        ("artists/similar?name=test", 50),
+        ("tracks/1/similar", 50),
+        ("tracks/1/suggestions", 50),
+        ("playlists/1/suggestions", 30),
+        ("radio/stations", 100),
+        ("radio/nearby?country=CA", 100),
+    ] {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        for query in [
+            "limit=",
+            "limit=0",
+            "limit=-1",
+            "limit=x",
+            &format!("limit={}", max + 1),
+            "offset=-1",
+            "offset=x",
+            "offset=18446744073709551616",
+        ] {
+            let uri = format!("/api/v2/{path}{separator}{query}");
+            let response = send(&app, Method::GET, &uri, "").await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                json_body(response).await["error"]["code"],
+                "INVALID_REQUEST",
+                "{uri}"
+            );
+        }
+    }
+    for limit in ["0", "51", "-1", "null", r#""x""#] {
+        let body = format!(r#"{{"kind":"track","id":"1","limit":{limit}}}"#);
+        let response = send(&app, Method::POST, "/api/v2/radio/preview", &body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "INVALID_REQUEST"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recently_played_defaults_and_inclusive_limit_bounds() {
     let cat = Catalog::new_in_memory(vec![]);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
@@ -2413,8 +2584,8 @@ async fn recently_played_defaults_invalid_limits_and_caps_large_requests() {
             ..Default::default()
         });
     }
-    for (limit, expected) in [("0", 24), ("-5", 24), ("abc", 24), ("500", 100)] {
-        let uri = format!("/api/v1/library/recently-played?limit={limit}");
+    for (query, expected) in [("", 24), ("?limit=1", 1), ("?limit=100", 100)] {
+        let uri = format!("/api/v2/library/recently-played{query}");
         let shelf = json_body(send(&app, Method::GET, &uri, "").await).await;
         assert_eq!(shelf["items"].as_array().unwrap().len(), expected, "{uri}");
     }
@@ -2464,7 +2635,7 @@ async fn history_and_stats_endpoints_filter_and_validate() {
 
     let app = build_router(state);
 
-    let all = json_body(send(&app, Method::GET, "/api/v1/library/history", "").await).await;
+    let all = json_body(send(&app, Method::GET, "/api/v2/library/history", "").await).await;
     assert_eq!(all["total"], 2);
     assert_eq!(all["items"].as_array().unwrap().len(), 2);
 
@@ -2472,7 +2643,7 @@ async fn history_and_stats_endpoints_filter_and_validate() {
         send(
             &app,
             Method::GET,
-            "/api/v1/library/history?outcome=skipped&zoneId=studio",
+            "/api/v2/library/history?outcome=skipped&zoneId=studio",
             "",
         )
         .await,
@@ -2485,13 +2656,13 @@ async fn history_and_stats_endpoints_filter_and_validate() {
     let bad = send(
         &app,
         Method::GET,
-        "/api/v1/library/history?outcome=bogus",
+        "/api/v2/library/history?outcome=bogus",
         "",
     )
     .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    let stats = json_body(send(&app, Method::GET, "/api/v1/library/stats?days=30", "").await).await;
+    let stats = json_body(send(&app, Method::GET, "/api/v2/library/stats?days=30", "").await).await;
     assert_eq!(stats["totalPlays"], 1);
     assert_eq!(stats["totalSkips"], 1);
     assert_eq!(stats["totalListenedSec"], 250);
@@ -2568,7 +2739,7 @@ async fn mix_queue_source_resolves_preview_in_order_and_preserves_context() {
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
     let app = build_router(Arc::clone(&state));
     let (zone_id, _, ack) = register_ack_player(&app, &state.players, "Mix Test", "mix_1").await;
-    let queue = format!("/api/v1/zones/{zone_id}/queue");
+    let queue = format!("/api/v2/zones/{zone_id}/queue");
     let source = r#"{"source":{"type":"mix","mixId":" miles-davis:1 "},"startIndex":1}"#;
     let unavailable = send_loopback(&app, Method::PUT, &queue, source).await;
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2585,7 +2756,7 @@ async fn mix_queue_source_resolves_preview_in_order_and_preserves_context() {
         state.shutdown.clone(),
     ));
     // A bare id remains playable after its daily shelf rotates out.
-    let preview = json_body(send(&app, Method::GET, "/api/v1/mixes/miles-davis:1", "").await).await;
+    let preview = json_body(send(&app, Method::GET, "/api/v2/mixes/miles-davis:1", "").await).await;
     let tracks = preview["tracks"].as_array().unwrap();
     assert!(tracks.len() > 1);
     let replaced = json_body(send_loopback(&app, Method::PUT, &queue, source).await).await;
@@ -2650,7 +2821,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
     let bad_kind = send_loopback(
         &app,
         Method::POST,
-        "/api/v1/radio/preview",
+        "/api/v2/radio/preview",
         r#"{"kind":"playlist","id":"local:t1"}"#,
     )
     .await;
@@ -2659,7 +2830,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
     let missing = send_loopback(
         &app,
         Method::POST,
-        "/api/v1/radio/preview",
+        "/api/v2/radio/preview",
         r#"{"kind":"track","id":"local:missing"}"#,
     )
     .await;
@@ -2670,7 +2841,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
         send_loopback(
             &app,
             Method::POST,
-            "/api/v1/radio/preview",
+            "/api/v2/radio/preview",
             r#"{"kind":"track","id":"local:t1","limit":3,"scope":"local"}"#,
         )
         .await,
@@ -2686,7 +2857,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
         send_loopback(
             &app,
             Method::POST,
-            &format!("/api/v1/zones/{zone_id}/radio"),
+            &format!("/api/v2/zones/{zone_id}/radio"),
             r#"{"kind":"track","id":"local:t1","limit":3,"scope":"local"}"#,
         )
         .await,
@@ -2706,7 +2877,7 @@ async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
         send_loopback(
             &app,
             Method::POST,
-            &format!("/api/v1/zones/{zone_id}/radio"),
+            &format!("/api/v2/zones/{zone_id}/radio"),
             r#"{"kind":"track","id":"local:t1","limit":3,"scope":"local"}"#,
         )
         .await,
@@ -2738,7 +2909,7 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
     let app = build_router(state);
 
     // Status defaults to the enabled mini bundle (on by default; no bundle present yet)
-    let st = json_body(send(&app, Method::GET, "/api/v1/recommendations/status", "").await).await;
+    let st = json_body(send(&app, Method::GET, "/api/v2/recommendations/status", "").await).await;
     assert_eq!(st["enabled"], true);
     assert_eq!(st["variant"], "mini");
     assert_eq!(st["bundleReady"], false);
@@ -2747,7 +2918,7 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
     let bad = send(
         &app,
         Method::PUT,
-        "/api/v1/recommendations/config",
+        "/api/v2/recommendations/config",
         r#"{"enabled":false,"variant":"huge"}"#,
     )
     .await;
@@ -2758,7 +2929,7 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         send(
             &app,
             Method::PUT,
-            "/api/v1/recommendations/config",
+            "/api/v2/recommendations/config",
             r#"{"enabled":false,"variant":"lite"}"#,
         )
         .await,
@@ -2773,7 +2944,7 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         send(
             &app,
             Method::GET,
-            "/api/v1/albums/local:a1/similar?limit=5",
+            "/api/v2/albums/local:a1/similar?limit=5",
             "",
         )
         .await,
@@ -2786,7 +2957,7 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         send(
             &app,
             Method::GET,
-            "/api/v1/artists/similar?name=Test+Artist&limit=5",
+            "/api/v2/artists/similar?name=Test+Artist&limit=5",
             "",
         )
         .await,
@@ -2798,7 +2969,7 @@ async fn unified_recommendations_endpoints_work_offline_and_validate_config() {
         send(
             &app,
             Method::GET,
-            "/api/v1/tracks/local:t1/similar?limit=5",
+            "/api/v2/tracks/local:t1/similar?limit=5",
             "",
         )
         .await,
@@ -2816,13 +2987,13 @@ async fn playlists_crud_and_reorder() {
     let state = AppState::new(Arc::clone(&cat), None, mgr, None, String::new());
     let app = build_router(state);
 
-    let list0 = json_body(send(&app, Method::GET, "/api/v1/playlists", "").await).await;
+    let list0 = json_body(send(&app, Method::GET, "/api/v2/playlists", "").await).await;
     assert_eq!(list0["total"], 0);
 
     let create_res = send(
         &app,
         Method::POST,
-        "/api/v1/playlists",
+        "/api/v2/playlists",
         r#"{
             "name": "Late Night Mix",
             "description": "Warm jazz & downtempo",
@@ -2847,7 +3018,7 @@ async fn playlists_crud_and_reorder() {
     let both_err = send(
         &app,
         Method::POST,
-        &format!("/api/v1/playlists/{pl_id}/tracks"),
+        &format!("/api/v2/playlists/{pl_id}/tracks"),
         r#"{"trackIds":["local:t2"],"tracks":[{"trackId":"local:t3"}]}"#,
     )
     .await;
@@ -2857,7 +3028,7 @@ async fn playlists_crud_and_reorder() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/playlists/{pl_id}"),
+            &format!("/api/v2/playlists/{pl_id}"),
             r#"{"name": "After Hours"}"#,
         )
         .await,
@@ -2870,7 +3041,7 @@ async fn playlists_crud_and_reorder() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/playlists/{pl_id}/tracks"),
+            &format!("/api/v2/playlists/{pl_id}/tracks"),
             r#"{"trackIds": ["local:t1", "local:t2"]}"#,
         )
         .await,
@@ -2887,7 +3058,7 @@ async fn playlists_crud_and_reorder() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/playlists/{pl_id}/tracks/{last_item_id}/move"),
+            &format!("/api/v2/playlists/{pl_id}/tracks/{last_item_id}/move"),
             r#"{"toPosition": 0}"#,
         )
         .await,
@@ -2900,7 +3071,7 @@ async fn playlists_crud_and_reorder() {
         send(
             &app,
             Method::DELETE,
-            &format!("/api/v1/playlists/{pl_id}/tracks/{last_item_id}"),
+            &format!("/api/v2/playlists/{pl_id}/tracks/{last_item_id}"),
             "",
         )
         .await,
@@ -2911,12 +3082,12 @@ async fn playlists_crud_and_reorder() {
     let del = send(
         &app,
         Method::DELETE,
-        &format!("/api/v1/playlists/{pl_id}"),
+        &format!("/api/v2/playlists/{pl_id}"),
         "",
     )
     .await;
     assert_eq!(del.status(), StatusCode::OK);
-    let gone = send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await;
+    let gone = send(&app, Method::GET, &format!("/api/v2/playlists/{pl_id}"), "").await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
 
@@ -2933,7 +3104,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
         send_loopback(
             &app,
             Method::POST,
-            "/api/v1/playlists",
+            "/api/v2/playlists",
             r#"{"name":"Mix","tracks":[{"trackId":"local:t2"},{"trackId":"local:missing","title":"Gone"},{"trackId":"local:t1"}]}"#,
         )
         .await,
@@ -2948,7 +3119,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
         send_loopback(
             &app,
             Method::PUT,
-            &format!("/api/v1/zones/{zone_id}/queue"),
+            &format!("/api/v2/zones/{zone_id}/queue"),
             &serde_json::json!({
                 "source": { "type": "playlist", "playlistId": pl_id },
                 "startIndex": 2
@@ -2963,7 +3134,7 @@ async fn playlists_playback_skips_unavailable_and_updates_last_played() {
     assert_eq!(play_snap["currentTrack"]["id"], "local:t1");
 
     let fetched = json_body(
-        send_loopback(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await,
+        send_loopback(&app, Method::GET, &format!("/api/v2/playlists/{pl_id}"), "").await,
     )
     .await;
     assert!(fetched["lastPlayedAt"].is_string());
@@ -3113,14 +3284,14 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     let state = AppState::new(Arc::clone(&cat), Some(qb), mgr, None, String::new());
     let app = build_router(state);
 
-    let synced = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let synced = json_body(send(&app, Method::POST, "/api/v2/playlists/sync", "").await).await;
     assert_eq!(synced["synced"], 2);
     assert_eq!(synced["total"], 2);
 
     let ro_err = send(
         &app,
         Method::PATCH,
-        "/api/v1/playlists/qobuz:200",
+        "/api/v2/playlists/qobuz:200",
         r#"{"name":"Nope"}"#,
     )
     .await;
@@ -3130,7 +3301,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::POST,
-            "/api/v1/playlists/qobuz:200/copy",
+            "/api/v2/playlists/qobuz:200/copy",
             r#"{"name":"My Jazz"}"#,
         )
         .await,
@@ -3144,7 +3315,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
     let bad_rename = send(
         &app,
         Method::PATCH,
-        "/api/v1/playlists/qobuz:100",
+        "/api/v2/playlists/qobuz:100",
         r#"{"name":"   "}"#,
     )
     .await;
@@ -3155,7 +3326,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::PATCH,
-            "/api/v1/playlists/qobuz:100",
+            "/api/v2/playlists/qobuz:100",
             r#"{"name":"Qobuz Renamed"}"#,
         )
         .await,
@@ -3165,7 +3336,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::POST,
-            "/api/v1/playlists/qobuz:100/tracks",
+            "/api/v2/playlists/qobuz:100/tracks",
             r#"{"trackIds":["qobuz:1002"]}"#,
         )
         .await,
@@ -3182,7 +3353,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/playlists/qobuz:100/tracks/{second_item_id}/move"),
+            &format!("/api/v2/playlists/qobuz:100/tracks/{second_item_id}/move"),
             r#"{"toPosition":0}"#,
         )
         .await,
@@ -3195,7 +3366,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/playlists/qobuz:100/tracks/{second_item_id}/move"),
+            &format!("/api/v2/playlists/qobuz:100/tracks/{second_item_id}/move"),
             r#"{"toPosition":1}"#,
         )
         .await,
@@ -3207,13 +3378,13 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::DELETE,
-            &format!("/api/v1/playlists/qobuz:100/tracks/{second_item_id}"),
+            &format!("/api/v2/playlists/qobuz:100/tracks/{second_item_id}"),
             "",
         )
         .await,
     )
     .await;
-    let del = send(&app, Method::DELETE, "/api/v1/playlists/qobuz:100", "").await;
+    let del = send(&app, Method::DELETE, "/api/v2/playlists/qobuz:100", "").await;
     assert_eq!(del.status(), StatusCode::OK);
 
     // 4. Create hybrid playlist with syncToQobuz=true: local-only track stays with notSynced=true!
@@ -3221,7 +3392,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::POST,
-            "/api/v1/playlists",
+            "/api/v2/playlists",
             r#"{"name":"Hybrid Mix","syncToQobuz":true,"tracks":[{"trackId":"qobuz:1001","title":"Blue in Green","artist":"Miles Davis"},{"trackId":"local:vinyl-rip","title":"Private Bootleg","artist":"Unknown"}]}"#,
         )
         .await,
@@ -3239,7 +3410,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::PATCH,
-            &format!("/api/v1/playlists/{hybrid_id}"),
+            &format!("/api/v2/playlists/{hybrid_id}"),
             r#"{"syncToQobuz":false}"#,
         )
         .await,
@@ -3254,7 +3425,7 @@ async fn qobuz_playlists_two_way_sync_and_copy_to_local() {
         send(
             &app,
             Method::POST,
-            "/api/v1/playlists/qobuz:200/copy",
+            "/api/v2/playlists/qobuz:200/copy",
             r#"{"name":"My Qobuz Jazz","syncToQobuz":true}"#,
         )
         .await,
@@ -3410,7 +3581,7 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
         send(
             &app,
             Method::POST,
-            "/api/v1/playlists",
+            "/api/v2/playlists",
             r#"{"name":"Hybrid Set","syncToQobuz":true,"tracks":[
                 {"trackId":"qobuz:101","title":"First","artist":"Artist"},
                 {"trackId":"local:bootleg","title":"Bootleg","artist":"Unknown"},
@@ -3430,7 +3601,7 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
         send(
             &app,
             Method::POST,
-            &format!("/api/v1/playlists/{pl_id}/tracks"),
+            &format!("/api/v2/playlists/{pl_id}/tracks"),
             r#"{"trackIds":["qobuz:101","qobuz:103"]}"#,
         )
         .await,
@@ -3440,9 +3611,9 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
     assert_eq!(add_res["skipped"], 1);
 
     // 3. Interleaved local-only track stays anchored right after qobuz:101 across sync!
-    let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let _ = json_body(send(&app, Method::POST, "/api/v2/playlists/sync", "").await).await;
     let after_sync =
-        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/playlists/{pl_id}"), "").await).await;
     let tids: Vec<&str> = after_sync["items"]
         .as_array()
         .unwrap()
@@ -3458,7 +3629,7 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
     let bad_add = send(
         &app,
         Method::POST,
-        &format!("/api/v1/playlists/{pl_id}/tracks"),
+        &format!("/api/v2/playlists/{pl_id}/tracks"),
         r#"{"trackIds":["qobuz:999",""]}"#,
     )
     .await;
@@ -3480,18 +3651,18 @@ async fn qobuz_hybrid_sync_preserves_local_items_and_counts() {
     // This test intentionally syncs twice back-to-back to prove idempotency;
     // clear the on-demand throttle before each request so both actually fetch.
     *throttle_holder.last_playlist_sync.lock().unwrap() = None;
-    let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let _ = json_body(send(&app, Method::POST, "/api/v2/playlists/sync", "").await).await;
     *throttle_holder.last_playlist_sync.lock().unwrap() = None;
-    let _ = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let _ = json_body(send(&app, Method::POST, "/api/v2/playlists/sync", "").await).await;
     let after_zero =
-        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/playlists/{pl_id}"), "").await).await;
     assert_eq!(after_zero["items"].as_array().unwrap().len(), 5);
 
     // 6. Logout demotes hybrid playlist to local & preserves local:bootleg!
-    let logout_res = send(&app, Method::DELETE, "/api/v1/qobuz/session", "").await;
+    let logout_res = send(&app, Method::DELETE, "/api/v2/qobuz/session", "").await;
     assert_eq!(logout_res.status(), StatusCode::OK);
     let after_logout =
-        json_body(send(&app, Method::GET, &format!("/api/v1/playlists/{pl_id}"), "").await).await;
+        json_body(send(&app, Method::GET, &format!("/api/v2/playlists/{pl_id}"), "").await).await;
     assert_eq!(after_logout["source"], "local");
     assert_eq!(after_logout["items"].as_array().unwrap().len(), 1);
     assert_eq!(after_logout["items"][0]["trackId"], "local:bootleg");
@@ -3513,7 +3684,7 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
         send(
             &app,
             Method::POST,
-            "/api/v1/playlists",
+            "/api/v2/playlists",
             r#"{"name":"Seed","trackIds":["local:t1"]}"#,
         )
         .await,
@@ -3526,7 +3697,7 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
         send(
             &app,
             Method::GET,
-            &format!("/api/v1/playlists/{pl_id}/suggestions?limit=6&scope=local"),
+            &format!("/api/v2/playlists/{pl_id}/suggestions?limit=6&scope=local"),
             "",
         )
         .await,
@@ -3543,7 +3714,7 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
             &app,
             Method::GET,
             &format!(
-                "/api/v1/playlists/{pl_id}/suggestions?limit=6&scope=local&exclude={first_id}"
+                "/api/v2/playlists/{pl_id}/suggestions?limit=6&scope=local&exclude={first_id}"
             ),
             "",
         )
@@ -3562,7 +3733,7 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
         send(
             &app,
             Method::GET,
-            &format!("/api/v1/playlists/{pl_id}/suggestions?limit=6&scope=qobuz"),
+            &format!("/api/v2/playlists/{pl_id}/suggestions?limit=6&scope=qobuz"),
             "",
         )
         .await,
@@ -3574,7 +3745,7 @@ async fn playlists_suggestions_exclude_existing_and_validate_scope() {
     let bad_scope = send(
         &app,
         Method::GET,
-        &format!("/api/v1/playlists/{pl_id}/suggestions?scope=invalid"),
+        &format!("/api/v2/playlists/{pl_id}/suggestions?scope=invalid"),
         "",
     )
     .await;
@@ -3589,14 +3760,14 @@ async fn groups_routes_wire_and_validate() {
     let app = build_router(state);
 
     // Empty list returns an empty array.
-    let list = json_body(send(&app, Method::GET, "/api/v1/groups", "").await).await;
+    let list = json_body(send(&app, Method::GET, "/api/v2/groups", "").await).await;
     assert!(list["groups"].as_array().unwrap().is_empty());
 
     // Creating with fewer than two zones is a bad request.
     let few = send(
         &app,
         Method::POST,
-        "/api/v1/groups",
+        "/api/v2/groups",
         r#"{"memberZoneIds":["only-one"]}"#,
     )
     .await;
@@ -3606,7 +3777,7 @@ async fn groups_routes_wire_and_validate() {
     let unknown = send(
         &app,
         Method::POST,
-        "/api/v1/groups",
+        "/api/v2/groups",
         r#"{"memberZoneIds":["a","b"]}"#,
     )
     .await;
@@ -3615,17 +3786,17 @@ async fn groups_routes_wire_and_validate() {
     assert_eq!(body["error"]["code"], "ZONE_NOT_FOUND");
 
     // Unknown group lookups and deletes are 404 GROUP_NOT_FOUND.
-    let get404 = send(&app, Method::GET, "/api/v1/groups/nope", "").await;
+    let get404 = send(&app, Method::GET, "/api/v2/groups/nope", "").await;
     assert_eq!(get404.status(), StatusCode::NOT_FOUND);
     assert_eq!(json_body(get404).await["error"]["code"], "GROUP_NOT_FOUND");
-    let del404 = send(&app, Method::DELETE, "/api/v1/groups/nope", "").await;
+    let del404 = send(&app, Method::DELETE, "/api/v2/groups/nope", "").await;
     assert_eq!(del404.status(), StatusCode::NOT_FOUND);
 
     // Unknown-field payloads are rejected (strict JSON).
     let strict = send(
         &app,
         Method::POST,
-        "/api/v1/groups",
+        "/api/v2/groups",
         r#"{"memberZoneIds":["a","b"],"bogus":1}"#,
     )
     .await;
@@ -3642,7 +3813,7 @@ async fn group_create_rejects_private_member_for_remote_peer() {
     let set = send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"private":true}"#,
     )
     .await;
@@ -3654,7 +3825,7 @@ async fn group_create_rejects_private_member_for_remote_peer() {
     let resp = send(
         &app,
         Method::POST,
-        "/api/v1/groups",
+        "/api/v2/groups",
         &format!(r#"{{"memberZoneIds":["{zone_id}"]}}"#),
     )
     .await;
@@ -3685,7 +3856,7 @@ async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
         String::new(),
     ));
 
-    let list = json_body(send_loopback(&app, Method::GET, "/api/v1/zones/connect", "").await).await;
+    let list = json_body(send_loopback(&app, Method::GET, "/api/v2/zones/connect", "").await).await;
     let saved = list["savedRenderers"].as_array().unwrap();
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0]["url"], urls[0]);
@@ -3695,7 +3866,7 @@ async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
     let forgot = send_loopback(
         &app,
         Method::DELETE,
-        "/api/v1/zones/connect",
+        "/api/v2/zones/connect",
         &format!(r#"{{"url":"{}"}}"#, urls[0]),
     )
     .await;
@@ -3718,7 +3889,7 @@ async fn saved_renderers_list_and_forget_by_url_even_when_offline() {
     let missing = send_loopback(
         &app,
         Method::DELETE,
-        "/api/v1/zones/connect",
+        "/api/v2/zones/connect",
         &format!(r#"{{"url":"{}"}}"#, urls[0]),
     )
     .await;
@@ -3747,7 +3918,7 @@ async fn saved_renderers_are_host_only() {
     ));
 
     // Like hidden devices, saved connections are the host's business only.
-    let list = send(&app, Method::GET, "/api/v1/zones/connect", "").await;
+    let list = send(&app, Method::GET, "/api/v2/zones/connect", "").await;
     assert_eq!(list.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         json_body(list).await["error"]["code"],
@@ -3756,7 +3927,7 @@ async fn saved_renderers_are_host_only() {
     let del = send(
         &app,
         Method::DELETE,
-        "/api/v1/zones/connect",
+        "/api/v2/zones/connect",
         r#"{"url":"http://10.0.0.5:49152/description.xml"}"#,
     )
     .await;
@@ -3774,7 +3945,7 @@ async fn group_patch_unknown_group_is_404() {
     let resp = send(
         &app,
         Method::PATCH,
-        "/api/v1/groups/nope",
+        "/api/v2/groups/nope",
         r#"{"addZoneIds":["a"]}"#,
     )
     .await;
@@ -3782,7 +3953,7 @@ async fn group_patch_unknown_group_is_404() {
     assert_eq!(json_body(resp).await["error"]["code"], "GROUP_NOT_FOUND");
 
     // Unknown fields are rejected like the other group routes.
-    let strict = send(&app, Method::PATCH, "/api/v1/groups/nope", r#"{"bogus":1}"#).await;
+    let strict = send(&app, Method::PATCH, "/api/v2/groups/nope", r#"{"bogus":1}"#).await;
     assert_eq!(strict.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -3804,7 +3975,7 @@ async fn group_patch_guards_private_leader_like_delete() {
         let set = send_loopback(
             &app,
             Method::PATCH,
-            &format!("/api/v1/devices/{dev}"),
+            &format!("/api/v2/devices/{dev}"),
             r#"{"private":true}"#,
         )
         .await;
@@ -3838,7 +4009,7 @@ async fn group_patch_guards_private_leader_like_delete() {
     // The group is listed (ids are enumerable), but a remote non-owner peer must
     // not be able to edit it — the private leader blocks the whole group, exactly
     // as delete_group does for its members.
-    let list = json_body(send(&app, Method::GET, "/api/v1/groups", "").await).await;
+    let list = json_body(send(&app, Method::GET, "/api/v2/groups", "").await).await;
     assert_eq!(list["groups"][0]["id"], "songcast:seeded");
 
     for (label, body) in [
@@ -3846,7 +4017,7 @@ async fn group_patch_guards_private_leader_like_delete() {
         ("remove", r#"{"removeZoneIds":["other"]}"#),
         ("rename", r#"{"name":"Hijacked"}"#),
     ] {
-        let resp = send(&app, Method::PATCH, "/api/v1/groups/songcast:seeded", body).await;
+        let resp = send(&app, Method::PATCH, "/api/v2/groups/songcast:seeded", body).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label}");
         assert_eq!(
             json_body(resp).await["error"]["code"],
@@ -3856,7 +4027,7 @@ async fn group_patch_guards_private_leader_like_delete() {
     }
     // Nothing changed.
     let after =
-        json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
+        json_body(send(&app, Method::GET, "/api/v2/groups/songcast:seeded", "").await).await;
     assert_eq!(after["group"]["name"], "Seeded");
     assert_eq!(after["group"]["members"].as_array().unwrap().len(), 2);
 }
@@ -3891,13 +4062,13 @@ async fn group_patch_rejects_removing_the_leader_before_any_side_effect() {
     let resp = send_loopback(
         &app,
         Method::PATCH,
-        "/api/v1/groups/songcast:seeded",
+        "/api/v2/groups/songcast:seeded",
         r#"{"addZoneIds":["new-speaker"],"removeZoneIds":["leader"]}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let after =
-        json_body(send(&app, Method::GET, "/api/v1/groups/songcast:seeded", "").await).await;
+        json_body(send(&app, Method::GET, "/api/v2/groups/songcast:seeded", "").await).await;
     assert_eq!(after["group"]["members"].as_array().unwrap().len(), 2);
 }
 
@@ -3911,7 +4082,7 @@ async fn group_create_rejects_hidden_member() {
     let set = send_loopback(
         &app,
         Method::PATCH,
-        &format!("/api/v1/devices/{dev}"),
+        &format!("/api/v2/devices/{dev}"),
         r#"{"hidden":true}"#,
     )
     .await;
@@ -3922,7 +4093,7 @@ async fn group_create_rejects_hidden_member() {
     let resp = send_loopback(
         &app,
         Method::POST,
-        "/api/v1/groups",
+        "/api/v2/groups",
         &format!(r#"{{"memberZoneIds":["{zone_id}"]}}"#),
     )
     .await;
@@ -3951,14 +4122,14 @@ async fn playlist_sync_endpoint_throttles_repeated_visits() {
     let app = build_router(state);
 
     // First visit fetches from Qobuz.
-    let first = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let first = json_body(send(&app, Method::POST, "/api/v2/playlists/sync", "").await).await;
     assert_eq!(first["synced"], 2);
     assert_eq!(first["total"], 2);
     assert!(first["error"].is_null());
 
     // An immediate second visit is throttled: locally stored playlists come back
     // with synced=0 instead of re-fetching (a re-fetch would report synced=2).
-    let second = json_body(send(&app, Method::POST, "/api/v1/playlists/sync", "").await).await;
+    let second = json_body(send(&app, Method::POST, "/api/v2/playlists/sync", "").await).await;
     assert_eq!(second["synced"], 0);
     assert_eq!(second["total"], 2);
 }
@@ -3967,13 +4138,14 @@ async fn playlist_sync_endpoint_throttles_repeated_visits() {
 async fn remote_qobuz_playlist_source_streams_without_local_import() {
     use axum::routing::get;
 
-    // Mock Qobuz serving a two-track public playlist via /playlist/get.
+    // A restricted row precedes two playable tracks.
     let mock = axum::Router::new().route(
         "/playlist/get",
         get(|| async {
             axum::Json(serde_json::json!({
                 "name": "Public Mix",
-                "tracks": {"total": 2, "items": [
+                "tracks": {"total": 3, "items": [
+                    {"playlist_track_id": 10, "id": 900, "title": "Blocked", "streamable": false},
                     {"playlist_track_id": 11, "id": 901, "title": "Remote One", "duration": 200,
                      "artist": {"id": 5, "name": "Remote Artist"},
                      "album": {"id": "a1", "title": "Remote Album"}},
@@ -4012,7 +4184,7 @@ async fn remote_qobuz_playlist_source_streams_without_local_import() {
     let rep = send_owner(
         &app,
         Method::POST,
-        &format!("/api/v1/zones/{zone_id}/queue/items"),
+        &format!("/api/v2/zones/{zone_id}/queue/items"),
         r#"{"source":{"type":"playlist","playlistId":"qobuz:777"},"position":"end"}"#,
         &token,
     )
@@ -4026,6 +4198,26 @@ async fn remote_qobuz_playlist_source_streams_without_local_import() {
     assert_eq!(items[0]["track"]["title"], "Remote One");
     assert_eq!(items[1]["track"]["title"], "Remote Two");
 
+    let snapshot = json_body(
+        send_owner(
+            &app,
+            Method::PUT,
+            &format!("/api/v2/zones/{zone_id}/queue"),
+            r#"{"source":{"type":"playlist","playlistId":"qobuz:777"},"startIndex":1}"#,
+            &token,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(snapshot["currentTrack"]["id"], "qobuz:901", "{snapshot}");
+    assert_eq!(snapshot["currentIndex"], 0);
+
+    let detail = json_body(send(&app, Method::GET, "/api/v2/qobuz/playlists/777", "").await).await;
+    assert_eq!(detail["items"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["items"][0]["trackId"], "qobuz:900");
+    assert_eq!(detail["items"][0]["available"], false);
+    assert_eq!(detail["items"][1]["available"], true);
+
     ack_handle.abort();
     srv.abort();
 }
@@ -4036,7 +4228,7 @@ async fn track_suggestions_without_recommendations_use_radio_except_for_qobuz() 
     seed_radio_test_catalog(&cat);
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
-    let path = "/api/v1/tracks/local:t1/suggestions";
+    let path = "/api/v2/tracks/local:t1/suggestions";
     for (query, effective) in [
         ("", "smart"),
         ("&mode=auto", "smart"),
@@ -4054,7 +4246,7 @@ async fn track_suggestions_without_recommendations_use_radio_except_for_qobuz() 
     }
     for (uri, mode) in [
         (format!("{path}?mode=qobuz"), "qobuz"),
-        ("/api/v1/tracks/missing/suggestions".into(), "smart"),
+        ("/api/v2/tracks/missing/suggestions".into(), "smart"),
     ] {
         let res = send(&app, Method::GET, &uri, "").await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -4079,7 +4271,7 @@ async fn unified_search_keeps_library_available_without_qobuz() {
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
     for tier in ["", "&tier=library", "&tier=all"] {
-        let url = format!("/api/v1/search?q=+Miles+&limit=1{tier}");
+        let url = format!("/api/v2/search?q=+Miles+&limit=1{tier}");
         let resp = send(&app, Method::GET, &url, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = json_body(resp).await;
@@ -4088,7 +4280,7 @@ async fn unified_search_keeps_library_available_without_qobuz() {
         assert_eq!(body.get("remote"), Some(&serde_json::Value::Null));
         assert!(body.get("remoteError").is_none());
     }
-    let resp = send(&app, Method::GET, "/api/v1/search?tier=other", "").await;
+    let resp = send(&app, Method::GET, "/api/v2/search?tier=other", "").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -4131,7 +4323,7 @@ async fn track_suggestions_provider_failure_keeps_qobuz_strict() {
     ));
     let app = build_router(state);
     for (mode, fallback) in [("qobuz", false), ("smart", true)] {
-        let uri = format!("/api/v1/tracks/local:t1/suggestions?mode={mode}");
+        let uri = format!("/api/v2/tracks/local:t1/suggestions?mode={mode}");
         let res = send(&app, Method::GET, &uri, "").await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = json_body(res).await;
@@ -4233,7 +4425,7 @@ async fn unified_search_filters_before_limits_and_shares_discography_identity() 
     let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
     let app = build_router(AppState::new(cat, Some(qb), mgr, None, String::new()));
     let body =
-        json_body(send(&app, Method::GET, "/api/v1/search?q=Beyonce&limit=1", "").await).await;
+        json_body(send(&app, Method::GET, "/api/v2/search?q=Beyonce&limit=1", "").await).await;
     assert_eq!(body["library"]["albums"][0]["title"], "A");
     assert_eq!(body["library"]["artists"][0]["name"], "Beyoncé");
     let remote = &body["remote"];
@@ -4243,12 +4435,12 @@ async fn unified_search_filters_before_limits_and_shares_discography_identity() 
     assert_eq!(remote["tracks"][0]["id"], "qobuz:2");
     assert_eq!(remote["playlists"][0]["playlistId"], 789);
     for target in ["id=1", "name=Beyonc%C3%A9"] {
-        let url = format!("/api/v1/qobuz/artist?{target}&additionalOnly=true&limit=2");
+        let url = format!("/api/v2/qobuz/artist?{target}&additionalOnly=true&limit=2");
         let body = json_body(send(&app, Method::GET, &url, "").await).await;
         assert_eq!(body["albums"][0]["title"], "夜");
         assert_eq!(body["albums"][1]["title"], "空 (Deluxe)");
     }
-    let body = json_body(send(&app, Method::GET, "/api/v1/search?q=offline", "").await).await;
+    let body = json_body(send(&app, Method::GET, "/api/v2/search?q=offline", "").await).await;
     assert_eq!(body["library"]["query"], "offline");
     assert!(body["remote"].is_null());
     assert!(body["remoteError"].is_string());
@@ -4268,13 +4460,339 @@ async fn artist_validates_and_respects_limits_without_catalog_index() {
         String::new(),
     ));
     cat.close();
-    let path = "/api/v1/qobuz/artist?additionalOnly=true";
+    let path = "/api/v2/qobuz/artist?additionalOnly=true";
     assert_eq!(
         send(&app, Method::GET, path, "").await.status(),
         StatusCode::BAD_REQUEST
     );
     let resp = send(&app, Method::GET, &format!("{path}&id=1&limit=1"), "").await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error = json_body(resp).await;
+    assert_eq!(error["error"]["code"], "CATALOG_UNAVAILABLE");
+    assert_eq!(error["error"]["retryable"], true);
+    let resp = send(&app, Method::GET, "/api/v2/qobuz/artist?id=1&limit=1", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(json_body(resp).await["albums"].as_array().unwrap().len(), 1);
     srv.abort();
+}
+
+#[tokio::test]
+async fn qobuz_login_never_reactivates_stale_favorites() {
+    let mock = Router::new().route(
+        "/user/login",
+        axum::routing::post(|| async { axum::Json(serde_json::json!({"user": {}})) }),
+    );
+    let mock = mock.route(
+        "/oauth/callback",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({"token": "third"})) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url,
+        app_id: "test_app".into(),
+        app_secret: "test_secret".into(),
+        auth_token: "first".into(),
+        ..Default::default()
+    });
+    qb.restore_credentials(crate::qobuz::PersistedCredentials {
+        private_key: "test_key".into(),
+        ..Default::default()
+    });
+    let cat = Catalog::new_in_memory(vec![]);
+    cat.register_remote_source(qb.as_remote_source());
+    let mgr = QueueManager::new(
+        Arc::clone(&cat),
+        Some(Arc::clone(&qb)),
+        4320,
+        StreamMode::Relay,
+    );
+    let state = AppState::new(Arc::clone(&cat), Some(qb), mgr, None, String::new());
+    state
+        .oauth_state
+        .lock()
+        .unwrap()
+        .insert("state".into(), Instant::now());
+    let app = build_router(state);
+    let album = |id: &str| Album {
+        id: format!("qobuz:{id}"),
+        available: true,
+        ..Default::default()
+    };
+    for albums in [
+        vec![album("gone"), album("current")],
+        vec![album("current")],
+    ] {
+        cat.store()
+            .replace_provider("qobuz", "remote", &albums, &[], true)
+            .unwrap();
+    }
+    for token in ["first", "second"] {
+        let resp = send(
+            &app,
+            Method::POST,
+            "/api/v2/qobuz/login",
+            &format!(r#"{{"authToken":"{token}"}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!cat.album("qobuz:gone").unwrap().available);
+        assert_eq!(
+            cat.album("qobuz:current").unwrap().available,
+            token == "first"
+        );
+    }
+    cat.store()
+        .replace_provider("qobuz", "remote", &[album("second")], &[], true)
+        .unwrap();
+    let callback = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/qobuz/oauth/callback?state=state&code=code")
+                .header(header::COOKIE, "tacet_oauth_state=state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(callback.status().is_redirection());
+    assert!(!cat.has_album("qobuz:second"));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn api_contract_framework_errors_keep_status_headers_and_envelope() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(Arc::clone(&cat), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr, None, String::new()));
+    for (method, path, status, code) in [
+        (
+            Method::GET,
+            "/api/v2/playlists/x/suggestions?limit=no",
+            400,
+            "INVALID_REQUEST",
+        ),
+        (Method::GET, "/api/v2/groups/%FF", 400, "INVALID_REQUEST"),
+        (Method::PATCH, "/api/v2/settings", 413, "PAYLOAD_TOO_LARGE"),
+        (Method::POST, "/api/v2/settings", 405, "METHOD_NOT_ALLOWED"),
+        (Method::GET, "/api/v2/missing", 404, "NOT_FOUND"),
+    ] {
+        let body = if status == 413 {
+            Body::from(vec![0; 2 * 1024 * 1024 + 1])
+        } else {
+            Body::empty()
+        };
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::ORIGIN, "tauri://localhost")
+            .extension(test_connect_info())
+            .body(body)
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "tauri://localhost"
+        );
+        if status == 405 {
+            assert!(
+                resp.headers()[header::ALLOW]
+                    .to_str()
+                    .unwrap()
+                    .contains("PATCH")
+            );
+        }
+        assert_eq!(
+            resp.headers().get_all(header::CONTENT_TYPE).iter().count(),
+            1
+        );
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+        let body = json_body(resp).await;
+        assert_eq!(body["error"]["code"], code, "{path}");
+        assert_eq!(body["error"]["retryable"], false);
+        assert!(!body["error"]["message"].as_str().unwrap().is_empty());
+    }
+    let media = send(&app, Method::POST, "/media/local/x", "").await;
+    assert_eq!(media.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!media.headers().contains_key(header::CONTENT_TYPE));
+}
+
+#[tokio::test]
+async fn api_contract_settings_validation_precedes_mutation() {
+    for (qb, status) in [
+        (None, 503),
+        (Some(QobuzClient::new(Default::default())), 400),
+    ] {
+        let cat = Catalog::new_in_memory(vec![]);
+        let mgr = QueueManager::new(Arc::clone(&cat), qb.clone(), 4320, StreamMode::Relay);
+        let app = build_router(AppState::new(
+            cat.clone(),
+            qb,
+            mgr.clone(),
+            None,
+            String::new(),
+        ));
+        let mut events = mgr.subscribe();
+        let resp = send(
+            &app,
+            Method::PATCH,
+            "/api/v2/settings",
+            r#"{"streamMode":"direct","qobuzMaxQuality":"invalid"}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), status);
+        assert_eq!(mgr.stream_mode(), StreamMode::Relay);
+        assert_eq!(cat.get_pref(PREF_STREAM_MODE).unwrap(), None);
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn api_contract_settings_store_failure_rolls_back_every_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.db");
+    let cat = Catalog::open(path.to_str().unwrap(), vec![]).unwrap();
+    let qb = QobuzClient::new(Default::default());
+    let mgr = QueueManager::new(cat.clone(), Some(qb.clone()), 4320, StreamMode::Relay);
+    let scanner = AutoScanner::new(cat.clone(), Default::default(), None);
+    let state = AppState::new(
+        cat.clone(),
+        Some(qb.clone()),
+        mgr.clone(),
+        None,
+        String::new(),
+    );
+    state.set_auto_scanner(scanner.clone());
+    let app = build_router(state);
+    let mut events = mgr.subscribe();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_watch BEFORE INSERT ON app_prefs
+         WHEN NEW.key = '{PREF_LIBRARY_WATCH_ENABLED}'
+         BEGIN SELECT RAISE(ABORT, 'failure'); END;"
+    ))
+    .unwrap();
+    let before = cat.list_prefs().unwrap();
+    let quality = qb.max_quality();
+    let patch =
+        r#"{"streamMode":"direct","qobuzMaxQuality":"MP3_320","libraryWatchEnabled":false}"#;
+    let resp = send(&app, Method::PATCH, "/api/v2/settings", patch).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(resp).await["error"]["code"], "STORE_ERROR");
+    assert_eq!(cat.list_prefs().unwrap(), before);
+    assert_eq!(mgr.stream_mode(), StreamMode::Relay);
+    assert_eq!(qb.max_quality(), quality);
+    assert!(scanner.config().watch_enabled);
+    assert!(events.try_recv().is_err());
+    conn.execute_batch("DROP TRIGGER fail_watch").unwrap();
+    let resp = send(&app, Method::PATCH, "/api/v2/settings", patch).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = json_body(resp).await;
+    assert_eq!(updated["qobuzMaxQuality"], "mp3_320");
+    assert_eq!(updated["libraryWatchEnabled"], false);
+    assert_eq!(events.try_recv().unwrap().event_type, "qobuz.status");
+    assert_eq!(events.try_recv().unwrap().data, updated);
+    assert_eq!(
+        cat.get_pref(PREF_QOBUZ_MAX_QUALITY).unwrap().unwrap(),
+        "mp3_320"
+    );
+    assert_eq!(
+        cat.get_pref(PREF_LIBRARY_WATCH_ENABLED).unwrap().unwrap(),
+        "false"
+    );
+}
+
+#[tokio::test]
+async fn api_contract_hidden_leader_suppresses_entire_group_until_unhidden() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let seeded = serde_json::json!([{
+        "id":"g", "name":"Secret", "technology":"songcast", "leaderZoneId":"leader",
+        "members":[
+            {"zoneId":"leader","deviceIdentity":"dev","name":"Secret","leader":true},
+            {"zoneId":"other","deviceIdentity":"other","name":"Other","leader":false}
+        ]
+    }]);
+    cat.set_pref(crate::library::PREF_GROUPS, &seeded.to_string())
+        .unwrap();
+    let mgr = QueueManager::new(cat.clone(), None, 4320, StreamMode::Relay);
+    let app = build_router(AppState::new(cat, None, mgr.clone(), None, String::new()));
+    // A persisted leader's stable identity must still guard group edits
+    // even before its first live zone projection is registered.
+    let private = send_loopback(
+        &app,
+        Method::PATCH,
+        "/api/v2/devices/dev",
+        r#"{"private":true}"#,
+    )
+    .await;
+    assert_eq!(private.status(), StatusCode::OK);
+    let rejected = send(&app, Method::PATCH, "/api/v2/groups/g", r#"{"name":"new"}"#).await;
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    let error = json_body(rejected).await;
+    assert_eq!(error["error"]["code"], "ZONE_PRIVATE");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("host") && message.contains("matching player token"));
+    for hidden in [true, false] {
+        let mut events = mgr.subscribe();
+        let patch = serde_json::json!({"hidden":hidden}).to_string();
+        let resp = send_loopback(&app, Method::PATCH, "/api/v2/devices/dev", &patch).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list = json_body(send(&app, Method::GET, "/api/v2/groups", "").await).await;
+        assert_eq!(
+            list["groups"],
+            if hidden {
+                serde_json::json!([])
+            } else {
+                seeded.clone()
+            }
+        );
+        assert_eq!(events.try_recv().unwrap().event_type, "zones.updated");
+        let groups = events.try_recv().unwrap();
+        assert_eq!(groups.event_type, "groups.updated");
+        assert_eq!(groups.data, list);
+        let sse = send(&app, Method::GET, "/api/v2/events", "").await;
+        let mut stream = sse.into_body().into_data_stream();
+        let first = futures_util::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = std::str::from_utf8(&first).unwrap();
+        assert!(snapshot.contains("event: snapshot"));
+        assert_eq!(snapshot.contains("Secret"), !hidden);
+        if hidden {
+            for (method, path, body) in [
+                (Method::GET, "/api/v2/groups/g", ""),
+                (Method::PATCH, "/api/v2/groups/g", r#"{"name":"new"}"#),
+                (Method::POST, "/api/v2/groups/g/relink", ""),
+                (Method::DELETE, "/api/v2/groups/g", ""),
+            ] {
+                let resp = send_loopback(&app, method, path, body).await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+                assert_eq!(json_body(resp).await["error"]["code"], "GROUP_NOT_FOUND");
+            }
+        }
+    }
+
+    // A hidden follower leaves the group addressable, but must not appear
+    // in the echoed group or list, even after the group is deleted.
+    let hide = send_loopback(
+        &app,
+        Method::PATCH,
+        "/api/v2/devices/other",
+        r#"{"hidden":true}"#,
+    )
+    .await;
+    assert_eq!(hide.status(), StatusCode::OK);
+    for (method, body) in [
+        (Method::PATCH, r#"{"name":"edited"}"#),
+        (Method::DELETE, ""),
+    ] {
+        let resp = send_loopback(&app, method, "/api/v2/groups/g", body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data = json_body(resp).await;
+        assert_eq!(data["group"]["members"].as_array().unwrap().len(), 1);
+        assert!(!data.to_string().contains("other"));
+    }
 }

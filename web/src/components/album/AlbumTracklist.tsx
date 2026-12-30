@@ -32,13 +32,12 @@ interface AlbumTracklistProps {
   loadingTracks: boolean;
   currentTrackId?: string;
   isPlaying?: boolean;
-  trackLibraryOverrides: Record<string, boolean>;
   busyTrackIds: Record<string, boolean>;
   onOpenArtist?: (artist: string) => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
   onTogglePlayPause?: () => void;
   onAdd: (source: QueueSource, position?: QueuePosition) => void;
-  onToggleRemoteTrack: (trackId: string, inLibrary: boolean, trackExtId?: string) => void;
+  onToggleRemoteTrack: (trackId: string, savedIndividually: boolean, trackExtId?: string) => void;
   onStartRadio?: (kind: RadioSeedKind, id: string) => void;
   radioLoadingKey?: string | null;
 }
@@ -49,7 +48,6 @@ export function AlbumTracklist({
   loadingTracks,
   currentTrackId,
   isPlaying,
-  trackLibraryOverrides,
   busyTrackIds,
   onOpenArtist,
   onPlay,
@@ -99,8 +97,7 @@ export function AlbumTracklist({
           const playOrToggle = active && onTogglePlayPause
             ? onTogglePlayPause
             : () => onPlay({ type: "album", albumId: album.id }, idx);
-          const trackInLib =
-            trackLibraryOverrides[tr.id] !== undefined ? trackLibraryOverrides[tr.id] : Boolean(tr.inLibrary);
+          const saved = Boolean(tr.savedIndividually);
           const trackBusy = Boolean(busyTrackIds[tr.id]);
           const trQual = fmtQuality(tr);
 
@@ -169,34 +166,31 @@ export function AlbumTracklist({
                     label={
                       trackBusy
                         ? "Syncing…"
-                        : trackInLib
-                          ? "Remove Track from Library"
-                          : "Add Track to Library"
+                        : saved
+                          ? "Remove Track from Favorites"
+                          : "Add Track to Favorites"
                     }
                   >
                     <button
                       type="button"
                       disabled={trackBusy}
                       aria-label={
-                        trackInLib ? `Remove ${tr.title} from library` : `Add ${tr.title} to library`
+                        saved ? `Remove ${tr.title} from favorites` : `Add ${tr.title} to favorites`
                       }
-                      onClick={() => onToggleRemoteTrack(tr.id, trackInLib, tr.externalId)}
+                      onClick={() => onToggleRemoteTrack(tr.id, saved, tr.externalId)}
                       className={cn(
                         "rounded-full p-1.5 transition-colors cursor-pointer disabled:cursor-default",
-                        trackInLib
+                        saved
                           ? "text-emerald-400/80 hover:bg-emerald-400/15 hover:text-emerald-300"
                           : "text-muted-foreground hover:bg-white/10 hover:text-foreground",
-                        // On mobile, omit redundant per-track checkmarks when the whole album is already in library.
-                        trackInLib && album.inLibrary && !trackBusy && "hidden sm:inline-flex",
-                        // Keep saved-track checkmarks subtly visible on unsaved albums; hover-reveal otherwise.
-                        trackBusy || (trackInLib && !album.inLibrary)
+                        trackBusy || saved
                           ? "opacity-100"
                           : "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100",
                       )}
                     >
                       {trackBusy ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : trackInLib ? (
+                      ) : saved ? (
                         <Check className="h-3.5 w-3.5" />
                       ) : (
                         <Plus className="h-3.5 w-3.5" />

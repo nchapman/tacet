@@ -3,7 +3,7 @@ import { shelfIcon } from "@/components/shelfIcon";
 import { memo, useState } from "react";
 import { Link } from "react-router";
 import { useHome } from "./useHome";
-import type { Album, LibraryStatus, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
+import type { Album, QobuzStatus, MixSummary, QueueSource } from "@/api/types";
 import { PagedAlbumShelf } from "@/components/PagedAlbumShelf";
 import { PagedShelf } from "@/components/PagedShelf";
 import { MixCard } from "@/components/MixCard";
@@ -15,7 +15,6 @@ import { cn } from "@/lib/utils";
 import { SECTION_PATHS } from "@/routes";
 
 interface HomeViewProps {
-  libraryStatus: LibraryStatus | null;
   qobuzStatus: QobuzStatus | null;
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
@@ -34,7 +33,6 @@ function ShelfError({ title, error }: { title: string; error: unknown }) {
 }
 
 export const HomeView = memo(function HomeView({
-  libraryStatus,
   qobuzStatus,
   onOpenAlbum,
   onNavigate,
@@ -46,11 +44,8 @@ export const HomeView = memo(function HomeView({
   const [activityTab, setActivityTab] = useState<ActivityTab>("played");
 
   const home = useHome(session);
-  const { rows } = home;
+  const { rows, libraryEmpty } = home;
   const activity = rows.filter(row => row.id === "recently-played" || row.id === "recently-added");
-  const libraryEmpty = home.legacy
-    ? libraryStatus?.albums === 0 && libraryStatus.tracks === 0
-    : home.libraryEmpty;
 
   return (
     <div className="flex h-full min-h-0 flex-col">

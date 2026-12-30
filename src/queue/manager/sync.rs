@@ -761,7 +761,7 @@ fn sync_external_track(
             percent_encoding::utf8_percent_encode(zone_id, percent_encoding::NON_ALPHANUMERIC);
         let ver = fnv1a_64(meta.artwork_url.as_bytes());
         (
-            format!("/api/v1/zones/{enc}/external-art?v={ver:x}"),
+            format!("/api/v2/zones/{enc}/external-art?v={ver:x}"),
             Some(meta.artwork_url.clone()),
         )
     } else {

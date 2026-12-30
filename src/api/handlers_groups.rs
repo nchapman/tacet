@@ -1,4 +1,4 @@
-//! HTTP handlers for `/api/v1/groups` — Songcast multi-room grouping.
+//! HTTP handlers for `/api/v2/groups` — Songcast multi-room grouping.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
 use super::{Access, access_for_zone, is_owner, peer_is_local};
-use crate::groups::GroupError;
+use crate::groups::{Group, GroupError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -34,14 +34,7 @@ pub async fn get_group(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    // Resolve to the externally visible view: a member hidden after the group
-    // was created must not leak, and a group with no visible members is
-    // indistinguishable from one that does not exist.
-    let group = st
-        .groups
-        .get(&id)
-        .and_then(|g| st.groups.visible_view(&g))
-        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?;
+    let group = st.groups.visible_group(&id).map_err(group_error_to_api)?;
     Ok(Json(serde_json::json!({ "group": group })))
 }
 
@@ -62,35 +55,38 @@ fn deny_uncontrolled_member(
             "ZONE_NOT_FOUND",
             format!("zone {zone_id:?} not found"),
         )),
-        Access::Forbidden => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "ZONE_PRIVATE",
-            "device is private to its host machine".to_string(),
-            false,
-        )),
+        Access::Forbidden => Err(ApiError::zone_private()),
     }
 }
 
-/// Reject non-owner control of an *existing* group member during delete/relink.
-/// A member hidden after the group was created is not rejected here: the manager
-/// skips hidden members (relink) or best-effort leaves them (delete), so the
-/// group can still be dissolved or re-linked around it.
-fn deny_private_member(
-    st: &AppState,
-    zone_id: &str,
-    headers: &HeaderMap,
-    local: bool,
-) -> Result<(), ApiError> {
-    let owner = is_owner(st, zone_id, headers, local);
-    if access_for_zone(&st.manager, zone_id, true, owner) == Access::Forbidden {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "ZONE_PRIVATE",
-            "device is private to its host machine".to_string(),
-            false,
-        ));
+/// Resolve visibility before checking control rights so a hidden leader is
+/// indistinguishable from an unknown group, even on mutation endpoints.
+fn controlled_group(st: &AppState, id: &str, headers: &HeaderMap, local: bool) -> ApiResult<Group> {
+    let group = st.groups.visible_group(id).map_err(group_error_to_api)?;
+    for member in &group.members {
+        deny_uncontrolled_member(st, &member.zone_id, headers, local)?;
+        // The live lookup above cannot resolve a disconnected member. Its
+        // persisted identity still protects against edits before rediscovery.
+        if st
+            .manager
+            .get_device_settings(&member.device_identity)
+            .is_some_and(|s| s.private)
+            && !is_owner(st, &member.zone_id, headers, local)
+        {
+            return Err(ApiError::zone_private());
+        }
     }
-    Ok(())
+    Ok(group)
+}
+
+/// Visibility can change while awaiting Songcast commands. Re-project even
+/// the echo of a dissolved group, which is no longer available by id.
+fn group_response(st: &AppState, group: &Group) -> Json<serde_json::Value> {
+    let mut response = serde_json::json!({ "groups": st.groups.list() });
+    if let Some(visible) = st.groups.visible_view(group) {
+        response["group"] = serde_json::json!(visible);
+    }
+    Json(response)
 }
 
 pub async fn create_group(
@@ -114,10 +110,7 @@ pub async fn create_group(
         .create(req.member_zone_ids, req.leader_zone_id, req.name)
         .await
         .map_err(group_error_to_api)?;
-    Ok(Json(serde_json::json!({
-        "group": group,
-        "groups": st.groups.list(),
-    })))
+    Ok(group_response(&st, &group))
 }
 
 pub async fn delete_group(
@@ -126,34 +119,9 @@ pub async fn delete_group(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    // Resolve the group first so each member zone can be access-controlled
-    // before any Songcast leave command is issued.
-    let members: Vec<String> = st
-        .groups
-        .get(&id)
-        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?
-        .members
-        .into_iter()
-        .map(|m| m.zone_id)
-        .collect();
-    let local = peer_is_local(connect.0.ip(), &headers);
-    for zone_id in &members {
-        deny_private_member(&st, zone_id, &headers, local)?;
-    }
+    controlled_group(&st, &id, &headers, peer_is_local(connect.0.ip(), &headers))?;
     let deleted = st.groups.delete(&id).await.map_err(group_error_to_api)?;
-    // Strip hidden members from the echoed group so the delete response cannot
-    // leak a device hidden after it joined; the group is being dissolved, so an
-    // all-hidden group simply echoes with no members.
-    let visible = st.groups.visible_view(&deleted);
-    let group = visible.unwrap_or_else(|| {
-        let mut g = deleted;
-        g.members = Vec::new();
-        g
-    });
-    Ok(Json(serde_json::json!({
-        "group": group,
-        "groups": st.groups.list(),
-    })))
+    Ok(group_response(&st, &deleted))
 }
 
 #[derive(Deserialize)]
@@ -180,20 +148,8 @@ pub async fn patch_group(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     let req: PatchGroupReq = parse_strict_json(&body)?;
-    // Resolve first so each touched zone can be access-controlled before any
-    // Songcast join/leave command is issued.
-    let existing = st
-        .groups
-        .get(&id)
-        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?;
     let local = peer_is_local(connect.0.ip(), &headers);
-    // Mirror create/delete: every member is guarded, including the leader, so a
-    // hidden or private leader blocks edits from non-owner peers (otherwise a
-    // remote peer could attach its own speaker to a private device's stream,
-    // dissolve the group, or rename it).
-    for m in &existing.members {
-        deny_private_member(&st, &m.zone_id, &headers, local)?;
-    }
+    let existing = controlled_group(&st, &id, &headers, local)?;
     for zid in &req.add_zone_ids {
         let zid = zid.trim();
         if !zid.is_empty() {
@@ -240,17 +196,7 @@ pub async fn patch_group(
             group.name = name;
         }
     }
-    // The group may have been dissolved by the last removal; echo the final
-    // membership (hidden members stripped) alongside the full list.
-    let visible = st.groups.visible_view(&group).unwrap_or_else(|| {
-        let mut g = group;
-        g.members = Vec::new();
-        g
-    });
-    Ok(Json(serde_json::json!({
-        "group": visible,
-        "groups": st.groups.list(),
-    })))
+    Ok(group_response(&st, &group))
 }
 
 pub async fn relink_group(
@@ -259,20 +205,33 @@ pub async fn relink_group(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let members: Vec<String> = st
-        .groups
-        .get(&id)
-        .ok_or_else(|| ApiError::not_found("GROUP_NOT_FOUND", format!("group {id:?} not found")))?
-        .members
-        .into_iter()
-        .map(|m| m.zone_id)
-        .collect();
-    let local = peer_is_local(connect.0.ip(), &headers);
-    for zone_id in &members {
-        deny_private_member(&st, zone_id, &headers, local)?;
-    }
+    controlled_group(&st, &id, &headers, peer_is_local(connect.0.ip(), &headers))?;
     st.groups.relink(&id).await.map_err(group_error_to_api)?;
     Ok(Json(serde_json::json!({ "groups": st.groups.list() })))
+}
+
+#[tokio::test]
+async fn successful_mutation_does_not_echo_a_leader_hidden_during_commands() {
+    use crate::{
+        api::QueueManager,
+        library::{Catalog, DeviceSettings},
+        queue::StreamMode,
+    };
+    let catalog = Catalog::new_in_memory(vec![]);
+    let mgr = QueueManager::new(catalog.clone(), None, 4320, StreamMode::Relay);
+    let state = AppState::new(catalog, None, mgr.clone(), None, String::new());
+    let group: Group = serde_json::from_value(serde_json::json!({
+        "id":"g", "name":"Secret", "technology":"songcast", "leaderZoneId":"leader",
+        "members":[{"zoneId":"leader","deviceIdentity":"dev","name":"Secret","leader":true}]
+    }))
+    .unwrap();
+    mgr.upsert_device_settings(&DeviceSettings {
+        hidden: true,
+        ..DeviceSettings::new("dev".into())
+    })
+    .unwrap();
+    let Json(body) = group_response(&state, &group);
+    assert_eq!(body, serde_json::json!({"groups":[]}));
 }
 
 fn group_error_to_api(e: GroupError) -> ApiError {

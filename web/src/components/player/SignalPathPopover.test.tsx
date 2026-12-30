@@ -106,7 +106,7 @@ describe("SignalPathPopover", () => {
     expect(fetch).not.toHaveBeenCalled();
     await draw("station/A");
     await tick(10);
-    expect(fetch.mock.calls[0][0]).toBe("/api/v1/radio/streams/station%2FA");
+    expect(fetch.mock.calls[0][0]).toBe("/api/v2/radio/streams/station%2FA");
     expect(dialog()).toContain("MPEG audio");
     await tick(2000);
     expect(dialog()).toContain("AAC-LC");
@@ -118,7 +118,7 @@ describe("SignalPathPopover", () => {
     expect(dialog()).toContain("MPEG audio");
     await draw("B");
     await tick(10);
-    expect(fetch.mock.calls.at(-1)?.[0]).toBe("/api/v1/radio/streams/B");
+    expect(fetch.mock.calls.at(-1)?.[0]).toBe("/api/v2/radio/streams/B");
     expect(dialog()).toContain("FLAC");
     await draw("C");
     expect(dialog()).not.toContain("FLAC");

@@ -822,6 +822,12 @@ mod tests {
         // raw_count is 3 (pre-filter), so pagination advances past the filtered item.
         assert!(page.has_more);
         assert_eq!(page.next_offset, 3);
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../api/fixtures/responses.json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            fixtures["filteredShelf"]
+        );
 
         srv.abort();
     }

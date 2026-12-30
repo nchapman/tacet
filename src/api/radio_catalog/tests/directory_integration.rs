@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::tests::{register_ack_player, send_owner};
+use crate::api::tests::{register_ack_player_stream, send_owner};
 use crate::media::RadioInspection;
 use serde_json::{Value, json};
 
@@ -58,21 +58,22 @@ async fn directory_rejects_ambiguous_or_invalid_requests_and_unprepared_relays()
     let (app, _) = directory_app().await;
     for query in [
         "",
-        "query=x",
-        "query=fm&country=US",
-        "query=fm&url=http://example.org",
+        "query=River",
+        "q=x",
+        "q=fm&country=US",
+        "q=fm&url=http://example.org",
         "lat=NaN&lon=1&radiusKm=10",
         "lat=0&lon=0&radiusKm=251",
         "region=BC",
     ] {
-        let uri = format!("/api/v1/radio/directory?{query}");
+        let uri = format!("/api/v2/radio/directory?{query}");
         assert_eq!(
             media_request(&app, Method::GET, &uri).await.status(),
             StatusCode::BAD_REQUEST,
             "{query}"
         );
     }
-    let rows = metadata(&app, Method::GET, "/api/v1/radio/directory?query=River").await;
+    let rows = metadata(&app, Method::GET, "/api/v2/radio/directory?q=River").await;
     assert_eq!(rows["stations"][0]["id"], ID);
     let uri = format!("/media/radio/{ID}?mime=audio/aac");
     assert_eq!(
@@ -87,12 +88,12 @@ async fn favorite_survives_a_cold_directory_and_listed_bitrate_never_authorizes_
     let rows = metadata(
         &app,
         Method::GET,
-        "/api/v1/radio/stations?query=River&includeDirectory=true",
+        "/api/v2/radio/stations?q=River&includeDirectory=true",
     )
     .await;
     assert_eq!(rows["total"], 1);
     assert_eq!(rows["stations"][0]["id"], ID);
-    let favorite = format!("/api/v1/radio/favorites/{ID}");
+    let favorite = format!("/api/v2/radio/favorites/{ID}");
     let saved = metadata(&app, Method::PUT, &favorite).await;
     assert_eq!(
         saved,
@@ -129,7 +130,7 @@ async fn favorite_survives_a_cold_directory_and_listed_bitrate_never_authorizes_
 #[tokio::test]
 async fn original_directory_playback_keeps_inspected_bitrate_for_later_transfer() {
     let (app, mut state) = directory_app().await;
-    metadata(&app, Method::GET, "/api/v1/radio/directory?query=River").await;
+    metadata(&app, Method::GET, "/api/v2/radio/directory?q=River").await;
     drop(app);
     let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
     radio.test_inspect = Some(|_| {
@@ -151,7 +152,7 @@ async fn inspection_reports_capacity_timeout_and_exhausted_sources_separately() 
     use std::io::{ErrorKind, Result};
     type Inspect = fn(&str) -> Result<RadioInspection>;
     let (app, mut state) = directory_app().await;
-    metadata(&app, Method::GET, "/api/v1/radio/directory?query=River").await;
+    metadata(&app, Method::GET, "/api/v2/radio/directory?q=River").await;
     drop(app);
     let radio = &mut Arc::get_mut(&mut state).unwrap().radio_catalog;
     for (inspect, status, code) in [
@@ -189,14 +190,15 @@ async fn directory_queue_reuses_the_inspected_source_and_records_only_a_confirme
     let rows = metadata(
         &app,
         Method::GET,
-        "/api/v1/radio/stations?query=River&includeDirectory=true",
+        "/api/v2/radio/stations?q=River&includeDirectory=true",
     )
     .await;
-    let (zone, token, ack) = register_ack_player(&app, &state.players, "Radio", "directory").await;
+    let (zone, token, stream_id, ack) =
+        register_ack_player_stream(&app, &state.players, "Radio", "directory").await;
     let response = send_owner(
         &app,
         Method::PUT,
-        &format!("/api/v1/zones/{zone}/queue"),
+        &format!("/api/v2/zones/{zone}/queue"),
         &json!({"source":{"type":"radio","stationId":ID}}).to_string(),
         &token,
     )
@@ -216,7 +218,7 @@ async fn directory_queue_reuses_the_inspected_source_and_records_only_a_confirme
     let get = media_request(&app, Method::GET, &target).await;
     assert_live_headers(&get, "audio/aac");
     assert_eq!(to_bytes(get.into_body(), 16).await.unwrap(), "live");
-    let library = "/api/v1/radio/library";
+    let library = "/api/v2/radio/library";
     assert_eq!(
         metadata(&app, Method::GET, library).await["recent"],
         json!([])
@@ -226,6 +228,7 @@ async fn directory_queue_reuses_the_inspected_source_and_records_only_a_confirme
         .get(&zone, &token)
         .unwrap()
         .report_state(crate::player::StateReport {
+            stream_id,
             state: "PLAYING".into(),
             track_uri: target,
             ..Default::default()

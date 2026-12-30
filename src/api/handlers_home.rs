@@ -31,37 +31,37 @@ pub(super) async fn home(
         "recently-played",
         "Recently Played",
         "albums",
-        &format!("/api/v1/library/recently-played?limit={limit}"),
+        &format!("/api/v2/library/recently-played?limit={limit}"),
     );
     add(
         "recently-added",
         "Recently Added",
         "albums",
-        &format!("/api/v1/library/albums?sort=added&groupVersions=true&limit={limit}"),
+        &format!("/api/v2/library/albums?sort=added&groupVersions=true&limit={limit}"),
     );
     if state.daily_picks().is_some() {
         add(
             "daily-picks",
             "Daily picks",
             "albums",
-            &format!("/api/v1/daily-picks?limit={limit}"),
+            &format!("/api/v2/daily-picks?limit={limit}"),
         );
     }
     if state.mixes().is_some() {
-        add("mixes", "Today's mixes", "mixes", "/api/v1/mixes");
+        add("mixes", "Today's mixes", "mixes", "/api/v2/mixes");
     }
     if connected && state.releases().is_some() {
         add(
             "new-releases",
             "New releases for you",
             "albums",
-            &format!("/api/v1/releases/for-you?limit={limit}"),
+            &format!("/api/v2/releases/for-you?limit={limit}"),
         );
         add(
             "popular",
             "Popular picks for you",
             "albums",
-            &format!("/api/v1/releases/popular?limit={limit}"),
+            &format!("/api/v2/releases/popular?limit={limit}"),
         );
     }
     if requested("heavy-rotation") {
@@ -69,11 +69,11 @@ pub(super) async fn home(
             "heavy-rotation",
             "Heavy Rotation",
             "albums",
-            &format!("/api/v1/library/heavy-rotation?days=90&limit={limit}"),
+            &format!("/api/v2/library/heavy-rotation?days=90&limit={limit}"),
         );
     }
     if connected && requested("discover") {
-        add("discover", "Discover", "discover", "/api/v1/discover");
+        add("discover", "Discover", "discover", "/api/v2/discover");
     }
     Json(json!({
         "libraryEmpty": status.albums == 0 && status.tracks == 0,

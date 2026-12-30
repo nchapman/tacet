@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopHostname, localPlayerModel } from "../lib/platform";
 import { TacetAPIError, tacetClient } from "../api/client";
-import type { PlayerStateReport } from "../api/types";
+import type { PlayerStateUpdate } from "../api/types";
 import { canonicalServerKey } from "../lib/serverConnection";
 import { BrowserAudioEngine, defaultBrowserPlayerName, detectBrowserCodecs } from "../player/browserPlayer";
 
@@ -230,19 +230,21 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
 
       const codecs = detectBrowserCodecs();
       let engine: BrowserAudioEngine | null = null;
-      const createEngine = () =>
-        new BrowserAudioEngine({
+      // EventSource can reconnect within a registration. Never reuse an engine
+      // across streams: even a disposed engine's play() can still settle an ack.
+      let attached: { engine: BrowserAudioEngine; streamId: number; zoneId: string; token: string } | null = null;
+      const createEngine = () => {
+        const source = new BrowserAudioEngine({
           resolveUrl: (u) => tacetClient.resolveUrl(u),
           onAutoplayBlocked: setNeedsUnlock,
-          onReportState: (rep: PlayerStateReport) => {
-            const zid = zoneIdRef.current;
-            if (!zid || gen !== connectGenRef.current) return;
-            void tacetClient.reportPlayerState(zid, rep, tokenRef.current).catch(() => {});
+          onReportState: (rep: PlayerStateUpdate) => {
+            if (gen !== connectGenRef.current || attached?.engine !== source) return;
+            const { zoneId, token, streamId } = attached;
+            void tacetClient.reportPlayerState(zoneId, { ...rep, streamId }, token).catch(() => {});
           },
           onMediaSessionAction: (action, seekTime) => {
-            const zid = zoneIdRef.current;
-            if (!zid || gen !== connectGenRef.current) return;
-            const z = tacetClient.zone(zid);
+            if (gen !== connectGenRef.current || attached?.engine !== source) return;
+            const z = tacetClient.zone(attached.zoneId);
             if (action === "play") void z.transport("play").catch(() => {});
             else if (action === "pause") void z.transport("pause").catch(() => {});
             else if (action === "previoustrack") void z.transport("prev").catch(() => {});
@@ -250,6 +252,8 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
             else if (action === "seekto" && typeof seekTime === "number") void z.seek(seekTime).catch(() => {});
           },
         });
+        return source;
+      };
 
       if (unlockNow) {
         // Create & unlock synchronously inside user click handler before awaiting network.
@@ -318,15 +322,32 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           engineRef.current = engine;
         }
 
-        const activeEngine = engine;
+        const { zoneId, token } = reg;
+        const detach = () => {
+          attached = null;
+          engine?.dispose();
+          engine = null;
+          engineRef.current = null;
+        };
+        let viewer = false;
         let settleStream: (() => void) | null = null;
         streamSettledPromiseRef.current = new Promise<void>((resolve) => {
           settleStream = resolve;
         });
         streamSettledRef.current = () => settleStream?.();
         unsubRef.current = tacetClient.subscribePlayerCommands(reg.zoneId, {
-          onConnected: () => {
-            if (gen !== connectGenRef.current) return;
+          onConnected: (info) => {
+            if (gen !== connectGenRef.current || viewer) return;
+            if (info.zoneId !== zoneId || !Number.isSafeInteger(info.streamId) || info.streamId <= 0) {
+              detach();
+              return;
+            }
+            if (attached) detach();
+            if (!engine) {
+              engine = createEngine();
+              engineRef.current = engine;
+            }
+            attached = { engine, streamId: info.streamId, zoneId, token };
             reconnectAttemptRef.current = 0;
             retryExhaustedRef.current = false;
             if (reregisterTimerRef.current !== null) {
@@ -343,14 +364,18 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           },
           onViewer: () => {
             if (gen !== connectGenRef.current) return;
+            viewer = true;
+            if (reregisterTimerRef.current !== null) {
+              clearTimeout(reregisterTimerRef.current);
+              reregisterTimerRef.current = null;
+            }
             settleStream?.();
             // A live owner is actively playing in another tab. Keep the zone
             // registered but drop the local engine; the server defers all
             // command routing to the owner until that stream dies.
             unsubRef.current?.();
             unsubRef.current = null;
-            engineRef.current?.dispose();
-            engineRef.current = null;
+            detach();
             setStatus("viewer");
             setError(null);
             // Re-check periodically: if the owner disappears or this deferral
@@ -370,7 +395,7 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
           },
           onCommand: (cmd) => {
             if (gen !== connectGenRef.current) return;
-            void activeEngine.handleCommand(cmd);
+            void attached?.engine.handleCommand(cmd);
           },
           onReplaced: () => {
             if (gen !== connectGenRef.current) return;
@@ -389,7 +414,8 @@ export function useBrowserPlayer(options?: UseBrowserPlayerOptions): BrowserPlay
             tacetClient.setPlayerToken("");
           },
           onError: () => {
-            if (gen !== connectGenRef.current) return;
+            if (gen !== connectGenRef.current || viewer) return;
+            detach();
             setStatus("reconnecting");
             // Recover quickly if tacet restarted and dropped the player session (HTTP 404).
             if (reregisterTimerRef.current === null && loadEnabled()) {

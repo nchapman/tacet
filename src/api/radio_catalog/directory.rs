@@ -19,7 +19,7 @@ use crate::library::Catalog;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(in crate::api) struct Params {
-    query: Option<String>,
+    q: Option<String>,
     lat: Option<f64>,
     lon: Option<f64>,
     radius_km: Option<u32>,
@@ -112,7 +112,7 @@ pub(in crate::api) async fn get(
 ) -> ApiResult<Response> {
     let Query(p) = params.map_err(|_| invalid_query())?;
     let radio = &state.radio_catalog;
-    let rows = match (p.query, p.lat, p.lon, p.radius_km, p.country, p.region) {
+    let rows = match (p.q, p.lat, p.lon, p.radius_km, p.country, p.region) {
         (Some(q), None, None, None, None, None)
             if (2..=120).contains(&q.trim().chars().count()) && q.len() <= 512 =>
         {

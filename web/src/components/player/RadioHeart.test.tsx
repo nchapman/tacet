@@ -63,7 +63,7 @@ describe("radio favorites", () => {
     await flush();
     expect(parentClick).not.toHaveBeenCalled();
     expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenLastCalledWith("/api/v1/radio/favorites/bbc", expect.objectContaining({ method: "PUT" }));
+    expect(request).toHaveBeenLastCalledWith("/api/v2/radio/favorites/bbc", expect.objectContaining({ method: "PUT" }));
     expect(player.getAttribute("aria-pressed")).toBe("true");
     expect(player.getAttribute("aria-busy")).toBe("true");
     expect(player.querySelector("svg")?.getAttribute("fill")).toBe("currentColor");
@@ -86,7 +86,7 @@ describe("radio favorites", () => {
     await act(() => heart.click());
     await flush();
     expect(request.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
-      ["/api/v1/radio/library", "GET"], ["/api/v1/radio/favorites/rb-two", "DELETE"],
+      ["/api/v2/radio/library", "GET"], ["/api/v2/radio/favorites/rb-two", "DELETE"],
     ]);
     expect(client.getQueryData(queryKeys.radio.library)).toEqual({ ...library, favorites: [] });
     expect(heart.getAttribute("aria-pressed")).toBe("false");

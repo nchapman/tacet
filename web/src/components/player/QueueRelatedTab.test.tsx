@@ -10,7 +10,7 @@ function track(id: string): Track {
   return { id, title: id, source: "local", album: "Album", artist: "Artist", durationSec: 120, mime: "audio/flac", ext: ".flac" };
 }
 
-it("renders server-ordered suggestions and degrades on older servers without querying similarity or radio", async () => {
+it("renders server-ordered suggestions and shows failures without querying similarity or radio", async () => {
   const request = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({
       tracks: [track("Zulu"), track("Alpha")],
@@ -36,7 +36,7 @@ it("renders server-ordered suggestions and degrades on older servers without que
     await render("seed1");
     expect(container.textContent).toMatch(/Zulu.*Alpha/);
     await render("seed2");
-    expect(container.textContent).toBe("Suggestions unavailable on this server");
+    expect(container.textContent).toBe("Could not load suggested tracks");
     expect(request.mock.calls.map(([url]) => String(url))).toEqual([
       expect.stringContaining("/tracks/seed1/suggestions?limit=20"),
       expect.stringContaining("/tracks/seed2/suggestions?limit=20"),

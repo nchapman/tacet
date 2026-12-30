@@ -29,14 +29,12 @@ export interface AlbumLocationState {
 }
 
 export function HomeRoute({
-  libraryStatus,
   qobuzStatus,
   onOpenAlbum,
   onNavigate,
   onPlay,
   onOpenMix,
 }: {
-  libraryStatus: ReturnType<typeof useTacet>["libraryStatus"];
   qobuzStatus: ReturnType<typeof useTacet>["qobuzStatus"];
   onOpenAlbum: (album: Album) => void;
   onNavigate: (section: AppSection) => void;
@@ -50,7 +48,6 @@ export function HomeRoute({
   }
   return (
     <HomeView
-      libraryStatus={libraryStatus}
       qobuzStatus={qobuzStatus}
       onOpenAlbum={onOpenAlbum}
       onNavigate={onNavigate}

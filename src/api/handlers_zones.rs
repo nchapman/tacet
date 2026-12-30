@@ -251,7 +251,7 @@ pub async fn delete_zone(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "PLAYER_MANAGED_ZONE",
-            "remote player zones must be unregistered via DELETE /api/v1/players/{zoneId}",
+            "remote player zones must be unregistered via DELETE /api/v2/players/{zoneId}",
             false,
         ));
     }
@@ -466,6 +466,9 @@ pub async fn update_device(
     // Always re-emit the (visibility-filtered) zone list so open sessions pick up any
     // name/icon/private/hidden change, even when quality was also updated in the PATCH.
     st.manager.refresh_zones();
+    if req.hidden.is_some() {
+        st.groups.emit_updated();
+    }
     Ok(Json(saved))
 }
 
@@ -643,33 +646,19 @@ async fn resolve_playlist_source(
                     false,
                 )
             })?;
-            let tracks: Vec<Track> = qb
-                .get_qobuz_playlist_tracks(num)
-                .await?
-                .into_iter()
-                // Skip region-restricted / unplayable items, like the local path does.
-                .filter(|t| t.track.available)
-                .map(|t| t.track)
-                .collect();
-            if tracks.is_empty() {
-                return Err(ApiError::bad_request("playlist has no playable tracks"));
-            }
-            return Ok((tracks, default_start.max(0)));
+            let items = qb.get_qobuz_playlist_tracks(num).await?;
+            return playable_playlist_tracks(
+                items
+                    .into_iter()
+                    .map(|item| item.track.available.then_some(item.track)),
+                default_start,
+            );
         }
     };
     let qobuz_connected = st.qobuz.as_ref().is_some_and(|q| q.is_connected());
-    let want_start = default_start.max(0) as usize;
-    let mut out = Vec::with_capacity(detail.items.len());
-    let mut adjusted_start: usize = 0;
-    for (idx, item) in detail.items.into_iter().enumerate() {
-        if !item.available {
-            continue;
-        }
-        if item.track_id.starts_with("qobuz:") && !qobuz_connected {
-            continue;
-        }
-        if idx < want_start {
-            adjusted_start += 1;
+    let tracks = detail.items.into_iter().map(|item| {
+        if !item.available || (item.track_id.starts_with("qobuz:") && !qobuz_connected) {
+            return None;
         }
         let track = if item.track.qobuz_track_id > 0
             && item.track.sample_rate == 0
@@ -682,7 +671,26 @@ async fn resolve_playlist_source(
         } else {
             item.track
         };
-        out.push(track);
+        Some(track)
+    });
+    playable_playlist_tracks(tracks, default_start)
+}
+
+// Keep a slot for every source row until the requested index has been translated.
+fn playable_playlist_tracks(
+    rows: impl ExactSizeIterator<Item = Option<Track>>,
+    start_index: i32,
+) -> ApiResult<(Vec<Track>, i32)> {
+    let want_start = start_index.max(0) as usize;
+    let mut out = Vec::with_capacity(rows.len());
+    let mut adjusted_start = 0;
+    for (idx, row) in rows.enumerate() {
+        if let Some(track) = row {
+            if idx < want_start {
+                adjusted_start += 1;
+            }
+            out.push(track);
+        }
     }
     if out.is_empty() {
         return Err(ApiError::bad_request("playlist has no playable tracks"));
@@ -1099,12 +1107,7 @@ pub async fn transfer_zone(
             ));
         }
         super::Access::Forbidden => {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "ZONE_PRIVATE",
-                "device is private to its host machine".to_string(),
-                false,
-            ));
+            return Err(ApiError::zone_private());
         }
     }
     let (zone, source_stopped, source_moved_on) = st
@@ -1212,7 +1215,7 @@ pub async fn set_zone_repeat(
     ))
 }
 
-// --- Live SSE Events (/api/v1/events) ---
+// --- Live SSE Events (/api/v2/events) ---
 
 pub async fn events_sse(State(st): State<Arc<AppState>>, RawQuery(raw_q): RawQuery) -> Response {
     let zone_filters: Vec<String> = raw_q
@@ -1347,12 +1350,12 @@ use futures_util::StreamExt;
 // --- Remote HTTP/SSE Players ---
 
 const PLAYER_COOKIE_NAME: &str = "tacet_player_session";
-const LEGACY_PLAYER_COOKIE_PATH: &str = "/api/v1/players";
+const LEGACY_PLAYER_COOKIE_PATH: &str = "/api/v2/players";
 const PLAYER_COOKIE_MAX_AGE_SECS: u64 = 86400 * 30;
 
 fn player_cookie_path(zone_id: &str) -> String {
     // Match JavaScript encodeURIComponent (RFC 6265 cookie path matching is literal,
-    // and browsers request /api/v1/players/player%3A<id>/commands).
+    // and browsers request /api/v2/players/player%3A<id>/commands).
     let mut encoded = String::with_capacity(zone_id.len() + 4);
     for b in zone_id.bytes() {
         let unreserved = b.is_ascii_alphanumeric()
@@ -1372,7 +1375,7 @@ fn player_cookie_path(zone_id: &str) -> String {
 
 fn append_player_cookies(resp: &mut Response, zone_id: &str, token: Option<&str>) {
     // Always expire any pre-existing broad-path cookie from older builds so browsers
-    // never send both a stale /api/v1/players cookie and a scoped zone cookie.
+    // never send both a stale /api/v2/players cookie and a scoped zone cookie.
     let clear_legacy = format!(
         "{PLAYER_COOKIE_NAME}=; Path={LEGACY_PLAYER_COOKIE_PATH}; HttpOnly; SameSite=Lax; Max-Age=0"
     );
@@ -1634,7 +1637,14 @@ pub async fn player_state(
     let tok = extract_player_token(&headers, &q);
     let rp = st.players.get(&zone_id, &tok)?;
     let report: StateReport = parse_strict_json(&body)?;
-    rp.report_state(report);
+    if !rp.report_state(report) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "STALE_PLAYER_STREAM",
+            "player command stream is no longer active",
+            false,
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

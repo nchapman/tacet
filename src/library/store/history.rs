@@ -448,6 +448,8 @@ impl LibraryStore {
             let provider: String = r.get(2)?;
             let added_unix: i64 = r.get(18)?;
             let last_played_unix: i64 = r.get(20)?;
+            let is_partial: bool = r.get(16)?;
+            let available: bool = r.get(17)?;
             let album = Album {
                 id: r.get(0)?,
                 source: provider.clone(),
@@ -466,10 +468,10 @@ impl LibraryStore {
                 max_sample_rate: r.get(13)?,
                 version_group_id: r.get(14)?,
                 is_primary: r.get::<_, i32>(15)? != 0,
-                is_partial: r.get::<_, i32>(16)? != 0,
-                available: r.get::<_, i32>(17)? != 0,
+                is_partial,
+                available,
                 added_at: unix_to_dt(added_unix),
-                in_library: true,
+                in_library: available && !is_partial,
                 ..Default::default()
             };
             Ok(HeavyRotationAlbum {

@@ -12,14 +12,14 @@ impl Catalog {
         let src = self
             .remote_source(&prov)
             .ok_or_else(|| LibraryError::ProviderNotFound(prov.clone()))?;
+        let generation = src.auth_gen();
         if !src.is_connected() {
-            let _ = self.set_provider_available(&prov, false);
             return Err(LibraryError::ProviderOffline(prov));
         }
 
         struct SyncingGuard<'a> {
             catalog: &'a Catalog,
-            prov: String,
+            session: (String, u64),
         }
         impl Drop for SyncingGuard<'_> {
             fn drop(&mut self) {
@@ -29,38 +29,60 @@ impl Catalog {
                         .syncing_provs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    map.insert(self.prov.clone(), false);
+                    if let Some(count) = map.get_mut(&self.session) {
+                        *count -= 1;
+                        if *count == 0 {
+                            map.remove(&self.session);
+                        }
+                    }
                 }
                 self.catalog.notify_change();
             }
         }
 
+        let session = (prov.clone(), generation);
         {
             let mut map = self.syncing_provs.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(prov.clone(), true);
+            *map.entry(session.clone()).or_default() += 1;
         }
-        self.notify_change();
         let _sync_guard = SyncingGuard {
             catalog: self,
-            prov: prov.clone(),
+            session,
         };
-        let res = src.sync_collection().await;
+        self.notify_change();
+        let result = src
+            .sync_collection()
+            .await
+            .map(|coll| merge_remote_collection(&prov, coll));
+        src.publish_sync(
+            generation,
+            Box::new(|| match result {
+                Ok((albums, tracks)) => {
+                    self.store.replace_provider(
+                        &prov,
+                        SOURCE_TYPE_REMOTE,
+                        &albums,
+                        &tracks,
+                        true,
+                    )?;
+                    Ok(tracks.len())
+                }
+                Err(e) => {
+                    let _ =
+                        self.store
+                            .touch_provider_sync(&prov, SOURCE_TYPE_REMOTE, &e.to_string());
+                    Err(e)
+                }
+            }),
+        )
+    }
 
-        let coll = match res {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = self
-                    .store
-                    .touch_provider_sync(&prov, SOURCE_TYPE_REMOTE, &e.to_string());
-                return Err(e);
-            }
-        };
-
-        let (albums, tracks) = merge_remote_collection(&prov, coll);
-        let track_count = tracks.len();
-        self.store
-            .replace_provider(&prov, SOURCE_TYPE_REMOTE, &albums, &tracks, true)?;
-        Ok(track_count)
+    // Called under the provider's credentials lock. Notify only after releasing it:
+    // status callbacks consult the provider's connection state.
+    pub(crate) fn reset_remote_account(&self, provider: &str) -> Result<()> {
+        self.store.set_provider_available(provider, false)?;
+        self.store.clear_remote_playlists(provider)?;
+        Ok(())
     }
 
     pub fn set_provider_available(&self, provider: &str, available: bool) -> Result<()> {
@@ -124,18 +146,20 @@ impl Catalog {
         }
         let mut track = src.get_track(external_id).await?;
         src.add_favorite("track", external_id).await?;
+        // Some single-track responses omit the album. Prefer the already
+        // indexed track's parent over moving it out of a saved album.
         let aid = if track.album_id.is_empty() {
-            format!("{prov}:track-album:{external_id}")
+            self.store
+                .get_track(&track.id)?
+                .filter(|t| t.in_library)
+                .map(|t| t.album_id)
+                .unwrap_or_else(|| format!("{prov}:track-album:{external_id}"))
         } else {
             track.album_id.clone()
         };
         normalize_remote_track(&prov, &aid, &mut track);
-        let album = self
-            .store
-            .get_album(&aid)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| build_partial_remote_album(&prov, &aid, &track));
+        track.saved_individually = true;
+        let album = build_partial_remote_album(&prov, &aid, &track);
         self.store
             .upsert_album_with_tracks(&album, std::slice::from_ref(&track))?;
         self.notify_change();
@@ -195,22 +219,25 @@ fn merge_remote_collection(prov: &str, mut coll: RemoteCollection) -> (Vec<Album
             t.album_id.clone()
         };
         normalize_remote_track(prov, &aid, &mut t);
+        if let Some(existing) = tracks_by_id.get_mut(&t.id) {
+            existing.saved_individually = true;
+            continue;
+        }
+        t.saved_individually = true;
         let entry = albums_by_id
             .entry(aid.clone())
             .or_insert_with(|| build_partial_remote_album(prov, &aid, &t));
-        if !tracks_by_id.contains_key(&t.id) {
-            if entry.is_partial {
-                entry.track_count += 1;
-                entry.duration_sec += t.duration_sec;
-            }
-            if t.sample_rate > entry.max_sample_rate {
-                entry.max_sample_rate = t.sample_rate;
-            }
-            if t.bit_depth > entry.max_bit_depth {
-                entry.max_bit_depth = t.bit_depth;
-            }
-            tracks_by_id.insert(t.id.clone(), t);
+        if entry.is_partial {
+            entry.track_count += 1;
+            entry.duration_sec += t.duration_sec;
         }
+        if t.sample_rate > entry.max_sample_rate {
+            entry.max_sample_rate = t.sample_rate;
+        }
+        if t.bit_depth > entry.max_bit_depth {
+            entry.max_bit_depth = t.bit_depth;
+        }
+        tracks_by_id.insert(t.id.clone(), t);
     }
 
     (
@@ -244,7 +271,6 @@ fn build_partial_remote_album(prov: &str, aid: &str, track: &Track) -> Album {
         max_bit_depth: track.bit_depth,
         is_partial: true,
         available: true,
-        in_library: true,
         ..Default::default()
     };
     normalize_remote_album(prov, &mut alb);
@@ -275,7 +301,7 @@ fn normalize_remote_album(provider: &str, a: &mut Album) {
     if !a.tracks.is_empty() {
         a.available = true;
     }
-    a.in_library = true;
+    a.in_library = a.available && !a.is_partial;
 }
 
 fn normalize_remote_track(provider: &str, album_id: &str, t: &mut Track) {
@@ -296,4 +322,5 @@ fn normalize_remote_track(provider: &str, album_id: &str, t: &mut Track) {
     }
     t.available = true;
     t.in_library = true;
+    t.saved_individually = false;
 }

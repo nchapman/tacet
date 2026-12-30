@@ -20,10 +20,34 @@ pub enum QueueError {
     EndOfQueue,
     #[error("capability unsupported: {0}")]
     CapabilityUnsupported(String),
+    #[error("playback blocked")]
+    PlaybackBlocked,
+    #[error("queue applied, but playback failed: {0}")]
+    QueueAppliedPlaybackFailed(#[source] Box<QueueError>),
     #[error("renderer error: {0}")]
     Renderer(String),
     #[error("storage error: {0}")]
     Store(String),
+}
+
+impl QueueError {
+    pub(super) fn playback(error: crate::upnp::UpnpError) -> Self {
+        // RemotePlayer normalizes both browser autoplay denial codes to this
+        // exact message at the controller boundary.
+        if matches!(&error, crate::upnp::UpnpError::Other(msg) if *msg == crate::player::PlayerError::PlaybackBlocked.to_string())
+        {
+            Self::PlaybackBlocked
+        } else {
+            Self::Renderer(error.to_string())
+        }
+    }
+
+    pub(super) fn after_queue_commit(self) -> Self {
+        match self {
+            Self::PlaybackBlocked => self,
+            _ => Self::QueueAppliedPlaybackFailed(Box::new(self)),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, QueueError>;
@@ -445,7 +469,7 @@ pub struct ZoneSnapshot {
     pub repeat: RepeatMode,
     pub gapless_armed: bool,
     pub events_active: bool,
-    /// Stable device identity — the key for `PATCH /api/v1/devices/{id}`. Survives
+    /// Stable device identity — the key for `PATCH /api/v2/devices/{id}`. Survives
     /// zone-projection swaps so per-device settings stay attached to the device.
     pub device_identity: String,
     /// Effective icon key (fixed picker set): override or kind/vendor-derived.

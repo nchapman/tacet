@@ -25,8 +25,8 @@ async fn radio_library_validates_new_favorites_but_works_offline_and_rejects_csr
         }),
     );
     let (app, state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
-    let library = "/api/v1/radio/library";
-    let favorite = "/api/v1/radio/favorites/test-fm";
+    let library = "/api/v2/radio/library";
+    let favorite = "/api/v2/radio/favorites/test-fm";
     let empty = json!({"favorites":[],"recent":[]});
     let saved = json!({"favorites":["test-fm"],"recent":[]});
     assert_eq!(library_json(&app, Method::GET, library).await, empty);
@@ -48,7 +48,7 @@ async fn radio_library_validates_new_favorites_but_works_offline_and_rejects_csr
     }
     assert_eq!(hits.load(Ordering::Relaxed), 0);
     assert_eq!(
-        media_request(&app, Method::PUT, "/api/v1/radio/favorites/missing")
+        media_request(&app, Method::PUT, "/api/v2/radio/favorites/missing")
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -65,7 +65,7 @@ async fn radio_library_validates_new_favorites_but_works_offline_and_rejects_csr
     *state.radio_catalog.cache.lock().await = None;
     assert_eq!(library_json(&app, Method::PUT, favorite).await, saved);
     assert_eq!(
-        media_request(&app, Method::PUT, "/api/v1/radio/favorites/missing")
+        media_request(&app, Method::PUT, "/api/v2/radio/favorites/missing")
             .await
             .status(),
         StatusCode::BAD_GATEWAY
@@ -94,7 +94,7 @@ async fn radio_library_ignores_media_fetches_and_probes() {
         assert_eq!(response.status(), StatusCode::OK);
     }
     assert_eq!(
-        library_json(&app, Method::GET, "/api/v1/radio/library").await["recent"],
+        library_json(&app, Method::GET, "/api/v2/radio/library").await["recent"],
         serde_json::json!([])
     );
 }
@@ -107,13 +107,17 @@ async fn radio_library_follows_confirmed_player_and_catalog_rename() {
     let body = fixture.to_string();
     let upstream = Router::new().route("/catalog.json", get(move || async { body }));
     let (app, state) = mock_app_with_state(upstream, listener().await, FETCH_TIMEOUT).await;
-    let (zone, token, ack) =
-        crate::api::tests::register_ack_player(&app, &state.players, "Radio", "radio-library")
-            .await;
+    let (zone, token, stream_id, ack) = crate::api::tests::register_ack_player_stream(
+        &app,
+        &state.players,
+        "Radio",
+        "radio-library",
+    )
+    .await;
     let response = crate::api::tests::send_owner(
         &app,
         Method::PUT,
-        &format!("/api/v1/zones/{zone}/queue"),
+        &format!("/api/v2/zones/{zone}/queue"),
         r#"{"source":{"type":"radio","stationId":"test-fm"}}"#,
         &token,
     )
@@ -127,11 +131,12 @@ async fn radio_library_follows_confirmed_player_and_catalog_rename() {
         .get(&zone, &token)
         .unwrap()
         .report_state(crate::player::StateReport {
+            stream_id,
             state: "PLAYING".into(),
             track_uri: format!("/media/radio/test-fm?mime={mime}&trace={trace}"),
             ..Default::default()
         });
-    let library = "/api/v1/radio/library";
+    let library = "/api/v2/radio/library";
     tokio::time::timeout(Duration::from_secs(2), async {
         while library_json(&app, Method::GET, library).await["recent"] != json!(["test-fm"]) {
             tokio::task::yield_now().await;
@@ -139,7 +144,7 @@ async fn radio_library_follows_confirmed_player_and_catalog_rename() {
     })
     .await
     .unwrap();
-    let saved = library_json(&app, Method::PUT, "/api/v1/radio/favorites/test-fm").await;
+    let saved = library_json(&app, Method::PUT, "/api/v2/radio/favorites/test-fm").await;
     assert_eq!(saved["favorites"], json!(["test-fm"]));
     assert_eq!(saved["recent"], saved["favorites"]);
     assert_eq!(saved["stations"].as_array().unwrap().len(), 1);

@@ -29,6 +29,8 @@ export interface ServerInfo {
     home?: boolean;
     unifiedSearch?: boolean;
     trackSuggestions?: boolean;
+    groups?: boolean;
+    radioCatalog?: boolean;
   };
 }
 
@@ -99,6 +101,7 @@ export interface Track {
   loved?: boolean;
   available?: boolean;
   inLibrary?: boolean;
+  savedIndividually?: boolean;
   explicit?: boolean;
 }
 
@@ -193,7 +196,7 @@ export interface HeavyRotationAlbum extends Album {
   lastPlayed?: string;
 }
 
-/** GET /api/v1/daily-picks — one daily-rotating personalized album row. */
+/** GET /api/v2/daily-picks — one daily-rotating personalized album row. */
 export interface DailyPicksResponse {
   /** UTC date (YYYY-MM-DD) the picks were generated for. */
   date: string;
@@ -213,13 +216,13 @@ export interface MixSummary {
   artworkUrl?: string;
 }
 
-/** GET /api/v1/mixes — the day's mix shelf. */
+/** GET /api/v2/mixes — the day's mix shelf. */
 export interface MixesResponse {
   date: string;
   mixes: MixSummary[];
 }
 
-/** GET /api/v1/releases/for-you and /api/v1/releases/popular — Qobuz release feeds
+/** GET /api/v2/releases/for-you and /api/v2/releases/popular — Qobuz release feeds
  *  filtered through the user's taste. */
 export interface RecentReleasesResponse {
   items: Album[];
@@ -227,12 +230,12 @@ export interface RecentReleasesResponse {
   updatedAt: string;
 }
 
-/** GET /api/v1/mixes/:id — a mix materialized into its tracklist. */
+/** GET /api/v2/mixes/:id — a mix materialized into its tracklist. */
 export interface MixDetail extends MixSummary {
   tracks: Track[];
 }
 
-/** One row of GET /api/v1/library/history (a single logged play). */
+/** One row of GET /api/v2/library/history (a single logged play). */
 export interface PlayHistoryEntry {
   id: number;
   trackId: string;
@@ -377,8 +380,9 @@ export interface GroupsResponse {
 }
 
 export interface GroupResponse {
-  group: Group;
-  groups?: Group[];
+  /** Omitted when the leader became hidden during the mutation. */
+  group?: Group;
+  groups: Group[];
 }
 
 export interface CreateGroupRequest {
@@ -608,7 +612,7 @@ export interface RemotePlaylistDetail {
   artworkUrl?: string;
   trackCount: number;
   remote: true;
-  items: PlaylistTrackInput[];
+  items: (PlaylistTrackInput & { available: boolean })[];
 }
 
 export interface RegisterPlayerRequest {
@@ -670,7 +674,11 @@ export interface PlayerCommand {
   muted?: boolean;
 }
 
-export interface PlayerStateReport {
+export interface PlayerStateReport extends PlayerStateUpdate {
+  streamId: number;
+}
+
+export interface PlayerStateUpdate {
   cmdId?: string;
   ok?: boolean;
   errorCode?: string;
@@ -841,7 +849,7 @@ interface RadioPageQuery {
 }
 
 export interface RadioStationsQuery extends RadioPageQuery {
-  query?: string;
+  q?: string;
   collection?: string;
   genre?: string;
   country?: string;

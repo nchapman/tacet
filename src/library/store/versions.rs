@@ -103,7 +103,7 @@ pub(super) fn recompute_versions_tx(tx: &Transaction<'_>) -> Result<()> {
     {
         let mut stmt = tx.prepare(
             "SELECT id, source_type, primary_format, max_bit_depth, max_sample_rate,
-                    track_count, version_key, version_group_id, is_primary, version_excluded,
+                    track_count, version_key, version_group_id, is_primary, (version_excluded OR is_partial),
                     is_primary_override, available
              FROM albums",
         )?;

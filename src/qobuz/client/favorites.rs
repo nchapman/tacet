@@ -19,6 +19,7 @@ impl Client {
     }
 
     pub async fn sync_favorites(&self) -> Result<RemoteCollection> {
+        let generation = self.auth_gen();
         self.require_auth()?;
         const PAGE_SIZE: i32 = 500;
 
@@ -26,14 +27,12 @@ impl Client {
         struct AlbumsWrap {
             #[serde(default)]
             total: i32,
-            #[serde(default)]
             items: Vec<QAlbum>,
         }
         #[derive(Deserialize)]
         struct TracksWrap {
             #[serde(default)]
             total: i32,
-            #[serde(default)]
             items: Vec<QTrack>,
         }
         #[derive(Deserialize)]
@@ -46,6 +45,17 @@ impl Client {
 
         let mut fav_albums: Vec<QAlbum> = Vec::new();
         const MAX_FAVORITE_PAGES: usize = 1_000;
+        // Never replace the whole provider with an incomplete page sequence.
+        fn page_complete(count: i32, received: i32, total: i32) -> Result<bool> {
+            if (total > 0 && received == total) || (total == 0 && count < PAGE_SIZE) {
+                return Ok(true);
+            }
+            if count < PAGE_SIZE || received >= PAGE_SIZE * MAX_FAVORITE_PAGES as i32 {
+                return Err(QobuzError::Other("incomplete favorites response".into()));
+            }
+            Ok(false)
+        }
+
         let mut offset = 0;
         for _ in 0..MAX_FAVORITE_PAGES {
             let lim_s = PAGE_SIZE.to_string();
@@ -57,13 +67,15 @@ impl Client {
                     true,
                 )
                 .await?;
-            let wrap = resp.albums.unwrap_or(AlbumsWrap {
-                total: 0,
-                items: Vec::new(),
-            });
+            if generation != self.auth_gen() {
+                return Err(QobuzError::Unauthenticated);
+            }
+            let wrap = resp
+                .albums
+                .ok_or_else(|| QobuzError::Other("missing favorite albums".into()))?;
             let count = wrap.items.len() as i32;
             fav_albums.extend(wrap.items);
-            if count < PAGE_SIZE || (wrap.total > 0 && fav_albums.len() as i32 >= wrap.total) {
+            if page_complete(count, fav_albums.len() as i32, wrap.total)? {
                 break;
             }
             offset += PAGE_SIZE;
@@ -81,23 +93,25 @@ impl Client {
                     true,
                 )
                 .await?;
-            let wrap = resp.tracks.unwrap_or(TracksWrap {
-                total: 0,
-                items: Vec::new(),
-            });
+            if generation != self.auth_gen() {
+                return Err(QobuzError::Unauthenticated);
+            }
+            let wrap = resp
+                .tracks
+                .ok_or_else(|| QobuzError::Other("missing favorite tracks".into()))?;
             let count = wrap.items.len() as i32;
             for qt in wrap.items {
                 let tr = qt.to_library_track(None);
-                self.cache_track(tr.clone());
                 fav_tracks.push(tr);
             }
-            if count < PAGE_SIZE || (wrap.total > 0 && fav_tracks.len() as i32 >= wrap.total) {
+            if page_complete(count, fav_tracks.len() as i32, wrap.total)? {
                 break;
             }
             offset += PAGE_SIZE;
         }
 
         let albums = self.hydrate_favorite_albums(fav_albums).await?;
+        self.cache_session_tracks(generation, &fav_tracks)?;
 
         Ok(RemoteCollection {
             albums,
@@ -289,6 +303,25 @@ impl RemoteSource for RemoteSourceAdapter {
         self.client.is_connected()
     }
 
+    fn auth_gen(&self) -> u64 {
+        self.client.auth_gen()
+    }
+
+    fn publish_sync(
+        &self,
+        generation: u64,
+        publish: Box<dyn FnOnce() -> crate::library::Result<usize> + '_>,
+    ) -> crate::library::Result<usize> {
+        let session = self.client.inner.read().unwrap_or_else(|e| e.into_inner());
+        if session.auth_token.is_empty()
+            || session.app_id.is_empty()
+            || generation != self.auth_gen()
+        {
+            return Err(LibraryError::ProviderOffline(SOURCE_QOBUZ.into()));
+        }
+        publish()
+    }
+
     async fn sync_collection(&self) -> crate::library::Result<RemoteCollection> {
         self.client
             .sync_favorites()
@@ -363,6 +396,77 @@ mod tests {
             auth_token: "tok".into(),
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn favorites_sync_does_not_publish_incomplete_collection() {
+        let app = Router::new().route(
+            "/favorite/getUserFavorites",
+            get(|| async { Json(serde_json::json!({"albums": {"total": 0, "items": []}})) }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+        let catalog = crate::library::Catalog::new_in_memory(vec![]);
+        catalog.register_remote_source(c.as_remote_source());
+        let album = Album {
+            id: "qobuz:a".into(),
+            available: true,
+            ..Default::default()
+        };
+        catalog
+            .store()
+            .replace_provider(SOURCE_QOBUZ, "remote", &[album], &[], true)
+            .unwrap();
+        assert!(catalog.sync_remote(SOURCE_QOBUZ).await.is_err());
+        assert!(catalog.has_album("qobuz:a"));
+        assert!(!catalog.status().providers[0].last_error.is_empty());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn favorites_sync_rejects_logout_and_reconnect_during_fetch() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let server_barrier = Arc::clone(&barrier);
+        let app = Router::new().route(
+            "/favorite/getUserFavorites",
+            get(
+                move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                    let barrier = Arc::clone(&server_barrier);
+                    async move {
+                        if q["type"] == "tracks" {
+                            barrier.wait().await;
+                            barrier.wait().await;
+                        }
+                        Json(serde_json::json!({
+                            "albums": {"total": 0, "items": []},
+                            "tracks": {"total": 1, "items": [{"id": 900, "title": "Old"}]}
+                        }))
+                    }
+                },
+            ),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+        let catalog = crate::library::Catalog::new_in_memory(vec![]);
+        catalog.register_remote_source(c.as_remote_source());
+        let reconnect = async {
+            barrier.wait().await;
+            assert!(catalog.status().scanning);
+            c.logout();
+            c.set_credentials("", "", "tok");
+            assert!(!catalog.status().scanning);
+            barrier.wait().await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(catalog.sync_remote(SOURCE_QOBUZ), reconnect)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(catalog.track("qobuz:900").is_none());
+        assert!(c.cached_track(900).is_none());
+        assert!(catalog.status().providers[0].last_error.is_empty());
+        srv.abort();
     }
 
     #[tokio::test]

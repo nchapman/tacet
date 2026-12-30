@@ -238,7 +238,7 @@ pub(super) const TRACK_SELECT_COLS: &str = "id, album_id, source_type, provider,
     file_mtime_ns, folder_art, has_embed_art, qobuz_track_id, play_count, \
     last_played_at, loved, available, added_at, \
     isrc, mb_recording_id, mb_artist_id, qobuz_artist_id, qobuz_genre_id, qobuz_label_id, \
-    replaygain_gain, replaygain_peak, composer, performers";
+    replaygain_gain, replaygain_peak, composer, performers, saved_individually";
 
 pub(super) const TRACK_SELECT_COLS_T: &str = "t.id, t.album_id, t.source_type, t.provider, t.external_id, t.title, t.artist, t.album_artist, \
     t.album, t.genre, t.disc_number, t.track_number, t.year, t.duration_sec, t.sample_rate, \
@@ -246,10 +246,11 @@ pub(super) const TRACK_SELECT_COLS_T: &str = "t.id, t.album_id, t.source_type, t
     t.file_mtime_ns, t.folder_art, t.has_embed_art, t.qobuz_track_id, t.play_count, \
     t.last_played_at, t.loved, t.available, t.added_at, \
     t.isrc, t.mb_recording_id, t.mb_artist_id, t.qobuz_artist_id, t.qobuz_genre_id, t.qobuz_label_id, \
-    t.replaygain_gain, t.replaygain_peak, t.composer, t.performers";
+    t.replaygain_gain, t.replaygain_peak, t.composer, t.performers, t.saved_individually";
 
 pub(super) fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     let provider: String = r.get(3)?;
+    let available: bool = r.get(29)?;
     Ok(Track {
         id: r.get(0)?,
         album_id: r.get(1)?,
@@ -281,7 +282,7 @@ pub(super) fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         play_count: r.get(26)?,
         last_played_at: unix_to_dt(r.get(27)?),
         loved: r.get::<_, i32>(28)? != 0,
-        available: r.get::<_, i32>(29)? != 0,
+        available,
         added_at: unix_to_dt(r.get(30)?),
         isrc: r.get(31)?,
         mb_recording_id: r.get(32)?,
@@ -293,7 +294,8 @@ pub(super) fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         replaygain_peak: r.get(38)?,
         composer: r.get(39)?,
         performers: r.get(40)?,
-        in_library: true,
+        in_library: available,
+        saved_individually: available && r.get(41)?,
         explicit: false,
         ..Default::default()
     })

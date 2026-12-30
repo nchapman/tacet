@@ -155,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = store.catalog;
     let cache_dir = store.cache_dir;
     // Qobuz client from persisted credentials (None when not linked).
-    let qobuz = init_qobuz(&catalog, Arc::clone(&store.cache)).await;
+    let qobuz = init_qobuz(&catalog, Arc::clone(&store.cache)).await?;
 
     // 3. Queue / playback manager + GENA client
     let stream_mode = resolve_stream_mode(&cli, &catalog);
@@ -338,7 +338,10 @@ async fn start_background_workers(
     }
 }
 
-async fn init_qobuz(catalog: &Arc<Catalog>, app_cache: Arc<Cache>) -> Arc<QobuzClient> {
+async fn init_qobuz(
+    catalog: &Arc<Catalog>,
+    app_cache: Arc<Cache>,
+) -> tacet::library::Result<Arc<QobuzClient>> {
     let qobuz = QobuzClient::new(QobuzConfig {
         app_id: std::env::var("QOBUZ_APP_ID").unwrap_or_default(),
         app_secret: std::env::var("QOBUZ_APP_SECRET").unwrap_or_default(),
@@ -347,13 +350,18 @@ async fn init_qobuz(catalog: &Arc<Catalog>, app_cache: Arc<Cache>) -> Arc<QobuzC
         cache: Some(app_cache),
         ..Default::default()
     });
-    if let Ok(Some(saved)) = catalog.get_provider_credentials::<PersistedCredentials>(SOURCE_QOBUZ)
-    {
+    let saved = catalog.get_provider_credentials::<PersistedCredentials>(SOURCE_QOBUZ)?;
+    let saved_token = saved
+        .as_ref()
+        .map(|s| s.auth_token.clone())
+        .unwrap_or_default();
+    if let Some(saved) = saved {
         qobuz.restore_credentials(saved);
         if qobuz.is_connected() {
             tracing::info!(user = %qobuz.status().user_name, "restored Qobuz session from SQLite");
         }
     }
+    qobuz.reconcile_library_session(catalog, &saved_token)?;
     if !qobuz.is_connected() {
         try_env_qobuz_login(catalog, &qobuz).await;
     }
@@ -363,7 +371,7 @@ async fn init_qobuz(catalog: &Arc<Catalog>, app_cache: Arc<Cache>) -> Arc<QobuzC
         let _ = qobuz.set_max_quality(&max_q);
     }
     catalog.register_remote_source(qobuz.as_remote_source());
-    qobuz
+    Ok(qobuz)
 }
 
 async fn try_env_qobuz_login(catalog: &Catalog, qobuz: &QobuzClient) {

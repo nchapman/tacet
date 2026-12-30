@@ -7,7 +7,7 @@ async fn opened_facts_follow_successful_fallback_and_response_lifetime() {
 
     const MEDIA: &str =
         "/media/radio/test-fm?mime=audio/aac&trace=55667788-1111-2222-3333-aabbccddeeff";
-    const FACTS: &str = "/api/v1/radio/streams/55667788-1111-2222-3333-aabbccddeeff";
+    const FACTS: &str = "/api/v2/radio/streams/55667788-1111-2222-3333-aabbccddeeff";
     let mut fixture = base_fixture();
     fixture["stations"][0]["streams"] = json!([
         {"url":"https://radio.example.com/best","format":"audio","content_type":"audio/aac","codec":"aac","bitrate":256,"bitrate_source":"icy-br"},
@@ -81,7 +81,7 @@ async fn playlist_exposes_only_delivery_and_open_trace_count_is_bounded() {
         let body = media_request(&app, Method::GET, &media).await;
         assert_live_headers(&body, "audio/mpeg");
         bodies.push(body);
-        paths.push(format!("/api/v1/radio/streams/{trace}"));
+        paths.push(format!("/api/v2/radio/streams/{trace}"));
     }
     assert_eq!(
         media_request(&app, Method::GET, &paths[0]).await.status(),

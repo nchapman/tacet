@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::{Cache, CacheOptions, Namespaced, Ttl};
-use crate::library::Track;
+use crate::library::{Catalog, SOURCE_QOBUZ, Track};
 use crate::singleflight::SingleFlight;
 
 use super::types::{
@@ -25,6 +25,7 @@ use super::types::{
 
 pub(super) const MAX_URL_CACHE_ENTRIES: usize = 512;
 const MAX_TRACK_CACHE_ENTRIES: usize = 4096;
+const SESSION_OVERRIDE: &str = "qobuz.environment_session";
 
 pub(super) const ALBUM_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 pub(super) const ARTIST_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -59,6 +60,22 @@ pub(super) struct ClientInner {
     /// Signed stream URLs keyed by `(track_id, format_id)`.
     pub(super) url_cache: HashMap<(i64, i32), StreamInfo>,
     pub(super) track_cache: HashMap<i64, Track>,
+}
+
+impl ClientInner {
+    fn switches_account(&self, next: &PersistedCredentials) -> bool {
+        self.auth_token != next.auth_token
+            || (!self.user_name.is_empty()
+                && !next.user_name.is_empty()
+                && self.user_name != next.user_name)
+    }
+
+    fn install_login(&mut self, login: PersistedCredentials) {
+        self.auth_token = login.auth_token;
+        self.user_name = login.user_name;
+        self.subscription = login.subscription;
+        self.url_cache.clear();
+    }
 }
 
 pub struct Client {
@@ -171,22 +188,22 @@ impl Client {
     }
 
     pub fn set_max_quality(&self, quality: &str) -> Result<()> {
-        let fid = parse_quality(quality)?;
+        self.set_max_format(parse_quality(quality)?);
+        Ok(())
+    }
+
+    pub(crate) fn set_max_format(&self, fid: i32) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if g.format_id != fid {
             g.format_id = fid;
             g.url_cache.clear();
         }
-        Ok(())
     }
 
     pub fn logout(&self) -> Status {
         {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            g.auth_token.clear();
-            g.user_name.clear();
-            g.subscription.clear();
-            g.url_cache.clear();
+            g.install_login(PersistedCredentials::default());
             self.clear_account_cache(&mut g);
         }
         self.status()
@@ -294,17 +311,66 @@ impl Client {
         }
     }
 
-    pub(crate) fn apply_login(&self, token: String, name: String, sub: String) {
+    /// Reconcile an environment token override without persisting that secret.
+    /// The marker is needed when an override is removed on a later restart.
+    pub fn reconcile_library_session(
+        &self,
+        catalog: &Catalog,
+        saved_token: &str,
+    ) -> crate::library::Result<()> {
+        use sha2::{Digest, Sha256};
+        let fingerprint = |token: &str| format!("{:x}", Sha256::digest(token.as_bytes()));
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let switched = (!g.auth_token.is_empty() && g.auth_token != token)
-            || (!g.user_name.is_empty() && !name.is_empty() && g.user_name != name);
-        g.auth_token = token;
-        g.user_name = name;
-        g.subscription = sub;
-        g.url_cache.clear();
-        if switched {
+        let previous = catalog
+            .get_pref(SESSION_OVERRIDE)?
+            .unwrap_or_else(|| fingerprint(saved_token));
+        let current = fingerprint(&g.auth_token);
+        // App credentials can be rediscovered. Only the account token
+        // identifies the owner; without one, no saved rows are trusted.
+        if previous != current || g.auth_token.is_empty() {
+            catalog.reset_remote_account(SOURCE_QOBUZ)?;
             self.clear_account_cache(&mut g);
         }
+        if g.auth_token != saved_token {
+            catalog.set_pref(SESSION_OVERRIDE, &current)?;
+        } else {
+            catalog.delete_pref(SESSION_OVERRIDE)?;
+        }
+        Ok(())
+    }
+
+    /// Commit only validated credentials. Exclude sync publication until old rows
+    /// are hidden on disk, before either persisting or exposing a new identity.
+    pub(crate) fn commit_library_session(
+        &self,
+        catalog: &Catalog,
+        login: Option<PersistedCredentials>,
+    ) -> crate::library::Result<Status> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if login.as_ref().is_none_or(|next| g.switches_account(next)) {
+            catalog.reset_remote_account(SOURCE_QOBUZ)?;
+            self.clear_account_cache(&mut g);
+        }
+        if let Some(next) = &login {
+            catalog.set_provider_credentials(SOURCE_QOBUZ, next)?;
+        } else {
+            catalog.delete_provider_credentials(SOURCE_QOBUZ)?;
+        }
+        g.install_login(login.unwrap_or_default());
+        drop(g);
+        catalog.delete_pref(SESSION_OVERRIDE)?;
+        catalog.notify_change();
+        Ok(self.status())
+    }
+
+    pub(crate) fn apply_login(&self, login: PersistedCredentials) -> Status {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !g.auth_token.is_empty() && g.switches_account(&login) {
+            self.clear_account_cache(&mut g);
+        }
+        g.install_login(login);
+        drop(g);
+        self.status()
     }
 
     pub(crate) fn require_auth(&self) -> Result<()> {
@@ -343,7 +409,14 @@ impl Client {
     }
 
     pub(super) fn cache_tracks(&self, tracks: &[Track]) {
+        let _ = self.cache_session_tracks(self.auth_gen(), tracks);
+    }
+
+    fn cache_session_tracks(&self, generation: u64, tracks: &[Track]) -> Result<()> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if generation != self.auth_gen() {
+            return Err(QobuzError::Unauthenticated);
+        }
         if g.track_cache.len() + tracks.len() > MAX_TRACK_CACHE_ENTRIES {
             g.track_cache.clear();
         }
@@ -352,6 +425,7 @@ impl Client {
                 g.track_cache.insert(tr.qobuz_track_id, tr.clone());
             }
         }
+        Ok(())
     }
 
     pub(super) fn cache_artist_name(&self, name: &str, id: i64, overwrite: bool) {
@@ -1013,6 +1087,71 @@ mod tests {
         c.set_credentials("", "", "  ");
         assert_eq!(c.auth_gen(), gen0 + 1);
         assert!(c.is_connected());
+    }
+
+    #[test]
+    fn library_session_restart_preserves_only_matching_favorites() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        let open = || Catalog::open(db.to_str().unwrap(), vec![]).unwrap();
+        let session = |token: &str| {
+            Client::new(Config {
+                app_id: "100".into(),
+                auth_token: token.into(),
+                ..Default::default()
+            })
+        };
+        let seed = |catalog: &Catalog| {
+            let album = crate::library::Album {
+                id: "qobuz:a".into(),
+                available: true,
+                ..Default::default()
+            };
+            catalog
+                .store()
+                .replace_provider(SOURCE_QOBUZ, "remote", &[album], &[], true)
+                .unwrap();
+        };
+        let catalog = open();
+        let saved = session("saved");
+        catalog
+            .set_provider_credentials(SOURCE_QOBUZ, &saved.export_credentials())
+            .unwrap();
+        seed(&catalog);
+        drop(catalog);
+        // Missing application credentials do not change the saved account.
+        Client::new(Config {
+            auth_token: "saved".into(),
+            ..Default::default()
+        })
+        .reconcile_library_session(&open(), "saved")
+        .unwrap();
+        for (token, visible) in [
+            ("saved", true),
+            ("env", false),
+            ("env", true),
+            ("saved", false),
+        ] {
+            let catalog = open();
+            session(token)
+                .reconcile_library_session(&catalog, "saved")
+                .unwrap();
+            assert_eq!(catalog.has_album("qobuz:a"), visible);
+            seed(&catalog);
+        }
+        saved.commit_library_session(&open(), None).unwrap();
+        let catalog = open();
+        assert!(!catalog.has_album("qobuz:a"));
+        assert!(
+            catalog
+                .get_provider_credentials::<PersistedCredentials>(SOURCE_QOBUZ)
+                .unwrap()
+                .is_none()
+        );
+        saved
+            .commit_library_session(&catalog, Some(session("saved").export_credentials()))
+            .unwrap();
+        assert!(!catalog.has_album("qobuz:a"));
     }
 
     #[test]

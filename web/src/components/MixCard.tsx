@@ -1,16 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
-import { Loader2, Play, Radio } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { Play, Radio } from "lucide-react";
+import { memo, useMemo } from "react";
 import type { MixSummary, QueueSource } from "@/api/types";
 import { AlbumArt } from "@/components/ui/artwork";
-import { useMixQueueSource } from "@/hooks/useMixQueueSource";
 import { mixDetailQueryOptions, useMixHoverPrefetch } from "@/lib/prefetch";
 
 interface MixCardProps {
   mix: MixSummary;
   /** Navigate to the mix's page. */
   onOpenMix: (mix: MixSummary) => void;
-  /** Enqueue the mix's materialized tracks. */
+  /** Play the mix by ID. */
   onPlay?: (source: QueueSource, startIndex?: number) => void;
 }
 
@@ -23,14 +22,11 @@ const FEATURING_PREVIEW = 3;
  * page; a small white Play circle fades in over the art and plays the tracklist.
  */
 export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCardProps) {
-  const [playing, setPlaying] = useState(false);
   const hoverPrefetch = useMixHoverPrefetch(mix.id);
-  const { getSource, needsPreview } = useMixQueueSource(mix.id);
-  // Only older servers need eager tracklists. Native cards still show featuring
-  // artists when a preview is cached or the user hovers an Open target.
+  // Show featured artists when a preview is cached or prefetched on hover.
   const detailQuery = useQuery({
     ...mixDetailQueryOptions(mix.id),
-    enabled: needsPreview,
+    enabled: false,
   });
 
   const featuring = useMemo(() => {
@@ -54,22 +50,6 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
         }`
       : null;
 
-  const playMix = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!onPlay || playing) return;
-    setPlaying(true);
-    try {
-      const source = await getSource();
-      if (source) onPlay(source, 0);
-    } catch {
-      // Playback couldn't start; open the mix page instead, where the fetch
-      // error (if any) is surfaced inline.
-      onOpenMix(mix);
-    } finally {
-      setPlaying(false);
-    }
-  };
-
   return (
     <div
       className="group flex items-center gap-4 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-4 transition-colors hover:bg-white/[0.06]"
@@ -88,14 +68,10 @@ export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCard
           <button
             type="button"
             aria-label={`Play ${mixLabel(mix)}`}
-            onClick={(e) => void playMix(e)}
+            onClick={() => onPlay({ type: "mix", mixId: mix.id }, 0)}
             className="absolute bottom-1.5 right-1.5 flex h-8 w-8 items-center justify-center rounded-full bg-white text-black shadow-lg opacity-0 translate-y-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-y-0 focus-visible:opacity-100 focus-visible:translate-y-0 hover:scale-105 active:scale-95 cursor-pointer"
           >
-            {playing ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
-            )}
+            <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
           </button>
         )}
       </div>

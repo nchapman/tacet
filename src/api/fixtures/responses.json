@@ -6,16 +6,93 @@
         "id": "recently-played",
         "title": "Recently Played",
         "kind": "albums",
-        "path": "/api/v1/library/recently-played?limit=24"
+        "path": "/api/v2/library/recently-played?limit=24"
       },
       {
         "id": "recently-added",
         "title": "Recently Added",
         "kind": "albums",
-        "path": "/api/v1/library/albums?sort=added&groupVersions=true&limit=24"
+        "path": "/api/v2/library/albums?sort=added&groupVersions=true&limit=24"
       }
     ]
   },
+  "emptySearch": { "query": "", "artists": [], "albums": [], "tracks": [], "playlists": [] },
+  "invalidSearch": {
+    "error": { "code": "INVALID_REQUEST", "message": "tier must be library or all", "retryable": false }
+  },
+  "snapshot": {
+    "serverTime": "2026-01-01T00:00:00Z",
+    "zones": [],
+    "groups": [],
+    "settings": {
+      "streamMode": "relay",
+      "libraryWatchEnabled": true,
+      "libraryScanIntervalMin": 60,
+      "qobuzMaxQuality": "flac_24_192",
+      "transcodeAvailable": true
+    },
+    "library": {
+      "configured": false,
+      "etag": "test",
+      "scanning": false,
+      "tracks": 0,
+      "albums": 0,
+      "localTracks": 0,
+      "localAlbums": 0,
+      "remoteTracks": 0,
+      "remoteAlbums": 0
+    },
+    "qobuz": {
+      "authGen": 0,
+      "authenticated": false,
+      "configured": false,
+      "maxFormatId": 27,
+      "maxQuality": "flac_24_192"
+    },
+    "enrichment": null,
+    "recommendations": null
+  },
+  "filteredShelf": {
+    "hasMore": true,
+    "items": [
+      {
+        "artist": "A",
+        "available": true,
+        "externalId": "s1",
+        "id": "qobuz:s1",
+        "inLibrary": false,
+        "isPrimary": false,
+        "primaryFormat": "FLAC",
+        "provider": "qobuz",
+        "source": "qobuz",
+        "sourceType": "remote",
+        "title": "Stream Me",
+        "trackCount": 0
+      },
+      {
+        "artist": "",
+        "available": true,
+        "externalId": "s3",
+        "id": "qobuz:s3",
+        "inLibrary": false,
+        "isPrimary": false,
+        "primaryFormat": "FLAC",
+        "provider": "qobuz",
+        "source": "qobuz",
+        "sourceType": "remote",
+        "title": "Unknown Rights",
+        "trackCount": 0
+      }
+    ],
+    "limit": 24,
+    "nextOffset": 3,
+    "offset": 0,
+    "slug": "most-streamed",
+    "subtitle": "Popular albums listeners are spinning right now",
+    "title": "Most Streamed",
+    "total": 10
+  },
+  "genres": { "items": [], "limit": 2, "offset": 3, "total": 0 },
   "search": {
     "library": {
       "query": "Miles",
@@ -37,7 +114,7 @@
   "info": {
     "name": "tacet",
     "version": "test",
-    "apiVersion": 1,
+    "apiVersion": 2,
     "hostname": "test",
     "serverId": "test",
     "capabilities": {
@@ -48,7 +125,9 @@
       "recentlyPlayed": true,
       "unifiedSearch": true,
       "trackSuggestions": true,
-      "mixQueueSource": true
+      "mixQueueSource": true,
+      "groups": true,
+      "radioCatalog": true
     }
   }
 }

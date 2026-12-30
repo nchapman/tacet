@@ -72,7 +72,7 @@ async fn request(app: &Router) -> Response {
     app.clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/radio/home")
+                .uri("/api/v2/radio/home")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -273,7 +273,7 @@ async fn queue_source_accepts_only_catalog_station_ids() {
         "station_test",
     )
     .await;
-    let queue = format!("/api/v1/zones/{zone}/queue");
+    let queue = format!("/api/v2/zones/{zone}/queue");
     for (source, status) in [
         (
             r#"{"type":"radio","stationId":"test-fm","url":"https://evil.example.com/stream"}"#,
@@ -368,7 +368,7 @@ async fn queue_binds_the_zone_compatible_output_mime() {
         "station_mixed",
     )
     .await;
-    let queue = format!("/api/v1/zones/{zone}/queue");
+    let queue = format!("/api/v2/zones/{zone}/queue");
     let set_codecs = |codecs: &[&str]| {
         state
             .players
@@ -664,7 +664,7 @@ async fn missing_ffmpeg_disables_only_hls_candidates() {
         "station_no_ffmpeg",
     )
     .await;
-    let queue = format!("/api/v1/zones/{zone}/queue");
+    let queue = format!("/api/v2/zones/{zone}/queue");
     let direct = super::super::tests::send_owner(
         &app,
         Method::PUT,
@@ -750,7 +750,7 @@ async fn original_radio_transfer_probes_the_bound_format_only_for_a_transcode_on
     let response = send_loopback(
         &app,
         Method::PUT,
-        &format!("/api/v1/zones/{src}/queue"),
+        &format!("/api/v2/zones/{src}/queue"),
         r#"{"source":{"type":"radio","stationId":"test-fm"}}"#,
     )
     .await;
@@ -760,7 +760,7 @@ async fn original_radio_transfer_probes_the_bound_format_only_for_a_transcode_on
     let source = state.manager.zone_snapshot(&src).unwrap();
     assert_eq!(source.active_quality, Some(AudioQuality::Original));
     assert_eq!(source.current_track.unwrap().radio_bitrate_kbps, None);
-    let path = format!("/api/v1/zones/{src}/transfer");
+    let path = format!("/api/v2/zones/{src}/transfer");
     let body = format!(r#"{{"toZoneId":"{dst}"}}"#);
     // Evidence at the ceiling cannot authorize encoding or mutate either zone.
     let rejected = send_loopback(&app, Method::POST, &path, &body).await;
@@ -919,7 +919,7 @@ async fn lossy_radio_head_is_noninvasive_and_get_never_falls_back_to_unencoded_a
     }));
     let app = build_router(state);
     let target = "/media/radio/test-fm?mime=audio/mpeg&q=opus_96&c=adts&trace=55667788-1111-2222-3333-aabbccddeeff";
-    let lookup = "/api/v1/radio/streams/55667788-1111-2222-3333-aabbccddeeff";
+    let lookup = "/api/v2/radio/streams/55667788-1111-2222-3333-aabbccddeeff";
     let head = media_request(&app, Method::HEAD, target).await;
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers()[header::CONTENT_TYPE], "audio/aac");
@@ -1022,7 +1022,7 @@ async fn queue_and_media_share_the_first_supported_catalog_candidate() {
         let response = super::super::tests::send_owner(
             &app,
             Method::PUT,
-            &format!("/api/v1/zones/{zone}/queue"),
+            &format!("/api/v2/zones/{zone}/queue"),
             r#"{"source":{"type":"radio","stationId":"test-fm"}}"#,
             &token,
         )
@@ -1116,7 +1116,7 @@ async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates(
     assert_eq!(home["collections"][0]["id"], "test");
     assert_eq!(
         home["world"][0]["artworkUrl"],
-        format!("/api/v1/radio/{art}")
+        format!("/api/v2/radio/{art}")
     );
     let station = state
         .radio_catalog
@@ -1146,7 +1146,7 @@ async fn staged_catalog_serves_verified_artwork_and_resolves_ordered_alternates(
         home["world"][0]["artworkColors"]
     );
     let url = &station.track.artwork_url;
-    assert_eq!(url, &format!("/api/v1/radio/{art}"));
+    assert_eq!(url, &format!("/api/v2/radio/{art}"));
     let response = media_request(&app, Method::GET, url).await;
     assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
     assert_eq!(

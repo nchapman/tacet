@@ -44,7 +44,7 @@ interface DeviceEditDialogProps {
 /**
  * Single editor for a device's management settings: name, fixed icon picker,
  * private, and per-device audio quality. Persists through
- * `PATCH /api/v1/devices/{id}` keyed by the stable device identity. Hiding is
+ * `PATCH /api/v2/devices/{id}` keyed by the stable device identity. Hiding is
  * NOT here — it's a direct device-list action (row eye-off button + recovery
  * list Unhide), so no dialog trip is needed to manage visibility.
  */

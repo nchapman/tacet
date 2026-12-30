@@ -49,7 +49,6 @@ function renderView(node: ReactNode, client = new QueryClient()) {
 
 function mount(view: "mix" | "album", { current, playing, queued = tracks, shuffle, remote }: PlaybackOptions = {}) {
   const client = new QueryClient();
-  client.setQueryData(["server", "/api/v1/info"], { capabilities: { mixQueueSource: true } });
   client.setQueryData(queryKeys.mixes.detail(mix.id), mix);
   vi.spyOn(tacetClient, "getSimilarAlbums").mockResolvedValue({ items: [] });
   const activeZone: CollectionZone = {
@@ -67,7 +66,9 @@ function mount(view: "mix" | "album", { current, playing, queued = tracks, shuff
     onBack: vi.fn(),
   };
   const album = {
-    id: "suite", source: remote ? "qobuz" : "local", artist: "Test Artist", title: "Suite", trackCount: 2, tracks,
+    id: "suite", source: remote ? "qobuz" : "local", artist: "Test Artist", title: "Suite", trackCount: 2,
+    inLibrary: remote,
+    tracks: remote ? tracks.map((track, i) => ({ ...track, inLibrary: true, savedIndividually: i === 1 })) : tracks,
   };
   renderView(
     view === "mix" ? (
@@ -92,7 +93,8 @@ async function checkActionFocus(name: string) {
 
 it("reveals the remote album's library action on keyboard focus", async () => {
   mount("album", { remote: true });
-  await checkActionFocus("Add Overture to library");
+  await checkActionFocus("Add Overture to favorites");
+  await expect.element(button("Remove Finale from favorites")).toBeVisible();
 });
 
 it("reveals the playlist remove action on keyboard focus", async () => {

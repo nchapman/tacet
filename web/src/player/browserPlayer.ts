@@ -1,5 +1,5 @@
 import { desktop, localPlayerModel } from "../lib/platform";
-import type { PlayerCommand, PlayerMediaPayload, PlayerStateReport } from "../api/types";
+import type { PlayerCommand, PlayerMediaPayload, PlayerStateUpdate } from "../api/types";
 
 // Minimal 44-byte silent 8kHz mono PCM WAV used to unlock HTMLMediaElement
 // autoplay inside an explicit user gesture.
@@ -25,7 +25,7 @@ export interface AudioLike {
 }
 
 export interface BrowserPlayerCallbacks {
-  onReportState: (report: PlayerStateReport) => void;
+  onReportState: (report: PlayerStateUpdate) => void;
   onAutoplayBlocked?: (blocked: boolean) => void;
   onMediaSessionAction?: (action: "play" | "pause" | "previoustrack" | "nexttrack" | "seekto", seekTime?: number) => void;
   resolveUrl?: (url: string) => string;
@@ -512,7 +512,7 @@ export class BrowserAudioEngine {
     ok: boolean,
     errorCode?: string,
     errorMessage?: string,
-    state?: PlayerStateReport["state"],
+    state?: PlayerStateUpdate["state"],
   ): void {
     this.callbacks.onReportState({
       cmdId,
@@ -528,7 +528,7 @@ export class BrowserAudioEngine {
     });
   }
 
-  private emitState(state: PlayerStateReport["state"]): void {
+  private emitState(state: PlayerStateUpdate["state"]): void {
     this.callbacks.onReportState({
       state,
       positionSec: safeTime(this.active.currentTime),

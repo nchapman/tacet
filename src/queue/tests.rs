@@ -32,6 +32,7 @@ async fn zone_queue_and_transport_lifecycle() {
     tokio::spawn(async move {
         while let Some(cmd) = stream.commands.recv().await {
             rp_bg.report_state(StateReport {
+                stream_id: stream.id,
                 cmd_id: cmd.id,
                 ok: Some(true),
                 state: if cmd.cmd_type == "pause" {
@@ -74,6 +75,7 @@ struct TestPlayerHarness {
     mgr: Arc<Manager>,
     zone_id: String,
     rp: Arc<crate::player::RemotePlayer>,
+    stream_id: u64,
     played_urls: Arc<std::sync::Mutex<Vec<String>>>,
     next_urls: Arc<std::sync::Mutex<Vec<String>>>,
     preload_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -138,6 +140,7 @@ fn setup_player_harness(player_id: &str) -> TestPlayerHarness {
                 played_urls_bg.lock().unwrap().push(url.clone());
             }
             rp_bg.report_state(StateReport {
+                stream_id: stream.id,
                 cmd_id: cmd.id,
                 ok: Some(true),
                 state: "PLAYING".into(),
@@ -151,6 +154,7 @@ fn setup_player_harness(player_id: &str) -> TestPlayerHarness {
         mgr,
         zone_id: r.zone_id,
         rp,
+        stream_id: stream.id,
         played_urls,
         next_urls,
         preload_count,
@@ -220,6 +224,7 @@ async fn gapless_preload_fires_once_and_advances_on_uri_change() {
         .store(0, std::sync::atomic::Ordering::SeqCst);
     for sec in [105.0, 106.0, 107.0, 108.0, 109.0] {
         h.rp.report_state(StateReport {
+            stream_id: h.stream_id,
             state: "PLAYING".into(),
             track_uri: cur_url.clone(),
             position_sec: Some(sec),
@@ -243,6 +248,7 @@ async fn gapless_preload_fires_once_and_advances_on_uri_change() {
         .unwrap_or_default();
     assert!(!next_url.is_empty());
     h.rp.report_state(StateReport {
+        stream_id: h.stream_id,
         state: "PLAYING".into(),
         track_uri: next_url,
         position_sec: Some(0.5),
@@ -643,6 +649,7 @@ async fn zone_persistence_and_repeat_one_no_self_preload() {
     h.preload_count
         .store(0, std::sync::atomic::Ordering::SeqCst);
     h.rp.report_state(StateReport {
+        stream_id: h.stream_id,
         state: "PLAYING".into(),
         position_sec: Some(110.0),
         duration_sec: Some(120.0),
@@ -782,6 +789,7 @@ async fn active_listen_skips_stops_gapless_and_foreign_takeover() {
     h.mgr
         .test_advance_listen(&h.zone_id, std::time::Duration::from_secs(160));
     h.rp.report_state(StateReport {
+        stream_id: h.stream_id,
         state: "PLAYING".into(),
         track_uri: t2_url,
         position_sec: Some(290.0),
@@ -791,6 +799,7 @@ async fn active_listen_skips_stops_gapless_and_foreign_takeover() {
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     let t3_url = h.next_urls.lock().unwrap().last().cloned().unwrap();
     h.rp.report_state(StateReport {
+        stream_id: h.stream_id,
         state: "PLAYING".into(),
         track_uri: t3_url,
         position_sec: Some(0.5),
@@ -1317,7 +1326,7 @@ async fn external_playback_surfaces_renderer_metadata_and_proxies_lan_https_art(
     assert_eq!(cur.album, "We're All Alone In This Together");
     assert!(
         cur.artwork_url
-            .starts_with("/api/v1/zones/upnp%3Awiim/external-art?v="),
+            .starts_with("/api/v2/zones/upnp%3Awiim/external-art?v="),
         "LAN HTTPS art should be proxied: {}",
         cur.artwork_url
     );
@@ -2384,6 +2393,7 @@ async fn live_station_loads_bound_mime_from_relay_without_transcoding() {
                 assert!(!media.transcoded);
             }
             player.report_state(StateReport {
+                stream_id: stream.id,
                 cmd_id: cmd.id,
                 ok: Some(true),
                 state: "PLAYING".into(),
@@ -2997,7 +3007,7 @@ fn setup_refresh_harness(player_id: &str) -> (RefreshHarness, tokio::task::JoinH
     let rp = reg.get(&r.zone_id, &r.token).unwrap();
     let stream = rp.attach_stream();
     let loads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let ack_loop = spawn_engine_ack_loop(Arc::clone(&rp), stream.commands, Arc::clone(&loads));
+    let ack_loop = spawn_engine_ack_loop(Arc::clone(&rp), stream, Arc::clone(&loads));
     (
         RefreshHarness {
             mgr,
@@ -3012,11 +3022,11 @@ fn setup_refresh_harness(player_id: &str) -> (RefreshHarness, tokio::task::JoinH
 
 fn spawn_engine_ack_loop(
     rp: Arc<crate::player::RemotePlayer>,
-    mut commands: tokio::sync::mpsc::Receiver<crate::player::Command>,
+    mut stream: crate::player::CommandStream,
     loads: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(cmd) = commands.recv().await {
+        while let Some(cmd) = stream.commands.recv().await {
             let url = cmd
                 .media
                 .as_ref()
@@ -3031,6 +3041,7 @@ fn spawn_engine_ack_loop(
                 _ => "PLAYING",
             };
             rp.report_state(StateReport {
+                stream_id: stream.id,
                 cmd_id: cmd.id,
                 ok: Some(true),
                 state: state.into(),
@@ -3073,7 +3084,7 @@ async fn detached_stream_pauses_active_zone_and_next_play_reloads_track() {
     let stream = h.rp.attach_stream();
     drop(spawn_engine_ack_loop(
         Arc::clone(&h.rp),
-        stream.commands,
+        stream,
         Arc::clone(&h.loads),
     ));
 
@@ -3186,4 +3197,224 @@ async fn player_zone_queue_survives_restart() {
     assert_eq!(snap.queue[0].track.id, t1.id);
     assert_eq!(snap.current_index, 0);
     mgr2.close();
+}
+
+#[tokio::test]
+async fn queue_correctness_shuffle_restores_duplicate_occurrence() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(cat.clone(), None, 4320, StreamMode::Relay);
+    let zone = "upnp:duplicate";
+    mgr.register_renderer(ProbeCtrl::probe(zone, false));
+    mgr.set_queue(
+        zone,
+        vec![test_track(1), test_station(), test_track(2), test_track(1)],
+        3,
+        false,
+    )
+    .await
+    .unwrap();
+    mgr.set_shuffle(zone, true).await.unwrap();
+    mgr.close();
+
+    let mgr = Manager::new(cat, None, 4320, StreamMode::Relay);
+    mgr.load_persisted_zones();
+    mgr.register_renderer(ProbeCtrl::probe(zone, false));
+    let shuffled = mgr.zone_snapshot(zone).unwrap();
+    assert_eq!(shuffled.queue.len(), 3);
+    let restored = mgr.set_shuffle(zone, false).await.unwrap();
+    assert_eq!(restored.queue.len(), 3);
+    assert_eq!(restored.current_index, 2);
+    assert_eq!(restored.current_item_id, shuffled.current_item_id);
+    assert_eq!(restored.queue[1].track.id, "local:2");
+    assert_ne!(restored.queue[0].item_id, restored.queue[2].item_id);
+    mgr.close();
+}
+
+#[tokio::test]
+async fn queue_correctness_legacy_shuffle_only_restores_saved_occurrences() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let saved = serde_json::json!({"legacy": {
+        "queue": [test_track(2), test_track(1), test_track(1), test_track(3)],
+        "originalQueue": [test_track(1), test_track(4), test_track(2), test_track(1)],
+        "shuffle": true, "currentIndex": 0
+    }});
+    cat.set_pref(crate::library::PREF_ZONE_QUEUES, &saved.to_string())
+        .unwrap();
+    let mgr = Manager::new(cat, None, 4320, StreamMode::Relay);
+    mgr.load_persisted_zones();
+    mgr.register_renderer(ProbeCtrl::probe("legacy", false));
+    let restored = mgr.set_shuffle("legacy", false).await.unwrap();
+    assert_eq!(
+        restored
+            .queue
+            .iter()
+            .map(|i| i.track.id.as_str())
+            .collect::<Vec<_>>(),
+        ["local:1", "local:2", "local:1", "local:3"]
+    );
+    assert_eq!(restored.current_index, 1);
+    mgr.close();
+}
+
+#[tokio::test]
+async fn queue_correctness_postcommit_autoplay_errors() {
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    for zone in ["add", "next", "replace"] {
+        let ctrl = ProbeCtrl::probe(zone, false);
+        ctrl.fails_load
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        mgr.register_renderer(ctrl);
+        let tracks = vec![test_track(1)];
+        let result = match zone {
+            "add" => mgr.enqueue(zone, tracks).await,
+            "next" => mgr.play_next(zone, tracks).await,
+            _ => mgr.set_queue(zone, tracks, 0, true).await,
+        };
+        let err = crate::api::errors::ApiError::from(result.unwrap_err());
+        assert_eq!(mgr.zone_snapshot(zone).unwrap().queue.len(), 1);
+        assert_eq!(err.code, "QUEUE_APPLIED_PLAYBACK_FAILED");
+        assert!(!err.retryable);
+        assert!(err.message.contains("device unreachable"));
+        // Standalone play is still safe to retry.
+        let play_err = crate::api::errors::ApiError::from(mgr.play(zone).await.unwrap_err());
+        assert_eq!(play_err.code, "RENDERER_ERROR");
+        assert!(play_err.retryable);
+    }
+    mgr.close();
+}
+
+#[tokio::test]
+async fn queue_correctness_blocked_autoplay() {
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    let reg = Registry::new(None, None, None);
+    let r = reg
+        .register(
+            RegisterRequest {
+                player_id: "blocked".into(),
+                name: "Blocked".into(),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    let rp = reg.get(&r.zone_id, &r.token).unwrap();
+    mgr.register_renderer(rp.clone());
+    let mut stream = rp.attach_stream();
+    tokio::spawn(async move {
+        while let Some(cmd) = stream.commands.recv().await {
+            let blocked = cmd.cmd_type == "play";
+            rp.report_state(StateReport {
+                stream_id: stream.id,
+                cmd_id: cmd.id,
+                ok: Some(!blocked),
+                error_code: "PLAYBACK_BLOCKED".into(),
+                ..Default::default()
+            });
+            if blocked {
+                break;
+            }
+        }
+    });
+    let result = mgr.enqueue(&r.zone_id, vec![test_track(1)]).await;
+    let err = crate::api::errors::ApiError::from(result.unwrap_err());
+    assert_eq!(err.code, "PLAYBACK_BLOCKED");
+    assert!(!err.retryable);
+    mgr.close();
+}
+
+#[tokio::test]
+async fn queue_correctness_late_partial_resyncs_after_volume_and_snapshot() {
+    let mgr = Manager::new(
+        Catalog::new_in_memory(vec![]),
+        None,
+        4320,
+        StreamMode::Relay,
+    );
+    let zone = "upnp:late";
+    mgr.register_renderer(ProbeCtrl::with_info(crate::upnp::RendererInfo {
+        id: zone.into(),
+        has_volume: true,
+        ..Default::default()
+    }));
+    let z = mgr.get_zone(zone).unwrap();
+    // Pause a queue writer immediately after it has released the zone lock.
+    let (delayed, playback) = {
+        let mut zi = z.inner.lock().unwrap();
+        zi.queue = mgr.wrap_tracks(vec![test_track(1)]);
+        zi.current_index = 0;
+        zi.revision += 1;
+        (
+            Manager::make_items_event(zone, &zi),
+            mgr.make_playback_event(zone, &zi),
+        )
+    };
+    let mut rx = mgr.subscribe();
+    let snap = mgr.set_volume(zone, 37).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap().event_type, "zone.volume");
+    mgr.emit("zone.queue", zone, &delayed);
+    let resync = rx.try_recv().unwrap();
+    assert_eq!(resync.event_type, "zones.updated");
+    assert_eq!(resync.data["zones"][0]["revision"], snap.revision);
+    assert_eq!(resync.data["zones"][0]["volume"], 37);
+    assert_eq!(
+        resync.data["zones"][0]["queue"][0]["track"]["id"],
+        "local:1"
+    );
+    // Equal-revision siblings from a single device report must both pass.
+    mgr.apply_device_event(crate::upnp::DeviceEvent {
+        renderer_id: zone.into(),
+        has_volume: true,
+        volume: 42,
+        has_state: true,
+        state: "PAUSED_PLAYBACK".into(),
+        ..Default::default()
+    });
+    let volume = rx.try_recv().unwrap();
+    let state = rx.try_recv().unwrap();
+    assert_eq!(volume.event_type, "zone.volume");
+    assert_eq!(state.event_type, "zone.playback");
+    assert_eq!(state.data["revision"], volume.data["revision"]);
+    mgr.refresh_zones();
+    let snapshot = rx.try_recv().unwrap();
+    mgr.emit("zone.playback", zone, &playback);
+    let resync = rx.try_recv().unwrap();
+    assert_eq!(resync.event_type, "zones.updated");
+    assert_eq!(resync.data, snapshot.data);
+    mgr.close();
+}
+
+#[tokio::test]
+async fn queue_correctness_cap_preserves_current_and_original_order() {
+    let cat = Catalog::new_in_memory(vec![]);
+    let mgr = Manager::new(cat.clone(), None, 4320, StreamMode::Relay);
+    let zone = "upnp:long";
+    mgr.register_renderer(ProbeCtrl::probe(zone, false));
+    mgr.set_queue(zone, (0..510).map(test_track).collect(), 509, false)
+        .await
+        .unwrap();
+    mgr.set_shuffle(zone, true).await.unwrap();
+    mgr.close();
+    let mgr = Manager::new(cat, None, 4320, StreamMode::Relay);
+    mgr.load_persisted_zones();
+    mgr.register_renderer(ProbeCtrl::probe(zone, false));
+    let snap = mgr.set_shuffle(zone, false).await.unwrap();
+    assert_eq!(snap.queue.len(), 500);
+    assert_eq!(snap.current_index, 499);
+    assert_eq!(snap.queue[499].track.id, "local:509");
+    let ids = snap
+        .queue
+        .iter()
+        .map(|i| i.track.id[6..].parse::<usize>().unwrap());
+    assert!(ids.is_sorted());
+    mgr.close();
 }

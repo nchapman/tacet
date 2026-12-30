@@ -67,7 +67,7 @@ pub(super) struct ZoneInner {
     pub(super) external_track: Option<Track>,
     /// Upstream LAN-HTTPS artwork URL for `external_track` when the renderer serves cover art
     /// over a self-signed certificate (e.g. WiiM `https://192.168.x.x/data/lmp_cover_...`),
-    /// proxied by `/api/v1/zones/{zoneId}/external-art`.
+    /// proxied by `/api/v2/zones/{zoneId}/external-art`.
     pub(super) external_artwork_url: Option<String>,
     /// True when a persisted queue was restored but Tacet has not loaded a track this session.
     /// Lets a renderer still playing our restored queue keep Tacet's rich Track, without treating
@@ -86,14 +86,104 @@ pub(super) struct ZoneInner {
 struct PersistedZoneQueue {
     #[serde(default)]
     queue: Vec<Track>,
-    #[serde(default)]
+    // Legacy saves stored two independently truncated track lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     original_queue: Vec<Track>,
+    // Indices into `queue`, not track IDs: two occurrences may be identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    original_order: Vec<usize>,
     #[serde(default)]
     current_index: i32,
     #[serde(default)]
     shuffle: bool,
     #[serde(default)]
     repeat: RepeatMode,
+}
+
+const SAVED_QUEUE_LIMIT: usize = 500;
+
+impl PersistedZoneQueue {
+    fn capture(zi: &ZoneInner) -> Self {
+        // Station URLs are session state. Select the saved subset once, keeping
+        // the current song even if it falls beyond the persistence limit.
+        let current = zi.current_index.max(0) as usize;
+        let mut saved: Vec<_> = zi
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.track.is_live())
+            .take(SAVED_QUEUE_LIMIT)
+            .collect();
+        if let Some(item) = zi.queue.get(current)
+            && !item.track.is_live()
+            && let Some(last) = saved.last_mut()
+            && current > last.0
+        {
+            *last = (current, item);
+        }
+        // For a station, select the next saved song (or the last at the end).
+        let current_index =
+            (saved.partition_point(|(i, _)| *i < current) as i32).min(saved.len() as i32 - 1);
+        let original_order = if zi.shuffle {
+            let indices: HashMap<_, _> = saved
+                .iter()
+                .enumerate()
+                .map(|(i, (_, item))| (item.item_id.as_str(), i))
+                .collect();
+            zi.original_queue
+                .iter()
+                .filter_map(|item| indices.get(item.item_id.as_str()).copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            queue: saved
+                .into_iter()
+                .map(|(_, item)| item.track.clone())
+                .collect(),
+            original_queue: Vec::new(),
+            original_order,
+            current_index,
+            shuffle: zi.shuffle,
+            repeat: zi.repeat,
+        }
+    }
+
+    fn restore_original(&self, items: &[Item]) -> Vec<Item> {
+        if !self.shuffle {
+            return items.to_vec();
+        }
+        let mut remaining: Vec<_> = items.iter().map(Some).collect();
+        let mut original = Vec::with_capacity(items.len());
+        if self.original_order.is_empty() && !self.original_queue.is_empty() {
+            // Legacy saves cannot distinguish identical tracks. Match each
+            // occurrence once, in order, ignoring entries outside the saved set.
+            let mut indices = HashMap::new();
+            for (i, item) in items.iter().enumerate().rev() {
+                indices
+                    .entry((&item.track.source, &item.track.id))
+                    .or_insert_with(Vec::new)
+                    .push(i);
+            }
+            for track in &self.original_queue {
+                if let Some(i) = indices
+                    .get_mut(&(&track.source, &track.id))
+                    .and_then(Vec::pop)
+                {
+                    original.extend(remaining[i].take().cloned());
+                }
+            }
+        } else {
+            for &i in &self.original_order {
+                if let Some(item) = remaining.get_mut(i).and_then(Option::take) {
+                    original.push(item.clone());
+                }
+            }
+        }
+        original.extend(remaining.into_iter().flatten().cloned());
+        original
+    }
 }
 
 pub(super) struct Zone {
@@ -116,6 +206,7 @@ pub struct Manager {
 
     item_seq: AtomicU64,
     event_seq: AtomicU64,
+    zone_publish: Mutex<()>,
     err_seq: AtomicU64,
     /// UPnP twins whose eviction was deferred while they were still playing
     /// (see `deduplicate_dual_protocol`). Re-checked by the poll loop via
@@ -147,6 +238,7 @@ impl Manager {
             gena: RwLock::new(None),
             item_seq: AtomicU64::new(0),
             event_seq: AtomicU64::new(0),
+            zone_publish: Mutex::new(()),
             err_seq: AtomicU64::new(0),
             deferred_twin_evictions: Mutex::new(Vec::new()),
             events_tx,
@@ -357,8 +449,18 @@ impl Manager {
     /// Re-emit the current (visibility-filtered) zone list so open SSE sessions
     /// refresh after a device's settings change (hide/unhide, rename, privacy).
     pub fn refresh_zones(&self) {
-        let zones = self.list_zones();
-        self.emit("zones.updated", "", &serde_json::json!({ "zones": zones }));
+        let _publish = self.zone_publish.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_zones_locked();
+    }
+
+    // Capture and send under the same gate as partial events. Never enter
+    // the gate with a zone lock held: taking a snapshot acquires those locks.
+    fn refresh_zones_locked(&self) {
+        self.send_event(
+            "zones.updated",
+            "",
+            serde_json::json!({ "zones": self.list_zones() }),
+        );
     }
 
     /// Whether the device behind `zone_id` restricts control to the local machine.
@@ -378,50 +480,11 @@ impl Manager {
             let zones = self.zones.read().unwrap_or_else(|e| e.into_inner());
             for (zid, z) in zones.iter() {
                 let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-                // Station URLs are catalog-derived session state. Do not restore
-                // unresolved station entries or persist their resolved URLs.
-                let tracks: Vec<Track> = zi
-                    .queue
-                    .iter()
-                    .filter(|it| !it.track.is_live())
-                    .take(500)
-                    .map(|it| it.track.clone())
-                    .collect();
-                if tracks.is_empty() && zi.repeat == RepeatMode::Off && !zi.shuffle {
+                let saved = PersistedZoneQueue::capture(&zi);
+                if saved.queue.is_empty() && saved.repeat == RepeatMode::Off && !saved.shuffle {
                     out.remove(zid);
                 } else {
-                    let orig_tracks = if zi.shuffle {
-                        zi.original_queue
-                            .iter()
-                            .filter(|it| !it.track.is_live())
-                            .take(500)
-                            .map(|it| it.track.clone())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let idx = if tracks.is_empty() {
-                        -1
-                    } else {
-                        // Keep the current song, or select the first saved song after a station.
-                        let before = zi
-                            .queue
-                            .iter()
-                            .take(zi.current_index.max(0) as usize)
-                            .filter(|it| !it.track.is_live())
-                            .count();
-                        before.min(tracks.len() - 1) as i32
-                    };
-                    out.insert(
-                        zid.clone(),
-                        PersistedZoneQueue {
-                            queue: tracks,
-                            original_queue: orig_tracks,
-                            current_index: idx,
-                            shuffle: zi.shuffle,
-                            repeat: zi.repeat,
-                        },
-                    );
+                    out.insert(zid.clone(), saved);
                 }
             }
         }
@@ -483,6 +546,32 @@ impl Manager {
         let Ok(val) = serde_json::to_value(data) else {
             return;
         };
+        // Serialization and renderer RPCs can finish out of order. Clients
+        // share one revision across queue, playback and volume, so dropping a
+        // late partial would lose its fields. Only races need a full snapshot.
+        if !zone_id.is_empty()
+            && let Some(revision) = val.get("revision").and_then(serde_json::Value::as_u64)
+        {
+            let _publish = self.zone_publish.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(zone) = self.get_zone(zone_id) else {
+                return;
+            };
+            let current = zone
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revision;
+            if revision != current {
+                self.refresh_zones_locked();
+                return;
+            }
+            self.send_event(event_type, zone_id, val);
+        } else {
+            self.send_event(event_type, zone_id, val);
+        }
+    }
+
+    fn send_event(&self, event_type: &str, zone_id: &str, val: serde_json::Value) {
         let id = self.event_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let ev = Event {
             id,
@@ -605,13 +694,9 @@ impl Manager {
                     .cloned();
                 let had_persisted_queue = restored.is_some();
                 let (queue, original_queue, current_index, shuffle, repeat) = match restored {
-                    Some(pq) => {
-                        let items = self.wrap_tracks(pq.queue);
-                        let orig = if pq.original_queue.is_empty() {
-                            items.clone()
-                        } else {
-                            self.wrap_tracks(pq.original_queue)
-                        };
+                    Some(mut pq) => {
+                        let items = self.wrap_tracks(std::mem::take(&mut pq.queue));
+                        let orig = pq.restore_original(&items);
                         let idx = if items.is_empty() {
                             -1
                         } else {
@@ -707,8 +792,7 @@ impl Manager {
                     }
                 }
             }
-            let zones = self.list_zones();
-            self.emit("zones.updated", "", &serde_json::json!({ "zones": zones }));
+            self.refresh_zones();
         }
     }
 
@@ -800,8 +884,7 @@ impl Manager {
                     ctrl.close_session().await;
                 });
             }
-            let zones = self.list_zones();
-            self.emit("zones.updated", "", &serde_json::json!({ "zones": zones }));
+            self.refresh_zones();
         }
     }
 

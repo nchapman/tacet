@@ -28,7 +28,7 @@ impl LibraryStore {
     pub fn query_albums(&self, f: &AlbumFilter) -> Result<(Vec<Album>, i32)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
-        query_albums_conn(conn, f)
+        query_albums_conn(conn, f, false)
     }
 
     pub fn get_album(&self, id: &str) -> Result<Option<Album>> {
@@ -104,7 +104,7 @@ impl LibraryStore {
             return false;
         };
         conn.query_row(
-            "SELECT 1 FROM albums WHERE id = ?1 AND available = 1",
+            "SELECT 1 FROM albums WHERE id = ?1 AND available = 1 AND is_partial = 0",
             params![id],
             |_| Ok(()),
         )
@@ -284,6 +284,7 @@ impl LibraryStore {
                 limit: candidate_limit,
                 ..Default::default()
             },
+            true,
         )?;
         let (tracks, _) = query_tracks_conn(
             conn,
@@ -476,10 +477,13 @@ pub(super) fn row_to_album(
     })
 }
 
-fn build_album_filter_where(f: &AlbumFilter) -> (String, Vec<Value>) {
+fn build_album_filter_where(f: &AlbumFilter, search: bool) -> (String, Vec<Value>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut bind_vals: Vec<Value> = Vec::new();
 
+    if search {
+        clauses.push("a.is_partial = 0".into());
+    }
     if !f.include_unavailable {
         clauses.push("a.available = 1".into());
     }
@@ -525,8 +529,12 @@ fn build_album_filter_where(f: &AlbumFilter) -> (String, Vec<Value>) {
     (where_sql, bind_vals)
 }
 
-fn query_albums_conn(conn: &Connection, f: &AlbumFilter) -> Result<(Vec<Album>, i32)> {
-    let (where_sql, bind_vals) = build_album_filter_where(f);
+fn query_albums_conn(
+    conn: &Connection,
+    f: &AlbumFilter,
+    search: bool,
+) -> Result<(Vec<Album>, i32)> {
+    let (where_sql, bind_vals) = build_album_filter_where(f, search);
     let count_sql = format!("SELECT COUNT(*) FROM albums a {where_sql}");
     let total: i32 = conn.query_row(
         &count_sql,
@@ -711,6 +719,11 @@ fn list_artists_conn(
     let mut clauses: Vec<String> = vec!["a.artist != ''".into()];
     let mut bind_vals: Vec<Value> = Vec::new();
 
+    // Match SearchIdentity: track-only containers belong in the remote
+    // album tier, while their individual tracks remain library results.
+    if search {
+        clauses.push("a.is_partial = 0".into());
+    }
     if !f.include_unavailable {
         clauses.push("a.available = 1".into());
     }

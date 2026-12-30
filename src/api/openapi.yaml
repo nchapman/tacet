@@ -1,14 +1,27 @@
 openapi: 3.1.0
 info:
   title: tacet Control Point & Remote Player API
-  version: "1.0.0"
+  version: "2.0.0"
   description: >
     Headless multi-zone UPnP/DLNA control point, remote HTTP/SSE audio player
     endpoint protocol, and bit-perfect audio streaming server.
-    All API errors return a structured ErrorEnvelope. Mutating requests from
+    JSON API failures return ErrorEnvelope, including malformed inputs (400),
+    unsupported methods (405), and oversized request bodies (413). Media,
+    redirects and successful event streams use their own HTTP representations.
+    Omit limit for the documented default; supplied limits must be positive
+    and within the operation's maximum, offsets must be nonnegative. Invalid
+    pagination returns 400 INVALID_REQUEST. Use q for text searches.
+    Mutating requests from
     browsers require Content-Type: application/json and a same-origin or allowed
     cross-origin request. Packaged desktop origins are allowed by default;
     --cors-origin overrides them for a separately hosted client.
+    Designed for a trusted LAN, not an authenticated public service. Origin
+    checks are not global authentication. Private zones are readable, but
+    control requires the host (direct loopback) or matching player token via
+    Authorization: Bearer or X-Player-Token. Only the host can administer
+    privacy. Hidden zones are not available through zone or group projections.
+    Player endpoints additionally accept their scoped cookie or token query
+    parameter; prefer headers, since URLs can appear in logs.
 servers:
   - url: /
 paths:
@@ -25,7 +38,7 @@ paths:
                 required: [status]
                 properties:
                   status: { type: string, const: ok }
-  /api/v1/openapi.yaml:
+  /api/v2/openapi.yaml:
     get:
       summary: Download this OpenAPI 3.1 specification
       responses:
@@ -34,7 +47,7 @@ paths:
           content:
             application/yaml:
               schema: { type: string }
-  /api/v1/info:
+  /api/v2/info:
     get:
       summary: Server metadata and enabled capabilities
       responses:
@@ -43,7 +56,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ServerInfo" }
-  /api/v1/settings:
+  /api/v2/settings:
     get:
       summary: Get global server settings
       responses:
@@ -54,6 +67,7 @@ paths:
               schema: { $ref: "#/components/schemas/Settings" }
     patch:
       summary: Update global server settings
+      description: Validate and persist all supplied fields together before applying them.
       requestBody:
         required: true
         content:
@@ -72,7 +86,9 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Settings" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/devices/hidden:
+        "500": { $ref: "#/components/responses/ErrorResponse", description: STORE_ERROR }
+        "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE }
+  /api/v2/devices/hidden:
     get:
       summary: List hidden devices (recovery)
       description: >
@@ -90,7 +106,7 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/HiddenDevice" }
-  /api/v1/devices/{id}:
+  /api/v2/devices/{id}:
     patch:
       summary: Update a device's management settings by stable device identity
       description: >
@@ -138,7 +154,7 @@ paths:
             more than the `hidden` flag
           $ref: "#/components/responses/ErrorResponse"
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/home:
+  /api/v2/home:
     get:
       summary: List eligible Home sections in display order without waiting for their contents
       description: >
@@ -160,7 +176,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/HomeManifest" }
-  /api/v1/search:
+  /api/v2/search:
     get:
       summary: Library search and additional remote results resolved against the full catalog
       description: >
@@ -179,7 +195,7 @@ paths:
               schema: { $ref: "#/components/schemas/SearchResponse" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/tracks/{id}/suggestions:
+  /api/v2/tracks/{id}/suggestions:
     get:
       summary: Ordered queue recommendations excluding duplicates and the seed
       description: >
@@ -197,7 +213,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TrackSuggestions" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/events:
+  /api/v2/events:
     get:
       summary: Server-Sent Events stream for multi-zone state updates
       description: >
@@ -206,6 +222,9 @@ paths:
         groups.updated, playlists.updated, enrichment.status, recommendations.status and resync.
         Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
         Start each connection with SnapshotEvent; replace state from this snapshot.
+        Replace the visible zone list on zones.updated. Partial updates to queue,
+        playback and volume may share a revision; accept equal revisions. A late
+        partial update is replaced by an authoritative zones.updated snapshot.
         On resync (reason subscriber_lagged), reconnect. On any gap also refetch feeds
         outside the snapshot. Ignore unknown event names before decoding their payload.
         Both history.updated (after a play write) and radio.library.updated carry {};
@@ -230,9 +249,10 @@ paths:
           content:
             text/event-stream:
               schema: { type: string }
-  /api/v1/groups:
+  /api/v2/groups:
     get:
       summary: List Songcast groups with visible members
+      description: Hiding a leader suppresses the group. Hidden followers are omitted. Visibility changes refresh both groups.updated and zones.updated.
       responses:
         "200":
           description: Current groups
@@ -265,7 +285,7 @@ paths:
         "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
         "404": { $ref: "#/components/responses/ErrorResponse", description: ZONE_NOT_FOUND }
         "422": { $ref: "#/components/responses/ErrorResponse", description: "NOT_A_SENDER, NOT_A_RECEIVER, NO_SENDER_URI or JOIN_FAILED" }
-  /api/v1/groups/{id}:
+  /api/v2/groups/{id}:
     get:
       summary: Get a group with hidden members omitted
       parameters: [$ref: "#/components/parameters/GroupId"]
@@ -279,7 +299,7 @@ paths:
                 required: [group]
                 properties:
                   group: { $ref: "#/components/schemas/Group" }
-        "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND (including groups with no visible members) }
+        "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND (including groups with hidden leaders) }
     patch:
       summary: Rename a group or edit its followers without changing its ID
       parameters: [$ref: "#/components/parameters/GroupId"]
@@ -313,7 +333,7 @@ paths:
         "200": { $ref: "#/components/responses/GroupMutation" }
         "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
         "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND }
-  /api/v1/groups/{id}/relink:
+  /api/v2/groups/{id}/relink:
     post:
       summary: Reconnect visible followers to the leader's Songcast sender
       parameters: [$ref: "#/components/parameters/GroupId"]
@@ -326,7 +346,7 @@ paths:
         "403": { $ref: "#/components/responses/ErrorResponse", description: ZONE_PRIVATE }
         "404": { $ref: "#/components/responses/ErrorResponse", description: GROUP_NOT_FOUND }
         "422": { $ref: "#/components/responses/ErrorResponse", description: NO_SENDER_URI or JOIN_FAILED }
-  /api/v1/zones:
+  /api/v2/zones:
     get:
       summary: List all discovered UPnP renderers and registered remote player zones
       responses:
@@ -341,7 +361,7 @@ paths:
                   zones:
                     type: array
                     items: { $ref: "#/components/schemas/ZoneSnapshot" }
-  /api/v1/zones/discover:
+  /api/v2/zones/discover:
     post:
       summary: Run SSDP discovery for UPnP MediaRenderers on the LAN
       responses:
@@ -358,7 +378,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/ZoneSnapshot" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/connect:
+  /api/v2/zones/connect:
     get:
       summary: List manually saved renderers, including offline devices (host only)
       responses:
@@ -438,7 +458,7 @@ paths:
           $ref: "#/components/responses/ErrorResponse"
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/external-art:
+  /api/v2/zones/{zoneId}/external-art:
     get:
       summary: Fetch current external playback artwork from the renderer's own LAN IP over HTTPS
       parameters:
@@ -468,7 +488,7 @@ paths:
         "413": { description: Artwork exceeds 4 MiB }
         "415": { description: Unsupported image signature }
         "502": { description: Renderer request or response read failed }
-  /api/v1/zones/{zoneId}:
+  /api/v2/zones/{zoneId}:
     get:
       summary: Get a single zone snapshot
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -481,7 +501,7 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
     delete:
       summary: Remove an offline or stale UPnP renderer zone
-      description: Removes a UPnP zone from memory. Remote player zones return 409 and must be unregistered via DELETE /api/v1/players/{zoneId}.
+      description: Removes a UPnP zone from memory. Remote player zones return 409 and must be unregistered via DELETE /api/v2/players/{zoneId}.
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
         "403": { $ref: "#/components/responses/PrivateZone" }
@@ -497,7 +517,7 @@ paths:
                   zoneId: { type: string }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/radio:
+  /api/v2/zones/{zoneId}/radio:
     post:
       summary: Build a Track, Album, or Artist Radio station and start playback on a zone
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -537,7 +557,7 @@ paths:
                         additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/home:
+  /api/v2/radio/home:
     get:
       summary: Get public Internet Radio shelves, collections and filters
       description: Refresh daily without persisting the response. The server chooses a daily fallback for featured stations.
@@ -558,7 +578,7 @@ paths:
                   popularGenres: { type: array, items: { type: string } }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/stations:
+  /api/v2/radio/stations:
     get:
       summary: Browse or search Internet Radio stations
       description: >
@@ -566,7 +586,7 @@ paths:
         characters and no collection. Saved and live directory stations remain available
         without the catalog. Do not persist queries.
       parameters:
-        - name: query
+        - name: q
           in: query
           schema: { type: string, maxLength: 512 }
         - name: collection
@@ -600,7 +620,7 @@ paths:
         "404": { description: Unknown collection. }
         "502": { description: Catalog unavailable for a collection request. }
         "504": { description: Catalog timed out for a collection request. }
-  /api/v1/radio/nearby:
+  /api/v2/radio/nearby:
     get:
       summary: Find stations near a point or in an area
       description: >
@@ -630,7 +650,7 @@ paths:
                       level: { type: string, enum: [nearby, region, country, none] }
                       maxDistanceKm: { type: number, minimum: 0 }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/stations/{id}:
+  /api/v2/radio/stations/{id}:
     get:
       summary: Resolve station metadata without a live Radio Browser lookup
       parameters:
@@ -648,14 +668,14 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "502": { description: Catalog unavailable for a catalog station lookup. }
         "504": { description: Catalog timed out for a catalog station lookup. }
-  /api/v1/radio/directory:
+  /api/v2/radio/directory:
     get:
       summary: Query Radio Browser directly
       description: >
-        Provide exactly one of query (2–120 trimmed characters), lat and lon with
+        Provide exactly one of q (2–120 trimmed characters), lat and lon with
         radiusKm, or country with optional region. The web app uses stations and nearby instead.
       parameters:
-        - { name: query, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
         - { $ref: "#/components/parameters/RadioLatitude" }
         - { $ref: "#/components/parameters/RadioLongitude" }
         - { name: radiusKm, in: query, schema: { type: integer, minimum: 1, maximum: 250 } }
@@ -690,7 +710,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/artwork/{name}:
+  /api/v2/radio/artwork/{name}:
     get:
       summary: Read a verified local radio logo
       parameters:
@@ -704,14 +724,14 @@ paths:
           content:
             image/png: {}
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/library:
+  /api/v2/radio/library:
     get:
       summary: Get the server's shared Internet Radio favorites and recently played stations
       description: Reads local storage without fetching the catalog. Missing station IDs are retained.
       responses:
         "200": { $ref: "#/components/responses/RadioLibraryResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/favorites/{stationId}:
+  /api/v2/radio/favorites/{stationId}:
     parameters:
       - name: stationId
         in: path
@@ -735,7 +755,7 @@ paths:
         "200": { $ref: "#/components/responses/RadioLibraryResponse" }
         "403": { $ref: "#/components/responses/ErrorResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/radio/streams/{trace}:
+  /api/v2/radio/streams/{trace}:
     get:
       summary: Get source details for an open radio relay
       parameters:
@@ -918,7 +938,7 @@ paths:
         "502": { description: Catalog unavailable. }
         "503": { description: The required HLS relay or lossy encoder is unavailable. }
         "504": { description: Catalog or startup deadline exceeded. }
-  /api/v1/radio/preview:
+  /api/v2/radio/preview:
     post:
       summary: Preview a Track, Album, or Artist Radio station without modifying any zone queue
       requestBody:
@@ -953,9 +973,15 @@ paths:
                     additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/queue:
+  /api/v2/zones/{zoneId}/queue:
     put:
       summary: Replace zone queue from a source and start playback
+      description: >
+        For playlists, startIndex refers to the original rows, including unavailable
+        entries. Unavailable tracks are omitted; start at the next playable row or
+        the final playable row if none follow. QUEUE_APPLIED_PLAYBACK_FAILED (502)
+        and PLAYBACK_BLOCKED (409) mean the queue changed but playback failed.
+        Refresh state rather than retrying the mutation.
       parameters: [$ref: "#/components/parameters/ZoneId"]
       requestBody:
         required: true
@@ -993,9 +1019,12 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ZoneSnapshot" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/queue/items:
+  /api/v2/zones/{zoneId}/queue/items:
     post:
       summary: Append or Play-Next items in a zone queue
+      description: >
+        QUEUE_APPLIED_PLAYBACK_FAILED (502) and PLAYBACK_BLOCKED (409) mean the
+        queue changed but playback failed. Do not re-add the same items.
       parameters: [$ref: "#/components/parameters/ZoneId"]
       requestBody:
         required: true
@@ -1022,7 +1051,7 @@ paths:
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/queue/jump:
+  /api/v2/zones/{zoneId}/queue/jump:
     post:
       summary: Jump playback to a specific queue item by itemId
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1045,7 +1074,7 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/queue/items/{itemId}:
+  /api/v2/zones/{zoneId}/queue/items/{itemId}:
     delete:
       summary: Remove a queue item by itemId (returns 404 QUEUE_ITEM_NOT_FOUND if absent)
       parameters:
@@ -1059,7 +1088,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ZoneSnapshot" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/queue/items/{itemId}/move:
+  /api/v2/zones/{zoneId}/queue/items/{itemId}/move:
     post:
       summary: Reorder a queue item to a new 0-based index
       parameters:
@@ -1083,7 +1112,7 @@ paths:
               schema: { $ref: "#/components/schemas/ZoneSnapshot" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transport/play:
+  /api/v2/zones/{zoneId}/transport/play:
     post:
       summary: Start or resume playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1098,7 +1127,7 @@ paths:
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transport/pause:
+  /api/v2/zones/{zoneId}/transport/pause:
     post:
       summary: Pause playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1112,7 +1141,7 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transport/stop:
+  /api/v2/zones/{zoneId}/transport/stop:
     post:
       summary: Stop playback
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1126,7 +1155,7 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
         "504": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transport/next:
+  /api/v2/zones/{zoneId}/transport/next:
     post:
       summary: Advance to next queued track
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1140,7 +1169,7 @@ paths:
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transport/prev:
+  /api/v2/zones/{zoneId}/transport/prev:
     post:
       summary: Restart current track (>5s) or jump to previous track
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1153,7 +1182,7 @@ paths:
               schema: { $ref: "#/components/schemas/ZoneSnapshot" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transport/seek:
+  /api/v2/zones/{zoneId}/transport/seek:
     post:
       summary: Seek to positionSec seconds
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1176,7 +1205,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/transfer:
+  /api/v2/zones/{zoneId}/transfer:
     post:
       summary: Move playback from this zone to another zone
       description: >
@@ -1224,7 +1253,7 @@ paths:
         "409": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/volume:
+  /api/v2/zones/{zoneId}/volume:
     put:
       summary: Set zone volume (0–100)
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1247,7 +1276,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/mute:
+  /api/v2/zones/{zoneId}/mute:
     put:
       summary: Set zone mute state
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1270,7 +1299,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/quality:
+  /api/v2/zones/{zoneId}/quality:
     put:
       summary: Set per-zone audio delivery quality (applies on next track)
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1293,7 +1322,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "422": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/shuffle:
+  /api/v2/zones/{zoneId}/shuffle:
     put:
       summary: Toggle shuffle for a zone queue
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1315,7 +1344,7 @@ paths:
               schema: { $ref: "#/components/schemas/ZoneSnapshot" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/zones/{zoneId}/repeat:
+  /api/v2/zones/{zoneId}/repeat:
     put:
       summary: Set repeat mode for a zone queue
       parameters: [$ref: "#/components/parameters/ZoneId"]
@@ -1337,7 +1366,7 @@ paths:
               schema: { $ref: "#/components/schemas/ZoneSnapshot" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/status:
+  /api/v2/library/status:
     get:
       summary: Unified library counts, missing counts, and per-provider sync status
       responses:
@@ -1346,10 +1375,12 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/LibraryStatus" }
-  /api/v1/library/albums:
+  /api/v2/library/albums:
     get:
       summary: List, filter, or search unified library albums across local and remote sources
       parameters:
+        - { name: includeUnavailable, in: query, schema: { type: boolean, default: false } }
+        - { name: If-None-Match, in: header, schema: { type: string } }
         - name: q
           in: query
           schema: { type: string }
@@ -1380,6 +1411,8 @@ paths:
       responses:
         "200":
           description: Paginated albums
+          headers:
+            ETag: { schema: { type: string } }
           content:
             application/json:
               schema:
@@ -1392,8 +1425,9 @@ paths:
                   total: { type: integer }
                   limit: { type: integer }
                   offset: { type: integer }
-        "304": { description: Not Modified }
-  /api/v1/library/albums/{id}:
+        "304": { description: Not Modified, headers: { ETag: { schema: { type: string } } } }
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/albums/{id}:
     get:
       summary: Fetch a library album with ordered tracks and alternate versions
       parameters:
@@ -1408,7 +1442,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Album" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/albums/{id}/primary:
+  /api/v2/library/albums/{id}/primary:
     post:
       summary: Pin an album as the Primary Version of its version group
       parameters:
@@ -1423,7 +1457,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Album" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/albums/{id}/version-group:
+  /api/v2/library/albums/{id}/version-group:
     delete:
       summary: Exclude an album from automatic/manual version grouping
       parameters:
@@ -1438,7 +1472,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Album" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/versions/group:
+  /api/v2/library/versions/group:
     post:
       summary: Manually group two or more albums as alternate versions
       requestBody:
@@ -1465,10 +1499,11 @@ paths:
                   versionGroupId: { type: string }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/tracks:
+  /api/v2/library/tracks:
     get:
       summary: List, filter, sort, or search unified library tracks
       parameters:
+        - { name: includeUnavailable, in: query, schema: { type: boolean, default: false } }
         - name: q
           in: query
           schema: { type: string }
@@ -1517,10 +1552,12 @@ paths:
                   total: { type: integer }
                   limit: { type: integer }
                   offset: { type: integer }
-  /api/v1/library/artists:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/artists:
     get:
       summary: List unified album artists across local and remote sources
       parameters:
+        - { name: includeUnavailable, in: query, schema: { type: boolean, default: false } }
         - name: q
           in: query
           schema: { type: string }
@@ -1554,10 +1591,15 @@ paths:
                   total: { type: integer }
                   limit: { type: integer }
                   offset: { type: integer }
-  /api/v1/library/genres:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/genres:
     get:
       summary: List distinct genres across the unified library
       parameters:
+        - { name: includeUnavailable, in: query, schema: { type: boolean, default: false } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
         - name: source
           in: query
           schema: { type: string, enum: [all, local, remote] }
@@ -1566,17 +1608,21 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Genres list
+          description: Paginated genres
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, total, limit, offset]
                 properties:
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/GenreSummary" }
-  /api/v1/library/recently-played:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/recently-played:
     get:
       summary: Most recently played distinct albums across zones
       description: >
@@ -1601,7 +1647,8 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/Album" }
-  /api/v1/library/heavy-rotation:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/heavy-rotation:
     get:
       summary: Most-played library albums over the last N days (Rdio-style Heavy Rotation)
       parameters:
@@ -1624,7 +1671,8 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/HeavyRotationAlbum" }
-  /api/v1/daily-picks:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/daily-picks:
     get:
       summary: Personalized albums for the current UTC day
       parameters:
@@ -1637,7 +1685,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DailyPicksResponse" }
-  /api/v1/mixes:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/mixes:
     get:
       summary: List the day's personalized mixes
       responses:
@@ -1646,7 +1695,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/MixesResponse" }
-  /api/v1/mixes/{id}:
+  /api/v2/mixes/{id}:
     get:
       summary: Resolve a mix and its cached tracklist
       parameters:
@@ -1663,7 +1712,7 @@ paths:
               schema: { $ref: "#/components/schemas/MixDetail" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/releases/for-you:
+  /api/v2/releases/for-you:
     get:
       summary: Personalized Qobuz new releases, newest first
       parameters:
@@ -1676,7 +1725,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RecentReleasesResponse" }
-  /api/v1/releases/popular:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/releases/popular:
     get:
       summary: Personalized Qobuz most-streamed releases in chart order
       parameters:
@@ -1689,7 +1739,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RecentReleasesResponse" }
-  /api/v1/library/history:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/history:
     get:
       summary: List recorded plays, newest first
       parameters:
@@ -1704,11 +1755,7 @@ paths:
           schema: { $ref: "#/components/schemas/PlayOutcome" }
         - name: zoneId
           in: query
-          description: Filter by zone. Takes precedence over the zone_id alias.
-          schema: { type: string }
-        - name: zone_id
-          in: query
-          description: Alias for zoneId.
+          description: Filter by zone.
           schema: { type: string }
       responses:
         "200":
@@ -1717,7 +1764,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/PlayHistoryPage" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/stats:
+  /api/v2/library/stats:
     get:
       summary: Listening totals and top artists over a rolling window
       parameters:
@@ -1734,7 +1781,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ListeningStats" }
-  /api/v1/library/enrichment:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/library/enrichment:
     get:
       summary: Get metadata enrichment worker status and album counts
       responses:
@@ -1743,7 +1791,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/EnrichmentStatus" }
-  /api/v1/library/enrichment/run:
+  /api/v2/library/enrichment/run:
     post:
       summary: Trigger background metadata enrichment
       parameters:
@@ -1762,7 +1810,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/EnrichmentStatus" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/rescan:
+  /api/v2/library/rescan:
     post:
       summary: Trigger incremental local NAS library rescan (async 202 by default, sync 200 with ?wait=true)
       parameters:
@@ -1780,7 +1828,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/LibraryStatus" }
-  /api/v1/library/sync:
+  /api/v2/library/sync:
     post:
       summary: Trigger local scan and/or remote provider favorites sync
       parameters:
@@ -1801,7 +1849,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/LibraryStatus" }
-  /api/v1/library/remote/albums:
+  /api/v2/library/remote/albums:
     post:
       summary: Add a remote album to the unified library and mirror two-way to remote favorites
       requestBody:
@@ -1822,7 +1870,7 @@ paths:
               schema: { $ref: "#/components/schemas/Album" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/remote/albums/{id}:
+  /api/v2/library/remote/albums/{id}:
     delete:
       summary: Remove a remote album from the unified library and unfavorite two-way
       parameters:
@@ -1842,7 +1890,7 @@ paths:
                   removed: { type: boolean }
                   id: { type: string }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/remote/tracks:
+  /api/v2/library/remote/tracks:
     post:
       summary: Add a single remote track to the unified library and mirror two-way to remote favorites
       requestBody:
@@ -1863,7 +1911,7 @@ paths:
               schema: { $ref: "#/components/schemas/Track" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/library/remote/tracks/{id}:
+  /api/v2/library/remote/tracks/{id}:
     delete:
       summary: Remove a remote track from the unified library and unfavorite two-way
       parameters:
@@ -1883,7 +1931,7 @@ paths:
                   removed: { type: boolean }
                   id: { type: string }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/playlists:
+  /api/v2/playlists:
     get:
       summary: List local and synced playlists
       responses:
@@ -1922,7 +1970,7 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/playlists/sync:
+  /api/v2/playlists/sync:
     post:
       summary: Refresh playlists from Qobuz unless a sync was attempted in the last five minutes
       responses:
@@ -1940,7 +1988,7 @@ paths:
                       error: { type: [string, "null"], description: Remote sync failure message or null. }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/playlists/import-qobuz:
+  /api/v2/playlists/import-qobuz:
     post:
       summary: Import a public Qobuz playlist locally or return the existing copy unchanged
       requestBody:
@@ -1961,7 +2009,7 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/playlists/{playlistId}:
+  /api/v2/playlists/{playlistId}:
     get:
       summary: Get a playlist with ordered items and playback availability
       parameters:
@@ -2025,15 +2073,14 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/playlists/{playlistId}/suggestions:
+  /api/v2/playlists/{playlistId}/suggestions:
     get:
       summary: Suggest tracks to continue a playlist
       parameters:
         - $ref: "#/components/parameters/PlaylistId"
         - name: limit
           in: query
-          description: Zero selects the default. Values above 30 are capped at 30.
-          schema: { type: integer, minimum: 0, default: 12 }
+          schema: { type: integer, minimum: 1, maximum: 30, default: 12 }
         - name: scope
           in: query
           schema: { type: string, enum: [all, local, qobuz], default: all }
@@ -2055,7 +2102,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/playlists/{playlistId}/copy:
+  /api/v2/playlists/{playlistId}/copy:
     post:
       summary: Duplicate a playlist as an editable copy
       parameters:
@@ -2079,7 +2126,7 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/playlists/{playlistId}/tracks:
+  /api/v2/playlists/{playlistId}/tracks:
     post:
       summary: Append tracks to a playlist (maximum 2000 items after additions)
       parameters:
@@ -2120,7 +2167,7 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/playlists/{playlistId}/tracks/{itemId}:
+  /api/v2/playlists/{playlistId}/tracks/{itemId}:
     delete:
       summary: Remove one playlist item by its item ID
       parameters:
@@ -2135,7 +2182,7 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/playlists/{playlistId}/tracks/{itemId}/move:
+  /api/v2/playlists/{playlistId}/tracks/{itemId}/move:
     post:
       summary: Move one playlist item by its item ID
       parameters:
@@ -2160,7 +2207,7 @@ paths:
         "500": { $ref: "#/components/responses/ErrorResponse" }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/qobuz/playlists/{id}:
+  /api/v2/qobuz/playlists/{id}:
     get:
       summary: Browse a public Qobuz playlist without importing it
       parameters:
@@ -2181,7 +2228,7 @@ paths:
         "429": { $ref: "#/components/responses/ErrorResponse", description: RATE_LIMITED }
         "502": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_ERROR }
         "503": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAVAILABLE or QOBUZ_OFFLINE }
-  /api/v1/qobuz/status:
+  /api/v2/qobuz/status:
     get:
       summary: Get Qobuz authentication and quality status
       responses:
@@ -2190,21 +2237,27 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/QobuzStatus" }
-  /api/v1/qobuz/oauth/start:
+  /api/v2/qobuz/oauth/start:
     get:
       summary: Redirect to Qobuz OAuth sign-in
       responses:
-        "302": { description: Redirect to Qobuz OAuth }
+        "303": { description: Redirect to Qobuz OAuth, headers: { Location: { schema: { type: string } } } }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/qobuz/oauth/callback:
+  /api/v2/qobuz/oauth/callback:
     get:
       summary: Handle Qobuz OAuth callback
+      description: Requires matching one-time state cookie and query value, plus code_autorisation or code.
+      parameters:
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: tacet_oauth_state, in: cookie, required: true, schema: { type: string } }
+        - { name: code_autorisation, in: query, schema: { type: string } }
+        - { name: code, in: query, schema: { type: string } }
       responses:
-        "302": { description: Redirect back to web client }
+        "303": { description: Redirect back to web client, headers: { Location: { schema: { type: string } } } }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "403": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/qobuz/login:
+  /api/v2/qobuz/login:
     post:
       summary: Authenticate Qobuz using an authToken or legacy email/password credentials
       requestBody:
@@ -2228,7 +2281,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/qobuz/session:
+  /api/v2/qobuz/session:
     delete:
       summary: Log out of Qobuz and clear in-memory session token
       responses:
@@ -2237,7 +2290,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/QobuzStatus" }
-  /api/v1/library/search:
+  /api/v2/library/search:
     get:
       summary: Unified FTS5 search across library artists, albums, and tracks with smart TopResult ranking
       parameters:
@@ -2253,7 +2306,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/LibrarySearchResult" }
-  /api/v1/qobuz/search:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/qobuz/search:
     get:
       summary: Search Qobuz artists, albums, and tracks (local library matches are preferred when available)
       parameters:
@@ -2276,13 +2330,13 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/qobuz/artist:
+  /api/v2/qobuz/artist:
     get:
       summary: Fetch Qobuz artist profile and remote discography by ID or exact artist name
       parameters:
         - name: additionalOnly
           in: query
-          description: Exclude catalog matches before limiting the returned discography.
+          description: Exclude catalog matches before limiting the returned discography. If the index is unavailable, returns retryable 503 CATALOG_UNAVAILABLE.
           schema: { type: boolean, default: false }
         - name: id
           in: query
@@ -2302,7 +2356,8 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/qobuz/albums/{id}:
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/qobuz/albums/{id}:
     get:
       summary: Fetch Qobuz album and ordered tracks
       parameters:
@@ -2318,13 +2373,14 @@ paths:
               schema: { $ref: "#/components/schemas/Album" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/discover:
+  /api/v2/discover:
     get:
       summary: Fetch unified discovery feed (genres and editorial album shelves)
       parameters:
+        - { name: personalized, in: query, schema: { type: boolean, default: true } }
         - name: genreIds
           in: query
-          description: Comma-separated genre IDs (also accepts legacy genre_ids alias)
+          description: Comma-separated positive genre IDs
           schema: { type: string }
       responses:
         "200":
@@ -2332,7 +2388,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DiscoverFeed" }
-  /api/v1/discover/shelves/{slug}:
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v2/discover/shelves/{slug}:
     get:
       summary: Fetch a paginated discovery shelf by slug
       parameters:
@@ -2340,9 +2397,10 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - { name: personalized, in: query, schema: { type: boolean, default: true } }
         - name: genreIds
           in: query
-          description: Comma-separated genre IDs (also accepts legacy genre_ids alias)
+          description: Comma-separated positive genre IDs
           schema: { type: string }
         - name: limit
           in: query
@@ -2358,7 +2416,7 @@ paths:
               schema: { $ref: "#/components/schemas/DiscoverShelfPage" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/albums/{id}/similar:
+  /api/v2/albums/{id}/similar:
     get:
       summary: Fetch recommended similar albums for a local or streaming album ID
       parameters:
@@ -2382,7 +2440,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Album" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/artists/similar:
+  /api/v2/artists/similar:
     get:
       summary: Find similar artists across the library and Qobuz
       description: Supply a nonblank name, a positive qobuzId, or both.
@@ -2407,7 +2465,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/UnifiedArtistsResponse" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/tracks/{id}/similar:
+  /api/v2/tracks/{id}/similar:
     get:
       summary: Find similar tracks across the library and Qobuz
       parameters:
@@ -2428,7 +2486,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/UnifiedTracksResponse" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/recommendations/status:
+  /api/v2/recommendations/status:
     get:
       summary: Get recommendation model and download status
       responses:
@@ -2437,7 +2495,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RecommendStatus" }
-  /api/v1/recommendations/config:
+  /api/v2/recommendations/config:
     put:
       summary: Enable or disable recommendations and optionally select a model bundle
       requestBody:
@@ -2453,7 +2511,7 @@ paths:
               schema: { $ref: "#/components/schemas/RecommendStatus" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "503": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/artists/{id}/similar:
+  /api/v2/artists/{id}/similar:
     get:
       summary: Fetch similar artists for a streaming provider artist ID (raw integer or qobuz:<id>)
       parameters:
@@ -2477,12 +2535,14 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/QobuzArtist" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/players:
+  /api/v2/players:
     post:
       summary: Register or reattach any HTTP/SSE audio player endpoint as a controllable zone
       security:
         - {}
         - bearerAuth: []
+        - playerHeader: []
+        - playerQuery: []
       requestBody:
         required: true
         content:
@@ -2496,11 +2556,13 @@ paths:
               schema: { $ref: "#/components/schemas/PlayerRegistration" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/players/{zoneId}:
+  /api/v2/players/{zoneId}:
     patch:
       summary: Partially update metadata or capabilities of a registered player endpoint
       security:
         - bearerAuth: []
+        - playerHeader: []
+        - playerQuery: []
         - playerCookie: []
       parameters: [$ref: "#/components/parameters/ZoneId"]
       requestBody:
@@ -2526,6 +2588,8 @@ paths:
       summary: Explicitly unregister a registered player endpoint
       security:
         - bearerAuth: []
+        - playerHeader: []
+        - playerQuery: []
         - playerCookie: []
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
@@ -2541,15 +2605,19 @@ paths:
                   zoneId: { type: string }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/players/{zoneId}/commands:
+  /api/v2/players/{zoneId}/commands:
     get:
       summary: Server-Sent Events stream pushing transport and volume commands to a registered player endpoint
       description: >
-        Emits connected (with current zone snapshot & serverTime), command (with
+        Emits connected (with streamId, current zone snapshot and serverTime).
+        Echo this streamId on every state report for this connection.
+        Also emits command (with
         SSE id matching command.id), and replaced events. On 404 after a server
-        restart, clients should re-register via POST /api/v1/players.
+        restart, clients should re-register via POST /api/v2/players.
       security:
         - bearerAuth: []
+        - playerHeader: []
+        - playerQuery: []
         - playerCookie: []
       parameters: [$ref: "#/components/parameters/ZoneId"]
       responses:
@@ -2560,11 +2628,13 @@ paths:
               schema: { type: string }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
-  /api/v1/players/{zoneId}/state:
+  /api/v2/players/{zoneId}/state:
     post:
       summary: Push player transport/volume state and command acknowledgements
       security:
         - bearerAuth: []
+        - playerHeader: []
+        - playerQuery: []
         - playerCookie: []
       parameters: [$ref: "#/components/parameters/ZoneId"]
       requestBody:
@@ -2577,17 +2647,26 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
         "401": { $ref: "#/components/responses/ErrorResponse" }
         "404": { $ref: "#/components/responses/ErrorResponse" }
+        "409": { $ref: "#/components/responses/ErrorResponse", description: STALE_PLAYER_STREAM }
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      description: Per-player session token returned by POST /api/v1/players
+      description: Per-player session token returned by POST /api/v2/players
+    playerHeader:
+      type: apiKey
+      in: header
+      name: X-Player-Token
+    playerQuery:
+      type: apiKey
+      in: query
+      name: token
     playerCookie:
       type: apiKey
       in: cookie
       name: tacet_player_session
-      description: HttpOnly SameSite=Lax cookie scoped to /api/v1/players/{zoneId}
+      description: HttpOnly SameSite=Lax cookie scoped to /api/v2/players/{zoneId}
   parameters:
     MediaId:
       name: id
@@ -2669,12 +2748,15 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/PlaylistDetail" }
     GroupMutation:
-      description: Affected group and updated group list. Dissolved groups are echoed but absent from the list.
+      description: >
+        Updated visible list and affected group. Dissolved groups are echoed
+        but absent from the list. The echo is omitted if the leader became
+        hidden while the mutation was in progress.
       content:
         application/json:
           schema:
             type: object
-            required: [group, groups]
+            required: [groups]
             properties:
               group: { $ref: "#/components/schemas/Group" }
               groups:
@@ -2810,7 +2892,7 @@ components:
               kind: { type: string, enum: [albums, mixes, discover] }
               path:
                 type: string
-                pattern: "^/api/v1/"
+                pattern: "^/api/v2/"
                 description: >
                   Same-server GET path including query. Albums return items of type Album,
                   mixes return MixesResponse and discover returns DiscoverFeed.
@@ -2838,12 +2920,16 @@ components:
       properties:
         name: { type: string }
         version: { type: string }
-        apiVersion: { type: integer }
+        apiVersion: { type: integer, const: 2 }
         hostname: { type: string }
         serverId: { type: string }
         tailscaleUrl: { type: string }
         capabilities:
-          description: Optional feature flags may be absent on earlier v1 servers.
+          description: >
+            localLibrary, qobuz and gena indicate configuration, not authentication
+            or readiness. Other flags indicate protocol support, not the current
+            presence of hardware, credentials or a loaded radio catalog.
+          required: [localLibrary, qobuz, gena, home, recentlyPlayed, unifiedSearch, trackSuggestions, mixQueueSource, groups, radioCatalog]
           type: object
           properties:
             localLibrary: { type: boolean }
@@ -2854,9 +2940,11 @@ components:
             unifiedSearch: { type: boolean }
             trackSuggestions: { type: boolean }
             mixQueueSource: { type: boolean }
+            groups: { type: boolean }
+            radioCatalog: { type: boolean }
     Track:
       type: object
-      required: [id, source, title, artist, album, durationSec, mime, ext, available, inLibrary]
+      required: [id, source, title, artist, album, durationSec, mime, ext, available, inLibrary, savedIndividually]
       properties:
         id: { type: string, description: "Opaque provider-prefixed ID (local:..., qobuz:..., or radio:...)" }
         source: { type: string, description: Live radio tracks have source `radio` and carry the selected source MIME, not the encoded output MIME. }
@@ -2891,7 +2979,8 @@ components:
         loved: { type: boolean }
         explicit: { type: boolean }
         available: { type: boolean }
-        inLibrary: { type: boolean }
+        inLibrary: { type: boolean, description: Effective membership including tracks from a saved album. }
+        savedIndividually: { type: boolean, description: Explicit track favorite independent of album membership. }
     AlbumVersion:
       type: object
       required: [id, source, sourceType, provider, title, trackCount, isPrimary, available]
@@ -2976,6 +3065,8 @@ components:
         supportsSeek: { type: boolean }
         supportsEvents: { type: boolean }
         supportsQueue: { type: boolean }
+        songcastSender: { type: boolean, default: false, description: Can lead a Songcast group. }
+        songcastReceiver: { type: boolean, default: false, description: Can follow a Songcast leader. }
         sinkProtocols:
           type: array
           items: { type: string }
@@ -3344,7 +3435,18 @@ components:
     DiscoverShelfPage:
       type: object
       required: [slug, title, items, limit, offset, hasMore]
+      if: { properties: { hasMore: { const: true } } }
+      then: { required: [nextOffset] }
       properties:
+        subtitle: { type: string }
+        total: { type: integer, description: Unfiltered provider count when known. }
+        nextOffset:
+          type: integer
+          minimum: 1
+          description: >
+            Pass this as offset when hasMore is true, even on an empty page.
+            Filtering happens after provider paging; neither limit nor items.length
+            reliably indicates how far the provider advanced.
         slug: { type: string }
         title: { type: string }
         items:
@@ -3571,7 +3673,9 @@ components:
           items:
             allOf:
               - $ref: "#/components/schemas/PlaylistTrackInput"
-              - required: [title, artist, album, albumId, durationSec, artworkUrl, isrc]
+              - required: [title, artist, album, albumId, durationSec, artworkUrl, isrc, available]
+                properties:
+                  available: { type: boolean, description: Whether this playlist occurrence can be played. }
     GroupMember:
       type: object
       required: [zoneId, deviceIdentity, name, leader]
@@ -3628,7 +3732,7 @@ components:
         currentTrack: { $ref: "#/components/schemas/Track" }
         gaplessArmed: { type: boolean }
         eventsActive: { type: boolean }
-        deviceIdentity: { type: string, description: "Stable device key for PATCH /api/v1/devices/{id}" }
+        deviceIdentity: { type: string, description: "Stable device key for PATCH /api/v2/devices/{id}" }
         icon: { type: string, description: Effective icon key (override or kind-derived) }
         nameOverride:
           type: [string, "null"]
@@ -3636,7 +3740,7 @@ components:
         iconOverride:
           type: [string, "null"]
           description: Raw user-set icon override (null = none; the effective icon is kind-derived)
-        private: { type: boolean, description: Control restricted to the device's host machine }
+        private: { type: boolean, description: Control requires the host or matching player owner }
         audioQuality: { $ref: "#/components/schemas/AudioQuality" }
         radioStreamTrace: { type: string, format: uuid, description: Lookup key for the current radio relay when available. }
         activeQuality:
@@ -3718,7 +3822,9 @@ components:
         muted: { type: boolean }
     PlayerStateReport:
       type: object
+      required: [streamId]
       properties:
+        streamId: { type: integer, minimum: 1, description: Active command stream ID from connected. }
         cmdId: { type: string }
         ok: { type: boolean }
         errorCode: { type: string }

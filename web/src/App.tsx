@@ -354,7 +354,6 @@ export function App({ onChangeServer, onConnectionChange, onPlaybackActiveChange
               path="/"
               element={
                 <HomeRoute
-                  libraryStatus={tacet.libraryStatus}
                   qobuzStatus={tacet.qobuzStatus}
                   onOpenAlbum={handleOpenAlbum}
                   onNavigate={navigateSection}

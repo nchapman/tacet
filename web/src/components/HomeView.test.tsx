@@ -14,16 +14,16 @@ it("uses eligible server shelves in order, isolating failures and ignoring unsup
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (url: string) => {
     requests.push(url);
-    if (url === "/api/v1/home") return Response.json({ libraryEmpty: false, sections: [
-      { id: "seasonal", title: "From the server", kind: "albums", path: "/api/v1/season?limit=3" },
-      { id: "broken", title: "Unavailable", kind: "albums", path: "/api/v1/broken" },
-      { id: "recently-added", title: "New here", kind: "albums", path: "/api/v1/added" },
+    if (url === "/api/v2/home") return Response.json({ libraryEmpty: false, sections: [
+      { id: "seasonal", title: "From the server", kind: "albums", path: "/api/v2/season?limit=3" },
+      { id: "broken", title: "Unavailable", kind: "albums", path: "/api/v2/broken" },
+      { id: "recently-added", title: "New here", kind: "albums", path: "/api/v2/added" },
       { id: "unsafe", title: "Unsafe", kind: "albums", path: "//other.example/" },
       { id: "malformed", title: "Broken", kind: "albums", path: null },
       null,
-      { id: "future", title: "Future", kind: "unknown", path: "/api/v1/future" },
+      { id: "future", title: "Future", kind: "unknown", path: "/api/v2/future" },
     ] });
-    if (url === "/api/v1/broken") return new Response(null, { status: 403 });
+    if (url === "/api/v2/broken") return new Response(null, { status: 403 });
     return Response.json({ mixes: [], items: [{ id: url, title: "Album", artist: "artist", source: "local", trackCount: 1 }] });
   });
   const client = createQueryClient();
@@ -31,12 +31,12 @@ it("uses eligible server shelves in order, isolating failures and ignoring unsup
   const root = createRoot(container);
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter>
-      <HomeView libraryStatus={null} qobuzStatus={null} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />
+      <HomeView qobuzStatus={null} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />
     </MemoryRouter></QueryClientProvider>));
     await vi.waitFor(() => expect(container.textContent).toContain("New here"));
     expect(container.textContent).toMatch(/From the server.*Unavailable.*New here/);
     expect(container.textContent).not.toContain("Your library is empty");
-    expect(requests).toEqual(["/api/v1/home", "/api/v1/season?limit=3", "/api/v1/broken", "/api/v1/added"]);
+    expect(requests).toEqual(["/api/v2/home", "/api/v2/season?limit=3", "/api/v2/broken", "/api/v2/added"]);
   } finally {
     await act(() => root.unmount());
     client.clear();
@@ -49,7 +49,7 @@ it("switches both release rows without showing or joining the previous account's
   const pending: ((title: string) => void)[] = [];
   const row = (title: string) => ({ items: [{ id: title, title, artist: "artist", source: "qobuz", trackCount: 1 }] });
   vi.stubGlobal("fetch", async (url: string) => {
-    if (url === "/api/v1/home") return Response.json({ libraryEmpty: false, sections: releases });
+    if (url === "/api/v2/home") return Response.json({ libraryEmpty: false, sections: releases });
     if (String(url).includes("/releases/")) {
       return new Promise<Response>((resolve) => pending.push(title => resolve(Response.json(row(title)))));
     }
@@ -62,14 +62,14 @@ it("switches both release rows without showing or joining the previous account's
   const root = createRoot(container);
   function Home({ status }: { status: QobuzStatus }) {
     useServerSyncEffects(undefined, status);
-    return <HomeView libraryStatus={null} qobuzStatus={status} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />;
+    return <HomeView qobuzStatus={status} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />;
   }
   const render = (status: QobuzStatus) => act(async () => root.render(
     <QueryClientProvider client={client}><MemoryRouter><Home status={status} /></MemoryRouter></QueryClientProvider>,
   ));
   const releases = [
-    { id: "new-releases", title: "New releases for you", kind: "albums", path: "/api/v1/releases/for-you?limit=24" },
-    { id: "popular", title: "Popular picks for you", kind: "albums", path: "/api/v1/releases/popular?limit=24" },
+    { id: "new-releases", title: "New releases for you", kind: "albums", path: "/api/v2/releases/for-you?limit=24" },
+    { id: "popular", title: "Popular picks for you", kind: "albums", path: "/api/v2/releases/popular?limit=24" },
   ];
   try {
     for (const status of [first, second]) {
@@ -102,7 +102,7 @@ it("switches both release rows without showing or joining the previous account's
   }
 });
 
-it.each([1, 2, 3])("mounts and requests just one %i-column page of Home mixes at a time", async columns => {
+it.each([1, 2, 3])("mounts one %i-column page of Home mixes without eager detail requests", async columns => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const mixes = Array.from({ length: 6 }, (_, i) => ({
     id: `day-${i + 1}`, mixNumber: i + 1, source: "daily", artistName: `Artist ${i + 1}`,
@@ -116,23 +116,22 @@ it.each([1, 2, 3])("mounts and requests just one %i-column page of Home mixes at
   const style = document.head.appendChild(document.createElement("style"));
   style.textContent = `.grid { grid-template-columns: ${Array(columns).fill("300px").join(" ")}; }`;
   const client = createQueryClient();
-  client.setQueryData(["server", "/api/v1/info"], { capabilities: {} }); // Legacy preview path
   client.setQueryData(queryKeys.home(null), { libraryEmpty: false, sections: [
-    { id: "mixes", title: "Today's mixes", kind: "mixes", path: "/api/v1/mixes" },
+    { id: "mixes", title: "Today's mixes", kind: "mixes", path: "/api/v2/mixes" },
   ] });
   client.setQueryData(queryKeys.mixes.list(), { mixes });
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter>
-      <HomeView libraryStatus={null} qobuzStatus={null} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />
+      <HomeView qobuzStatus={null} onOpenAlbum={vi.fn()} onNavigate={vi.fn()} onPlay={vi.fn()} onOpenMix={vi.fn()} />
     </MemoryRouter></QueryClientProvider>));
     const next = container.querySelector<HTMLButtonElement>(`[aria-label="Next page of Today's mixes"]`);
     for (let start = 0; start < mixes.length; start += columns) {
       expect(Array.from(container.querySelectorAll('[aria-label^="Play Daily mix"]'), el => el.ariaLabel)).toEqual(
         mixes.slice(start, start + columns).map(mix => `Play Daily mix ${mix.mixNumber}`),
       );
-      expect(requests).toEqual(mixes.slice(0, start + columns).map(mix => mix.id));
+      expect(requests).toEqual([]);
       if (start + columns < mixes.length) await act(() => next!.click());
     }
     expect(next?.getAttribute("aria-disabled")).toBe("true");

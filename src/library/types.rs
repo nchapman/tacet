@@ -136,8 +136,12 @@ pub struct Track {
     pub loved: bool,
     #[serde(default)]
     pub available: bool,
+    /// Effective membership: local, individually saved, or included on a saved album.
     #[serde(default)]
     pub in_library: bool,
+    /// Explicit provider track favorite, independent of membership via a saved album.
+    #[serde(default)]
+    pub saved_individually: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub explicit: bool,
     #[serde(default, skip_serializing_if = "is_empty_str")]
@@ -421,6 +425,13 @@ pub struct RemoteCollection {
 pub trait RemoteSource: Send + Sync {
     fn provider_id(&self) -> &str;
     fn is_connected(&self) -> bool;
+    fn auth_gen(&self) -> u64;
+    /// Pin the authenticated session across the final synchronous store write.
+    fn publish_sync(
+        &self,
+        generation: u64,
+        publish: Box<dyn FnOnce() -> Result<usize> + '_>,
+    ) -> Result<usize>;
     async fn sync_collection(&self) -> Result<RemoteCollection>;
     async fn get_album(&self, external_id: &str) -> Result<Album>;
     async fn get_track(&self, external_id: &str) -> Result<Track>;

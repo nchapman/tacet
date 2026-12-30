@@ -232,7 +232,7 @@ Tested on 35 real tracks from the local library (`discogs-effnet` raw outputs si
 Track, Album, and Artist Radio are implemented as a modular, local-first pipeline that blends all available signal sources concurrently and runs a pure, deterministic ranking pass before handing off to `QueueManager::start_radio_queue`.
 
 ```text
-  POST /api/v1/zones/{zoneId}/radio  { kind: track | album | artist, id, scope }
+  POST /api/v2/zones/{zoneId}/radio  { kind: track | album | artist, id, scope }
                                       │
                                       ▼
   ┌─────────────────────────────────────────────────────────────────────────┐
@@ -294,7 +294,7 @@ Track, Album, and Artist Radio are implemented as a modular, local-first pipelin
 - `src/radio/sources/{qobuz,fallback,recommender}.rs` — candidate generators (Qobuz is timeout-bounded; the recommender reranks the merged pool with `tacet-rec`).
 - `src/radio/rank.rs` — pure, I/O-free dedup, history-signal scoring, and artist spacing.
 - `src/radio/mod.rs` — `RadioEngine` orchestrator (`build_station`).
-- `src/api/handlers_radio.rs` — `POST /api/v1/zones/{zoneId}/radio` (starts playback) and `POST /api/v1/radio/preview` (dry-run station preview).
+- `src/api/handlers_radio.rs` — `POST /api/v2/zones/{zoneId}/radio` (starts playback) and `POST /api/v2/radio/preview` (dry-run station preview).
 - `src/queue/manager/ops.rs` — `set_queue_with_context` and `start_radio_queue` (`PlayContext::Radio`, atomic `op_mu` locking, seamless active-seed continuation with safe full-replace fallback for native queues).
 - `web/src/` — `ZoneClient.startRadio` (`api/client.ts`), `useTacet.startRadio` (`hooks/useTacet.ts`), and **Radio** triggers in `AlbumView.tsx`, `ArtistsView.tsx`, `SongsView.tsx`, and `PlayerBar.tsx`.
 

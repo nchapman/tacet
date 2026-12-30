@@ -4,7 +4,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tacetClient } from "@/api/client";
-import type { MixDetail, PlaylistDetail, ServerInfo, Track } from "@/api/types";
+import type { MixDetail, PlaylistDetail, Track } from "@/api/types";
 import { MixCard } from "@/components/MixCard";
 import { MixView } from "@/components/MixView";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -73,15 +73,8 @@ async function flush() {
   }
 }
 
-function info(mixQueueSource?: boolean): ServerInfo {
-  return {
-    name: "tacet", version: "test", apiVersion: 1,
-    capabilities: { localLibrary: true, qobuz: true, gena: false, mixQueueSource },
-  };
-}
-
 beforeEach(() => {
-  vi.spyOn(tacetClient, "info").mockResolvedValue(info());
+  vi.spyOn(tacetClient, "info").mockRejectedValue(new Error("unexpected probe"));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -124,12 +117,10 @@ const saveButton = () =>
   );
 
 describe("mix queue sources", () => {
-  it("shares the capability check and plays a card without loading a preview", async () => {
+  it("plays a card by ID without probing capabilities or loading a preview", async () => {
     const mix = mkMix();
     const onPlay = vi.fn();
     const detail = vi.spyOn(tacetClient, "getMix").mockResolvedValue(mix);
-    let ready!: (value: ServerInfo) => void;
-    vi.mocked(tacetClient.info).mockReturnValue(new Promise(resolve => { ready = resolve; }));
     await act(async () => root.render(
       <QueryClientProvider client={makeQueryClient()}>
         <MixCard mix={mix} onOpenMix={vi.fn()} onPlay={onPlay} />
@@ -140,42 +131,24 @@ describe("mix queue sources", () => {
       const play = container.querySelector<HTMLButtonElement>('[aria-label="Play Daily mix 1"]')!;
       play.focus();
       play.click();
-      ready(info(true));
     });
     await flush();
-    expect(tacetClient.info).toHaveBeenCalledTimes(1);
+    expect(tacetClient.info).not.toHaveBeenCalled();
     expect(detail).not.toHaveBeenCalled();
     expect(onPlay).toHaveBeenCalledWith({ type: "mix", mixId: mix.id }, 0);
   });
 
-  it("reuses a legacy card preview when info is unavailable", async () => {
-    const mix = mkMix();
-    const onPlay = vi.fn();
-    vi.mocked(tacetClient.info).mockRejectedValue(new Error("offline"));
-    const detail = vi.spyOn(tacetClient, "getMix").mockResolvedValue(mix);
-    await act(async () => root.render(
-      <QueryClientProvider client={makeQueryClient()}>
-        <MixCard mix={mix} onOpenMix={vi.fn()} onPlay={onPlay} />
-      </QueryClientProvider>,
-    ));
-    await flush();
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Play Daily mix 1"]')!.click());
-    expect(detail).toHaveBeenCalledTimes(1);
-    expect(onPlay).toHaveBeenCalledWith({ type: "tracks", trackIds: mix.tracks.map(t => t.id) }, 0);
-  });
-
-  it.each([true, false, undefined])("plays rows and inserts the mix with capability %s", async enabled => {
+  it("plays rows and inserts the mix by ID", async () => {
     const mix = mkMix();
     const onPlay = vi.fn();
     const onAdd = vi.fn();
-    vi.mocked(tacetClient.info).mockResolvedValue(info(enabled));
     const detail = vi.spyOn(tacetClient, "getMix").mockResolvedValue(mix);
     await renderView(makeQueryClient(), onPlay, onAdd);
     await act(async () => {
       Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Neon Skyline")!.click();
       container.querySelector<HTMLButtonElement>('[aria-label="Play next"]')!.click();
     });
-    const source = enabled ? { type: "mix", mixId: mix.id } : { type: "tracks", trackIds: mix.tracks.map(t => t.id) };
+    const source = { type: "mix", mixId: mix.id };
     expect(onPlay).toHaveBeenCalledWith(source, 1);
     expect(onAdd).toHaveBeenCalledWith(source, "next");
     expect(detail).toHaveBeenCalledTimes(1);

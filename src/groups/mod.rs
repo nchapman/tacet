@@ -142,25 +142,28 @@ impl GroupManager {
             .cloned()
     }
 
-    /// Externally visible view of a group: members whose device is hidden are
-    /// stripped — mirroring `list_zones`, which omits hidden zones — so a device
-    /// hidden *after* it joined a group cannot leak its zone id / name through
-    /// group listings, SSE, or single-group responses. `None` when no member is
-    /// visible. `get` deliberately stays unfiltered: `delete` must detach every
-    /// follower and `relink` must still see hidden members in order to skip them.
+    fn member_hidden(&self, member: &GroupMember) -> bool {
+        self.manager.device_hidden(&member.device_identity)
+            || self.manager.is_zone_hidden(&member.zone_id)
+    }
+
+    /// A group's name may be the leader's name, and leaderZoneId is required.
+    /// Hide the whole group rather than exposing either field or inventing a
+    /// different leader. Keep the persisted membership intact for unhide.
     pub(crate) fn visible_view(&self, group: &Group) -> Option<Group> {
-        let members: Vec<GroupMember> = group
+        let mut visible = group.clone();
+        visible.members.retain(|m| !self.member_hidden(m));
+        visible
             .members
             .iter()
-            .filter(|m| !self.manager.device_hidden(&m.device_identity))
-            .cloned()
-            .collect();
-        if members.is_empty() {
-            return None;
-        }
-        let mut visible = group.clone();
-        visible.members = members;
-        Some(visible)
+            .any(|m| m.leader && m.zone_id == group.leader_zone_id)
+            .then_some(visible)
+    }
+
+    pub(crate) fn visible_group(&self, id: &str) -> Result<Group> {
+        self.get(id)
+            .and_then(|group| self.visible_view(&group))
+            .ok_or_else(|| GroupError::GroupNotFound(id.to_string()))
     }
 
     /// The id of the group `zone_id` currently belongs to, if any. A zone may
@@ -389,15 +392,15 @@ impl GroupManager {
                 "the leader cannot be removed from its own group".into(),
             ));
         }
-        if !group.members.iter().any(|m| m.zone_id == zone_id) {
+        let Some(member) = group.members.iter().find(|m| m.zone_id == zone_id) else {
             return Err(GroupError::Invalid(format!(
                 "zone {zone_id:?} is not a member of group {id:?}"
             )));
-        }
+        };
 
         // Hidden members must not be controlled (same rule as relink): skip the
         // leave command but still drop the member from the record.
-        if self.manager.is_zone_hidden(zone_id) {
+        if self.member_hidden(member) {
             tracing::debug!(zone = %zone_id, "skipping leave for hidden member on group remove");
         } else if let Err(e) = self.manager.songcast_leave(zone_id).await {
             tracing::warn!(
@@ -478,7 +481,7 @@ impl GroupManager {
         for m in group.members.iter().filter(|m| !m.leader) {
             // Hidden members are never commanded (same rule as relink); they stay
             // attached to the leader, which is the boundary the hide flag promises.
-            if self.manager.is_zone_hidden(&m.zone_id) {
+            if self.member_hidden(m) {
                 tracing::debug!(zone = %m.zone_id, "skipping leave for hidden member on group delete");
                 continue;
             }
@@ -506,9 +509,7 @@ impl GroupManager {
     /// and after devices reconnect.
     pub async fn relink(&self, id: &str) -> Result<()> {
         let _guard = self.mutation_lock.lock().await;
-        let group = self
-            .get(id)
-            .ok_or_else(|| GroupError::GroupNotFound(id.to_string()))?;
+        let group = self.visible_group(id)?;
         let leader_uri = self
             .manager
             .songcast_presentation_url(&group.leader_zone_id)
@@ -523,7 +524,7 @@ impl GroupManager {
             // A member hidden after the group was created must not be controlled.
             // startup_relink runs without a request to reject on, so skip it here
             // and relink the rest of the group around the hidden member.
-            if self.manager.is_zone_hidden(&m.zone_id) {
+            if self.member_hidden(m) {
                 tracing::debug!(zone = %m.zone_id, "skipping hidden member on group relink");
                 continue;
             }
@@ -552,10 +553,7 @@ impl GroupManager {
     pub async fn startup_relink(&self) {
         const SWEEPS: usize = 6;
         for sweep in 0..SWEEPS {
-            let ids: Vec<String> = {
-                let g = self.groups.read().unwrap_or_else(|e| e.into_inner());
-                g.keys().cloned().collect()
-            };
+            let ids: Vec<String> = self.list().into_iter().map(|group| group.id).collect();
             if ids.is_empty() {
                 return;
             }
@@ -600,7 +598,7 @@ impl GroupManager {
             .ok_or(GroupError::NoLeader)
     }
 
-    fn emit_updated(&self) {
+    pub(crate) fn emit_updated(&self) {
         let groups = self.list();
         self.manager
             .broadcast("groups.updated", &serde_json::json!({ "groups": groups }));
