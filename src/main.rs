@@ -359,8 +359,7 @@ async fn start_background_workers(
         std::process::exit(0);
     }
 
-    tacet::home_warmup::register_home_shelves(state);
-    tacet::warmup::spawn(state.jobs.clone(), state.shutdown.clone())
+    state.start_jobs()
 }
 
 async fn init_qobuz(

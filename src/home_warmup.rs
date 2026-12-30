@@ -58,7 +58,11 @@ impl Shelf {
         let status = st.catalog.status();
         if status.scanning
             || status.albums == 0
-            || status.providers.iter().any(|p| p.syncing)
+            // The recovery job and Home start concurrently. Don't publish
+            // today's edition from a reset mirror before its first attempt.
+            || status.providers.iter().any(|p| {
+                p.provider == crate::library::SOURCE_QOBUZ && p.connected && p.last_sync_at.is_none()
+            })
             || (!connected && status.remote_albums > 0)
         {
             return None;

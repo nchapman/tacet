@@ -698,19 +698,75 @@ pub async fn library_sync(
         .into_response())
 }
 
+// Reconciliation deletes provider_state when the old mirror can't be trusted.
+// This also catches a restart after upgrading to v0.20.0 without syncing.
+// A successful empty collection is authoritative, not a reason to fetch again.
+fn needs_qobuz_recovery(st: &AppState) -> bool {
+    st.catalog.status().providers.iter().any(|p| {
+        p.provider == SOURCE_QOBUZ
+            && p.connected
+            && (p.last_sync_at.is_none() || !p.last_error.is_empty())
+    })
+}
+
+pub(super) fn register_qobuz_recovery(st: &Arc<AppState>) {
+    use crate::warmup::{Outcome, Schedule, WarmTask};
+
+    let Some(qb) = &st.qobuz else { return };
+    let generation = qb.auth_gen();
+    if !needs_qobuz_recovery(st) {
+        return;
+    }
+
+    let weak = Arc::downgrade(st);
+    st.jobs.add(WarmTask::new(
+        "qobuz.recover-library",
+        Schedule::Startup,
+        move || Some(generation.to_string()),
+        move || {
+            let state = weak.upgrade();
+            Box::pin(async move {
+                let Some(st) = state else {
+                    return (Outcome::Cancelled, 0);
+                };
+                // A manual sync may have completed during retry backoff.
+                if !needs_qobuz_recovery(&st) {
+                    return (Outcome::Unchanged, 0);
+                }
+                let Ok(key) = st.catalog.remote_sync_key(SOURCE_QOBUZ) else {
+                    return (Outcome::Cancelled, 0);
+                };
+                if key.generation != generation {
+                    return (Outcome::Cancelled, 0);
+                }
+                match start_qobuz_sync(&st, key, true).await {
+                    Ok(()) => (
+                        Outcome::Published,
+                        st.catalog.status().remote_tracks as usize,
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e.code, "startup Qobuz sync failed");
+                        (Outcome::Failed, 0)
+                    }
+                }
+            })
+        },
+    ));
+}
+
 // Register before returning from login so a client reacting to the new
 // session can join the work. The shared producer survives HTTP cancellation.
 fn start_qobuz_sync(
     st: &Arc<AppState>,
-    after_login: bool,
-) -> ApiResult<impl Future<Output = ApiResult<()>>> {
-    let key = st.catalog.remote_sync_key(SOURCE_QOBUZ)?;
+    key: crate::library::scanner::RemoteSyncKey,
+    session_start: bool,
+) -> impl Future<Output = ApiResult<()>> {
     let state = Arc::clone(st);
     let (_, result) = st.qobuz_sync.start(key, async move {
         let favorites = state.catalog.sync_remote_at(SOURCE_QOBUZ, key).await;
         // Login historically populated the independent playlist mirror even
         // if favorites failed. A normal failed library sync stops immediately.
-        if favorites.is_ok() || after_login {
+        if favorites.is_ok() || session_start {
             let _ =
                 super::handlers_playlists::sync_qobuz_playlists_inner(&state, key.generation).await;
             if state
@@ -726,11 +782,12 @@ fn start_qobuz_sync(
         state.trigger_enrichment();
         Ok(())
     });
-    Ok(result)
+    result
 }
 
 async fn sync_qobuz(st: &Arc<AppState>) -> ApiResult<()> {
-    start_qobuz_sync(st, false)?.await
+    let key = st.catalog.remote_sync_key(SOURCE_QOBUZ)?;
+    start_qobuz_sync(st, key, false).await
 }
 
 async fn run_sync_for_provider(st: &Arc<AppState>, prov: &str) -> ApiResult<()> {
@@ -1086,7 +1143,9 @@ fn finish_qobuz_login(
         "playlists.updated",
         &serde_json::json!({ "playlistId": "" }),
     );
-    drop(start_qobuz_sync(st, true));
+    if let Ok(key) = st.catalog.remote_sync_key(SOURCE_QOBUZ) {
+        drop(start_qobuz_sync(st, key, true));
+    }
     Ok(status)
 }
 

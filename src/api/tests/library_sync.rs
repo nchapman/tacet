@@ -15,6 +15,7 @@ struct Provider {
     pause: AtomicBool,
     removed: AtomicBool,
     started: Notify,
+    playlist_pass: Notify,
     resume: Notify,
 }
 
@@ -66,7 +67,9 @@ async fn fixture() -> (
         .route(
             "/playlist/getUserPlaylists",
             get(move || async move {
-                playlists.playlists.fetch_add(1, Ordering::SeqCst);
+                if playlists.playlists.fetch_add(1, Ordering::SeqCst) % 2 == 1 {
+                    playlists.playlist_pass.notify_one();
+                }
                 Json(json!({"playlists":{"total":0,"items":[]}}))
             }),
         );
@@ -84,6 +87,74 @@ async fn fixture() -> (
     let mgr = QueueManager::new(cat.clone(), Some(qb.clone()), 4320, StreamMode::Relay);
     let state = AppState::new(cat, Some(qb), mgr, None, String::new());
     (build_router(state.clone()), state, provider, server)
+}
+
+#[tokio::test]
+async fn startup_restores_a_reset_mirror_without_a_client_request() {
+    let (_, st, p, server) = fixture().await;
+    let qb = st.qobuz.as_ref().unwrap();
+    // The upgrade reconciles an unscoped account. A subsequent v0.20.0
+    // restart already recognizes the session but still has no mirror.
+    qb.reconcile_library_session(&st.catalog, "first").unwrap();
+    let epoch = qb.cache_epoch();
+    qb.reconcile_library_session(&st.catalog, "first").unwrap();
+    assert_eq!(epoch, qb.cache_epoch());
+    let runner = st.start_jobs();
+    tokio::time::timeout(Duration::from_secs(3), p.playlist_pass.notified())
+        .await
+        .expect("startup did not fetch favorites and playlists");
+    assert!(st.catalog.track("qobuz:900").unwrap().saved_individually);
+    assert_eq!(p.favorites.load(Ordering::SeqCst), 2);
+    st.shutdown.cancel();
+    runner.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn startup_skips_a_successful_empty_library_and_a_disconnected_account() {
+    let (app, st, p, server) = fixture().await;
+    p.removed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        send(&app, Method::POST, SYNC, "").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(st.catalog.status().remote_tracks, 0);
+    handlers_library::register_qobuz_recovery(&st);
+    assert!(st.jobs.task_names().is_empty());
+
+    let qb = st.qobuz.as_ref().unwrap();
+    qb.logout();
+    qb.reconcile_library_session(&st.catalog, "first").unwrap();
+    handlers_library::register_qobuz_recovery(&st);
+    assert!(st.jobs.task_names().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn startup_recovers_a_failed_sync_and_shares_the_retry_with_manual_sync() {
+    let (app, st, p, server) = fixture().await;
+    p.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        send(&app, Method::POST, SYNC, "").await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    p.fail.store(false, Ordering::SeqCst);
+    p.pause.store(true, Ordering::SeqCst);
+    let runner = st.start_jobs();
+    tokio::time::timeout(Duration::from_secs(3), p.started.notified())
+        .await
+        .unwrap();
+    let (response, ()) = tokio::join!(
+        biased;
+        send(&app, Method::POST, SYNC, ""),
+        async { p.resume.notify_one(); },
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(p.favorites.load(Ordering::SeqCst), 3);
+    assert_eq!(p.playlists.load(Ordering::SeqCst), 2);
+    st.shutdown.cancel();
+    runner.await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

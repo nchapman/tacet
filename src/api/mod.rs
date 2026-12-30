@@ -207,6 +207,12 @@ impl AppState {
         state
     }
 
+    pub fn start_jobs(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        handlers_library::register_qobuz_recovery(self);
+        crate::home_warmup::register_home_shelves(self);
+        crate::warmup::spawn(self.jobs.clone(), self.shutdown.clone())
+    }
+
     pub fn set_tailscale_url(&self, url: Option<String>) {
         *self
             .tailscale_url
