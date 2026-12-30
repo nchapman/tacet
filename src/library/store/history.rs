@@ -823,22 +823,48 @@ impl LibraryStore {
         at_unix: i64,
         prune_before_unix: i64,
     ) -> Result<()> {
+        self.record_publication(None, album_ids, at_unix, prune_before_unix)
+    }
+
+    fn record_publication(
+        &self,
+        revision: Option<&str>,
+        album_ids: &[String],
+        at_unix: i64,
+        prune_before_unix: i64,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
-        for id in album_ids {
-            if id.trim().is_empty() {
-                continue;
-            }
-            conn.execute(
+        let tx = conn.transaction()?;
+        if let Some(revision) = revision
+            && tx.execute(
+                "INSERT INTO daily_pick_publications VALUES (?1, ?2)
+                 ON CONFLICT(revision) DO NOTHING",
+                params![revision, at_unix],
+            )? == 0
+        {
+            return Ok(());
+        }
+        for id in album_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            tx.execute(
                 "INSERT INTO daily_pick_seen (album_id, presented_at) VALUES (?1, ?2)
-                 ON CONFLICT(album_id) DO UPDATE SET presented_at = ?2",
-                params![id.trim(), at_unix],
+                 ON CONFLICT(album_id) DO UPDATE SET presented_at = MAX(presented_at, excluded.presented_at)",
+                params![id, at_unix],
             )?;
         }
-        conn.execute(
+        tx.execute(
             "DELETE FROM daily_pick_seen WHERE presented_at < ?1",
-            params![prune_before_unix],
+            [prune_before_unix],
         )?;
+        tx.execute(
+            "DELETE FROM daily_pick_publications WHERE presented_at < ?1",
+            [prune_before_unix],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -979,6 +1005,33 @@ fn non_empty_or(primary: &str, fallback: &str) -> String {
         primary.to_string()
     } else {
         fallback.to_string()
+    }
+}
+
+impl crate::library::Catalog {
+    /// Even unavailable remote versions can supply metadata to grouped queries.
+    /// Fail closed rather than using an account's catalog after losing authorization.
+    pub(crate) fn clean_local_home_inputs(&self) -> Result<bool> {
+        let inner = self.store.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        Ok(conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM albums WHERE source_type = 'remote')
+                AND NOT EXISTS(SELECT 1 FROM albums WHERE provider = 'qobuz')
+                AND NOT EXISTS(SELECT 1 FROM tracks WHERE provider = 'qobuz')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn record_pick_publication(
+        &self,
+        revision: &str,
+        album_ids: &[String],
+        at_unix: i64,
+        prune_before_unix: i64,
+    ) -> Result<()> {
+        self.store
+            .record_publication(Some(revision), album_ids, at_unix, prune_before_unix)
     }
 }
 
@@ -1763,5 +1816,36 @@ mod tests {
         }));
         assert!(!cd.contains_track(&Track::default()));
         assert_eq!(cd.artists.get("miles davis"), Some(&5));
+    }
+}
+
+#[cfg(test)]
+mod daily_publication_tests {
+    use crate::library::Catalog;
+
+    #[test]
+    fn publication_marker_deduplicates_retries_not_replacements() {
+        let catalog = Catalog::new_in_memory(vec![]);
+        let ids = ["local:a".to_string()];
+        catalog
+            .record_pick_publication("first", &ids, 10, 0)
+            .unwrap();
+        catalog
+            .record_pick_publication("first", &ids, 20, 0)
+            .unwrap();
+        assert_eq!(catalog.recent_picks(0, 30), [(ids[0].clone(), 10)]);
+        catalog
+            .record_pick_publication("second", &ids, 25, 0)
+            .unwrap();
+        assert_eq!(catalog.recent_picks(0, 30), [(ids[0].clone(), 25)]);
+    }
+
+    #[test]
+    fn older_replay_does_not_roll_back_presentation() {
+        let catalog = Catalog::new_in_memory(vec![]);
+        let ids = ["local:a".to_string()];
+        catalog.record_daily_picks(&ids, 20, 0).unwrap();
+        catalog.record_daily_picks(&ids, 10, 0).unwrap();
+        assert_eq!(catalog.recent_picks(0, 30), [(ids[0].clone(), 20)]);
     }
 }

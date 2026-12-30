@@ -7,6 +7,7 @@ import { tacetClient } from "@/api/client";
 import type { MixDetail, PlaylistDetail, Track } from "@/api/types";
 import { MixCard } from "@/components/MixCard";
 import { MixView } from "@/components/MixView";
+import { resetHome } from "@/lib/home";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 let root: Root;
@@ -74,6 +75,7 @@ async function flush() {
 }
 
 beforeEach(() => {
+  vi.spyOn(tacetClient, "request").mockResolvedValue({ sections: [] });
   vi.spyOn(tacetClient, "info").mockRejectedValue(new Error("unexpected probe"));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
@@ -123,8 +125,8 @@ describe("mix queue sources", () => {
     const detail = vi.spyOn(tacetClient, "getMix").mockResolvedValue(mix);
     await act(async () => root.render(
       <QueryClientProvider client={makeQueryClient()}>
-        <MixCard mix={mix} onOpenMix={vi.fn()} onPlay={onPlay} />
-        <MixCard mix={mkMix({ id: "another:2", mixNumber: 2 })} onOpenMix={vi.fn()} onPlay={onPlay} />
+        <MixCard scope={null} mix={mix} onOpenMix={vi.fn()} onPlay={onPlay} />
+        <MixCard scope={null} mix={mkMix({ id: "another:2", mixNumber: 2 })} onOpenMix={vi.fn()} onPlay={onPlay} />
       </QueryClientProvider>,
     ));
     await act(async () => {
@@ -136,6 +138,34 @@ describe("mix queue sources", () => {
     expect(tacetClient.info).not.toHaveBeenCalled();
     expect(detail).not.toHaveBeenCalled();
     expect(onPlay).toHaveBeenCalledWith({ type: "mix", mixId: mix.id }, 0);
+  });
+
+  it("hides the previous mix while rechecking the edition and ignores late tracklists", async () => {
+    const client = makeQueryClient();
+    vi.mocked(tacetClient.request).mockResolvedValue({ homeScope: "a", sections: [{ id: "mixes" }] });
+    const getMix = vi.spyOn(tacetClient, "getMix").mockResolvedValue(mkMix());
+    await renderView(client);
+    expect(container.textContent).toContain("Neon Skyline");
+    let finish!: (mix: MixDetail) => void;
+    getMix.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    void client.invalidateQueries({ queryKey: ["mixes"] });
+    let verify!: (manifest: unknown) => void;
+    vi.mocked(tacetClient.request).mockImplementationOnce(() => new Promise(resolve => { verify = resolve; }));
+    resetHome(client);
+    await flush();
+    expect(container.textContent).not.toContain("Neon Skyline");
+    getMix.mockResolvedValue(mkMix({ tracks: [mkTrack({ title: "New account" })] }));
+    verify({ homeScope: "b", sections: [{ id: "mixes" }] });
+    await flush();
+    finish(mkMix());
+    await flush();
+    expect(container.textContent).toContain("New account");
+    expect(container.textContent).not.toContain("Neon Skyline");
+    vi.mocked(tacetClient.request).mockResolvedValue({ homeScope: "disabled", sections: [] });
+    resetHome(client);
+    await flush();
+    expect(container.textContent).toContain("Mix not found");
+    expect(getMix).toHaveBeenCalledTimes(3);
   });
 
   it("plays rows and inserts the mix by ID", async () => {

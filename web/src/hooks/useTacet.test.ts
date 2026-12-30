@@ -938,6 +938,43 @@ describe("useTacet (hook)", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.playlists.all });
   });
 
+  it("targets Home updates and fences pending first reads without touching live feeds", async () => {
+    await render();
+    const popular = queryKeys.popularReleases("popular", "epoch");
+    const picks = queryKeys.dailyPicks(24);
+    const unrelated = [queryKeys.recentReleases("new", "epoch"), queryKeys.mixes.list(), queryKeys.library.history(10)];
+    for (const key of [popular, ...unrelated]) queryClient.setQueryData(key, []);
+    let finish!: (items: string[]) => void;
+    const pending = queryClient.fetchQuery({
+      queryKey: picks, queryFn: () => new Promise<string[]>(resolve => { finish = resolve; }),
+    }).catch(() => undefined);
+    await emit(() => handlers.onHomeUpdated?.({ sections: ["popular", "daily-picks", "unknown"] }));
+    finish([]);
+    await pending;
+    expect(queryClient.getQueryData(picks)).toBeUndefined();
+    expect(queryClient.getQueryState(popular)?.isInvalidated).toBe(true);
+    for (const key of unrelated) expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
+  });
+
+  it("drops mix details and shelves across rejection, engine changes, resync and reconnect", async () => {
+    await render();
+    const status = { ...makeSnapshot([]).qobuz, authenticated: true, cacheEpoch: "same", authGen: 3 };
+    const ready = makeRecommendStatus(true);
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([], { qobuz: status, recommendations: ready })));
+    const keys = [queryKeys.mixes.detail("one"), queryKeys.mixes.list(), queryKeys.dailyPicks(6), queryKeys.home(null)];
+    for (const change of [
+      () => handlers.onQobuzStatus?.({ ...status, authenticated: false }),
+      () => handlers.onRecommendationsStatus?.({ ...ready, modelVersion: "next" }),
+      () => handlers.onRecommendationsStatus?.({ ...ready, enabled: false }),
+      () => handlers.onResync?.(),
+      () => { handlers.onError?.(); handlers.onOpen?.(); },
+    ]) {
+      for (const key of keys) queryClient.setQueryData(key, ["old"]);
+      await emit(change);
+      for (const key of keys) expect(queryClient.getQueryData(key)).toBeUndefined();
+    }
+  });
+
   it.each(["snapshot", "status"])("refreshes Home once on a first ready %s", async (source) => {
     await render();
     const personalized = [
@@ -979,10 +1016,11 @@ describe("useTacet (hook)", () => {
     const ready = makeRecommendStatus(true);
     await emit(() => handlers.onRecommendationsStatus?.(ready));
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const keys = [queryKeys.dailyPicks(24), queryKeys.popularReleases("popular"), queryKeys.mixes.detail("1")];
+    for (const key of keys) queryClient.setQueryData(key, []);
     const tasteProfile = { itemCount: 4, clusters: [{ weight: 1, itemCount: 4, topGenres: [] }] };
     await emit(() => handlers.onSnapshot?.(makeSnapshot([], { recommendations: { ...ready, tasteProfile } })));
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["daily-picks"] });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["releases"] });
+    for (const key of keys) expect(queryClient.getQueryData(key)).toBeUndefined();
     invalidate.mockClear();
     await emit(() => handlers.onRecommendationsStatus?.({ ...ready, tasteProfile: { ...tasteProfile, itemCount: 5 } }));
     expect(invalidate).not.toHaveBeenCalled();
@@ -1001,8 +1039,9 @@ describe("useTacet (hook)", () => {
     await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(false)));
     expect(invalidate).not.toHaveBeenCalled();
     // Engine finished loading: refresh recommendation-driven feeds.
+    queryClient.setQueryData(queryKeys.dailyPicks(6), []);
     await emit(() => handlers.onRecommendationsStatus?.(makeRecommendStatus(true)));
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["daily-picks"] });
+    expect(queryClient.getQueryData(queryKeys.dailyPicks(6))).toBeUndefined();
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.discover.all });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["playlists", "suggestions"] });
     expect(queryClient.getQueryData(queryKeys.recommendations.status)).toEqual(makeRecommendStatus(true));

@@ -1,5 +1,8 @@
 {
   "home": {
+    "homeScope": "test",
+    "homeDate": "2026-01-01",
+    "homeExpiresAt": "2026-01-02T00:00:00Z",
     "libraryEmpty": true,
     "sections": [
       {

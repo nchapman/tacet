@@ -216,7 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 5. Background workers, AutoScanner, initial scan, manual renderers, UPnP & Cast monitors
-    start_background_workers(&catalog, &state, &data_dir).await;
+    let jobs = start_background_workers(&catalog, &state, &data_dir).await;
     let auto_scanner = start_autoscan(&catalog, &state);
     spawn_manual_renderers(&catalog, &manager, &cli.renderer_url);
     let (upnp_monitor, cast_monitor, openhome_monitor) = start_device_monitors(&manager);
@@ -241,6 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     serve_with_drain(listener, router, state.shutdown.clone()).await;
 
     tracing::info!("shutting down tacet...");
+    stop_jobs(&state, jobs).await;
     if let Some(adv) = mdns_advertiser {
         let _ = tokio::task::spawn_blocking(move || adv.stop()).await;
     }
@@ -251,6 +252,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.close_async().await;
     catalog.close();
     Ok(())
+}
+
+async fn stop_jobs(state: &AppState, mut runner: tokio::task::JoinHandle<()>) {
+    state.shutdown.cancel();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), &mut runner).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(%err, "job runner failed"),
+        Err(_) => {
+            runner.abort();
+            tracing::warn!("timed out draining scheduled jobs");
+        }
+    }
 }
 
 async fn start_mdns_advertiser(
@@ -291,7 +304,7 @@ async fn start_background_workers(
     catalog: &Arc<Catalog>,
     state: &Arc<AppState>,
     data_dir: &std::path::Path,
-) {
+) -> tokio::task::JoinHandle<()> {
     let enrichment = EnrichmentWorker::new(
         Arc::clone(catalog),
         ResolverConfig::from_env(),
@@ -317,18 +330,24 @@ async fn start_background_workers(
         state.shutdown.clone(),
     );
     {
-        let q = Arc::clone(&state.manager);
-        recommend.set_on_status(move |status| q.broadcast("recommendations.status", &status));
+        let weak = Arc::downgrade(state);
+        let previous = std::sync::Mutex::new(None);
+        recommend.set_on_status(move |status| {
+            let Some(st) = weak.upgrade() else { return };
+            st.manager.broadcast("recommendations.status", &status);
+            let key = (status.enabled, status.variant, status.model_version.clone());
+            if previous
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(key.clone())
+                != Some(key)
+            {
+                tacet::home_warmup::invalidate(&st);
+            }
+        });
     }
     state.set_recommend(Arc::clone(&recommend));
     recommend.start();
-
-    // Keep the home shelves warm: pre-warm at startup and rebuild daily picks
-    // and today's mixes at local midnight, so home loads never wait on a cold
-    // build. Persisted same-day rows also survive restarts on their own.
-    let warmups = Arc::new(tacet::warmup::WarmRegistry::new());
-    tacet::home_warmup::register_home_shelves(&warmups, Arc::clone(state));
-    tacet::warmup::spawn(warmups, state.shutdown.clone());
 
     // EXPERIMENT: TACET_PICK_LAB=1 compares daily-pick selection strategies offline.
     if std::env::var("TACET_PICK_LAB").as_deref() == Ok("1") {
@@ -339,6 +358,9 @@ async fn start_background_workers(
         }
         std::process::exit(0);
     }
+
+    tacet::home_warmup::register_home_shelves(state);
+    tacet::warmup::spawn(state.jobs.clone(), state.shutdown.clone())
 }
 
 async fn init_qobuz(

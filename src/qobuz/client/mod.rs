@@ -2,6 +2,7 @@ mod artwork;
 mod catalog;
 mod favorites;
 mod metadata;
+pub(crate) use metadata::prewarm;
 mod playlists;
 
 pub(crate) use catalog::strip_bracketed_suffix;
@@ -111,6 +112,7 @@ pub struct Client {
     _owned_cache: Option<Arc<Cache>>,
     pub(super) auth_gen: AtomicU64,
     metadata: metadata::Metadata,
+    on_rejected: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     req_sem: Arc<Semaphore>,
     cooldown_until_ms: AtomicI64,
     consecutive_429: AtomicI32,
@@ -171,6 +173,7 @@ impl Client {
             kv,
             _owned_cache: owned,
             auth_gen: AtomicU64::new(0),
+            on_rejected: RwLock::default(),
             req_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
             cooldown_until_ms: AtomicI64::new(0),
             consecutive_429: AtomicI32::new(0),
@@ -218,6 +221,10 @@ impl Client {
             max_format_id: g.format_id,
             max_quality: quality_label(g.format_id).into(),
         }
+    }
+
+    pub(crate) fn set_on_rejected(&self, callback: impl Fn() + Send + Sync + 'static) {
+        *self.on_rejected.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(callback));
     }
 
     pub fn is_connected(&self) -> bool {

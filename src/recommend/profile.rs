@@ -152,6 +152,50 @@ pub fn build_library_taste_profile(
     })
 }
 
+/// Non-building snapshot for daily shelves. A changed generation can still
+/// serve an existing edition but cannot be used to build a new one.
+pub(crate) struct ReleaseProfile {
+    pub engine: Arc<RecommenderEngine>,
+    pub profile: Arc<TasteProfile>,
+    pub generation: u64,
+    pub variant: super::BundleVariant,
+    pub operation: u64,
+}
+
+impl super::RecommendService {
+    pub(crate) fn release_profile(&self) -> Option<ReleaseProfile> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let operation = self.op_seq.load(SeqCst);
+        let (variant, engine) = {
+            let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            if meta.last_error.is_some() {
+                return None;
+            }
+            (meta.variant, self.engine()?)
+        };
+        let cache = self.taste_profile.read().unwrap_or_else(|e| e.into_inner());
+        let state = cache.as_ref()?;
+        let built = state.built.as_ref()?;
+        if !self.enabled()
+            || self.loading.load(SeqCst)
+            || self.downloading.load(SeqCst)
+            || self.op_seq.load(SeqCst) != operation
+            || engine.model_version.is_empty()
+            || engine.model_version != built.model_version
+            || built.profile.centers.is_empty()
+        {
+            return None;
+        }
+        Some(ReleaseProfile {
+            engine,
+            variant,
+            operation,
+            generation: state.generation,
+            profile: built.profile.clone(),
+        })
+    }
+}
+
 /// Reranks a list of albums in place against the user's multi-interest `TasteProfile`
 /// using `resolve_profile_query` + `score_table_rows`.
 ///
@@ -166,10 +210,20 @@ pub fn score_albums_by_profile(
     engine: &RecommenderEngine,
     profile: &TasteProfile,
 ) -> Vec<f32> {
-    let mut scores = vec![f32::NEG_INFINITY; albums.len()];
     let Ok(Some(rq)) = engine.resolve_profile_query(profile, &[]) else {
-        return scores;
+        return vec![f32::NEG_INFINITY; albums.len()];
     };
+    score_albums_for_query(albums, engine, &rq)
+}
+
+/// Daily builds resolve the query before fetching any pages. An unavailable
+/// query is not equivalent to a successful evaluation with no mapped albums.
+pub(crate) fn score_albums_for_query(
+    albums: &[Album],
+    engine: &RecommenderEngine,
+    rq: &tacet_rec::ResolvedQuery,
+) -> Vec<f32> {
+    let mut scores = vec![f32::NEG_INFINITY; albums.len()];
 
     let mut alb_pos = Vec::new();
     let mut alb_rows = Vec::new();
@@ -197,7 +251,7 @@ pub fn score_albums_by_profile(
         &alb_pos,
         &art_rows,
         &art_pos,
-        &rq,
+        rq,
         &opts,
         &mut scores,
     );

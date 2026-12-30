@@ -94,6 +94,118 @@ fn normalize_genre_ids(ids: &[i64]) -> String {
         .join(",")
 }
 
+/// Unlike browsing, a daily edition needs positive evidence that all required
+/// pages were read. Advance by the raw count, not by streamable or unique IDs.
+pub(crate) struct ReleasePage {
+    pub items: Vec<Album>,
+    pub next_offset: Option<usize>,
+    pub total: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseWire<T> {
+    items: Vec<T>,
+    has_more: Option<bool>,
+    total: Option<usize>,
+    offset: Option<usize>,
+    count: Option<usize>,
+    limit: Option<usize>,
+}
+
+const RELEASE_PAGE_SIZE: usize = 100;
+
+impl<T> ReleaseWire<T> {
+    fn valid(&self, offset: usize, expected_total: Option<usize>, chart: bool) -> bool {
+        let n = self.items.len();
+        let Some(end) = offset.checked_add(n) else {
+            return false;
+        };
+        if n > RELEASE_PAGE_SIZE
+            || self.offset.is_some_and(|v| v != offset)
+            || self.count.is_some_and(|v| v != n)
+            || self.limit.is_some_and(|v| v < n || v > RELEASE_PAGE_SIZE)
+            || expected_total.is_some_and(|v| self.total != Some(v))
+            || self.total.is_some_and(|v| v < end)
+            || (chart && self.total.is_none())
+            || (!chart && self.has_more.is_none())
+        {
+            return false;
+        }
+        let more = self.total.map_or(self.has_more == Some(true), |t| end < t);
+        // A short page can be legitimate, but not when the provider itself
+        // reports a larger page and promises further items.
+        self.has_more.is_none_or(|v| v == more)
+            && (!more || self.limit.is_none_or(|v| n == v))
+            && (n > 0 || (!more && offset == 0))
+    }
+}
+
+impl Client {
+    pub(crate) async fn release_page(
+        &self,
+        slug: &str,
+        offset: usize,
+        expected_total: Option<usize>,
+    ) -> Result<ReleasePage> {
+        let generation = self.auth_gen();
+        self.require_auth()?;
+        let def = lookup_shelf_def(slug).ok_or(QobuzError::NotFound)?;
+        let limit = RELEASE_PAGE_SIZE.to_string();
+        let start = offset.to_string();
+        let mut params = vec![("limit", limit.as_str()), ("offset", start.as_str())];
+        let page = match def.slug {
+            "new-releases" => {
+                let raw: ReleaseWire<QDiscoverAlbum> = self
+                    .get_fresh_json_valid(
+                        def.discover_path,
+                        &params,
+                        DISCOVER_FEED_TTL,
+                        move |r: &ReleaseWire<QDiscoverAlbum>| {
+                            r.valid(offset, expected_total, false)
+                        },
+                    )
+                    .await?;
+                ReleasePage {
+                    items: self.discover_albums(&raw.items),
+                    next_offset: (raw.has_more == Some(true)).then_some(offset + raw.items.len()),
+                    total: raw.total,
+                }
+            }
+            "most-streamed" => {
+                #[derive(Deserialize)]
+                struct Chart {
+                    albums: ReleaseWire<QAlbum>,
+                }
+                params.push(("type", def.featured_type));
+                let raw: Chart = self
+                    .get_fresh_json_valid(
+                        "/album/getFeatured",
+                        &params,
+                        DISCOVER_FEED_TTL,
+                        move |r: &Chart| r.albums.valid(offset, expected_total, true),
+                    )
+                    .await?;
+                let end = offset + raw.albums.items.len();
+                ReleasePage {
+                    items: raw
+                        .albums
+                        .items
+                        .into_iter()
+                        .filter(|qa| qa.streamable != Some(false) && !qa.id.is_empty())
+                        .map(|qa| self.public_album(qa.to_library_album(false)))
+                        .collect(),
+                    next_offset: raw.albums.total.is_some_and(|t| end < t).then_some(end),
+                    total: raw.albums.total,
+                }
+            }
+            _ => return Err(QobuzError::NotFound),
+        };
+        self.check_catalog_generation(generation)?;
+        self.require_auth()?;
+        Ok(page)
+    }
+}
+
 impl Client {
     pub async fn genres(&self) -> Result<Vec<DiscoverGenre>> {
         let generation = self.auth_gen();
@@ -660,6 +772,39 @@ mod tests {
             "audio_info": {"maximum_sampling_rate": 96.0, "maximum_bit_depth": 24},
             "rights": {"streamable": true}
         })
+    }
+
+    #[test]
+    fn release_paging_requires_consistent_evidence() {
+        use serde_json::json;
+        let valid = |wire, offset, total, chart| {
+            serde_json::from_value::<ReleaseWire<serde_json::Value>>(wire)
+                .is_ok_and(|r| r.valid(offset, total, chart))
+        };
+        for wire in [
+            json!({"items":[]}),
+            json!({"has_more":false}),
+            json!({"items":[], "has_more":true}),
+            json!({"items":[{}], "has_more":false, "total":3}),
+            json!({"items":[{}], "has_more":true, "total":1}),
+            json!({"items":[{}], "has_more":true, "limit":100}),
+            json!({"items":[{}], "has_more":false, "count":2}),
+            json!({"items":[{}], "has_more":false, "offset":1}),
+        ] {
+            assert!(!valid(wire, 0, None, false));
+        }
+        for wire in [
+            json!({"items":[{}]}),
+            json!({"items":[], "total":2}),
+            json!({"items":[{}], "total":0}),
+            json!({"items":[{}], "total":2, "has_more":false}),
+            json!({"items":[{}], "total":-1}),
+        ] {
+            assert!(!valid(wire, 0, None, true));
+        }
+        assert!(!valid(json!({"items":[{}], "total":3}), 1, Some(2), true));
+        assert!(valid(json!({"items":[], "total":0}), 0, None, true));
+        assert!(valid(json!({"items":[], "has_more":false}), 0, None, false));
     }
 
     #[test]

@@ -267,13 +267,16 @@ describe("TacetClient v2", () => {
     });
 
     const onVolume = vi.fn();
-    const unsub = client.subscribeEvents({ onVolume }, ["uuid:living", "uuid:office"]);
+    const onHomeUpdated = vi.fn();
+    const unsub = client.subscribeEvents({ onVolume, onHomeUpdated }, ["uuid:living", "uuid:office"]);
     expect(capturedURL).toBe("http://localhost:8080/api/v2/events?zone=uuid%3Aliving&zone=uuid%3Aoffice");
 
     listeners.get("zone.volume")?.({
       data: JSON.stringify({ zoneId: "uuid:living", revision: 5, volume: 42, muted: false }),
     } as MessageEvent<string>);
 
+    listeners.get("home.updated")?.(new MessageEvent("home.updated", { data: JSON.stringify({ sections: ["popular"] }) }));
+    expect(onHomeUpdated).toHaveBeenCalledWith({ sections: ["popular"] });
     expect(onVolume).toHaveBeenCalledWith({ zoneId: "uuid:living", revision: 5, volume: 42, muted: false });
     unsub();
     expect(closeSpy).toHaveBeenCalledTimes(1);

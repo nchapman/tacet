@@ -10,7 +10,8 @@
 //! their embedded albums, L2-normalized so ranking reflects direction, not album count.
 //! Deterministic per local date; no artist repeats within a day.
 
-use crate::library::Catalog;
+use crate::dailypicks::{self, edition::HomeSession};
+use crate::library::{Album, Catalog};
 use crate::recommend::RecommendService;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -50,16 +51,66 @@ pub fn generate(
     svc: &RecommendService,
     today: chrono::NaiveDate,
 ) -> Vec<DailyMixSeed> {
+    let Some(session) = HomeSession::capture(svc) else {
+        return vec![];
+    };
+    let Ok(albums) = dailypicks::grouped_albums(catalog) else {
+        return vec![];
+    };
+    let embedded: Vec<_> = albums
+        .into_iter()
+        .filter(|a| a.available)
+        .filter_map(|album| {
+            let emb = dailypicks::album_embedding_of(engine, catalog, &album)?;
+            Some((album, emb))
+        })
+        .collect();
+    let result = select(
+        catalog,
+        engine,
+        svc,
+        today,
+        &session,
+        artist_pool(&embedded),
+    );
+    result.filter(|_| session.current(svc)).unwrap_or_default()
+}
+
+pub(super) async fn complete(
+    svc: &RecommendService,
+    session: &HomeSession,
+) -> Option<Vec<DailyMixSeed>> {
+    let engine = svc.engine()?;
+    let embedded = dailypicks::embedded_albums(&engine, &svc.catalog)
+        .await
+        .ok()?;
+    select(
+        &svc.catalog,
+        &engine,
+        svc,
+        session.date,
+        session,
+        artist_pool(&embedded),
+    )
+}
+
+fn select(
+    catalog: &Catalog,
+    engine: &RecommenderEngine,
+    svc: &RecommendService,
+    today: chrono::NaiveDate,
+    session: &HomeSession,
+    pool: Vec<ArtistEmbedding>,
+) -> Option<Vec<DailyMixSeed>> {
     let date = today.format("%Y-%m-%d").to_string();
     let mut rng = rand::rngs::StdRng::seed_from_u64(
         crate::dailypicks::daily_rng_seed(&date)
             .wrapping_mul(53)
             .wrapping_add(11),
     );
-    let seeds = crate::dailypicks::collect_pick_seeds(catalog);
-    let pool = artist_pool(engine, catalog);
+    let seeds = dailypicks::collect_pick_seeds(catalog, !session.authenticated).ok()?;
     if pool.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let mut out: Vec<DailyMixSeed> = Vec::new();
@@ -105,7 +156,7 @@ pub fn generate(
         );
         append_detours(&mut out, &pool, &centers, &mut rng);
     }
-    out
+    Some(out)
 }
 
 fn append_detours<R: rand::Rng>(
@@ -143,39 +194,29 @@ fn append_detours<R: rand::Rng>(
 
 /// Average embedding per library artist over their embedded albums, artwork from the first
 /// embedded album, ordered by album id for deterministic iteration.
-fn artist_pool(engine: &RecommenderEngine, catalog: &Catalog) -> Vec<ArtistEmbedding> {
-    let (albums, _) = catalog
-        .query_albums(&crate::library::AlbumFilter {
-            group_versions: true,
-            limit: 10_000,
-            ..Default::default()
-        })
-        .unwrap_or_default();
-
+fn artist_pool(embedded: &[(Album, Vec<f32>)]) -> Vec<ArtistEmbedding> {
+    // Use a map only for lookup; the vector preserves first-seen order, which
+    // breaks ties in the date-seeded nearest-artist draw.
+    let mut positions = std::collections::HashMap::<String, usize>::new();
     let mut by_key: Vec<ArtistEmbedding> = Vec::new();
-    for alb in albums {
-        if !alb.available {
-            continue;
-        }
+    for (alb, emb) in embedded {
         let key = norm_artist_key(&alb.artist);
         if key.is_empty() {
             continue;
         }
-        let Some(emb) = crate::dailypicks::album_embedding_of(engine, catalog, &alb) else {
-            continue;
-        };
-        match by_key.iter_mut().find(|a| a.key == key) {
-            Some(a) => {
-                add_into(&mut a.embedding, &emb);
-                a.count += 1;
-            }
-            None => by_key.push(ArtistEmbedding {
+        if let Some(&index) = positions.get(&key) {
+            let a = &mut by_key[index];
+            add_into(&mut a.embedding, emb);
+            a.count += 1;
+        } else {
+            positions.insert(key.clone(), by_key.len());
+            by_key.push(ArtistEmbedding {
                 name: alb.artist.trim().to_string(),
                 key,
-                embedding: emb,
+                embedding: emb.clone(),
                 count: 1,
-                artwork_url: alb.artwork_url,
-            }),
+                artwork_url: alb.artwork_url.clone(),
+            });
         }
     }
     // Average over each artist's albums and L2-normalize, so ranking reflects

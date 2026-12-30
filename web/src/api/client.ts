@@ -115,6 +115,7 @@ export interface EventHandlers {
   onSettingsUpdated?: (ev: Settings) => void;
   onQobuzStatus?: (ev: QobuzStatus) => void;
   onRadioLibraryUpdated?: () => void;
+  onHomeUpdated?: (ev: { sections: string[] }) => void;
   onHistoryUpdated?: () => void;
   onLibraryUpdated?: (ev: LibraryStatus) => void;
   onPlaylistsUpdated?: (ev: PlaylistsUpdatedEvent) => void;
@@ -544,6 +545,7 @@ export class TacetClient {
     bind<Settings>("settings.updated", handlers.onSettingsUpdated);
     bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
     bind<null>("radio.library.updated", handlers.onRadioLibraryUpdated);
+    bind<{ sections: string[] }>("home.updated", handlers.onHomeUpdated);
     bind<Record<string, never>>("history.updated", handlers.onHistoryUpdated);
     bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
     bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);

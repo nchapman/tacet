@@ -143,12 +143,14 @@ export const queryKeys = {
     search: (q: string) => ["qobuz", "search", q.toLowerCase()] as const,
   },
   dailyPicks: (limit: number) => ["daily-picks", { limit }] as const,
-  recentReleases: (path: string, session: string | null = null) => ["releases", session, "for-you", path] as const,
-  popularReleases: (path: string, session: string | null = null) => ["releases", session, "popular", path] as const,
+  recentReleases: (path: string, session: string | null = null, scope = session) =>
+    ["releases", session, "for-you", path, scope] as const,
+  popularReleases: (path: string, session: string | null = null, scope = session) =>
+    ["releases", session, "popular", path, scope] as const,
   mixes: {
     all: ["mixes"] as const,
-    list: () => ["mixes", "list"] as const,
-    detail: (id: string) => ["mixes", "detail", id] as const,
+    list: (scope: string | null = null) => ["mixes", "list", scope] as const,
+    detail: (id: string, scope: string | null = null) => ["mixes", "detail", id, scope] as const,
   },
   discover: {
     all: ["discover"] as const,

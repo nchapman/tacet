@@ -1,12 +1,20 @@
 # Scheduled jobs and fast Home recommendations
 
-**Status: proposal, not implemented.** Baseline: `tacet` `24d0313`, `tacet-mobile` `5a8fce6` (API v2, contract revision 2). Costs below are code-path budgets, not measurements. The [Qobuz cache](qobuz-caching-v2.md) tests established reuse of individual provider reads, not the latency or quality of personalized Home shelves.
+**Status: daily schedule implemented; production measurement pending.** Pre-change baseline: `tacet` `24d0313`, `tacet-mobile` `5a8fce6` (API v2, contract revision 2). Costs below are code-path budgets, not measurements. The [Qobuz cache](qobuz-caching-v2.md) tests established reuse of individual provider reads, not the latency or quality of personalized Home shelves.
 
 **Decision: one daily edition of Home.** Generate Daily Picks, Today's Mixes, New Releases for You and Popular Picks for You at server-local midnight, even if no client is open. Save each completed shelf in memory and SQLite. Someone who spots an album at breakfast should be able to find it again that evening. Opening Home reads the results; it doesn't start a new round of recommendations.
 
 Extend the existing warm-up runner into a small, reusable scheduler. Home needs a calendar trigger, startup recovery and retries, not a polling interval. Each shelf publishes independently: a failed chart request shouldn't delay today's mixes. Recently Played, Recently Added, Heavy Rotation and library membership stay live. Discover keeps its own provider freshness policy.
 
-## Why Home still waits
+## Implementation and remaining rollout work
+
+The [runner](../src/warmup.rs) owns four [Home jobs](../src/home_warmup.rs). They use local midnight, startup, dependency notifications and individual retries. The existing profile refresh path shares its build with readers instead of registering a fifth job. Picks and Mixes share overlapping grouped scans and batch unresolved track lookups. The two release shelves use fresh provider pages and preserve the existing ranking depth. Adaptive anchor shortcuts remain off pending quality comparisons.
+
+Clients use `homeScope`, `homeDate` and `homeExpiresAt` from the manifest and daily sections, plus global `home.updated` hints. Read `GET /api/v2/diagnostics/jobs` on the server host for current registration, readiness, outcome, counts and retry timing. Use cache diagnostics for provider totals. The detailed per-stage metrics and persistence health below are targets, not current job fields. Page check times indicate successful freshness checks, not necessarily new upstream requests.
+
+The [offline integration tests](../src/api/home_tests.rs) exercise startup publication with a synthetic engine and loopback provider, warm reads, rejected credentials, provisional results and diagnostics access. No live latency, representative-day traffic or recommendation-quality claim is implied. The remaining sections describe the baseline, design and acceptance targets.
+
+## Why Home waited before this change
 
 The [Home manifest](../src/api/handlers_home.rs) is local and cheap. Clients fetch independent sections in parallel. Keep that separation: a slow provider shouldn't hold up Recently Played. The expensive part is building the sections, even when the underlying Qobuz JSON is cached.
 

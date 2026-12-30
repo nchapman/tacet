@@ -7,6 +7,7 @@ import { mixDetailQueryOptions, useMixHoverPrefetch } from "@/lib/prefetch";
 
 interface MixCardProps {
   mix: MixSummary;
+  scope: string | null;
   /** Navigate to the mix's page. */
   onOpenMix: (mix: MixSummary) => void;
   /** Play the mix by ID. */
@@ -21,11 +22,11 @@ const FEATURING_PREVIEW = 3;
  * mix. Two hover targets, matching album cards: clicking art/text opens the mix
  * page; a small white Play circle fades in over the art and plays the tracklist.
  */
-export const MixCard = memo(function MixCard({ mix, onOpenMix, onPlay }: MixCardProps) {
-  const hoverPrefetch = useMixHoverPrefetch(mix.id);
+export const MixCard = memo(function MixCard({ mix, scope, onOpenMix, onPlay }: MixCardProps) {
+  const hoverPrefetch = useMixHoverPrefetch(mix.id, scope);
   // Show featured artists when a preview is cached or prefetched on hover.
   const detailQuery = useQuery({
-    ...mixDetailQueryOptions(mix.id),
+    ...mixDetailQueryOptions(mix.id, scope),
     enabled: false,
   });
 

@@ -1,24 +1,28 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Radio } from "lucide-react";
 import type { MixSummary, QueueSource } from "@/api/types";
 import { MixCard } from "@/components/MixCard";
 import { PageBody, PageHeader } from "@/components/ui/PageHeader";
-import { tacetClient } from "@/api/client";
+import { fetchShelf, useHomeManifest } from "./useHome";
 import { queryKeys } from "@/lib/query";
 
 interface MixesViewProps {
+  session: string | null;
   onOpenMix: (mix: MixSummary) => void;
   onPlay?: (source: QueueSource, startIndex?: number) => void;
 }
 
 /** The day's mix shelf as a standalone page; the daily generator feeds it. */
-export function MixesView({ onOpenMix, onPlay }: MixesViewProps) {
+export function MixesView({ session, onOpenMix, onPlay }: MixesViewProps) {
+  const client = useQueryClient();
+  const { data, scope, mixesEnabled } = useHomeManifest(session);
   const mixesQuery = useQuery({
-    queryKey: queryKeys.mixes.list(),
-    queryFn: ({ signal }) => tacetClient.getMixes({ signal }),
+    queryKey: queryKeys.mixes.list(scope),
+    enabled: mixesEnabled,
+    queryFn: ({ signal }) => fetchShelf(client, "/api/v2/mixes", data!, signal),
   });
 
-  const mixes = mixesQuery.data?.mixes ?? [];
+  const mixes = mixesEnabled && !mixesQuery.error ? mixesQuery.data?.mixes ?? [] : [];
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -34,14 +38,14 @@ export function MixesView({ onOpenMix, onPlay }: MixesViewProps) {
         <div className="mx-auto w-full max-w-7xl px-4 pb-16 sm:px-6">
           {mixes.length === 0 ? (
             <p className="mt-8 text-sm text-muted-foreground">
-              {mixesQuery.isPending
+              {!data || (mixesEnabled && mixesQuery.isPending)
                 ? "Building today's mixes…"
                 : "No mixes available yet — they need a few plays and some library albums."}
             </p>
           ) : (
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {mixes.map((mix) => (
-                <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />
+                <MixCard scope={scope} key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />
               ))}
             </div>
           )}

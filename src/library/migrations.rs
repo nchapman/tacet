@@ -493,6 +493,16 @@ WHERE source_type = 'remote' AND missing_since = 0
   AND album_id IN (SELECT id FROM albums WHERE is_partial = 1);
 "#,
     },
+    Migration {
+        version: 14,
+        name: "daily_pick_publications",
+        sql: r#"
+CREATE TABLE daily_pick_publications (
+    revision TEXT PRIMARY KEY,
+    presented_at INTEGER NOT NULL
+);
+"#,
+    },
 ];
 
 /// Highest schema version applied by `MIGRATIONS` (the expected `user_version`).

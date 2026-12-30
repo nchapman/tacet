@@ -105,6 +105,7 @@ pub struct RecommendService {
     loading: AtomicBool,
     downloading: AtomicBool,
     profile_refresh_in_flight: AtomicBool,
+    profile_build: Mutex<()>,
     shutdown: CancellationToken,
     op_seq: AtomicU64,
     op_cancel: Mutex<CancellationToken>,
@@ -156,6 +157,7 @@ impl RecommendService {
             loading: AtomicBool::new(false),
             downloading: AtomicBool::new(false),
             profile_refresh_in_flight: AtomicBool::new(false),
+            profile_build: Mutex::new(()),
             shutdown,
             op_seq: AtomicU64::new(0),
             op_cancel: Mutex::new(op_cancel),
@@ -237,6 +239,26 @@ impl RecommendService {
 
     pub fn variant(&self) -> BundleVariant {
         self.meta.lock().unwrap_or_else(|e| e.into_inner()).variant
+    }
+
+    pub(crate) fn home_model(&self) -> (bool, BundleVariant, Option<Arc<RecommenderEngine>>) {
+        // Configuration and engine publication take this same lock first.
+        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = self.enabled();
+        let engine = if enabled { self.engine() } else { None };
+        (enabled, meta.variant, engine)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_fixture_engine(&self) -> tempfile::TempDir {
+        let (engine, dir) = profile::tests::fixture_engine();
+        *self.engine.write().unwrap() = Some(Arc::new(engine));
+        self.taste_profile();
+        dir
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
     }
 
     pub fn engine(&self) -> Option<Arc<RecommenderEngine>> {
@@ -366,6 +388,9 @@ impl RecommendService {
     /// generation or loaded bundle version changed (caching empty results too so unmapped
     /// libraries don't re-scan SQLite on every request).
     pub fn taste_profile(&self) -> Option<Arc<TasteProfile>> {
+        // Both demand and prewarming use this gate. Recheck after admission:
+        // a concurrent builder may have filled even an empty profile.
+        let guard = self.profile_build.lock().unwrap_or_else(|e| e.into_inner());
         let eng = self.engine()?;
         let cur_gen = self.catalog.catalog_generation();
         if let Some(existing) = self
@@ -379,6 +404,12 @@ impl RecommendService {
             return existing.built.as_ref().map(|c| Arc::clone(&c.profile));
         }
         let rebuilt = profile::build_library_taste_profile(&self.catalog, &eng);
+        if !self
+            .engine()
+            .is_some_and(|current| Arc::ptr_eq(&current, &eng))
+        {
+            return None;
+        }
         let out = rebuilt.as_ref().map(|c| Arc::clone(&c.profile));
         *self
             .taste_profile
@@ -388,6 +419,7 @@ impl RecommendService {
             model_version: eng.model_version.clone(),
             built: rebuilt,
         });
+        drop(guard);
         // Reaching here means the cache was stale (library generation or bundle version changed),
         // so push a fresh snapshot: the Settings profile shows per-cluster counts/weights that must
         // track the library, not merely whether clusters exist.
@@ -413,8 +445,7 @@ impl RecommendService {
             return;
         }
         // Dedup overlapping refreshes (e.g. a wait=true rescan racing the background rescan):
-        // only one whole-library rebuild runs at a time. The request-path `taste_profile()` still
-        // rebuilds independently, so a busy flag never blocks a needed update.
+        // don't enqueue a blocking worker for every notification.
         if self
             .profile_refresh_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -424,18 +455,8 @@ impl RecommendService {
         }
         let svc = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            // Stamp the generation read before the build: it is <= the data actually scanned, so a
-            // scan landing mid-build leaves the cache correctly stale rather than falsely current.
-            let cur_gen = svc.catalog.catalog_generation();
-            let rebuilt = profile::build_library_taste_profile(&svc.catalog, &eng);
-            *svc.taste_profile.write().unwrap_or_else(|e| e.into_inner()) =
-                Some(CachedProfileState {
-                    generation: cur_gen,
-                    model_version: eng.model_version.clone(),
-                    built: rebuilt,
-                });
+            svc.taste_profile();
             svc.profile_refresh_in_flight.store(false, Ordering::SeqCst);
-            svc.emit_status();
         });
     }
 
@@ -490,28 +511,31 @@ impl RecommendService {
         enabled: bool,
         variant: Option<BundleVariant>,
     ) -> RecommendStatus {
-        let target_variant = {
+        let (target_variant, seq, cancel) = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            if !enabled || variant.is_some_and(|v| v != meta.variant) {
+                // Never advertise the previous engine under a new model identity.
+                *self.engine.write().unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .taste_profile
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
             if let Some(v) = variant {
                 meta.variant = v;
                 let _ = self.catalog.set_pref(PREF_REC_VARIANT, v.as_str());
             }
             meta.last_error = None;
-            meta.variant
+            self.enabled.store(enabled, Ordering::SeqCst);
+            let (seq, cancel) = self.begin_operation();
+            (meta.variant, seq, cancel)
         };
 
-        self.enabled.store(enabled, Ordering::SeqCst);
         let _ = self
             .catalog
             .set_pref(PREF_REC_ENABLED, if enabled { "true" } else { "false" });
-        let (seq, cancel) = self.begin_operation();
 
         if !enabled {
-            *self.engine.write().unwrap_or_else(|e| e.into_inner()) = None;
-            *self
-                .taste_profile
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = None;
             self.clear_local_indexes();
             self.meta
                 .lock()
@@ -645,6 +669,14 @@ impl RecommendService {
                     taste_items = taste.built.as_ref().map_or(0, |t| t.summary.item_count),
                     "recommendation engine ready"
                 );
+                // A config switch can land after the load's first check.
+                let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.enabled()
+                    || self.op_seq.load(Ordering::SeqCst) != seq
+                    || meta.variant != variant
+                {
+                    return Ok(());
+                }
                 let prev_engine = self
                     .engine
                     .write()
@@ -654,13 +686,11 @@ impl RecommendService {
                     .taste_profile
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Some(taste);
+                meta.last_error = None;
+                drop(meta);
                 self.clear_local_indexes();
                 // Release old mmap/SQLite handles before pruning inactive bundle directories.
                 drop(prev_engine);
-                self.meta
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .last_error = None;
                 self.emit_status();
                 if self.is_current_operation(seq, variant) {
                     let models_dir = self.models_dir.clone();
@@ -813,6 +843,22 @@ mod tests {
                 .unwrap();
         }
         assert!(resolve_verified_bundle_dir(models.path(), Some(baked.path()), variant).is_none());
+    }
+
+    #[test]
+    fn disabled_home_identity_excludes_the_outgoing_model() {
+        let service = RecommendService::new(
+            Catalog::new_in_memory(vec![]),
+            None,
+            Default::default(),
+            CancellationToken::new(),
+        );
+        let _dir = service.install_fixture_engine();
+        assert!(service.home_model().2.is_some());
+        // Capture after the opt-out flag flips but before the old engine drops.
+        service.enabled.store(false, Ordering::SeqCst);
+        let (enabled, _, engine) = service.home_model();
+        assert!(!enabled && engine.is_none());
     }
 
     #[test]

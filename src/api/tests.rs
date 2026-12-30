@@ -2396,6 +2396,12 @@ async fn offline_responses_match_openapi_fixtures() {
         let response = send(&app, Method::GET, path, "").await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let mut body = json_body(response).await;
+        if name == "home" {
+            for key in ["homeScope", "homeDate", "homeExpiresAt"] {
+                assert!(body[key].is_string());
+                body[key] = fixtures[name][key].clone();
+            }
+        }
         if name == "info" {
             for key in ["version", "hostname", "serverId"] {
                 assert!(body[key].is_string());
@@ -2436,6 +2442,9 @@ async fn event_and_error_responses_match_openapi_fixtures() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_body(resp).await, fixtures["invalidSearch"]);
 }
+
+#[path = "home_tests.rs"]
+mod home;
 
 #[tokio::test]
 async fn home_reports_library_counts_not_recent_activity_or_provider_readiness() {

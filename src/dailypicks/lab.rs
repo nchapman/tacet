@@ -63,7 +63,7 @@ pub async fn run(
     };
     println!("engine ready; simulating {} days…", SIM_DAYS);
 
-    let seeds = collect_pick_seeds(catalog);
+    let seeds = collect_pick_seeds(catalog, false)?;
     let hard_excluded = seeds.suppressed_album_ids.clone();
 
     let mut out = String::new();
@@ -143,7 +143,7 @@ async fn build_day_pools(
     let mut rng =
         rand::rngs::StdRng::seed_from_u64(daily_rng_seed(&date_s).wrapping_mul(31).wrapping_add(7));
     let anchor_groups =
-        sample_taste_anchors(catalog, engine, &centroids, &mut rng, &anchor_excluded);
+        sample_taste_anchors(catalog, engine, &centroids, &mut rng, &anchor_excluded).await?;
     println!(
         "day {}: {} centroids, profile centers: {}, anchors: {:?}",
         date_s,

@@ -24,6 +24,37 @@ pub struct LocalRecIndexRow {
     pub mb_artist_id: String,
 }
 
+type RecordingKeys = std::collections::HashMap<String, Vec<(String, String)>>;
+
+impl crate::library::Catalog {
+    /// The same first 100 available tracks as an album-filtered track query,
+    /// without counting or hydrating full track objects for every album.
+    pub(crate) fn recording_keys(&self, albums: &[&str]) -> Result<RecordingKeys> {
+        let mut keys = RecordingKeys::new();
+        if albums.is_empty() {
+            return Ok(keys);
+        }
+        let inner = self.store.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_ref().ok_or(LibraryError::NotFound)?;
+        let placeholders = vec!["?"; albums.len()].join(",");
+        let order = track_order_by(&TrackFilter::default());
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT album_id, mb_recording_id, isrc FROM (
+                SELECT album_id, mb_recording_id, isrc,
+                       ROW_NUMBER() OVER (PARTITION BY t.album_id ORDER BY {order}) AS position
+                FROM tracks t WHERE t.available = 1 AND t.album_id IN ({placeholders})
+             ) WHERE position <= 100 ORDER BY album_id, position"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(albums.iter()))?;
+        while let Some(row) = rows.next()? {
+            keys.entry(row.get(0)?)
+                .or_default()
+                .push((row.get(1)?, row.get(2)?));
+        }
+        Ok(keys)
+    }
+}
+
 impl LibraryStore {
     pub fn query_albums(&self, f: &AlbumFilter) -> Result<(Vec<Album>, i32)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1202,6 +1233,46 @@ mod tests {
         assert_eq!(rows[0].id, "local:v1");
         assert!(rows[0].is_primary);
         assert!(!rows[0].version_group_id.is_empty());
+    }
+
+    #[test]
+    fn batched_recording_keys_match_individual_album_queries() {
+        let catalog = crate::library::Catalog::new_in_memory(vec![]);
+        assert!(catalog.recording_keys(&[]).unwrap().is_empty());
+        let ids = ["local:a", "local:b"];
+        for id in ids {
+            let album = mk_album(id, id, "Artist", "Jazz", 2025);
+            let tracks: Vec<_> = (1..=108)
+                .rev()
+                .map(|i| {
+                    let mut t = mk_track(&format!("{id}:{i}"), id, "Track", "Artist", id);
+                    t.track_number = i;
+                    t.mb_recording_id = format!("recording-{id}-{i}");
+                    t.isrc = format!("USABC23{i:05}");
+                    t
+                })
+                .collect();
+            catalog
+                .store()
+                .upsert_album_with_tracks(&album, &tracks)
+                .unwrap();
+        }
+        let batch = catalog.recording_keys(&ids).unwrap();
+        for id in ids {
+            let (tracks, _) = catalog
+                .query_tracks(&TrackFilter {
+                    album_id: id.into(),
+                    limit: 100,
+                    ..Default::default()
+                })
+                .unwrap();
+            let expected: Vec<_> = tracks
+                .into_iter()
+                .map(|t| (t.mb_recording_id, t.isrc))
+                .collect();
+            assert_eq!(expected.len(), 100);
+            assert_eq!(batch[id], expected);
+        }
     }
 
     #[test]

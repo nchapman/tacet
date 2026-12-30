@@ -150,6 +150,9 @@ async fn malformed_response_backs_off_only_its_key_and_never_extends_hard_expiry
     };
     assert!(fresh().await.is_err());
     assert!(fresh().await.is_err());
+    // Browsing may serve a stale response; background builders must not
+    // freeze that response into a new daily edition.
+    assert!(metadata::prewarm(album(&c)).await.is_err());
     assert_eq!(album(&c).await.unwrap(), 7);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     clock.store(1000 + 30 * 86400000, Ordering::Relaxed);

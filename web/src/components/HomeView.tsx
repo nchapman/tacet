@@ -79,7 +79,7 @@ export const HomeView = memo(function HomeView({
                 fallbackColumns={3}
                 renderPage={page => (
                   <div className="grid grid-cols-1 @min-[37.25rem]:grid-cols-2 @min-[56.5rem]:grid-cols-3 gap-5">
-                    {page.map(mix => <MixCard key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />)}
+                    {page.map(mix => <MixCard scope={home.scope} key={mix.id} mix={mix} onOpenMix={onOpenMix} onPlay={onPlay} />)}
                   </div>
                 )}
               />

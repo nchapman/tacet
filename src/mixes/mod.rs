@@ -21,15 +21,14 @@ pub mod daily;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::cache::{Namespaced, Ttl};
-use crate::dailypicks::HomeSession;
+use crate::cache::Namespaced;
+use crate::dailypicks::edition::{HomeSession, Snapshot};
 use crate::library::{FacetFilter, Track};
 use crate::radio::{RadioEngine, RadioError, RadioRequest, RadioScope, RadioSeed};
 use crate::recommend::RecommendService;
@@ -105,9 +104,7 @@ pub struct MixesResponse {
     pub mixes: Vec<MixSummary>,
 }
 
-/// Persistence lifetime for a day-scoped shelf. Shelves are only addressable on
-/// their build date; the TTL reclaims superseded days shortly after rollover.
-const MIX_PERSIST_TTL: Duration = Duration::from_secs(36 * 3600);
+const SHELF: &str = "mixes";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,14 +134,10 @@ pub enum MixError {
 /// Hard cap on cached mix details so client-supplied ids cannot grow the map
 /// without bound; the oldest-built entry is evicted on overflow.
 const MAX_DETAIL_ENTRIES: usize = 16;
-/// After a daily shelf build yields nothing (engine ready but the artist pool is
-/// empty), wait this long before re-running the full library scan, so a persistently
-/// empty pool is not re-scanned per request.
-const EMPTY_BUILD_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
 pub struct MixService {
     recommend: Arc<RecommendService>,
-    /// A nonempty shelf is frozen for this account's local day, even across scans.
+    /// A completed shelf is frozen for this account's local day, even across scans.
     daily_cache: Mutex<Option<CachedMixes>>,
     persistent: Option<Namespaced>,
     /// Details are not frozen. Rotate their flights and slug index together,
@@ -155,9 +148,7 @@ pub struct MixService {
 #[derive(PartialEq, Eq)]
 struct DetailKey {
     session: HomeSession,
-    date: NaiveDate,
     generation: u64,
-    model_version: Option<String>,
 }
 
 struct DetailState {
@@ -212,7 +203,7 @@ impl DetailCache {
 struct CachedMixes {
     session: HomeSession,
     row: Arc<MixesResponse>,
-    built_at: std::time::Instant,
+    built_at: i64,
 }
 
 impl MixService {
@@ -225,129 +216,127 @@ impl MixService {
         }
     }
 
-    /// Reads today's persisted shelf, when one exists and belongs to `date`.
-    fn persistent_shelf(&self, session: &HomeSession, date: &str) -> Option<Vec<MixSummary>> {
-        let ns = self.persistent.as_ref()?;
-        let bytes = ns
-            .get(&format!("mixes:v2:{}:{date}", session.scope))
-            .ok()
-            .flatten()?;
-        let shelf: MixesResponse = serde_json::from_slice(&bytes).ok()?;
-        if shelf.date != date {
+    fn lookup(
+        &self,
+        cache: &mut Option<CachedMixes>,
+        session: &HomeSession,
+    ) -> Option<Arc<MixesResponse>> {
+        if !session.ready() {
             return None;
         }
-        Some(shelf.mixes)
+        if let Some(hit) = cache
+            && &hit.session == session
+            && hit.built_at <= chrono::Utc::now().timestamp()
+        {
+            return Some(hit.row.clone());
+        }
+        let snapshot =
+            Snapshot::<MixesResponse>::read(self.persistent.as_ref()?, &session.key(SHELF))?;
+        if !snapshot.valid(session, SHELF)
+            || snapshot.row.date != session.date.to_string()
+            || snapshot.row.mixes.len() > daily::DAILY_MIX_COUNT
+        {
+            return None;
+        }
+        let row = Arc::new(snapshot.row);
+        *cache = Some(CachedMixes {
+            session: session.clone(),
+            built_at: snapshot.built_at,
+            row: row.clone(),
+        });
+        Some(row)
     }
 
-    /// Best-effort write of a built shelf; failures log and never block serving.
-    fn persist_shelf(&self, session: &HomeSession, date: &str, mixes: &[MixSummary]) {
-        let Some(ns) = self.persistent.as_ref() else {
-            return;
-        };
-        if !session.current(&self.recommend) {
-            return;
-        }
-        let shelf = MixesResponse {
-            date: date.to_string(),
-            mixes: mixes.to_vec(),
-        };
-        match serde_json::to_vec(&shelf) {
-            Ok(bytes) => {
-                if let Err(e) = ns.set(
-                    &format!("mixes:v2:{}:{date}", session.scope),
-                    &bytes,
-                    Ttl::After(MIX_PERSIST_TTL),
-                ) {
-                    tracing::warn!(error = %e, "failed to persist today's mixes shelf");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to serialize mixes shelf"),
-        }
+    pub(crate) async fn cached(&self) -> Option<Arc<MixesResponse>> {
+        let mut cache = self.daily_cache.try_lock().ok()?;
+        let session = HomeSession::capture(&self.recommend)?;
+        let row = self.lookup(&mut cache, &session)?;
+        session.current(&self.recommend).then_some(row)
     }
 
-    /// Today's mixes. Once built, the shelf is frozen for the local day: rescans,
-    /// enrichment, and engine readiness flips must not reshuffle it. Empty results
-    /// are never frozen, but a repeatedly empty build backs off (see
-    /// [`EMPTY_BUILD_BACKOFF`]) so a persistently empty artist pool does not
-    /// re-trigger the full library scan on every request.
+    /// A completed evaluation, even with zero matching artists, is frozen for
+    /// the local day. Only a missing edition needs the heavy artist pass.
     pub async fn list(&self) -> Arc<MixesResponse> {
-        let session = HomeSession::capture(self.recommend.qobuz.as_deref());
-        let mut cache = self.daily_cache.lock().await;
-        let today = Local::now().date_naive();
-        let date = today.to_string();
         let empty = || {
             Arc::new(MixesResponse {
-                date: date.clone(),
+                date: Local::now().date_naive().to_string(),
                 mixes: vec![],
             })
         };
-        if !session.current(&self.recommend) {
+        let Some(session) = HomeSession::capture(&self.recommend).filter(HomeSession::ready) else {
             return empty();
-        }
-        if let Some(hit) = cache.as_ref()
-            && hit.session == session
-            && hit.row.date == date
-            && (!hit.row.mixes.is_empty() || hit.built_at.elapsed() < EMPTY_BUILD_BACKOFF)
-        {
-            return Arc::clone(&hit.row);
-        }
-
-        // A persisted row is already frozen even if the engine is still loading.
-        let mixes = match self.persistent_shelf(&session, &date) {
-            Some(mixes) => mixes,
-            None => {
-                let Some(engine) = self.recommend.engine() else {
-                    // Nothing was scanned; retry as soon as the engine loads.
-                    return empty();
-                };
-                let mixes: Vec<_> =
-                    daily::generate(&self.recommend.catalog, &engine, &self.recommend, today)
-                        .into_iter()
-                        .map(|seed| MixSummary {
-                            id: mix_id_for(
-                                &seed.artist_name,
-                                daily_variation(today, seed.mix_number),
-                            ),
-                            source: "daily".to_string(),
-                            mix_number: seed.mix_number,
-                            artist_name: seed.artist_name,
-                            artwork_url: seed.artwork_url,
-                        })
-                        .collect();
-                if !mixes.is_empty() {
-                    self.persist_shelf(&session, &date, &mixes);
-                }
-                mixes
-            }
         };
+        let mut cache = self.daily_cache.lock().await;
         if !session.current(&self.recommend) {
             return empty();
         }
-        let row = Arc::new(MixesResponse { date, mixes });
+        if let Some(row) = self.lookup(&mut cache, &session) {
+            return if session.current(&self.recommend) {
+                row
+            } else {
+                empty()
+            };
+        }
+        let catalog = &self.recommend.catalog;
+        let generation = catalog.catalog_generation();
+        if catalog.status().scanning {
+            return empty();
+        }
+        let Some(seeds) = daily::complete(&self.recommend, &session).await else {
+            return empty();
+        };
+        let mixes = seeds
+            .into_iter()
+            .map(|seed| MixSummary {
+                id: mix_id_for(
+                    &seed.artist_name,
+                    daily_variation(session.date, seed.mix_number),
+                ),
+                source: "daily".to_string(),
+                mix_number: seed.mix_number,
+                artist_name: seed.artist_name,
+                artwork_url: seed.artwork_url,
+            })
+            .collect();
+        let shelf = MixesResponse {
+            date: session.date.to_string(),
+            mixes,
+        };
+        tokio::task::yield_now().await;
+        if !session.current(&self.recommend) || generation != catalog.catalog_generation() {
+            return empty();
+        }
+        let snapshot = Snapshot::new(&session, SHELF, generation, shelf, false);
+        snapshot.save(self.persistent.as_ref());
+        let row = Arc::new(snapshot.row);
         *cache = Some(CachedMixes {
-            session,
+            session: session.clone(),
+            built_at: snapshot.built_at,
             row: row.clone(),
-            built_at: std::time::Instant::now(),
         });
-        row
-    }
-
-    fn detail_key(&self) -> DetailKey {
-        DetailKey {
-            session: HomeSession::capture(self.recommend.qobuz.as_deref()),
-            date: Local::now().date_naive(),
-            generation: self.recommend.catalog.catalog_generation(),
-            model_version: self.recommend.engine().map(|e| e.model_version.clone()),
+        if session.current(&self.recommend) {
+            row
+        } else {
+            empty()
         }
     }
 
-    fn detail_state(&self) -> Arc<DetailState> {
+    fn detail_key(&self) -> Option<DetailKey> {
+        Some(DetailKey {
+            session: HomeSession::capture(&self.recommend)?,
+            generation: self.recommend.catalog.catalog_generation(),
+        })
+    }
+
+    fn detail_state(&self) -> Result<Arc<DetailState>, MixError> {
         let mut slot = self.details.lock().unwrap();
-        let key = self.detail_key();
+        let key = self
+            .detail_key()
+            .ok_or_else(|| MixError::Unavailable("mix inputs unavailable".into()))?;
         if let Some(state) = slot.as_ref()
             && state.key == key
         {
-            return state.clone();
+            return Ok(state.clone());
         }
         let state = Arc::new(DetailState {
             key,
@@ -355,11 +344,11 @@ impl MixService {
             artist_names: Default::default(),
         });
         *slot = Some(state.clone());
-        state
+        Ok(state)
     }
 
     fn check_detail(&self, state: &DetailState) -> Result<(), MixError> {
-        if state.key != self.detail_key() {
+        if Some(&state.key) != self.detail_key().as_ref() {
             return Err(MixError::Unavailable("mix inputs changed".into()));
         }
         Ok(())
@@ -368,7 +357,7 @@ impl MixService {
     /// Resolve from the id alone, without relying on a preceding shelf request.
     pub async fn detail(&self, id: &str, radio: &RadioEngine) -> DetailResult {
         let (slug, variation) = parse_mix_id(id).ok_or_else(|| MixError::NotFound(id.into()))?;
-        let state = self.detail_state();
+        let state = self.detail_state()?;
         let result = state
             .cache
             .get_or_build(id, async {
@@ -392,9 +381,11 @@ impl MixService {
         radio: &RadioEngine,
     ) -> DetailResult {
         // Read enrichment from the scoped shelf itself, including after restart.
-        let shelf = self.list().await;
+        let shelf = self.cached().await;
         self.check_detail(state)?;
-        let summary = shelf.mixes.iter().find(|m| m.id == id);
+        let summary = shelf
+            .as_ref()
+            .and_then(|row| row.mixes.iter().find(|m| m.id == id));
         let artist_name = match &summary {
             Some(s) => s.artist_name.clone(),
             None => self.artist_name_for_slug(state, slug),
@@ -404,7 +395,11 @@ impl MixService {
                 id: artist_name.clone(),
             },
             limit: MIX_TRACK_LIMIT,
-            scope: RadioScope::All,
+            scope: if state.key.session.authenticated {
+                RadioScope::All
+            } else {
+                RadioScope::Local
+            },
             candidate_album_ids: Vec::new(),
             candidate_artist_ids: Vec::new(),
             variation_seed: Some(variation),
@@ -482,16 +477,6 @@ mod tests {
         crate::cache::Cache::open(":memory:", crate::cache::CacheOptions::default()).unwrap()
     }
 
-    fn summary(id: &str) -> MixSummary {
-        MixSummary {
-            id: id.to_string(),
-            source: "daily".to_string(),
-            mix_number: 1,
-            artist_name: "Artist One".to_string(),
-            artwork_url: String::new(),
-        }
-    }
-
     fn mix_service(dir: &std::path::Path, persistent: Option<Namespaced>) -> MixService {
         MixService::new(
             RecommendService::new(
@@ -505,176 +490,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_switch_isolates_mix_shelves_and_deep_links() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
+    async fn account_switch_and_opt_out_fence_deep_links() {
+        let dir = tempfile::tempdir().unwrap();
         let qb = crate::qobuz::Client::new(crate::qobuz::Config {
             app_id: "app".into(),
             auth_token: "first".into(),
             ..Default::default()
         });
-        let service = || {
-            MixService::new(
-                RecommendService::new(
-                    crate::library::Catalog::new_in_memory(vec![]),
-                    Some(qb.clone()),
-                    tmp.path().into(),
-                    Default::default(),
-                ),
-                Some(home.clone()),
-            )
-        };
-        let svc = service();
-        let radio = RadioEngine::new(svc.recommend.catalog.clone(), None, None);
-        let date = Local::now().date_naive().to_string();
-        svc.persist_shelf(
-            &HomeSession::capture(Some(&qb)),
-            &date,
-            &[summary("artist:1")],
+        let svc = MixService::new(
+            RecommendService::new(
+                crate::library::Catalog::new_in_memory(vec![]),
+                Some(qb.clone()),
+                dir.path().into(),
+                Default::default(),
+            ),
+            None,
         );
-        assert_eq!(svc.list().await.mixes[0].id, "artist:1");
-        svc.detail_state()
-            .cache
+        let old = svc.detail_state().unwrap();
+        old.cache
             .get_or_build("artist:1", async { Ok(detail("artist:1")) })
             .await
             .unwrap();
+        let radio = RadioEngine::new(svc.recommend.catalog.clone(), None, None);
         assert!(svc.detail("artist:1", &radio).await.is_ok());
-        let old = svc.detail_state();
-        let guard = svc.daily_cache.lock().await;
-        let mut pending = Box::pin(svc.detail("artist:2", &radio));
-        assert!(futures_util::poll!(&mut pending).is_pending());
         qb.set_credentials("", "", "second");
-        drop(guard);
-        assert!(matches!(pending.await, Err(MixError::Unavailable(_))));
-        assert!(svc.detail("artist:1", &radio).await.is_err());
-        svc.persist_shelf(&old.key.session, &date, &[summary("late:2")]);
-        assert_eq!(
-            svc.persistent_shelf(&old.key.session, &date).unwrap()[0].id,
-            "artist:1"
-        );
-        assert!(svc.list().await.mixes.is_empty());
-        assert!(service().list().await.mixes.is_empty());
+        assert!(svc.check_detail(&old).is_err());
+        assert!(!Arc::ptr_eq(&old, &svc.detail_state().unwrap()));
+        svc.recommend.set_config(false, None);
+        assert!(svc.detail_state().is_err());
     }
 
     #[tokio::test]
-    async fn library_change_refreshes_deep_links_without_reshuffling_the_shelf() {
+    async fn stable_summaries_including_empty_survive_restart_and_rescan() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let service = mix_service(dir.path(), Some(cache.namespace("home")));
-        let date = Local::now().date_naive().to_string();
-        let state = service.detail_state();
-        service.persist_shelf(&state.key.session, &date, &[summary("artist:1")]);
-        let shelf = service.list().await;
-        state
-            .cache
-            .get_or_build("deep:2", async { Ok(detail("deep:2")) })
-            .await
-            .unwrap();
-        let catalog = &service.recommend.catalog;
-        let radio = RadioEngine::new(catalog.clone(), None, None);
-        assert!(service.detail("deep:2", &radio).await.is_ok());
-        catalog
-            .store()
-            .replace_provider("local", "local", &[], &[], false)
-            .unwrap();
-        assert!(service.detail("deep:2", &radio).await.is_err());
-        assert!(Arc::ptr_eq(&shelf, &service.list().await));
-    }
-
-    #[tokio::test]
-    async fn persisted_shelf_is_served_without_a_rescan() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        home.set(
-            &format!("mixes:v2:local:{today}"),
-            &serde_json::to_vec(&MixesResponse {
-                date: today.clone(),
-                mixes: vec![summary("artist-one:1")],
-            })
-            .unwrap(),
-            crate::cache::Ttl::Never,
-        )
-        .unwrap();
-
-        let service = mix_service(dir.path(), Some(home));
-        let got = service.list().await;
-        assert_eq!(got.mixes.len(), 1);
-        assert_eq!(
-            got.mixes[0].id, "artist-one:1",
-            "a persisted same-day shelf must be served without rescanning"
-        );
-    }
-
-    #[tokio::test]
-    async fn persisted_shelf_from_another_day_is_not_served() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        home.set(
-            &format!("mixes:v2:local:{today}"),
-            &serde_json::to_vec(&MixesResponse {
-                date: "2020-01-01".to_string(),
-                mixes: vec![summary("stale:1")],
-            })
-            .unwrap(),
-            crate::cache::Ttl::Never,
-        )
-        .unwrap();
-
-        let service = mix_service(dir.path(), Some(home));
-        let got = service.list().await;
-        assert!(
-            got.mixes.iter().all(|m| m.id != "stale:1"),
-            "a shelf whose stored date disagrees with its key must not be served"
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_shelf_build_is_not_persisted() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-
-        // No engine: the shelf builds empty and nothing may be frozen or written.
-        let service = mix_service(dir.path(), Some(home.clone()));
-        assert!(service.list().await.mixes.is_empty());
-        assert!(
-            home.get(&format!("mixes:v2:local:{today}"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn built_shelf_persistence_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-
-        let writer = mix_service(dir.path(), Some(home.clone()));
-        writer.persist_shelf(
-            &HomeSession::capture(None),
-            &today,
-            &[summary("artist-one:1")],
-        );
-
-        let bytes = home
-            .get(&format!("mixes:v2:local:{today}"))
-            .unwrap()
-            .expect("persist_shelf must write the shelf row");
-        let back: MixesResponse = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(back.date, today);
-        assert_eq!(back.mixes[0].id, "artist-one:1");
-
-        // A cold service (empty in-memory slot) reads the shelf from the store.
-        let reader = mix_service(dir.path(), Some(home));
-        assert_eq!(reader.list().await.mixes[0].id, "artist-one:1");
+        for count in [0, 2] {
+            let cache = mem_cache();
+            let home = cache.namespace("home");
+            let svc = mix_service(dir.path(), Some(home.clone()));
+            let albums: Vec<_> = (0..count)
+                .map(|i| crate::library::Album {
+                    id: format!("local:{i}"),
+                    title: format!("Album {i}"),
+                    artist: format!("Artist {i}"),
+                    mb_release_group_id: if i == 0 { "alb-a" } else { "alb-b" }.into(),
+                    available: true,
+                    ..Default::default()
+                })
+                .collect();
+            let catalog = &svc.recommend.catalog;
+            catalog
+                .store()
+                .replace_provider("local", "local", &albums, &[], false)
+                .unwrap();
+            let _engine = svc.recommend.install_fixture_engine();
+            let slot = svc.daily_cache.lock().await;
+            assert!(svc.cached().await.is_none());
+            drop(slot);
+            let row = svc.list().await;
+            assert_eq!(row.mixes.len(), count);
+            let old = svc.detail_state().unwrap();
+            catalog
+                .store()
+                .replace_provider("local", "local", &[], &[], false)
+                .unwrap();
+            assert!(svc.check_detail(&old).is_err());
+            assert!(Arc::ptr_eq(&row, &svc.cached().await.unwrap()));
+            let reader = mix_service(dir.path(), Some(home));
+            assert!(reader.cached().await.is_none(), "no verified engine loaded");
+            let _model = reader.recommend.install_fixture_engine();
+            let restored = reader.cached().await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&*row).unwrap(),
+                serde_json::to_value(&*restored).unwrap()
+            );
+        }
     }
 
     fn detail(id: &str) -> Arc<MixDetail> {

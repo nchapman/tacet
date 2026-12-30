@@ -7,7 +7,7 @@ use std::sync::{Weak, atomic::AtomicBool};
 tokio::task_local!(static PREWARM: ());
 
 /// Tag nested provider reads without changing the typed catalog APIs.
-pub(super) async fn prewarm<F: Future>(work: F) -> F::Output {
+pub(crate) async fn prewarm<F: Future>(work: F) -> F::Output {
     PREWARM.scope((), work).await
 }
 
@@ -398,7 +398,7 @@ impl Client {
 
     pub(super) fn reject_metadata_session(&self, generation: u64) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if self.auth_gen() != generation {
+        if self.auth_gen() != generation || self.metadata_session_rejected(&g.cache_epoch) {
             return;
         }
         g.track_cache.clear();
@@ -416,6 +416,16 @@ impl Client {
             if kv.del_prefix(&prefix).is_err() {
                 self.metadata.degraded();
             }
+        }
+        // Listeners inspect the current session. Never call them under a credentials lock.
+        drop(g);
+        let callback = self
+            .on_rejected
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(notify) = callback {
+            notify();
         }
     }
 
@@ -519,7 +529,9 @@ impl Client {
             }
         });
         let hit = Entry::read(self, &key, policy).and_then(|entry| {
-            if !entry.fresh && !allow_stale {
+            // A background consumer has no foreground latency to hide and
+            // may persist its output for the rest of the day.
+            if !entry.fresh && (warming || !allow_stale) {
                 return None;
             }
             decode(&entry.raw, &valid).ok().map(|v| (v, entry.fresh))

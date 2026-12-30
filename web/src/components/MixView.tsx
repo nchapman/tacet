@@ -9,6 +9,7 @@ import type {
   RadioSeedKind,
   Track,
 } from "@/api/types";
+import { useHomeManifest } from "./useHome";
 import { mixLabel } from "@/components/MixCard";
 import { trackToPlaylistInput } from "@/components/playlists/AddToPlaylistContext";
 import { Tip } from "@/components/ui/tooltip";
@@ -22,6 +23,7 @@ import { cn } from "@/lib/utils";
 
 interface MixViewProps {
   mixId: string;
+  session?: string | null;
   activeZone?: CollectionZone | null;
   onTogglePlayPause?: () => void;
   onPlay: (source: QueueSource, startIndex?: number) => void;
@@ -38,6 +40,7 @@ interface MixViewProps {
 /** One mix presented like a playlist: hero, action row, then the tracklist. */
 export function MixView({
   mixId,
+  session = null,
   activeZone,
   onTogglePlayPause,
   onPlay,
@@ -52,8 +55,9 @@ export function MixView({
   const queryClient = useQueryClient();
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const mixQuery = useQuery(mixDetailQueryOptions(mixId));
-  const mix = mixQuery.data;
+  const manifest = useHomeManifest(session);
+  const mixQuery = useQuery({ ...mixDetailQueryOptions(mixId, manifest.scope), enabled: manifest.mixesEnabled });
+  const mix = manifest.mixesEnabled ? mixQuery.data : undefined;
 
   // The mix's description: the artists that actually appear in the tracklist.
   const featuring = useMemo(() => {
@@ -105,9 +109,9 @@ export function MixView({
     }
   };
 
-  const errMsg = queryErrorMessage(mixQuery.error);
+  const errMsg = queryErrorMessage(manifest.error ?? mixQuery.error);
 
-  if (mixQuery.isPending) {
+  if (!errMsg && (!manifest.data || (manifest.mixesEnabled && mixQuery.isPending))) {
     return (
       <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
         <p className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -120,7 +124,7 @@ export function MixView({
   if (errMsg || !mix) {
     return (
       <div className="mx-auto max-w-2xl px-6 py-16 text-center space-y-4">
-        <p className="text-sm text-red-300">{errMsg ?? "Mix not found"}</p>
+        <p className="text-sm text-red-300">{errMsg || "Mix not found"}</p>
         <Button type="button" variant="outline" size="sm" onClick={onBack}>
           <ArrowLeft className="h-4 w-4" />
           Back

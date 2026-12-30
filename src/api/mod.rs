@@ -73,6 +73,8 @@ pub struct AppState {
     pub auto_scanner: RwLock<Option<Arc<AutoScanner>>>,
     pub enrichment: RwLock<Option<Arc<EnrichmentWorker>>>,
     pub recommend: RwLock<Option<Arc<RecommendService>>>,
+    pub jobs: Arc<crate::warmup::WarmRegistry>,
+    home_nonce: [u8; 16],
     pub daily_picks: RwLock<Option<Arc<DailyPicksService>>>,
     pub mixes: RwLock<Option<Arc<MixService>>>,
     pub releases: RwLock<Option<Arc<RecentReleasesService>>>,
@@ -119,9 +121,16 @@ impl AppState {
             client.attach_artwork(&media);
         }
 
+        let jobs = Arc::new(crate::warmup::WarmRegistry::new());
+        let catalog_jobs = Arc::downgrade(&jobs);
         let mgr_lib = Arc::clone(&manager);
         catalog.set_on_change(Arc::new(move |status| {
             mgr_lib.broadcast("library.updated", &status);
+            if !status.scanning
+                && let Some(jobs) = catalog_jobs.upgrade()
+            {
+                jobs.wake_all();
+            }
         }));
 
         let mgr_history = Arc::downgrade(&manager);
@@ -151,7 +160,9 @@ impl AppState {
 
         let groups = GroupManager::new(Arc::clone(&catalog), Arc::clone(&manager));
 
-        Arc::new(Self {
+        let state = Arc::new(Self {
+            jobs,
+            home_nonce: rand::random(),
             radio_catalog: radio_catalog::RadioCatalog::new(Arc::clone(&catalog)),
             catalog,
             cache: RwLock::new(None),
@@ -178,7 +189,19 @@ impl AppState {
             settings_write_lock: Mutex::new(()),
             qobuz_playlist_lock: tokio::sync::Mutex::new(()),
             last_playlist_sync: Mutex::new(None),
-        })
+        });
+        if let Some(qb) = &state.qobuz {
+            let weak = Arc::downgrade(&state);
+            qb.set_on_rejected(move || {
+                if let Some(st) = weak.upgrade()
+                    && let Some(qb) = &st.qobuz
+                {
+                    st.manager.broadcast("qobuz.status", &qb.status());
+                    crate::home_warmup::invalidate(&st);
+                }
+            });
+        }
+        state
     }
 
     pub fn set_tailscale_url(&self, url: Option<String>) {
@@ -239,9 +262,9 @@ impl AppState {
             DailyPicksService::new(Arc::clone(&svc), home.clone()),
         ));
         *self.mixes.write().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(MixService::new(Arc::clone(&svc), home)));
+            Some(Arc::new(MixService::new(Arc::clone(&svc), home.clone())));
         *self.releases.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
-            RecentReleasesService::new(Arc::clone(&svc), self.qobuz.clone()),
+            RecentReleasesService::with_cache(Arc::clone(&svc), self.qobuz.clone(), home),
         ));
         *self.recommend.write().unwrap_or_else(|e| e.into_inner()) = Some(svc);
         self.rebuild_radio_engine();
@@ -393,6 +416,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/v2/info", get(info))
         .route("/api/v2/diagnostics/cache", get(cache_diagnostics))
+        .route("/api/v2/diagnostics/jobs", get(job_diagnostics))
         .route("/api/v2/home", get(handlers_home::home))
         .route("/api/v2/openapi.yaml", get(openapi_yaml))
         .route("/api/v2/settings", get(get_settings).patch(patch_settings))
@@ -839,6 +863,26 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         payload["tailscaleUrl"] = serde_json::Value::String(ts_url);
     }
     Json(payload)
+}
+
+async fn job_diagnostics(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    if !peer_is_local(peer.ip(), &headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "HOST_ONLY",
+            "job diagnostics require a local connection",
+            false,
+        ));
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(st.jobs.diagnostics()),
+    )
+        .into_response())
 }
 
 async fn cache_diagnostics(

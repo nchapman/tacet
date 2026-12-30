@@ -14,6 +14,9 @@ use crate::library::{AlbumFilter, FacetFilter, SOURCE_LOCAL, SOURCE_QOBUZ, Track
 
 use super::AppState;
 use super::errors::{ApiError, ApiResult, parse_strict_json};
+use super::handlers_home::Edition;
+use crate::home_warmup::Shelf;
+use crate::releases::Feed;
 
 pub(super) fn parse_page(
     q: &HashMap<String, String>,
@@ -368,10 +371,7 @@ pub async fn library_genres(
     })))
 }
 
-/// GET /api/v2/daily-picks — one daily-rotating personalized album row.
-///
-/// Returns `{ date, items, signals }`; empty items when no recommender is attached or the
-/// library is empty. Cached per UTC day inside `DailyPicksService`.
+/// Only project current library state onto the immutable daily selection.
 pub async fn daily_picks(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
@@ -381,96 +381,83 @@ pub async fn daily_picks(
         crate::dailypicks::DAILY_PICKS_DEFAULT_LIMIT as i32,
         crate::dailypicks::DAILY_PICKS_MAX_LIMIT as i32,
     )?;
-    let Some(svc) = st.daily_picks() else {
-        return Ok(Json(serde_json::json!({
-            "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            "items": [],
-            "signals": [],
-        })));
-    };
-    let mut resp = svc.picks(limit as usize).await;
-    st.catalog
-        .refresh_album_membership(&mut Arc::make_mut(&mut resp).items);
-    Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
-        ApiError::internal("serialize_error", e.to_string())
-    })?))
+    let edition = Edition::capture(&st);
+    if let Some(svc) = st.daily_picks()
+        && let Some(mut row) = if st
+            .recommend()
+            .is_some_and(|r| r.enabled() && r.engine().is_none())
+        {
+            svc.preview(limit as usize).await
+        } else {
+            Shelf::Picks.read(&st, || svc.cached(limit as usize)).await
+        }
+    {
+        let items = &mut Arc::make_mut(&mut row).items;
+        st.catalog.refresh_album_membership(items);
+        // A missing local file cannot be played. Do not fill its slot from
+        // farther down the ranking or hide streamable non-favorites.
+        items.retain(|album| {
+            album.in_library || album.source_type != crate::library::SOURCE_TYPE_LOCAL
+        });
+        if edition == Edition::capture(&st) {
+            return Ok(edition.stamp(serde_json::json!(&*row)));
+        }
+    }
+    let current = Edition::capture(&st);
+    let empty = serde_json::json!({"date": current.date, "items": [], "signals": []});
+    Ok(current.stamp(empty))
 }
 
-/// GET /api/v2/mixes — the day's mix shelf (currently the daily auto-picked mixes).
-///
-/// Returns `{ date, mixes }`; empty mixes when no recommender is attached or no library
-/// artist has embeddings yet.
 pub async fn list_mixes(State(st): State<Arc<AppState>>) -> ApiResult<Json<serde_json::Value>> {
-    let Some(svc) = st.mixes() else {
-        return Ok(Json(serde_json::json!({
-            "date": chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            "mixes": [],
-        })));
-    };
-    let resp = svc.list().await;
-    Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
-        ApiError::internal("serialize_error", e.to_string())
-    })?))
+    let edition = Edition::capture(&st);
+    if let Some(svc) = st.mixes()
+        && let Some(row) = Shelf::Mixes.read(&st, || svc.cached()).await
+        && edition == Edition::capture(&st)
+    {
+        return Ok(edition.stamp(serde_json::json!(&*row)));
+    }
+    let current = Edition::capture(&st);
+    let empty = serde_json::json!({"date": current.date, "mixes": []});
+    Ok(current.stamp(empty))
 }
 
-/// GET /api/v2/releases/for-you — Qobuz new releases filtered through the user's taste,
-/// newest first.
-///
-/// Returns `{ items, updatedAt }`; empty items when Qobuz is disconnected, the
-/// recommender is not ready, or nothing clears the relevance bar (the home shelf hides
-/// itself in that case).
 pub async fn recent_releases(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    releases_response(st, &qv, |svc, limit| async move {
-        svc.new_releases(limit).await
-    })
-    .await
+    releases_response(st, &qv, Feed::NewReleases).await
 }
 
-/// GET /api/v2/releases/popular — Qobuz's most-streamed chart filtered through the
-/// user's taste, keeping the chart's order. Same response shape as
-/// `/releases/for-you`.
 pub async fn popular_releases(
     State(st): State<Arc<AppState>>,
     Query(qv): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    releases_response(
-        st,
-        &qv,
-        |svc, limit| async move { svc.popular(limit).await },
-    )
-    .await
+    releases_response(st, &qv, Feed::Popular).await
 }
 
-/// Shared plumbing for the taste-filtered release shelves: parse the limit, fall back
-/// to an empty row when the service is unavailable, and serialize the response.
-async fn releases_response<F>(
+async fn releases_response(
     st: Arc<AppState>,
     qv: &HashMap<String, String>,
-    pick: impl FnOnce(Arc<crate::releases::RecentReleasesService>, usize) -> F,
-) -> ApiResult<Json<serde_json::Value>>
-where
-    F: std::future::Future<Output = Arc<crate::releases::RecentReleasesResponse>>,
-{
+    feed: Feed,
+) -> ApiResult<Json<serde_json::Value>> {
     let (limit, _) = parse_page(
         qv,
         crate::releases::RELEASES_DEFAULT_LIMIT,
         crate::releases::RELEASES_MAX_LIMIT,
     )?;
-    let Some(svc) = st.releases() else {
-        return Ok(Json(
-            serde_json::to_value(crate::releases::RecentReleasesResponse::empty())
-                .map_err(|e| ApiError::internal("serialize_error", e.to_string()))?,
-        ));
-    };
-    let mut resp = pick(svc, limit as usize).await;
-    st.catalog
-        .refresh_album_membership(&mut Arc::make_mut(&mut resp).items);
-    Ok(Json(serde_json::to_value(&*resp).map_err(|e| {
-        ApiError::internal("serialize_error", e.to_string())
-    })?))
+    let edition = Edition::capture(&st);
+    if let Some(svc) = st.releases()
+        && let Some(mut row) = Shelf::Releases(feed)
+            .read(&st, || svc.cached(feed, limit as usize))
+            .await
+    {
+        st.catalog
+            .refresh_album_membership(&mut Arc::make_mut(&mut row).items);
+        if edition == Edition::capture(&st) {
+            return Ok(edition.stamp(serde_json::json!(&*row)));
+        }
+    }
+    Ok(Edition::capture(&st).stamp(serde_json::json!({"items": [], "updatedAt": ""})))
 }
 
 /// GET /api/v2/mixes/:id — one mix materialized into its tracklist via the radio engine.
@@ -1066,6 +1053,7 @@ fn finish_qobuz_login(
 ) -> ApiResult<crate::qobuz::Status> {
     let status = qb.commit_library_session(&st.catalog, Some(login))?;
     st.manager.broadcast("qobuz.status", &status);
+    crate::home_warmup::invalidate(st.as_ref());
     st.manager.broadcast(
         "playlists.updated",
         &serde_json::json!({ "playlistId": "" }),
@@ -1095,6 +1083,7 @@ pub async fn qobuz_logout(State(st): State<Arc<AppState>>) -> ApiResult<Json<ser
         &serde_json::json!({ "playlistId": "" }),
     );
     st.manager.broadcast("qobuz.status", &status);
+    crate::home_warmup::invalidate(st.as_ref());
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }
 

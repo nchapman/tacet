@@ -10,6 +10,7 @@ import { selectTacetClient, tacetClient, TacetClient } from "./api/client";
 import { ServerPicker } from "./components/ServerPicker";
 import { WindowTitlebar } from "./components/WindowTitlebar";
 import type { ConnectionStatus } from "./hooks/useTacet";
+import { isDailyHomeQuery, resetHome } from "./lib/home";
 import { stopNativeAudio } from "./lib/nativeAudio";
 import { queryClient, QUERY_PERSIST_STORAGE_KEY, queryPersistOptions } from "./lib/query";
 import {
@@ -78,8 +79,10 @@ function TacetRoot({ scope, initialActiveUrl, primaryUrl, tailscaleUrl, onChange
           if (verified.buster !== scope.buster) return restartSession();
           void queryClient.cancelQueries();
           selectTacetClient(next);
+          // Failover remounts the SSE hook, bypassing its reconnect callback.
+          resetHome(queryClient);
           setActiveUrl(nextUrl);
-          void queryClient.invalidateQueries();
+          void queryClient.invalidateQueries({ predicate: q => !isDailyHomeQuery(q) });
         }).catch(() => {
           if (controllerRef.current === controller) restartSession();
         });
@@ -110,7 +113,7 @@ function TacetRoot({ scope, initialActiveUrl, primaryUrl, tailscaleUrl, onChange
     void verifyServerScope(current).then(verified => {
       if (tacetClient !== current) return;
       if (verified.buster !== scope.buster) return restartSession();
-      void queryClient.invalidateQueries();
+      void queryClient.invalidateQueries({ predicate: q => !isDailyHomeQuery(q) });
     }).catch(() => {
       if (tacetClient === current) restartSession();
     });

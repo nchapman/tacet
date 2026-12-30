@@ -197,9 +197,16 @@ export interface HeavyRotationAlbum extends Album {
   lastPlayed?: string;
 }
 
+/** Server-local edition. Absent on older v2 servers. */
+export interface HomeEdition {
+  homeScope?: string;
+  homeDate?: string;
+  homeExpiresAt?: string;
+}
+
 /** GET /api/v2/daily-picks — one daily-rotating personalized album row. */
-export interface DailyPicksResponse {
-  /** UTC date (YYYY-MM-DD) the picks were generated for. */
+export interface DailyPicksResponse extends HomeEdition {
+  /** Server-local date (YYYY-MM-DD) the picks were generated for. */
   date: string;
   items: Album[];
   signals: string[];
@@ -218,14 +225,14 @@ export interface MixSummary {
 }
 
 /** GET /api/v2/mixes — the day's mix shelf. */
-export interface MixesResponse {
+export interface MixesResponse extends HomeEdition {
   date: string;
   mixes: MixSummary[];
 }
 
 /** GET /api/v2/releases/for-you and /api/v2/releases/popular — Qobuz release feeds
  *  filtered through the user's taste. */
-export interface RecentReleasesResponse {
+export interface RecentReleasesResponse extends HomeEdition {
   items: Album[];
   /** RFC 3339 timestamp of the last rebuild; empty until the first build. */
   updatedAt: string;

@@ -20,6 +20,7 @@ import type {
   TransportAction,
   ZoneSnapshot,
 } from "../api/types";
+import { refreshHome, resetHome } from "../lib/home";
 import { playlistConflict, queryKeys } from "../lib/query";
 import { canonicalServerKey } from "../lib/serverConnection";
 
@@ -110,7 +111,14 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     libraryWatchEnabled: true,
     libraryScanIntervalMin: 60,
   });
-  const [qobuzStatus, setQobuzStatus] = useState<QobuzStatus | null>(null);
+  const [qobuzStatus, updateQobuzStatus] = useState<QobuzStatus | null>(null);
+  const accountRef = useRef<string | null>(null);
+  const setQobuzStatus = useCallback((status: QobuzStatus) => {
+    const account = JSON.stringify([status.configured, status.authenticated, status.cacheEpoch, status.authGen]);
+    if (accountRef.current !== null && accountRef.current !== account) resetHome(queryClient);
+    accountRef.current = account;
+    updateQobuzStatus(status);
+  }, [queryClient]);
   const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>("connecting");
   const [error, setError] = useState<string>("");
@@ -216,21 +224,17 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     const applyRecommendationsStatus = (st: RecommendStatus) => {
       queryClient.setQueryData(queryKeys.recommendations.status, st);
       const hasProfile = (st.tasteProfile?.clusters.length ?? 0) > 0;
-      const key = `${st.loaded}:${st.modelVersion ?? ""}:${hasProfile}`;
+      const key = JSON.stringify([st.enabled, st.variant, st.loaded, st.modelVersion, hasProfile]);
       const previous = recEngineKeyRef.current;
       if (previous === key) return;
       recEngineKeyRef.current = key;
 
       // Home can fetch a cold shelf before SSE delivers its first ready snapshot.
-      if (previous !== null || st.loaded || hasProfile) {
-        for (const queryKey of [["daily-picks"], ["releases"], queryKeys.mixes.list()]) {
-          // Invalidation alone joins a pending first fetch; don't let a pre-ready
-          // empty result land afterward and stay fresh for hours.
-          void queryClient.cancelQueries({ queryKey, fetchStatus: "fetching" })
-            .then(() => queryClient.invalidateQueries({ queryKey }));
-        }
-      }
-      if (previous !== null) {
+      if (previous === null) {
+        if (!st.enabled) resetHome(queryClient);
+        else if (st.loaded || hasProfile) refreshHome(queryClient);
+      } else {
+        resetHome(queryClient);
         void queryClient.invalidateQueries({ queryKey: queryKeys.discover.all });
         void queryClient.invalidateQueries({
           queryKey: queryKeys.recommendations.all,
@@ -247,14 +251,21 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     };
     const refreshRadioLibrary = () => refreshFeed(queryKeys.radio.library);
     const refreshHistory = () => refreshFeed(["library", "history"]);
+    let reconnecting = false;
     const unsubscribe = tacetClient.subscribeEvents({
       onOpen: () => {
+        if (reconnecting) resetHome(queryClient);
+        reconnecting = false;
         setConnection("live");
         // The SSE snapshot carries zones/groups but not the host-only saved list.
         resyncAll();
       },
-      onError: () => setConnection("reconnecting"),
+      onError: () => {
+        reconnecting = true;
+        setConnection("reconnecting");
+      },
       onResync: () => {
+        resetHome(queryClient);
         void refreshHistory();
         resyncAll();
       },
@@ -354,6 +365,9 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onSettingsUpdated: (s) => setSettings(s),
       onQobuzStatus: (st) => setQobuzStatus(st),
       onRadioLibraryUpdated: refreshRadioLibrary,
+      onHomeUpdated: ev => {
+        if (Array.isArray(ev?.sections)) refreshHome(queryClient, ev.sections);
+      },
       onHistoryUpdated: refreshHistory,
       onLibraryUpdated: (st) => setLibraryStatus(st),
       onPlaylistsUpdated: (ev) => {
@@ -371,7 +385,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     });
 
     return unsubscribe;
-  }, [queryClient, replaceZones, syncClockOffset]);
+  }, [queryClient, replaceZones, setQobuzStatus, syncClockOffset]);
 
   const activeZone = useMemo<ZoneSnapshot | null>(
     () => resolveActiveZone(zones, selectedZoneId, defaultZoneId, ignoredZoneIds),

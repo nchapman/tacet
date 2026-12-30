@@ -49,6 +49,8 @@ function renderView(node: ReactNode, client = new QueryClient()) {
 
 function mount(view: "mix" | "album", { current, playing, queued = tracks, shuffle, remote }: PlaybackOptions = {}) {
   const client = new QueryClient();
+  client.setQueryDefaults(queryKeys.home(null), { staleTime: Infinity });
+  client.setQueryData(queryKeys.home(null), { sections: [] });
   client.setQueryData(queryKeys.mixes.detail(mix.id), mix);
   vi.spyOn(tacetClient, "getSimilarAlbums").mockResolvedValue({ items: [] });
   const activeZone: CollectionZone = {

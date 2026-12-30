@@ -1,97 +1,122 @@
-//! Generic background warm-up runner.
-//!
-//! A *warm task* pre-builds data that user-facing requests would otherwise
-//! compute cold — the home shelves are the first example, but the registry is
-//! data-agnostic (catalog feeds, artwork, recommendation bundles, …). Each
-//! registered task gets two kinds of triggers:
-//!
-//! - **Startup**: once its ready gate passes (bounded by `ready_wait`), warm
-//!   once so the first user request hits warm data.
-//! - **Schedule**: [`Schedule::DailyLocalMidnight`] re-warms at each local
-//!   midnight (in recomputed chunks, so clock jumps self-correct);
-//!   [`Schedule::Every`] re-warms on a fixed interval; [`Schedule::Startup`]
-//!   runs once and stops.
-//!
-//! The ready gate *delays* warming, it does not veto it: after `ready_wait`
-//! elapses the task warms anyway, so warm functions must be safe — and
-//! ideally idempotent — to run when their dependencies are not ready. Tasks
-//! run concurrently, one subtask each; register everything before [`spawn`].
-//! The runner stops when its shutdown token fires, and a panicking warm pass
-//! is contained and logged so one failure cannot silently end a task's
-//! schedule — the next trigger retries it.
+//! Small in-process scheduler. Each registered job has one owner, one pending
+//! wake and a completion signal shared by any number of short-lived waiters.
+//! The service, not the job record, decides if work is actually necessary.
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{DateTime, Local, NaiveDate, Utc};
+use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-/// Owned, spawnable future returned by a [`WarmTask`]'s warm function.
-pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+use crate::cache::{Namespaced, Ttl};
 
-/// When a task re-runs after its startup warm.
+pub type BoxFuture<'a, T = ()> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
-    /// Warm once at startup, then stop.
     Startup,
-    /// Re-warm at each local midnight — the boundary the home shelves rotate on.
     DailyLocalMidnight,
-    /// Re-warm on a fixed interval.
     Every(Duration),
 }
 
-/// Default bound on waiting for a task's ready gate before warming anyway.
-const DEFAULT_READY_WAIT: Duration = Duration::from_secs(10 * 60);
-/// Poll interval while a ready gate is false.
-const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Cap on one sleep segment so system-clock adjustments (NTP, DST) correct
-/// themselves within the hour instead of drifting until the next trigger.
-const SLEEP_CHUNK: Duration = Duration::from_secs(3600);
-/// Floor on [`Schedule::Every`] intervals: a zero or tiny interval would
-/// busy-loop the runner, so clamp it to something sane.
-const MIN_EVERY_INTERVAL: Duration = Duration::from_millis(100);
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Published,
+    Unchanged,
+    NotReady,
+    Failed,
+    Cancelled,
+}
 
-/// One warmable data set: a name for logs, when it re-runs, the gate that
-/// says its dependencies are available, and the warm pass itself.
-#[derive(Clone)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Run {
+    last_attempt: Option<DateTime<Utc>>,
+    last_success: Option<DateTime<Utc>>,
+    outcome: Option<Outcome>,
+    duration_ms: u64,
+    failures: u32,
+    retry_at: Option<DateTime<Utc>>,
+    items: Option<usize>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Record {
+    scope: String,
+    run: Run,
+}
+
 pub struct WarmTask {
     name: &'static str,
     schedule: Schedule,
-    ready: Arc<dyn Fn() -> bool + Send + Sync>,
-    warm: Arc<dyn Fn() -> BoxFuture<'static> + Send + Sync>,
-    ready_wait: Duration,
+    /// None means wait for a dependency wake. A new scope clears old backoff.
+    scope: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    work: Box<dyn Fn() -> BoxFuture<'static, (Outcome, usize)> + Send + Sync>,
+    wake: Notify,
+    done: watch::Sender<()>,
+    superseded: watch::Sender<()>,
+    blocked: std::sync::atomic::AtomicBool,
+    record: Mutex<Record>,
+    store: Option<Namespaced>,
+    running: std::sync::atomic::AtomicBool,
 }
 
 impl WarmTask {
     pub fn new(
         name: &'static str,
         schedule: Schedule,
-        ready: impl Fn() -> bool + Send + Sync + 'static,
-        warm: impl Fn() -> BoxFuture<'static> + Send + Sync + 'static,
+        scope: impl Fn() -> Option<String> + Send + Sync + 'static,
+        work: impl Fn() -> BoxFuture<'static, (Outcome, usize)> + Send + Sync + 'static,
     ) -> Self {
         Self {
             name,
             schedule,
-            ready: Arc::new(ready),
-            warm: Arc::new(warm),
-            ready_wait: DEFAULT_READY_WAIT,
+            scope: Box::new(scope),
+            work: Box::new(work),
+            wake: Notify::new(),
+            done: watch::Sender::new(()),
+            superseded: watch::Sender::new(()),
+            blocked: false.into(),
+            record: Mutex::default(),
+            store: None,
+            running: false.into(),
         }
     }
 
-    /// Bound on waiting for the ready gate before warming anyway.
-    pub fn ready_wait(mut self, d: Duration) -> Self {
-        self.ready_wait = d;
+    pub fn with_store(mut self, store: Option<Namespaced>) -> Self {
+        if let Some(saved) = store
+            .as_ref()
+            .and_then(|kv| kv.get_json(self.name).ok().flatten())
+        {
+            self.record = Mutex::new(saved);
+        }
+        self.store = store;
         self
+    }
+
+    fn save(&self, record: &Record) {
+        if let Some(store) = &self.store
+            && let Err(err) = store.set_json(
+                self.name,
+                record,
+                Ttl::After(Duration::from_secs(2 * 86400)),
+            )
+        {
+            tracing::warn!(job = self.name, error = %err, "could not persist job state");
+        }
     }
 }
 
-/// The tasks [`spawn`] runs. Register before spawning; the runner snapshots
-/// the set when it starts.
 #[derive(Default)]
 pub struct WarmRegistry {
-    tasks: Mutex<Vec<WarmTask>>,
+    tasks: Mutex<Vec<Arc<WarmTask>>>,
 }
 
 impl WarmRegistry {
@@ -100,155 +125,233 @@ impl WarmRegistry {
     }
 
     pub fn add(&self, task: WarmTask) {
-        self.tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(task);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !tasks.iter().any(|t| t.name == task.name),
+            "duplicate job {}",
+            task.name
+        );
+        tasks.push(Arc::new(task));
     }
 
-    /// Names of the registered tasks, in registration order.
+    fn tasks(&self) -> Vec<Arc<WarmTask>> {
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn task_names(&self) -> Vec<&'static str> {
-        self.tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.tasks().iter().map(|t| t.name).collect()
+    }
+
+    pub fn wake_all(&self) {
+        for task in self.tasks() {
+            task.wake.notify_one();
+        }
+    }
+
+    /// Unlike a cache miss, an account or model change retires in-flight work.
+    pub fn invalidate(&self) {
+        for task in self.tasks() {
+            task.superseded.send_replace(());
+            task.wake.notify_one();
+        }
+    }
+
+    /// Subscribe before signalling so a fast pass can't race the waiter.
+    pub async fn request(&self, name: &str) {
+        if let Some(task) = self.tasks().into_iter().find(|t| t.name == name) {
+            let mut done = task.done.subscribe();
+            task.wake.notify_one();
+            let _ = tokio::time::timeout(Duration::from_millis(250), done.changed()).await;
+        }
+    }
+
+    pub fn diagnostics(&self) -> serde_json::Value {
+        let jobs: Vec<_> = self
+            .tasks()
             .iter()
-            .map(|t| t.name)
-            .collect()
+            .map(|task| {
+                let record = task.record.lock().unwrap_or_else(|e| e.into_inner());
+                let mut job = serde_json::json!(record.run);
+                job["id"] = task.name.into();
+                job["blocked"] = task
+                    .blocked
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .into();
+                job["running"] = task
+                    .running
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .into();
+                if task.schedule == Schedule::DailyLocalMidnight {
+                    job["nextDue"] = next_midnight(Local::now()).to_rfc3339().into();
+                }
+                job
+            })
+            .collect();
+        serde_json::json!({"jobs":jobs})
     }
 }
 
-/// Spawn the runner: each registered task gets a subtask that warms at
-/// startup (after its ready gate, bounded) and then follows its schedule.
-/// Subtasks stop when `shutdown` fires.
+/// Register the fixed set before spawning. Dropping the JoinSet aborts its children.
 pub fn spawn(
     registry: Arc<WarmRegistry>,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let tasks: Vec<WarmTask> = registry
-        .tasks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let tasks = registry.tasks();
     tokio::spawn(async move {
-        let mut running = Vec::with_capacity(tasks.len());
+        let mut running = tokio::task::JoinSet::new();
         for task in tasks {
-            running.push(tokio::spawn(run_task(task, shutdown.clone())));
+            running.spawn(run_task(task, shutdown.clone()));
         }
-        for handle in running {
-            if let Err(err) = handle.await {
-                tracing::error!(error = %err, "warm-up subtask ended abnormally");
+        while let Some(result) = running.join_next().await {
+            if let Err(err) = result {
+                tracing::error!(error = %err, "job runner stopped unexpectedly");
             }
         }
     })
 }
 
-/// One task's lifecycle: startup pass, then its schedule loop until shutdown.
-async fn run_task(task: WarmTask, shutdown: CancellationToken) {
-    wait_for_ready(&task, &shutdown).await;
-    if shutdown.is_cancelled() {
-        return;
+async fn run_task(task: Arc<WarmTask>, shutdown: CancellationToken) {
+    while !shutdown.is_cancelled() {
+        let day = Local::now().date_naive();
+        // Observe changes even while the gate is sampling its dependencies.
+        let invalidation = task.superseded.subscribe();
+        let scope = (task.scope)();
+        let blocked = scope.is_none();
+        task.blocked
+            .store(blocked, std::sync::atomic::Ordering::Release);
+        let retry = match scope {
+            Some(scope) => run_pass(&task, &shutdown, scope, invalidation.clone()).await,
+            None => None,
+        };
+        task.done.send_replace(());
+        if !blocked
+            && task.schedule == Schedule::Startup
+            && retry.is_none()
+            && !invalidation.has_changed().unwrap_or(false)
+        {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = task.wake.notified() => {},
+            _ = async { if let Some(delay) = retry { tokio::time::sleep(delay).await } }, if retry.is_some() => {},
+            _ = scheduled_wake(task.schedule, day) => {},
+        }
     }
-    run_pass(&task).await;
+}
 
-    match task.schedule {
-        Schedule::Startup => {}
-        Schedule::DailyLocalMidnight => loop {
-            if !sleep_until_next_midnight(&shutdown).await {
-                return;
-            }
-            wait_for_ready(&task, &shutdown).await;
-            if shutdown.is_cancelled() {
-                return;
-            }
-            run_pass(&task).await;
-        },
-        Schedule::Every(d) => {
-            let d = d.max(MIN_EVERY_INTERVAL);
+async fn scheduled_wake(schedule: Schedule, day: NaiveDate) {
+    match schedule {
+        Schedule::Startup => std::future::pending().await,
+        Schedule::Every(d) => tokio::time::sleep(d.max(Duration::from_millis(100))).await,
+        Schedule::DailyLocalMidnight => {
+            // Compare the actual date to the one we reconciled, not the
+            // distance to a moving "next midnight" after each timer fires.
             loop {
-                if !sleep_or_cancel(d, &shutdown).await {
+                let now = Local::now();
+                if now.date_naive() != day {
                     return;
                 }
-                wait_for_ready(&task, &shutdown).await;
-                if shutdown.is_cancelled() {
-                    return;
-                }
-                run_pass(&task).await;
+                let remaining = (next_midnight(now) - now)
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1));
+                tokio::time::sleep(remaining.min(Duration::from_secs(60))).await;
             }
         }
     }
 }
 
-/// Run one warm pass in its own task so a panic degrades to a logged failure
-/// instead of killing this task's schedule loop; the next trigger retries.
-async fn run_pass(task: &WarmTask) {
-    let started = std::time::Instant::now();
-    let pass = tokio::spawn((task.warm)());
-    match pass.await {
-        Ok(()) => tracing::debug!(
-            task = task.name,
-            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "warm-up pass complete"
-        ),
-        Err(err) => tracing::error!(
-            task = task.name,
-            error = %err,
-            "warm-up pass panicked; retrying on the next trigger"
-        ),
-    }
-}
-
-/// Sleep for `d` unless `shutdown` fires first; `false` means cancelled.
-async fn sleep_or_cancel(d: Duration, shutdown: &CancellationToken) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(d) => true,
-        _ = shutdown.cancelled() => false,
-    }
-}
-
-/// Wait until the task's ready gate passes, at most `ready_wait`; warming
-/// proceeds regardless once the bound elapses.
-async fn wait_for_ready(task: &WarmTask, shutdown: &CancellationToken) {
-    let deadline = tokio::time::Instant::now() + task.ready_wait;
-    while !(task.ready)() {
-        if shutdown.is_cancelled() {
-            return;
+async fn run_pass(
+    task: &WarmTask,
+    shutdown: &CancellationToken,
+    scope: String,
+    mut invalidation: watch::Receiver<()>,
+) -> Option<Duration> {
+    let started = Utc::now();
+    {
+        let mut record = task.record.lock().unwrap_or_else(|e| e.into_inner());
+        if record.scope != scope {
+            *record = Record {
+                scope,
+                ..Default::default()
+            };
         }
-        if tokio::time::Instant::now() >= deadline {
-            tracing::info!(
-                task = task.name,
-                "warm-up: dependencies not ready after waiting; warming anyway"
-            );
-            return;
-        }
-        if !sleep_or_cancel(READY_POLL_INTERVAL, shutdown).await {
-            return;
+        if let Some(at) = record.run.retry_at
+            && let Ok(delay) = (at - started).to_std()
+            && !delay.is_zero()
+            && delay <= Duration::from_secs(1800)
+        {
+            return Some(delay);
         }
     }
+    task.running
+        .store(true, std::sync::atomic::Ordering::Release);
+    let timer = std::time::Instant::now();
+    // Drop the actual future on timeout, not a JoinHandle that detaches it.
+    let work = AssertUnwindSafe(async { (task.work)().await }).catch_unwind();
+    let (outcome, items) = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => (Outcome::Cancelled, 0),
+        _ = invalidation.changed() => (Outcome::Cancelled, 0),
+        result = tokio::time::timeout(Duration::from_secs(60), work) => match result {
+            Ok(Ok(r)) => r,
+            _ => {
+                tracing::warn!(job = task.name, "job timed out or panicked");
+                (Outcome::Failed, 0)
+            }
+        }
+    };
+    task.running
+        .store(false, std::sync::atomic::Ordering::Release);
+    let mut record = task.record.lock().unwrap_or_else(|e| e.into_inner());
+    let run = &mut record.run;
+    let now = Utc::now();
+    run.last_attempt = Some(started);
+    run.duration_ms = timer.elapsed().as_millis() as u64;
+    run.outcome = Some(outcome);
+    task.blocked.store(
+        outcome == Outcome::NotReady,
+        std::sync::atomic::Ordering::Release,
+    );
+    let retry = if outcome == Outcome::Failed {
+        let secs = (60u64 << run.failures.min(5)).min(1800);
+        run.failures = run.failures.saturating_add(1);
+        Some(Duration::from_secs(
+            secs - rand::random_range(0..=secs / 10),
+        ))
+    } else {
+        if matches!(outcome, Outcome::Published | Outcome::Unchanged) {
+            run.last_success = Some(now);
+            run.items = Some(items);
+            run.failures = 0;
+        }
+        None
+    };
+    run.retry_at = retry.map(|d| now + d);
+    task.save(&record);
+    retry
 }
 
-/// Sleep until the next local midnight, recomputing in chunks so clock jumps
-/// self-correct. `false` means `shutdown` fired first.
-async fn sleep_until_next_midnight(shutdown: &CancellationToken) -> bool {
-    loop {
-        let remaining = secs_until_next_local_midnight(Local::now());
-        if remaining == 0 {
-            return true;
-        }
-        let chunk = Duration::from_secs(remaining.min(SLEEP_CHUNK.as_secs()));
-        if !sleep_or_cancel(chunk, shutdown).await {
-            return false;
-        }
-    }
-}
-
-/// Seconds from `now` until the next local midnight, resolved with
-/// `.earliest()` so a DST-ambiguous or non-existent midnight still resolves.
-pub fn secs_until_next_local_midnight(now: chrono::DateTime<Local>) -> u64 {
-    let next = (now.date_naive() + chrono::Duration::days(1))
+/// First representable local time of the next date. Some timezones skip
+/// midnight (or even a whole date); ambiguous midnight rotates only once.
+pub fn next_midnight(now: DateTime<Local>) -> DateTime<Local> {
+    let next = now
+        .date_naive()
+        .succ_opt()
+        .unwrap()
         .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).earliest())
-        .unwrap_or_else(|| now + chrono::Duration::days(1));
-    (next - now).num_seconds().max(0) as u64
+        .unwrap();
+    (0..=1440)
+        .find_map(|m| {
+            (next + chrono::Duration::minutes(m))
+                .and_local_timezone(Local)
+                .earliest()
+        })
+        .unwrap_or_else(|| now + chrono::Duration::days(1))
+}
+
+pub fn secs_until_next_local_midnight(now: DateTime<Local>) -> u64 {
+    (next_midnight(now) - now).num_seconds().max(1) as u64
 }
 
 #[cfg(test)]
@@ -263,11 +366,12 @@ mod tests {
         WarmTask::new(
             name,
             schedule,
-            || true,
-            move || -> BoxFuture<'static> {
+            || Some(String::new()),
+            move || {
                 let c = Arc::clone(&c);
                 Box::pin(async move {
                     c.fetch_add(1, Ordering::SeqCst);
+                    (Outcome::Published, 1)
                 })
             },
         )
@@ -283,6 +387,31 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         pred()
+    }
+
+    #[tokio::test]
+    async fn invalidation_during_scope_capture_skips_superseded_work() {
+        let registry = Arc::new(WarmRegistry::new());
+        let weak = Arc::downgrade(&registry);
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut task = counting_task("switch", Schedule::Startup, &count);
+        let first = AtomicBool::new(true);
+        task.scope = Box::new(move || {
+            if first.swap(false, Ordering::SeqCst) {
+                weak.upgrade().unwrap().invalidate();
+                Some("old".into())
+            } else {
+                Some("new".into())
+            }
+        });
+        registry.add(task);
+        let runner = spawn(registry.clone(), CancellationToken::new());
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(registry.tasks()[0].record.lock().unwrap().scope, "new");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -312,70 +441,86 @@ mod tests {
         runner.abort();
     }
 
-    #[tokio::test]
-    async fn ready_gate_delays_the_warm_until_dependencies_are_ready() {
+    #[tokio::test(start_paused = true)]
+    async fn closed_gate_waits_for_a_wake_even_after_ten_minutes() {
         let registry = Arc::new(WarmRegistry::new());
         let ready = Arc::new(AtomicBool::new(false));
         let count = Arc::new(AtomicUsize::new(0));
-        let gate = {
-            let r = Arc::clone(&ready);
-            move || r.load(Ordering::SeqCst)
-        };
-        let warm = {
-            let c = Arc::clone(&count);
-            move || -> BoxFuture<'static> {
-                let c = Arc::clone(&c);
-                Box::pin(async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                })
-            }
-        };
-        registry.add(
-            WarmTask::new("gated", Schedule::Startup, gate, warm)
-                .ready_wait(Duration::from_secs(30)),
-        );
-
+        let mut task = counting_task("gated", Schedule::DailyLocalMidnight, &count);
+        let gate = ready.clone();
+        task.scope = Box::new(move || gate.load(Ordering::SeqCst).then(String::new));
+        registry.add(task);
         let shutdown = CancellationToken::new();
-        let runner = spawn(Arc::clone(&registry), shutdown.clone());
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(
-            count.load(Ordering::SeqCst),
-            0,
-            "a closed gate must hold the warm pass"
-        );
-
+        let runner = spawn(registry.clone(), shutdown.clone());
+        registry.request("gated").await;
+        tokio::time::advance(Duration::from_secs(601)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
         ready.store(true, Ordering::SeqCst);
-        assert!(
-            wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) > 0).await,
-            "opening the gate must release the warm pass"
-        );
-        runner.abort();
+        registry.request("gated").await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
+        runner.await.unwrap();
     }
 
     #[tokio::test]
-    async fn expired_ready_wait_warms_anyway() {
-        let registry = Arc::new(WarmRegistry::new());
-        let count = Arc::new(AtomicUsize::new(0));
-        registry.add(
-            WarmTask::new("ungated", Schedule::Startup, || false, {
-                let c = Arc::clone(&count);
-                move || -> BoxFuture<'static> {
-                    let c = Arc::clone(&c);
-                    Box::pin(async move {
-                        c.fetch_add(1, Ordering::SeqCst);
-                    })
-                }
-            })
-            .ready_wait(Duration::from_millis(40)),
-        );
+    async fn missed_midnight_wakes_immediately_instead_of_waiting_another_day() {
+        let yesterday = Local::now().date_naive().pred_opt().unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            scheduled_wake(Schedule::DailyLocalMidnight, yesterday),
+        )
+        .await
+        .unwrap();
+    }
 
+    #[tokio::test]
+    async fn a_restart_and_repeated_misses_honor_backoff_but_not_across_scopes() {
+        let store = crate::cache::Cache::open("", Default::default())
+            .unwrap()
+            .namespace("jobs");
         let shutdown = CancellationToken::new();
-        let runner = spawn(Arc::clone(&registry), shutdown.clone());
+        let failed = WarmTask::new(
+            "job",
+            Schedule::DailyLocalMidnight,
+            || Some(String::new()),
+            || Box::pin(async { (Outcome::Failed, 0) }),
+        )
+        .with_store(Some(store.clone()));
         assert!(
-            wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) > 0).await,
-            "an expired ready_wait must still run the pass"
+            run_pass(
+                &failed,
+                &shutdown,
+                "first".into(),
+                failed.superseded.subscribe()
+            )
+            .await
+            .is_some()
         );
-        runner.abort();
+        let count = Arc::new(AtomicUsize::new(0));
+        let restored =
+            counting_task("job", Schedule::DailyLocalMidnight, &count).with_store(Some(store));
+        assert!(
+            run_pass(
+                &restored,
+                &shutdown,
+                "first".into(),
+                restored.superseded.subscribe()
+            )
+            .await
+            .is_some()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(
+            run_pass(
+                &restored,
+                &shutdown,
+                "second".into(),
+                restored.superseded.subscribe()
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -399,31 +544,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_pass_does_not_kill_the_schedule() {
-        let registry = Arc::new(WarmRegistry::new());
         let count = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&count);
-        registry.add(WarmTask::new(
+        let c = count.clone();
+        let task = WarmTask::new(
             "flaky",
-            Schedule::Every(Duration::from_millis(50)),
-            || true,
-            move || -> BoxFuture<'static> {
-                let c = Arc::clone(&c);
+            Schedule::DailyLocalMidnight,
+            || Some(String::new()),
+            move || {
+                let c = c.clone();
                 Box::pin(async move {
-                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 1 {
+                    if c.fetch_add(1, Ordering::SeqCst) == 0 {
                         panic!("boom");
                     }
+                    (Outcome::Published, 1)
                 })
             },
-        ));
-
-        let shutdown = CancellationToken::new();
-        let runner = spawn(Arc::clone(&registry), shutdown.clone());
-        assert!(
-            wait_until(Duration::from_secs(2), || count.load(Ordering::SeqCst) >= 2).await,
-            "a panicking pass must be contained so the schedule keeps running"
         );
-        runner.abort();
+        let shutdown = CancellationToken::new();
+        assert!(
+            run_pass(&task, &shutdown, "day1".into(), task.superseded.subscribe())
+                .await
+                .is_some()
+        );
+        assert!(
+            run_pass(&task, &shutdown, "day2".into(), task.superseded.subscribe())
+                .await
+                .is_none()
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -485,6 +633,13 @@ mod tests {
         assert_eq!(secs_until_next_local_midnight(at(20, 0, 0)), 4 * 3600);
         assert_eq!(secs_until_next_local_midnight(at(23, 59, 59)), 1);
         assert_eq!(secs_until_next_local_midnight(at(0, 0, 0)), 24 * 3600);
+    }
+
+    #[test]
+    fn a_fractional_second_before_midnight_is_not_a_rotation() {
+        let midnight = Local.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap();
+        let before = midnight - chrono::Duration::milliseconds(25);
+        assert_eq!(secs_until_next_local_midnight(before), 1);
     }
 
     #[test]

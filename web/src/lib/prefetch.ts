@@ -216,26 +216,26 @@ export function useArtistHoverPrefetch(name?: string | null, qobuzArtistId?: num
 
 /** Shared options for mix detail loading so cards, pages, and hover prefetches
  * all hit the same cache key and fetch path. */
-export function mixDetailQueryOptions(mixId: string) {
+export function mixDetailQueryOptions(mixId: string, scope: string | null) {
   return {
-    queryKey: queryKeys.mixes.detail(mixId),
+    queryKey: queryKeys.mixes.detail(mixId, scope),
     queryFn: ({ signal }: { signal: AbortSignal }) => tacetClient.getMix(mixId, { signal }),
   };
 }
 
-export function prefetchMix(mixId: string): void {
+export function prefetchMix(mixId: string, scope: string | null): void {
   if (isSaveDataEnabled()) return;
   const trimmed = mixId.trim();
   if (!trimmed) return;
-  void queryClient.prefetchQuery(mixDetailQueryOptions(trimmed));
+  void queryClient.prefetchQuery(mixDetailQueryOptions(trimmed, scope));
 }
 
-export function useMixHoverPrefetch(mixId?: string | null): HoverIntentHandlers {
+export function useMixHoverPrefetch(mixId: string, scope: string | null): HoverIntentHandlers {
   const trimmed = mixId?.trim() ?? "";
   const handlers = useMemo(() => {
     if (!trimmed) return NOOP_HANDLERS;
-    return createHoverIntent(() => prefetchMix(trimmed));
-  }, [trimmed]);
+    return createHoverIntent(() => prefetchMix(trimmed, scope));
+  }, [trimmed, scope]);
 
   useEffect(() => () => handlers.onMouseLeave(), [handlers]);
 

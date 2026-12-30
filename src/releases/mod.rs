@@ -2,7 +2,7 @@
 //! narrowed through the user's taste.
 //!
 //! Both feeds are editorial or chart-driven and broad; this module turns them into
-//! personal rows by scoring every candidate against the cached [`TasteProfile`]
+//! personal rows by scoring every candidate against the cached [`tacet_rec::TasteProfile`]
 //! (album embedding first, artist embedding as fallback, z-scored against the catalog
 //! background — the same machinery as Discover reranking) and keeping only the
 //! releases whose affinity is clearly above the user's baseline. New releases are
@@ -10,35 +10,33 @@
 //! theirs, the relevance filter is ours. Nothing weak is shown: an
 //! empty shelf hides the home row rather than diluting it with generic lists.
 //!
-//! Results are cached in memory per feed / library generation / engine / Qobuz state
-//! and rebuilt at most every [`RELEASES_CACHE_TTL`]; failed or timed-out rebuilds
-//! back off for [`RETRY_BACKOFF`] before the next attempt. The underlying feed pages
-//! ride Qobuz's own request cache, so repeat calls are cheap.
+//! The scheduler owns retries and deadlines. A completed daily ranking, including
+//! a healthy empty selection, survives provider expiry and library changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde::Serialize;
+use chrono::{DateTime, Local, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use crate::cache::{Namespaced, Ttl};
 use crate::library::Album;
 use crate::qobuz::Client as QobuzClient;
 use crate::recommend::RecommendService;
-use crate::recommend::profile::score_albums_by_profile;
+use crate::recommend::profile::{ReleaseProfile, score_albums_for_query};
 
-/// How long a filtered feed stays fresh before the next request rebuilds it.
-const RELEASES_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
 /// Feed pages fetched per rebuild (Qobuz caps a page at 100).
 const FEED_PAGES: usize = 3;
-const FEED_PAGE_SIZE: i32 = 100;
 /// Minimum personalized z-score for a release to survive the filter. Z-scores are
 /// standardized against the library background; ~1 is "clearly above average
 /// affinity" and the observed top-of-feed scores run 3-6, so a bar of 3 keeps only
 /// releases that are strong matches for the user's taste clusters.
 const MIN_PERSONAL_Z: f32 = 3.0;
 /// Which Qobuz feed a filtered shelf is built from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Feed {
     /// Qobuz "new releases" — this week's arrivals, ordered newest-first.
     NewReleases,
@@ -56,15 +54,6 @@ impl Feed {
         }
     }
 }
-
-/// Hard cap on cached shelves so client-supplied limits and old library generations
-/// cannot grow the map without bound.
-const MAX_CACHE_ENTRIES: usize = 16;
-/// Per-request bound on the whole fetch+score pipeline (several Qobuz calls).
-const BUILDER_TIMEOUT: Duration = Duration::from_secs(12);
-/// After a failed or timed-out rebuild, wait this long before retrying so repeated
-/// requests during a Qobuz outage don't each launch a full fetch+score pipeline.
-const RETRY_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
 /// Default and maximum row counts for the home shelf.
 pub const RELEASES_DEFAULT_LIMIT: i32 = 10;
@@ -126,270 +115,347 @@ fn score_snapshot(scores: &[f32], top: usize) -> Vec<f32> {
     finite
 }
 
-/// What a cache entry was built from; a mismatch forces a rebuild.
-#[derive(Debug, PartialEq, Eq, Hash, Clone)]
-struct CacheKey {
+/// Only durable scope participates in disk identity. The process counters fence
+/// in-flight operations and RAM hits but start over on a warm restart.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct Scope {
     feed: Feed,
-    generation: u64,
-    model_version: Option<String>,
+    epoch: String,
+    variant: String,
+    model: String,
+}
+
+impl Scope {
+    fn key(&self) -> String {
+        format!(
+            "releases:v1:{}:{}:{}:{}",
+            self.feed.slug(),
+            self.epoch,
+            self.variant,
+            self.model
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Session {
+    scope: Scope,
+    date: NaiveDate,
     auth_gen: u64,
-    limit: usize,
+    operation: u64,
 }
 
-struct CachedReleases {
-    built_at: Instant,
-    resp: Arc<RecentReleasesResponse>,
+#[derive(Serialize, Deserialize)]
+struct Edition {
+    scope: Scope,
+    date: NaiveDate,
+    generation: u64,
+    page_checks: Vec<DateTime<Utc>>,
+    built_at: DateTime<Utc>,
+    next_boundary: DateTime<Utc>,
+    revision: String,
+    items: Vec<Album>,
 }
 
-/// Fetches and filters Qobuz release feeds for the signed-in user.
+impl Edition {
+    fn revision(items: &[Album]) -> String {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(items).expect("serializable albums"),
+        ))
+    }
+
+    fn new(
+        session: &Session,
+        generation: u64,
+        page_checks: Vec<DateTime<Utc>>,
+        items: Vec<Album>,
+    ) -> Self {
+        let built_at = Utc::now();
+        let local = built_at.with_timezone(&Local);
+        let next_boundary = crate::warmup::next_midnight(local).with_timezone(&Utc);
+        Self {
+            scope: session.scope.clone(),
+            date: session.date,
+            generation,
+            page_checks,
+            built_at,
+            next_boundary,
+            revision: Self::revision(&items),
+            items,
+        }
+    }
+
+    fn valid(&self, session: &Session, now: DateTime<Utc>) -> bool {
+        self.scope == session.scope
+            && self.date == session.date
+            && self.date == now.with_timezone(&Local).date_naive()
+            && self.date == self.built_at.with_timezone(&Local).date_naive()
+            && self.built_at <= now
+            && self.next_boundary > self.built_at
+            && (1..=FEED_PAGES).contains(&self.page_checks.len())
+            && self.page_checks.iter().all(|t| *t <= self.built_at)
+            && self.items.len() <= RELEASES_MAX_LIMIT as usize
+            && self.revision == Self::revision(&self.items)
+    }
+
+    fn prefix(&self, limit: usize) -> Arc<RecentReleasesResponse> {
+        Arc::new(RecentReleasesResponse {
+            items: self.items.iter().take(limit).cloned().collect(),
+            updated_at: self.built_at.to_rfc3339(),
+        })
+    }
+}
+
+struct Editions {
+    ram: Mutex<HashMap<Feed, (Session, Arc<Edition>)>>,
+    persistent: Option<Namespaced>,
+}
+
+impl Editions {
+    async fn read(&self, session: &Session) -> Option<Arc<Edition>> {
+        let mut ram = self.ram.lock().await;
+        if let Some((owner, row)) = ram.get(&session.scope.feed)
+            && owner == session
+            && row.built_at <= Utc::now()
+        {
+            return Some(row.clone());
+        }
+        let ns = self.persistent.clone()?;
+        let key = session.scope.key();
+        // The blocking portion is read-only. A cancelled lookup cannot even
+        // hydrate RAM, much less start acquisition or publish a new result.
+        let row: Edition = tokio::task::spawn_blocking(move || ns.get_json(&key))
+            .await
+            .ok()?
+            .ok()??;
+        if !row.valid(session, Utc::now()) {
+            return None;
+        }
+        let row = Arc::new(row);
+        ram.insert(session.scope.feed, (session.clone(), row.clone()));
+        Some(row)
+    }
+
+    async fn publish(
+        &self,
+        session: &Session,
+        row: Arc<Edition>,
+        current: impl Fn() -> bool,
+    ) -> Option<Arc<Edition>> {
+        let mut ram = self.ram.lock().await;
+        if !row.valid(session, Utc::now()) || !current() {
+            return None;
+        }
+        if let Some(ns) = &self.persistent
+            && ns
+                .set_json(
+                    &session.scope.key(),
+                    row.as_ref(),
+                    Ttl::After(Duration::from_secs(36 * 3600)),
+                )
+                .is_err()
+        {
+            tracing::warn!(feed = ?session.scope.feed, "release shelf persistence degraded");
+        }
+        ram.insert(session.scope.feed, (session.clone(), row.clone()));
+        Some(row)
+    }
+}
+
+struct Candidates {
+    albums: Vec<Album>,
+    page_checks: Vec<DateTime<Utc>>,
+}
+
+async fn acquire(
+    qobuz: &QobuzClient,
+    feed: Feed,
+    current: impl Fn() -> bool,
+) -> Option<Candidates> {
+    let mut albums = Vec::new();
+    let mut seen = HashSet::new();
+    let mut page_checks = Vec::new();
+    let mut offset = 0;
+    let mut total = None;
+    for _ in 0..FEED_PAGES {
+        if !current() {
+            return None;
+        }
+        let page = qobuz.release_page(feed.slug(), offset, total).await.ok()?;
+        page_checks.push(Utc::now());
+        albums.extend(
+            page.items
+                .into_iter()
+                .filter(|a| !a.id.is_empty() && seen.insert(a.id.clone())),
+        );
+        let Some(next) = page.next_offset else { break };
+        offset = next;
+        total = page.total;
+    }
+    Some(Candidates {
+        albums,
+        page_checks,
+    })
+}
+
+/// One completed ranking per feed. Only acquisition is serialized across feeds;
+/// readers never wait on the provider or a profile rebuild.
 pub struct RecentReleasesService {
     recommend: Arc<RecommendService>,
     qobuz: Option<Arc<QobuzClient>>,
-    /// Filtered shelves keyed by the state they were built from; entries older
-    /// than the TTL are rebuilt on demand.
-    cache: Mutex<HashMap<CacheKey, CachedReleases>>,
-    pending: crate::singleflight::SingleFlight<
-        CacheKey,
-        Arc<RecentReleasesResponse>,
-        std::convert::Infallible,
-    >,
-    /// When the last rebuild attempt failed or timed out, per feed; backs off
-    /// retries so an outage isn't hammered by concurrent home loads.
-    failed_at: Mutex<HashMap<Feed, (u64, Instant)>>,
+    editions: Editions,
+    acquisition: Mutex<()>,
+    pending: crate::singleflight::SingleFlight<Session, Arc<Edition>, ()>,
 }
 
 impl RecentReleasesService {
     pub fn new(recommend: Arc<RecommendService>, qobuz: Option<Arc<QobuzClient>>) -> Self {
+        Self::with_cache(recommend, qobuz, None)
+    }
+
+    pub fn with_cache(
+        recommend: Arc<RecommendService>,
+        qobuz: Option<Arc<QobuzClient>>,
+        persistent: Option<Namespaced>,
+    ) -> Self {
         Self {
             recommend,
             qobuz,
-            cache: Mutex::new(HashMap::new()),
+            editions: Editions {
+                ram: Mutex::default(),
+                persistent,
+            },
+            acquisition: Default::default(),
             pending: Default::default(),
-            failed_at: Mutex::new(HashMap::new()),
         }
     }
 
-    /// New-releases shelf, newest first (see the module docs for the pipeline).
+    fn capture(&self, feed: Feed) -> Option<(Session, ReleaseProfile)> {
+        let status = self.qobuz.as_ref()?.status();
+        if !status.authenticated {
+            return None;
+        }
+        let input = self.recommend.release_profile()?;
+        let session = Session {
+            scope: Scope {
+                feed,
+                epoch: status.cache_epoch,
+                variant: input.variant.as_str().into(),
+                model: input.engine.model_version.clone(),
+            },
+            date: Local::now().date_naive(),
+            auth_gen: status.auth_gen,
+            operation: input.operation,
+        };
+        Some((session, input))
+    }
+
+    fn current(&self, session: &Session) -> bool {
+        self.capture(session.scope.feed)
+            .is_some_and(|(s, _)| s == *session)
+    }
+
+    pub(crate) async fn cached(
+        &self,
+        feed: Feed,
+        limit: usize,
+    ) -> Option<Arc<RecentReleasesResponse>> {
+        let (session, _) = self.capture(feed)?;
+        let row = tokio::time::timeout(Duration::from_millis(100), self.editions.read(&session))
+            .await
+            .ok()??;
+        let response = row.prefix(limit);
+        self.current(&session).then_some(response)
+    }
+
     pub async fn new_releases(&self, limit: usize) -> Arc<RecentReleasesResponse> {
         self.filtered(Feed::NewReleases, limit).await
     }
 
-    /// Popular picks shelf: the most-streamed chart filtered to strong taste
-    /// matches, keeping the chart's own order.
     pub async fn popular(&self, limit: usize) -> Arc<RecentReleasesResponse> {
         self.filtered(Feed::Popular, limit).await
     }
 
-    /// Filtered releases for `feed`, cached per `(feed, generation, model_version,
-    /// auth_gen, limit)` and TTL. Returns an empty row (UI hides the shelf)
-    /// when Qobuz is disconnected, the recommender bundle is still loading, or
-    /// nothing clears the relevance bar.
     async fn filtered(&self, feed: Feed, limit: usize) -> Arc<RecentReleasesResponse> {
-        let Some(qobuz) = &self.qobuz else {
-            return Arc::new(RecentReleasesResponse::empty());
+        let cold = || Arc::new(RecentReleasesResponse::empty());
+        let Some((session, input)) = self.capture(feed) else {
+            return cold();
         };
-        let auth_gen = qobuz.auth_gen();
-        if !qobuz.is_connected() {
-            return Arc::new(RecentReleasesResponse::empty());
-        }
-        let key = CacheKey {
-            feed,
-            generation: self.recommend.catalog.catalog_generation(),
-            model_version: self
-                .recommend
-                .engine()
-                .map(|engine| engine.model_version.clone()),
-            auth_gen,
-            limit,
-        };
-
-        let Ok(row) = self
+        // Inline leadership preserves scheduler prewarm admission and cancellation.
+        let result = self
             .pending
-            .work_inline(key.clone(), async {
-                Ok(self.filtered_for_session(key).await)
+            .work_inline(session.clone(), async {
+                if let Some(row) = self.editions.read(&session).await {
+                    return Ok(row);
+                }
+                self.build(&session, input).await.ok_or(())
             })
             .await;
-        if !qobuz.is_connected() || qobuz.auth_gen() != auth_gen {
-            return Arc::new(RecentReleasesResponse::empty());
+        let Ok(row) = result else { return cold() };
+        let response = row.prefix(limit);
+        if self.current(&session) {
+            response
+        } else {
+            cold()
         }
-        row
     }
 
-    async fn filtered_for_session(&self, key: CacheKey) -> Arc<RecentReleasesResponse> {
-        let feed = key.feed;
-        // Serve a fresh entry, or back off after a recent failed attempt.
-        let backoff = self.within_retry_backoff(feed, key.auth_gen).await;
-        if let Some(hit) = self.cache.lock().await.get(&key)
-            && (hit.built_at.elapsed() < RELEASES_CACHE_TTL || backoff)
+    async fn build(&self, session: &Session, input: ReleaseProfile) -> Option<Arc<Edition>> {
+        let feed = session.scope.feed;
+        let current = || {
+            self.recommend.catalog.catalog_generation() == input.generation
+                && self.capture(feed).is_some_and(|(s, p)| {
+                    s == *session
+                        && Arc::ptr_eq(&p.engine, &input.engine)
+                        && Arc::ptr_eq(&p.profile, &input.profile)
+                })
+        };
+        let qobuz = self.qobuz.as_ref()?;
+        let permit = self.acquisition.lock().await;
+        if !current() {
+            return None;
+        }
+        let query = input
+            .engine
+            .resolve_profile_query(&input.profile, &[])
+            .ok()??;
+        // The engine returns a zero-filled batch on a dimension mismatch.
+        // Reject it as an unusable query, not a confirmed empty shelf.
+        if query.query_vector.len() != input.engine.dim
+            || query.query_vector.iter().any(|v| !v.is_finite())
         {
-            return Arc::clone(&hit.resp);
+            return None;
         }
-        if !self.cache.lock().await.contains_key(&key) && backoff {
-            return Arc::new(RecentReleasesResponse::empty());
+        let Candidates {
+            albums,
+            page_checks,
+        } = acquire(qobuz, feed, current).await?;
+        drop(permit);
+        if !current() {
+            return None;
         }
-
-        if !self.session_active(&key) {
-            return Arc::new(RecentReleasesResponse::empty());
-        }
-        match tokio::time::timeout(BUILDER_TIMEOUT, self.build(feed, key.limit)).await {
-            Ok((resp, feed_reachable)) => self.record_success(resp, feed_reachable, &key).await,
-            Err(_) => {
-                tracing::warn!(
-                    ?feed,
-                    "release shelf build timed out; serving stale or empty"
-                );
-                self.record_failure(&key).await;
-                self.best_available(&key)
-                    .unwrap_or_else(|| Arc::new(RecentReleasesResponse::empty()))
-            }
-        }
-    }
-
-    /// Cache a successful rebuild. A genuine feed (Qobuz up, engine ready) that
-    /// yields nothing may mean a broken fetch or simply a week with nothing
-    /// above the bar: don't cache the emptiness for the full TTL — back off and
-    /// prefer any prior row.
-    async fn record_success(
-        &self,
-        resp: RecentReleasesResponse,
-        feed_reachable: bool,
-        key: &CacheKey,
-    ) -> Arc<RecentReleasesResponse> {
-        if resp.items.is_empty() && key.model_version.is_some() && !feed_reachable {
-            self.record_failure(key).await;
-            tracing::warn!(feed = ?key.feed, "release shelf build produced no items; backing off");
-            return self
-                .best_available(key)
-                .unwrap_or_else(|| Arc::new(RecentReleasesResponse::empty()));
-        }
-        let resp = Arc::new(resp);
-        let mut cache = self.cache.lock().await;
-        // A late completion must not evict the new account's rows or reset its backoff.
-        if !self.session_active(key) {
-            return Arc::new(RecentReleasesResponse::empty());
-        }
-        // Entries keyed to an older library generation can never match a future
-        // lookup again; drop them, then keep the map bounded by evicting the
-        // least-recently-built entries when limits churn the key space.
-        cache.retain(|k, _| k.generation == key.generation && k.auth_gen == key.auth_gen);
-        while cache.len() >= MAX_CACHE_ENTRIES {
-            match cache
-                .iter()
-                .min_by_key(|(_, v)| v.built_at)
-                .map(|(k, _)| k.clone())
-            {
-                Some(oldest) => {
-                    cache.remove(&oldest);
-                }
-                None => break,
-            }
-        }
-        cache.insert(
-            key.clone(),
-            CachedReleases {
-                built_at: Instant::now(),
-                resp: Arc::clone(&resp),
-            },
-        );
-        self.failed_at
-            .lock()
-            .await
-            .retain(|feed, (generation, _)| *feed != key.feed || *generation != key.auth_gen);
-        resp
-    }
-
-    /// The cached row for `key`, if any.
-    fn best_available(&self, key: &CacheKey) -> Option<Arc<RecentReleasesResponse>> {
-        // Sync-safe because the only caller holds no other locks; uses try_lock to
-        // stay callable from both success and failure paths without re-entrancy.
-        let guard = self.cache.try_lock().ok()?;
-        guard.get(key).map(|hit| Arc::clone(&hit.resp))
-    }
-
-    fn session_active(&self, key: &CacheKey) -> bool {
-        self.qobuz
-            .as_ref()
-            .is_some_and(|q| q.is_connected() && q.auth_gen() == key.auth_gen)
-    }
-
-    async fn record_failure(&self, key: &CacheKey) {
-        let mut failures = self.failed_at.lock().await;
-        if self.session_active(key) {
-            failures.insert(key.feed, (key.auth_gen, Instant::now()));
-        }
-    }
-
-    async fn within_retry_backoff(&self, feed: Feed, auth_gen: u64) -> bool {
-        self.failed_at
-            .lock()
-            .await
-            .get(&feed)
-            .is_some_and(|(generation, t)| *generation == auth_gen && t.elapsed() < RETRY_BACKOFF)
-    }
-
-    async fn build(&self, feed: Feed, limit: usize) -> (RecentReleasesResponse, bool) {
-        let Some(qobuz) = self.qobuz.as_ref().filter(|q| q.is_connected()) else {
-            return (RecentReleasesResponse::empty(), true);
+        // A bounded batch (at most 300 rows). Keep ownership in the job rather
+        // than leaving a detached scoring worker on timeout or shutdown.
+        let score = || score_albums_for_query(&albums, &input.engine, &query);
+        let scores = match tokio::runtime::Handle::current().runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(score),
+            _ => score(),
         };
-        let (Some(engine), Some(profile)) =
-            (self.recommend.engine(), self.recommend.taste_profile())
-        else {
-            // No embeddings yet (bundle loading or empty library): no honest
-            // personalization is possible, so show nothing rather than generic releases.
-            return (RecentReleasesResponse::empty(), true);
-        };
-
-        // Gather the feed: several pages of Qobuz's new-releases shelf. Pages are
-        // fetched concurrently; a failed page just narrows the candidate pool.
-        let mut pages = Vec::with_capacity(FEED_PAGES);
-        for page in 0..FEED_PAGES {
-            pages.push(qobuz.discover_shelf(
-                feed.slug(),
-                &[],
-                FEED_PAGE_SIZE,
-                (page as i32) * FEED_PAGE_SIZE,
-            ));
+        // NEG_INFINITY is the intentional unmapped sentinel.
+        if scores.iter().any(|s| s.is_nan() || *s == f32::INFINITY) {
+            return None;
         }
-        let fetched = futures_util::future::join_all(pages).await;
-
-        let mut albums: Vec<Album> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for page in fetched.into_iter().flatten() {
-            for album in page.items {
-                // Skip malformed/duplicate entries; ids are stable across pages.
-                if album.id.is_empty() || !seen.insert(album.id.clone()) {
-                    continue;
-                }
-                albums.push(album);
-            }
-        }
-        let feed_reachable = !albums.is_empty();
-
-        let scores = score_albums_by_profile(&albums, &engine, &profile);
         let items = select_for_you(
             &albums,
             &scores,
             MIN_PERSONAL_Z,
-            limit,
+            RELEASES_MAX_LIMIT as usize,
             feed == Feed::NewReleases,
         );
-        tracing::debug!(
-            ?feed,
-            candidates = albums.len(),
-            mapped = scores.iter().filter(|s| s.is_finite()).count(),
-            kept = items.len(),
-            threshold = MIN_PERSONAL_Z,
-            top_scores = ?score_snapshot(&scores, 16),
-            "scored release feed"
-        );
-
-        (
-            RecentReleasesResponse {
-                items,
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            },
-            feed_reachable,
-        )
+        tracing::debug!(?feed, candidates = albums.len(), kept = items.len(), top_scores = ?score_snapshot(&scores, 16), "scored release feed");
+        tokio::task::yield_now().await;
+        let row = Arc::new(Edition::new(session, input.generation, page_checks, items));
+        self.editions.publish(session, row, current).await
     }
 }
 
@@ -397,13 +463,320 @@ impl RecentReleasesService {
 mod tests {
     use super::*;
 
+    use crate::cache::{Cache, CacheOptions};
+    use crate::qobuz::{Config, client::prewarm};
+    use axum::{Json, Router, extract::Query, routing::get};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    fn session(feed: Feed) -> Session {
+        Session {
+            scope: Scope {
+                feed,
+                epoch: "account".into(),
+                variant: "mini".into(),
+                model: "v1".into(),
+            },
+            auth_gen: 1,
+            operation: 2,
+            date: Local::now().date_naive(),
+        }
+    }
+
     #[tokio::test]
-    async fn account_switch_does_not_reuse_a_fresh_release_row() {
-        let qb = QobuzClient::new(crate::qobuz::Config {
-            app_id: "app".into(),
-            auth_token: "first".into(),
-            ..Default::default()
-        });
+    async fn restart_restores_full_ranking_and_confirmed_empty_but_not_other_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("home.db");
+        let open = || Editions {
+            ram: Mutex::default(),
+            persistent: Some(
+                Cache::open(path.to_str().unwrap(), CacheOptions::default())
+                    .unwrap()
+                    .namespace("home"),
+            ),
+        };
+        let mut releases = session(Feed::NewReleases);
+        let popular = session(Feed::Popular);
+        let items = (0..50).map(|i| mk_album(&format!("qobuz:{i}"))).collect();
+        let full = Arc::new(Edition::new(&releases, 999, vec![Utc::now()], items));
+        let empty = Arc::new(Edition::new(&popular, 999, vec![Utc::now()], vec![]));
+        let store = open();
+        store
+            .publish(&releases, full.clone(), || true)
+            .await
+            .unwrap();
+        store.publish(&popular, empty, || true).await.unwrap();
+        drop(store);
+        let store = open();
+        releases.auth_gen = 0;
+        releases.operation = 0;
+        let row = store.read(&releases).await.unwrap();
+        assert_eq!(row.prefix(6).items[5].id, "qobuz:5");
+        assert_eq!(row.prefix(24).items.len(), 24);
+        assert_eq!(row.prefix(100).items.len(), 50);
+        assert_eq!(row.prefix(1).updated_at, full.built_at.to_rfc3339());
+        let hit = store.read(&popular).await.unwrap().prefix(24);
+        assert!(hit.items.is_empty() && !hit.updated_at.is_empty());
+        let mut changed = releases.clone();
+        changed.scope.epoch = "other".into();
+        assert!(store.read(&changed).await.is_none());
+        changed = releases.clone();
+        changed.scope.variant = "full".into();
+        assert!(store.read(&changed).await.is_none());
+        changed = releases.clone();
+        changed.scope.model = "v2".into();
+        assert!(store.read(&changed).await.is_none());
+        changed = releases.clone();
+        changed.date = changed.date.succ_opt().unwrap();
+        assert!(store.read(&changed).await.is_none());
+        assert!(store.read(&releases).await.is_some());
+    }
+
+    #[test]
+    fn invalid_or_future_snapshots_are_misses() {
+        let s = session(Feed::NewReleases);
+        let mut row = Edition::new(&s, 1, vec![Utc::now()], vec![mk_album("qobuz:1")]);
+        assert!(row.valid(&s, Utc::now()));
+        assert!(!row.valid(&s, row.built_at - chrono::Duration::seconds(1)));
+        row.items.clear();
+        assert!(!row.valid(&s, Utc::now()));
+        row.revision = Edition::revision(&row.items);
+        row.page_checks.clear();
+        assert!(!row.valid(&s, Utc::now()));
+    }
+
+    async fn mock(
+        app: Router,
+        cache: Option<Arc<Cache>>,
+    ) -> (Arc<QobuzClient>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (
+            QobuzClient::new(Config {
+                base_url,
+                cache,
+                app_id: "app".into(),
+                auth_token: "token".into(),
+                ..Default::default()
+            }),
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn release_acquisition_obeys_raw_offsets_depth_and_prewarm_admission() {
+        let app = Router::new()
+            .route(
+                "/discover/newReleases",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q["limit"], "100");
+                    let items = match q["offset"].as_str() {
+                        "0" => json!([{"id":"filtered", "rights":{"streamable":false}}]),
+                        "1" => json!([{"id":"a"}, {"id":"a"}]),
+                        "3" => json!([{"id":"a"}, {"id":"b"}]),
+                        _ => panic!("unexpected page"),
+                    };
+                    Json(json!({"items":items, "has_more":true}))
+                }),
+            )
+            .route(
+                "/album/getFeatured",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q["type"], "most-streamed");
+                    let items = match q["offset"].as_str() {
+                        "0" => {
+                            json!([{"id":"1", "streamable":false}, {"id":"2", "streamable":false}])
+                        }
+                        "2" => json!([{"id":"3"}]),
+                        _ => panic!("unexpected page"),
+                    };
+                    Json(json!({"albums":{"items":items, "total":3}}))
+                }),
+            );
+        let (qb, srv) = mock(app, None).await;
+        let new = prewarm(acquire(&qb, Feed::NewReleases, || true))
+            .await
+            .unwrap();
+        assert_eq!(
+            new.albums.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["qobuz:a", "qobuz:b"]
+        );
+        let chart = prewarm(acquire(&qb, Feed::Popular, || true)).await.unwrap();
+        assert_eq!(chart.albums.len(), 1);
+        assert_eq!(chart.albums[0].id, "qobuz:3");
+        let stats = qb.metadata_cache_stats();
+        assert_eq!(stats["operations"]["discover"]["prewarm"], 5);
+        assert_eq!(stats["operations"]["discover"]["upstreamAttempts"], 5);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_build_cannot_publish_and_retry_is_shared_across_limits_and_profile_changes()
+    {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let resume = gate.clone();
+        let app = Router::new().route(
+            "/album/getFeatured",
+            get(move || {
+                let signal = signal.clone();
+                let resume = resume.clone();
+                async move {
+                    signal.notify_one();
+                    resume.notified().await;
+                    Json(
+                        json!({"albums":{"total":1,"items":[{"id":"unmapped","title":"Unknown"}]}}),
+                    )
+                }
+            }),
+        );
+        let (qb, srv) = mock(app, None).await;
+        let catalog = crate::library::Catalog::new_in_memory(vec![]);
+        let seed = |name: &str| {
+            let album = Album {
+                id: format!("local:{name}"),
+                source: crate::library::SOURCE_LOCAL.into(),
+                artist: format!("Artist {name}"),
+                title: format!("Album {name}"),
+                available: true,
+                ..Default::default()
+            };
+            catalog
+                .store()
+                .upsert_album_with_tracks(&album, &[])
+                .unwrap();
+        };
+        seed("A");
+        let rec = RecommendService::new(
+            catalog.clone(),
+            Some(qb.clone()),
+            Default::default(),
+            Default::default(),
+        );
+        let _dir = rec.install_fixture_engine();
+        let first_profile = rec.taste_profile().unwrap();
+        let ns = Cache::open(":memory:", CacheOptions::default())
+            .unwrap()
+            .namespace("home");
+        let service =
+            || RecentReleasesService::with_cache(rec.clone(), Some(qb.clone()), Some(ns.clone()));
+        let svc = service();
+        tokio::select! {
+            _ = started.notified() => (),
+            _ = prewarm(svc.popular(6)) => panic!("should be waiting for provider"),
+        }
+        assert!(svc.cached(Feed::Popular, 6).await.is_none());
+        // Shared metadata may finish after the owner is dropped, but shelf
+        // publication must require another explicit job.
+        gate.notify_one();
+        assert!(ns.keys("*").unwrap().is_empty());
+        let (a, b, c, d) = Box::pin(prewarm(async {
+            tokio::join!(
+                svc.popular(6),
+                svc.popular(24),
+                svc.popular(10),
+                svc.popular(50)
+            )
+        }))
+        .await;
+        assert!(!a.updated_at.is_empty());
+        for row in [b, c, d] {
+            assert_eq!(row.updated_at, a.updated_at);
+        }
+        seed("B");
+        assert!(!Arc::ptr_eq(&first_profile, &rec.taste_profile().unwrap()));
+        assert_eq!(svc.popular(24).await.updated_at, a.updated_at);
+        let fresh = service();
+        assert_eq!(
+            fresh.cached(Feed::Popular, 24).await.unwrap().updated_at,
+            a.updated_at
+        );
+        let stats = qb.metadata_cache_stats();
+        assert_eq!(stats["operations"]["discover"]["upstreamAttempts"], 1);
+        assert_eq!(stats["operations"]["discover"]["prewarm"], 2);
+        qb.set_credentials("", "", "second");
+        assert!(svc.cached(Feed::Popular, 6).await.is_none());
+        assert!(fresh.cached(Feed::Popular, 6).await.is_none());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn switching_accounts_during_a_page_discards_the_old_feed() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let started = entered.clone();
+        let gate = resume.clone();
+        let app = Router::new().route(
+            "/discover/newReleases",
+            get(move || {
+                let started = started.clone();
+                let gate = gate.clone();
+                async move {
+                    started.notify_one();
+                    gate.notified().await;
+                    Json(json!({"items":[{"id":"old"}], "has_more":true}))
+                }
+            }),
+        );
+        let (qb, srv) = mock(app, None).await;
+        let generation = qb.auth_gen();
+        let (result, _) = tokio::join!(
+            acquire(&qb, Feed::NewReleases, || qb.auth_gen() == generation),
+            async {
+                entered.notified().await;
+                qb.set_credentials("", "", "second");
+                resume.notify_one();
+            }
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            qb.metadata_cache_stats()["operations"]["discover"]["upstreamAttempts"],
+            1
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn superseded_publication_cannot_displace_a_valid_edition() {
+        let session = session(Feed::Popular);
+        let ns = Cache::open(":memory:", CacheOptions::default())
+            .unwrap()
+            .namespace("home");
+        let store = Editions {
+            ram: Mutex::default(),
+            persistent: Some(ns),
+        };
+        let good = Arc::new(Edition::new(
+            &session,
+            2,
+            vec![Utc::now()],
+            vec![mk_album("qobuz:current")],
+        ));
+        store.publish(&session, good, || true).await.unwrap();
+        let late = Arc::new(Edition::new(&session, 1, vec![Utc::now()], vec![]));
+        assert!(store.publish(&session, late, || false).await.is_none());
+        store.ram.lock().await.clear();
+        assert_eq!(
+            store.read(&session).await.unwrap().items[0].id,
+            "qobuz:current"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_successor_discards_first_page_and_no_profile_reads_nothing() {
+        let app = Router::new().route(
+            "/discover/newReleases",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["offset"] == "0" {
+                    Json(json!({"has_more":true, "items":[{"id":"a"}]}))
+                } else {
+                    Json(json!({"items":[]}))
+                }
+            }),
+        );
+        let (qb, srv) = mock(app, None).await;
         let rec = RecommendService::new(
             crate::library::Catalog::new_in_memory(vec![]),
             Some(qb.clone()),
@@ -411,49 +784,61 @@ mod tests {
             Default::default(),
         );
         let service = RecentReleasesService::new(rec, Some(qb.clone()));
-        let _ = service.new_releases(6).await;
-        let first = Arc::new(RecentReleasesResponse {
-            items: vec![mk_album("first account only")],
-            updated_at: String::new(),
-        });
-        let key = {
-            let mut cache = service.cache.lock().await;
-            let (key, entry) = cache.iter_mut().next().unwrap();
-            entry.resp = first.clone();
-            key.clone()
-        };
-        service.record_failure(&key).await;
-        assert!(service.within_retry_backoff(key.feed, key.auth_gen).await);
-        assert!(Arc::ptr_eq(&first, &service.new_releases(6).await));
-        // Hold the lookup so that an old-account request is still in flight when
-        // the two new-account requests arrive. Only the latter may share a row.
-        let guard = service.cache.lock().await;
-        let mut old = Box::pin(service.new_releases(6));
-        assert!(futures_util::poll!(&mut old).is_pending());
-        // Hold an old build's failure at the backoff write until the switch completes.
-        let mut failures = service.failed_at.lock().await;
-        failures.remove(&key.feed);
-        let mut late_failure = Box::pin(service.record_failure(&key));
-        assert!(futures_util::poll!(&mut late_failure).is_pending());
-        qb.set_credentials("", "", "second");
-        drop(failures);
-        late_failure.await;
-        assert!(!service.failed_at.lock().await.contains_key(&key.feed));
-        let mut new_a = Box::pin(service.new_releases(6));
-        let mut new_b = Box::pin(service.new_releases(6));
-        assert!(futures_util::poll!(&mut new_a).is_pending());
-        assert!(futures_util::poll!(&mut new_b).is_pending());
-        drop(guard);
-        let (old, new_a, new_b) = tokio::join!(old, new_a, new_b);
-        assert!(old.items.is_empty());
-        assert!(new_a.items.is_empty());
-        assert!(Arc::ptr_eq(&new_a, &new_b));
-        assert!(Arc::ptr_eq(&new_b, &service.new_releases(6).await));
-        // A late success must not publish a stale entry or displace the current row.
-        service
-            .record_success(RecentReleasesResponse::empty(), true, &key)
-            .await;
-        assert!(!service.cache.lock().await.contains_key(&key));
+        assert!(service.cached(Feed::NewReleases, 24).await.is_none());
+        assert!(service.new_releases(24).await.updated_at.is_empty());
+        assert!(service.popular(24).await.updated_at.is_empty());
+        assert!(qb.metadata_cache_stats()["operations"]["discover"].is_null());
+        assert!(acquire(&qb, Feed::NewReleases, || true).await.is_none());
+        assert_eq!(
+            qb.metadata_cache_stats()["operations"]["discover"]["upstreamAttempts"],
+            2
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn acquisition_reuses_fresh_browsing_page_but_never_stale_on_failure() {
+        let now = Arc::new(AtomicI64::new(Utc::now().timestamp_millis()));
+        let clock = now.clone();
+        let cache = Cache::open(
+            ":memory:",
+            CacheOptions {
+                now_fn: Some(Arc::new(move || clock.load(Ordering::SeqCst))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::default());
+        let count = calls.clone();
+        let app = Router::new().route(
+            "/discover/newReleases",
+            get(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Json(json!({"items":[], "has_more":false}))
+                    } else {
+                        Json(json!({"items":[], "has_more":true}))
+                    }
+                }
+            }),
+        );
+        let (qb, srv) = mock(app, Some(cache)).await;
+        qb.discover_shelf("new-releases", &[], 100, 0)
+            .await
+            .unwrap();
+        assert!(
+            acquire(&qb, Feed::NewReleases, || true)
+                .await
+                .unwrap()
+                .albums
+                .is_empty()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        now.fetch_add(16 * 60 * 1000, Ordering::SeqCst);
+        assert!(acquire(&qb, Feed::NewReleases, || true).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 
     fn mk_album(id: &str) -> Album {

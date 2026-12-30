@@ -25,17 +25,19 @@ use std::hash::{Hash, Hasher};
 use tacet_rec::{EntityTable, RecommenderEngine, RerankOptions, ResolvedQuery, SeedSpec, SeedType};
 use tokio::sync::Mutex;
 
+pub(crate) mod edition;
 pub mod lab;
+use edition::{HomeSession, Snapshot};
 
-use crate::cache::{Namespaced, Ttl};
+use crate::cache::Namespaced;
 use crate::library::normalize_isrc;
-use crate::library::{Album, Catalog, PlayOutcome, Track, TrackFilter};
+use crate::library::{Album, Catalog, PlayOutcome, Track};
+use crate::qobuz::QobuzError;
 use crate::recommend::RecommendService;
 use crate::recommend::fusion::{RankSignal, rank_score};
 use crate::recommend::local_candidates::{score_local_index, top_k_positions};
 use crate::recommend::local_index::{resolve_album_row, resolve_track_row};
 use crate::recommend::profile::rerank_options_with_profile;
-use crate::recommend::resolver::resolve_cached_qobuz_album_id;
 
 pub const DAILY_PICKS_DEFAULT_LIMIT: usize = 6;
 pub const DAILY_PICKS_MAX_LIMIT: usize = 24;
@@ -80,7 +82,7 @@ const SAMPLE_TAU: f64 = 6.0;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyPicksResponse {
-    /// UTC date (YYYY-MM-DD) the picks were generated for.
+    /// server-local date (YYYY-MM-DD) the picks were generated for.
     pub date: String,
     pub items: Vec<Album>,
     pub signals: Vec<String>,
@@ -101,7 +103,7 @@ struct AlbumCand {
     signal: RankSignal,
 }
 
-/// Deterministic per-day RNG seed derived from the UTC date.
+/// Deterministic per-day RNG seed derived from the server-local date.
 pub(crate) fn daily_rng_seed(date: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     "tacet-daily-picks".hash(&mut hasher);
@@ -193,19 +195,27 @@ fn seed_specs_from_tracks(
 /// Gather history seeds and the suppression set from recent play events.
 /// Seeds aggregate recency-weighted completed plays per track so repeat listens compound;
 /// suppression covers any outcome (an album bailed on yesterday should not resurface today).
-pub(crate) fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
+pub(crate) fn collect_pick_seeds(
+    catalog: &Catalog,
+    local_only: bool,
+) -> crate::library::Result<PickSeeds> {
     let now = Utc::now();
     let suppress_since = now - chrono::Duration::hours(RECENT_PLAY_SUPPRESS_HOURS);
 
-    let (events, _) = catalog
-        .play_history(HISTORY_EVENT_LIMIT, 0, None, None)
-        .unwrap_or_default();
+    let (events, _) = catalog.play_history(HISTORY_EVENT_LIMIT, 0, None, None)?;
 
     let mut suppressed_album_ids = HashSet::new();
     let mut track_weights: HashMap<String, (Track, f64)> = HashMap::new();
 
     // play_history returns newest-first.
     for ev in &events {
+        if local_only
+            && (ev.provider != "local"
+                || ev.track_id.starts_with("qobuz:")
+                || ev.album_id.starts_with("qobuz:"))
+        {
+            continue;
+        }
         let album_id = ev.album_id.trim();
         if !album_id.is_empty() && ev.played_at >= suppress_since {
             suppressed_album_ids.insert(album_id.to_string());
@@ -239,11 +249,11 @@ pub(crate) fn collect_pick_seeds(catalog: &Catalog) -> PickSeeds {
         .collect::<HashSet<_>>()
         .len();
 
-    PickSeeds {
+    Ok(PickSeeds {
         seed_tracks,
         seed_album_count,
         suppressed_album_ids,
-    }
+    })
 }
 
 /// Embedding for a library album: the exact release-group row when present, otherwise the
@@ -254,24 +264,26 @@ pub fn album_embedding_of(
     catalog: &Catalog,
     alb: &Album,
 ) -> Option<Vec<f32>> {
-    if let Some((_, idx, _)) = resolve_album_row(engine, alb) {
-        let e = engine.album_embedding(idx);
-        if e.iter().any(|v| *v != 0.0) {
-            return Some(e);
-        }
+    let direct = direct_embedding(engine, alb);
+    if direct.is_some() {
+        return direct;
     }
-    let (tracks, _) = catalog
-        .query_tracks(&TrackFilter {
-            album_id: alb.id.clone(),
-            limit: 100,
-            ..Default::default()
-        })
-        .ok()?;
+    let keys = catalog.recording_keys(&[&alb.id]).ok()?;
+    average_tracks(engine, keys.get(&alb.id)?)
+}
+
+fn direct_embedding(engine: &RecommenderEngine, alb: &Album) -> Option<Vec<f32>> {
+    let (_, idx, _) = resolve_album_row(engine, alb)?;
+    let e = engine.album_embedding(idx);
+    e.iter().any(|v| *v != 0.0).then_some(e)
+}
+
+fn average_tracks(engine: &RecommenderEngine, tracks: &[(String, String)]) -> Option<Vec<f32>> {
     let mut acc: Option<Vec<f32>> = None;
     let mut n = 0usize;
-    for t in tracks {
-        let mbid = t.mb_recording_id.trim();
-        let isrc = normalize_isrc(&t.isrc);
+    for (recording_id, raw_isrc) in tracks {
+        let mbid = recording_id.trim();
+        let isrc = normalize_isrc(raw_isrc);
         let resolved = if mbid.is_empty() {
             None
         } else {
@@ -413,36 +425,87 @@ pub(crate) fn select_spread_centroids(
         .collect()
 }
 
-/// Sample representative library albums around each taste centroid. Random draws from the
-/// neighborhood of each interest cluster (not just its closest hits) so daily builds probe
-/// the Qobuz similar-album graph from diverse angles instead of re-anchoring the same albums.
-/// Returns one anchor group per centroid, globally deduplicated across centroids; empty
-/// groups mean that direction could not yield anchors.
-fn sample_taste_anchors<R: rand::Rng>(
-    catalog: &Catalog,
+type Embeddings = Arc<Vec<(Album, Vec<f32>)>>;
+type EmbeddingError = Arc<crate::library::LibraryError>;
+
+/// Share only overlapping scans. The borrowed engine and catalog stay alive for
+/// the inline flight, so their identities cannot be reused while the key exists.
+/// The map retains neither the embeddings nor the inputs after the build.
+pub(crate) async fn embedded_albums(
     engine: &RecommenderEngine,
-    centroids: &[Vec<f32>],
-    rng: &mut R,
-    excluded: &HashSet<String>,
-) -> Vec<Vec<String>> {
-    let (albums, _) = catalog
+    catalog: &Catalog,
+) -> Result<Embeddings, EmbeddingError> {
+    type Flights =
+        crate::singleflight::SingleFlight<(usize, usize, u64), Embeddings, EmbeddingError>;
+    static FLIGHTS: std::sync::LazyLock<Flights> = std::sync::LazyLock::new(Flights::new);
+    let generation = catalog.catalog_generation();
+    let key = (
+        std::ptr::from_ref(engine).addr(),
+        std::ptr::from_ref(catalog).addr(),
+        generation,
+    );
+    FLIGHTS
+        .work_inline(key, async {
+            let mut embedded = Vec::new();
+            let mut albums = grouped_albums(catalog)?.into_iter().filter(|a| a.available);
+            loop {
+                tokio::task::yield_now().await;
+                if generation != catalog.catalog_generation() {
+                    return Err(Arc::new(crate::library::LibraryError::NotFound));
+                }
+                let batch: Vec<_> = albums
+                    .by_ref()
+                    .take(64)
+                    .map(|a| {
+                        let direct = direct_embedding(engine, &a);
+                        (a, direct)
+                    })
+                    .collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let missing: Vec<_> = batch
+                    .iter()
+                    .filter(|(_, e)| e.is_none())
+                    .map(|(a, _)| a.id.as_str())
+                    .collect();
+                let keys = catalog.recording_keys(&missing)?;
+                for (album, direct) in batch {
+                    if let Some(vector) =
+                        direct.or_else(|| average_tracks(engine, keys.get(&album.id)?))
+                    {
+                        embedded.push((album, vector));
+                    }
+                }
+            }
+            Ok(Arc::new(embedded))
+        })
+        .await
+}
+
+pub(crate) fn grouped_albums(catalog: &Catalog) -> crate::library::Result<Vec<Album>> {
+    catalog
         .query_albums(&crate::library::AlbumFilter {
             group_versions: true,
             limit: 10_000,
             ..Default::default()
         })
-        .unwrap_or_default();
+        .map(|(albums, _)| albums)
+}
 
-    // Embed each eligible library album once, sorted by id for determinism.
-    let mut embedded: Vec<(Album, Vec<f32>)> = Vec::new();
-    for alb in albums {
-        if !alb.available || excluded.contains(&alb.id) {
-            continue;
-        }
-        if let Some(emb) = album_embedding_of(engine, catalog, &alb) {
-            embedded.push((alb, emb));
-        }
-    }
+/// Sample representative library albums around each taste centroid. Random draws from the
+/// neighborhood of each interest cluster (not just its closest hits) so daily builds probe
+/// the Qobuz similar-album graph from diverse angles instead of re-anchoring the same albums.
+/// Returns one anchor group per centroid, globally deduplicated across centroids; empty
+/// groups mean that direction could not yield anchors.
+async fn sample_taste_anchors<R: rand::Rng>(
+    catalog: &Catalog,
+    engine: &RecommenderEngine,
+    centroids: &[Vec<f32>],
+    rng: &mut R,
+    excluded: &HashSet<String>,
+) -> Result<Vec<Vec<String>>, EmbeddingError> {
+    let embedded = embedded_albums(engine, catalog).await?;
 
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut picked: HashSet<String> = HashSet::new();
@@ -453,40 +516,40 @@ fn sample_taste_anchors<R: rand::Rng>(
             .sum::<f32>()
             .sqrt()
             .max(f32::EPSILON);
-        let mut near: Vec<(f32, Album)> = embedded
+        let mut near: Vec<(f32, &Album)> = embedded
             .iter()
-            .filter(|(_, e)| e.len() == center.len())
+            .filter(|(album, e)| e.len() == center.len() && !excluded.contains(&album.id))
             .map(|(a, e)| {
                 let dot: f32 = e.iter().zip(center.iter()).map(|(x, y)| x * y).sum();
-                (dot / norm, a.clone())
+                (dot / norm, a)
             })
             .collect();
         near.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
         near.truncate(CENTER_POOL_DEPTH);
 
-        let mut pool: Vec<Album> = near.into_iter().map(|(_, a)| a).collect();
+        let mut pool: Vec<&Album> = near.into_iter().map(|(_, a)| a).collect();
         let mut group = Vec::new();
         while group.len() < REPRESENTATIVES_PER_CENTER && !pool.is_empty() {
             let i = rng.random_range(0..pool.len());
             let alb = pool.remove(i);
             if picked.insert(alb.id.clone()) {
-                group.push(alb.id);
+                group.push(alb.id.clone());
             }
         }
         out.push(group);
     }
-    out
+    Ok(out)
 }
 
 /// Library-centroid seeds used when history is too thin to define a taste.
-fn collect_library_seeds(catalog: &Catalog, engine: &RecommenderEngine) -> Vec<SeedSpec> {
-    let Ok((albums, _)) = catalog.query_albums(&crate::library::AlbumFilter {
-        group_versions: true,
-        limit: MAX_LIBRARY_SEEDS as i32,
-        ..Default::default()
-    }) else {
-        return Vec::new();
-    };
+fn collect_library_seeds(catalog: &Catalog, engine: &RecommenderEngine) -> Option<Vec<SeedSpec>> {
+    let (albums, _) = catalog
+        .query_albums(&crate::library::AlbumFilter {
+            group_versions: true,
+            limit: MAX_LIBRARY_SEEDS as i32,
+            ..Default::default()
+        })
+        .ok()?;
     let mut seeds = Vec::with_capacity(albums.len());
     for alb in &albums {
         if !alb.available {
@@ -500,7 +563,7 @@ fn collect_library_seeds(catalog: &Catalog, engine: &RecommenderEngine) -> Vec<S
             });
         }
     }
-    seeds
+    Some(seeds)
 }
 
 /// Score the full local album index against the query, excluding suppressed albums.
@@ -511,13 +574,11 @@ fn collect_local_album_cands(
     opts: &RerankOptions,
     suppressed: &HashSet<String>,
     top_k: usize,
-) -> HashMap<String, AlbumCand> {
+) -> Option<HashMap<String, AlbumCand>> {
     let mut cands: HashMap<String, AlbumCand> = HashMap::new();
-    let Some(idx) = svc.local_album_index() else {
-        return cands;
-    };
+    let idx = svc.local_album_index()?;
     if idx.entries.is_empty() {
-        return cands;
+        return Some(cands);
     }
     let mut scores = vec![f32::NEG_INFINITY; idx.entries.len()];
     score_local_index(
@@ -531,6 +592,14 @@ fn collect_local_album_cands(
         opts,
         &mut scores,
     );
+    if idx
+        .alb_pos
+        .iter()
+        .chain(&idx.art_pos)
+        .any(|&i| !scores[i].is_finite())
+    {
+        return None;
+    }
     // Overshoot top_k so post-filter (suppression, short releases) still fills the row.
     for (pos, z) in top_k_positions(&scores, top_k) {
         let entry = &idx.entries[pos];
@@ -555,41 +624,63 @@ fn collect_local_album_cands(
             },
         });
     }
-    cands
+    Some(cands)
 }
 
-/// Merge Qobuz similar-album candidates anchored on taste-representative library albums.
-/// Anchors are query seeds — deliberately *not* filtered by suppression, since the whole
-/// point is to explore around the user's taste clusters; suppression applies to returned items.
-/// Fetch Qobuz similar-album candidates around the anchors, hard-suppressed only. The
-/// caller applies the soft (pick-seen) filter and decides when relaxed repeats may be
-/// used to top up a short pool.
+/// NotFound is an evaluated miss. Timeouts, deferrals and other failures must
+/// abort the entire selection, not silently turn it into a local-only top-up.
+fn provider_input<T: Default>(result: Result<T, QobuzError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(QobuzError::NotFound) => Some(T::default()),
+        Err(_) => None,
+    }
+}
+
 async fn fetch_qobuz_similar_cands(
     svc: &RecommendService,
+    session: &HomeSession,
     anchors: &[String],
+    resolved: &mut HashSet<String>,
     suppressed: &HashSet<String>,
     limit: usize,
-) -> Vec<(String, AlbumCand)> {
-    let Some(qb) = svc.connected_qobuz() else {
-        return Vec::new();
-    };
-    let mut out: Vec<(String, AlbumCand)> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+) -> Option<Vec<(String, AlbumCand)>> {
+    let qb = svc.connected_qobuz()?;
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
     for anchor_id in anchors {
-        let Some(anchor) = svc.catalog.album(anchor_id) else {
-            continue;
+        if !session.current(svc) {
+            return None;
+        }
+        let anchor = svc.catalog.album(anchor_id)?;
+        // The general recommender resolver collapses transient failures and
+        // confirmed misses. Use the same provider matcher and its scoped cache.
+        let known = std::iter::once(anchor.id.as_str())
+            .chain(anchor.versions.iter().map(|v| v.id.as_str()))
+            .find_map(|id| id.strip_prefix("qobuz:"));
+        let qid = match known {
+            Some(id) => id.trim().to_owned(),
+            None => provider_input(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    qb.match_album_id(&anchor.artist, &anchor.title),
+                )
+                .await
+                .ok()?,
+            )?,
         };
-        let qid = resolve_cached_qobuz_album_id(&svc.catalog, qb, &anchor).await;
-        if qid.is_empty() {
+        if qid.is_empty() || !resolved.insert(qid.clone()) {
             continue;
         }
-        let items =
-            match tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.similar_albums(&qid, limit as i32))
+        if !session.current(svc) {
+            return None;
+        }
+        let items = provider_input(
+            tokio::time::timeout(QOBUZ_HOT_TIMEOUT, qb.similar_albums(&qid, limit as i32))
                 .await
-            {
-                Ok(Ok(items)) => svc.catalog.prefer_local_albums(items),
-                _ => continue,
-            };
+                .ok()?,
+        )?;
+        let items = svc.catalog.prefer_local_albums(items);
         for (rank, alb) in items.into_iter().enumerate() {
             if !alb.available || suppressed.contains(&alb.id) {
                 continue;
@@ -613,39 +704,10 @@ async fn fetch_qobuz_similar_cands(
             ));
         }
     }
-    out
-}
-
-/// Home rows are durable only within an epoch. Include the process-local generation
-/// in memory, but never derive a storage key from credentials or a generation.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct HomeSession {
-    pub(crate) scope: String,
-    generation: u64,
+    Some(out)
 }
 
 impl HomeSession {
-    pub(crate) fn capture(qobuz: Option<&crate::qobuz::Client>) -> Self {
-        match qobuz {
-            Some(q) => {
-                // One credentials read lock snapshots both components.
-                let status = q.status();
-                Self {
-                    generation: status.auth_gen,
-                    scope: format!("qb:{}", status.cache_epoch),
-                }
-            }
-            None => Self {
-                scope: "local".into(),
-                generation: 0,
-            },
-        }
-    }
-
-    pub(crate) fn current(&self, svc: &RecommendService) -> bool {
-        *self == Self::capture(svc.qobuz.as_deref())
-    }
-
     fn recent_picks(&self, catalog: &Catalog, since: i64, before: i64) -> Vec<(String, i64)> {
         let prefix = format!("v2:{}:", self.scope);
         catalog
@@ -664,64 +726,41 @@ fn empty_picks(today: NaiveDate) -> DailyPicksResponse {
     }
 }
 
-/// Build one day's picks. Returns items plus which signals contributed.
+/// Evaluate without publishing or consuming history. Smaller limits are always
+/// prefixes of the same full selection, including for provisional previews.
 pub async fn build_daily_picks(
     svc: &RecommendService,
     limit: usize,
     today: NaiveDate,
 ) -> DailyPicksResponse {
-    let session = HomeSession::capture(svc.qobuz.as_deref());
-    build_for_session(svc, limit, today, &session).await
-}
-
-async fn build_for_session(
-    svc: &RecommendService,
-    limit: usize,
-    today: NaiveDate,
-    session: &HomeSession,
-) -> DailyPicksResponse {
-    let row = select_row(svc, limit, today, session).await;
-    if !session.current(svc) {
+    let Some(session) = HomeSession::capture(svc) else {
         return empty_picks(today);
-    }
-    if !row.items.is_empty() {
-        // The seen table is keyed by a string. Scope those keys too, so an old
-        // account's presentations can never suppress the new account's picks.
-        let ids = row
-            .items
-            .iter()
-            .map(|a| format!("v2:{}:{}", session.scope, a.id))
-            .collect::<Vec<_>>();
-        let now = Utc::now();
-        let since = now - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
-        if let Err(e) = svc
-            .catalog
-            .record_daily_picks(&ids, now.timestamp(), since.timestamp())
-        {
-            tracing::warn!(error = %e, "failed to record daily pick seen state");
-        }
-    }
-    if session.current(svc) {
+    };
+    let generation = svc.catalog.catalog_generation();
+    let row = select_row(svc, DAILY_PICKS_MAX_LIMIT, today, &session).await;
+    if session.current(svc) && generation == svc.catalog.catalog_generation() {
+        let mut row = row.unwrap_or_else(|| empty_picks(today));
+        row.items.truncate(limit);
         row
     } else {
         empty_picks(today)
     }
 }
 
+/// None means an incomplete evaluation; Some(empty) is a real result.
 async fn select_row(
     svc: &RecommendService,
     limit: usize,
     today: NaiveDate,
     session: &HomeSession,
-) -> DailyPicksResponse {
-    let date = today.format("%Y-%m-%d").to_string();
-    let engine = svc.engine();
+) -> Option<DailyPicksResponse> {
+    let date = today.to_string();
     let catalog = &svc.catalog;
-
-    let seeds = collect_pick_seeds(catalog);
-
-    // No recommender: fall back to a daily-sampled library rediscovery row.
-    let Some(engine) = engine else {
+    let seeds = collect_pick_seeds(catalog, !session.ready() || !session.authenticated).ok()?;
+    if !session.ready() {
+        if !catalog.clean_local_home_inputs().ok()? {
+            return None;
+        }
         return library_rediscovery_fallback(
             session,
             catalog,
@@ -729,14 +768,10 @@ async fn select_row(
             limit,
             &date,
         );
-    };
-
-    let Some((query, taste_signal)) = resolve_taste_query(svc, &engine, &seeds) else {
-        return DailyPicksResponse {
-            date,
-            items: Vec::new(),
-            signals: Vec::new(),
-        };
+    }
+    let engine = svc.engine()?;
+    let Some((query, taste_signal)) = resolve_taste_query(svc, &engine, &seeds).ok()? else {
+        return Some(empty_picks(today));
     };
 
     let mut signals = vec![taste_signal.to_string(), "recommender".to_string()];
@@ -762,9 +797,10 @@ async fn select_row(
     // Quota row: each anchor direction contributes its own share, interleaved.
     let mut picks: Vec<Album> = Vec::new();
     let mut relaxed_seen: Vec<Album> = Vec::new();
-    if svc.connected_qobuz().is_some() {
+    if session.authenticated {
         let (p, relaxed) = collect_anchor_picks(
             svc,
+            session,
             &engine,
             &query,
             &date,
@@ -773,7 +809,7 @@ async fn select_row(
             &mut hard_excluded,
             &soft_excluded,
         )
-        .await;
+        .await?;
         if !p.is_empty() {
             signals.push("qobuz".to_string());
         }
@@ -791,7 +827,7 @@ async fn select_row(
             &soft_excluded,
             &mut picks,
             limit,
-        );
+        )?;
     }
 
     // Still short? Let Qobuz arrivals already shown inside the window top up the row,
@@ -817,11 +853,11 @@ async fn select_row(
     // One album per artist where possible; backfill repeats rather than ship short.
     let items = space_and_select(&picks, limit);
 
-    DailyPicksResponse {
+    Some(DailyPicksResponse {
         date,
         items,
         signals,
-    }
+    })
 }
 
 /// Query ladder: history seeds → whole-library TasteProfile → library centroid. A degenerate
@@ -830,27 +866,28 @@ fn resolve_taste_query(
     svc: &RecommendService,
     engine: &RecommenderEngine,
     seeds: &PickSeeds,
-) -> Option<(ResolvedQuery, &'static str)> {
+) -> Result<Option<(ResolvedQuery, &'static str)>, ()> {
     let history_seeds = seed_specs_from_tracks(engine, &seeds.seed_tracks);
     let using_history =
         history_seeds.len() >= MIN_HISTORY_SEEDS && seeds.seed_album_count >= MIN_HISTORY_ALBUMS;
     if using_history {
-        return engine
+        return Ok(engine
             .resolve_query(&history_seeds, &[])
-            .map(|q| (q, "history"));
+            .map(|q| (q, "history")));
     }
     let profile = svc.taste_profile();
-    if let Some(pq) = profile
-        .as_deref()
-        .and_then(|p| engine.resolve_profile_query(p, &[]).ok().flatten())
+    if let Some(profile) = profile
+        && let Some(pq) = engine
+            .resolve_profile_query(&profile, &[])
+            .map_err(|_| ())?
     {
-        return Some((pq, "taste"));
+        return Ok(Some((pq, "taste")));
     }
-    let seed_specs = collect_library_seeds(&svc.catalog, engine);
-    (!seed_specs.is_empty())
+    let seed_specs = collect_library_seeds(&svc.catalog, engine).ok_or(())?;
+    Ok((!seed_specs.is_empty())
         .then(|| engine.resolve_query(&seed_specs, &[]))
         .flatten()
-        .map(|q| (q, "library"))
+        .map(|q| (q, "library")))
 }
 
 /// Fill a short row from the local album index ranked against the same query. Relaxes to
@@ -863,7 +900,7 @@ fn append_local_topup(
     soft_excluded: &HashSet<String>,
     picks: &mut Vec<Album>,
     limit: usize,
-) {
+) -> Option<()> {
     let opts = rerank_options_with_profile(svc.taste_profile().as_deref());
     let mut local = collect_local_album_cands(
         svc,
@@ -872,7 +909,7 @@ fn append_local_topup(
         &opts,
         &union_hard_soft(hard_excluded, soft_excluded),
         limit.saturating_mul(4).max(24),
-    );
+    )?;
     if local.is_empty() {
         local = collect_local_album_cands(
             svc,
@@ -881,7 +918,7 @@ fn append_local_topup(
             &opts,
             hard_excluded,
             limit.saturating_mul(4).max(24),
-        );
+        )?;
     }
     let mut local_albums: Vec<(Album, f32)> = local
         .into_values()
@@ -899,6 +936,7 @@ fn append_local_topup(
             picks.push(alb);
         }
     }
+    Some(())
 }
 
 /// Per-direction quota selection: sample representative library albums around each taste
@@ -909,6 +947,7 @@ fn append_local_topup(
 #[allow(clippy::too_many_arguments)]
 async fn collect_anchor_picks(
     svc: &RecommendService,
+    session: &HomeSession,
     engine: &RecommenderEngine,
     query: &ResolvedQuery,
     date: &str,
@@ -916,7 +955,7 @@ async fn collect_anchor_picks(
     recent_centroid: Option<Vec<f32>>,
     hard_excluded: &mut HashSet<String>,
     soft_excluded: &HashSet<String>,
-) -> (Vec<Album>, Vec<Album>) {
+) -> Option<(Vec<Album>, Vec<Album>)> {
     // Centroid 1 is where listening sits right now; the remaining anchor centroids are
     // library clusters picked far from it (and from each other) for exploration.
     // Without a recent centroid, fall back to spread-selected profile centers, or the
@@ -953,7 +992,9 @@ async fn collect_anchor_picks(
         &centroids,
         &mut anchor_rng,
         hard_excluded,
-    );
+    )
+    .await
+    .ok()?;
     // Anchors are query seeds: never recommend an anchor itself back.
     let all_anchors: Vec<String> = anchor_groups.iter().flatten().cloned().collect();
     hard_excluded.extend(all_anchors.iter().cloned());
@@ -974,9 +1015,17 @@ async fn collect_anchor_picks(
         .filter_map(|id| svc.catalog.album(id))
         .map(|a| crate::recommend::dedup::album_dedupe_key(&a))
         .collect();
+    let mut resolved = HashSet::new();
     for group in anchor_groups.iter().filter(|g| !g.is_empty()) {
-        let fetched =
-            fetch_qobuz_similar_cands(svc, group, &claimed, DIRECTION_TOP_WINDOW * 2).await;
+        let fetched = fetch_qobuz_similar_cands(
+            svc,
+            session,
+            group,
+            &mut resolved,
+            &claimed,
+            DIRECTION_TOP_WINDOW * 2,
+        )
+        .await?;
         let mut window = Vec::new();
         for (_, cand) in fetched {
             let key = crate::recommend::dedup::album_dedupe_key(&cand.album);
@@ -992,10 +1041,10 @@ async fn collect_anchor_picks(
         windows.push(window);
     }
 
-    (
+    Some((
         quota_select(&windows, per_direction, seed_base),
         relaxed_seen,
-    )
+    ))
 }
 
 /// Draw each direction's share from its top window with the date-seeded rng (without
@@ -1034,13 +1083,16 @@ fn quota_select(windows: &[Vec<Album>], per_direction: usize, seed_base: u64) ->
 }
 
 /// Local midnight for `today` — upper bound of the "presented before today" window.
-/// `.earliest()` resolves DST-ambiguous or non-existent midnights instead of failing.
+/// Resolve repeated midnight to its first occurrence and step past skipped times.
 fn day_start_unix(today: NaiveDate) -> i64 {
-    today
-        .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).earliest())
-        .map(|d| d.timestamp())
-        .unwrap_or(0)
+    let midnight = today.and_hms_opt(0, 0, 0).unwrap();
+    (0..=1440)
+        .find_map(|minutes| {
+            (midnight + chrono::Duration::minutes(minutes))
+                .and_local_timezone(Local)
+                .earliest()
+        })
+        .map_or(0, |d| d.timestamp())
 }
 
 /// Merge two exclusion sets without caring which is hard vs soft.
@@ -1060,13 +1112,13 @@ fn library_rediscovery_fallback(
     suppressed: &HashSet<String>,
     limit: usize,
     date: &str,
-) -> DailyPicksResponse {
+) -> Option<DailyPicksResponse> {
     let (albums, _) = catalog
         .query_albums(&crate::library::AlbumFilter {
             limit: REDISCOVERY_SCAN_LIMIT,
             ..Default::default()
         })
-        .unwrap_or_default();
+        .ok()?;
     let now = Utc::now();
     let seen_since = now - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
     let soft: HashSet<String> = match NaiveDate::parse_from_str(date, "%Y-%m-%d") {
@@ -1103,51 +1155,35 @@ fn library_rediscovery_fallback(
             items.push(a);
         }
     }
-    DailyPicksResponse {
+    Some(DailyPicksResponse {
         date: date.to_string(),
         items,
         signals: vec!["library".to_string()],
-    }
+    })
 }
 
-/// Persistence lifetime for a day-scoped shelf row. Rows are only addressable on
-/// their build date, so the TTL exists to reclaim superseded days shortly after
-/// they roll over; a row is never served past its own date.
-const PERSIST_TTL: Duration = Duration::from_secs(36 * 3600);
+const SHELF: &str = "daily-picks";
 
-/// On-disk envelope for a persisted picks row. `engine_ready` records whether the
-/// recommender engine was loaded at build time; a row produced before the bundle
-/// finished loading must not be served once the engine is ready (same rule as the
-/// in-memory slot).
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedPicks {
-    engine_ready: bool,
-    resp: DailyPicksResponse,
-}
-
-/// Caches one build per `(date, catalog generation, limit)` so repeat requests are instant
-/// and the row stays stable within a UTC day. With a `persistent` store, the day's row
-/// also survives restarts: any process that built it today leaves a SQLite-backed copy
-/// that later processes serve without rebuilding. Shelves refresh on the daily cycle
-/// (see `home_warmup`), not on every library scan, so a generation bump mid-day does
-/// not force a rebuild.
 pub struct DailyPicksService {
     recommend: Arc<RecommendService>,
     cache: Mutex<Option<CachedPicks>>,
-    /// SQLite-backed shelf store (`home:` namespace); `None` disables persistence.
+    provisional: crate::singleflight::SingleFlight<String, Arc<DailyPicksResponse>, ()>,
     persistent: Option<Namespaced>,
 }
 
 struct CachedPicks {
     session: HomeSession,
-    date: String,
-    generation: u64,
-    limit: usize,
-    /// Whether the recommender engine was loaded when this row was built; a row produced
-    /// before the bundle finished loading must not persist once the engine is ready.
-    engine_ready: bool,
-    resp: Arc<DailyPicksResponse>,
+    snapshot: Snapshot<DailyPicksResponse>,
+}
+
+impl DailyPicksResponse {
+    fn prefix(&self, limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            date: self.date.clone(),
+            items: self.items.iter().take(limit).cloned().collect(),
+            signals: self.signals.clone(),
+        })
+    }
 }
 
 impl DailyPicksService {
@@ -1155,114 +1191,209 @@ impl DailyPicksService {
         Self {
             recommend,
             cache: Mutex::new(None),
+            provisional: Default::default(),
             persistent,
         }
     }
 
-    /// Key of the persisted row for `date` at `limit` inside the `home` namespace.
-    fn persistent_key(session: &HomeSession, date: &str, limit: usize) -> String {
-        format!("daily-picks:v2:{}:{limit}:{date}", session.scope)
+    fn acknowledge(&self, snapshot: &mut Snapshot<DailyPicksResponse>) -> bool {
+        if !snapshot.pending {
+            return true;
+        }
+        let ids: Vec<_> = snapshot
+            .row
+            .items
+            .iter()
+            .map(|a| format!("v2:{}:{}", snapshot.scope, a.id))
+            .collect();
+        let marker = edition::digest(&(&snapshot.scope, &snapshot.row.date, &ids));
+        let since = Utc::now() - chrono::Duration::days(PICK_REPEAT_WINDOW_DAYS);
+        if self
+            .recommend
+            .catalog
+            .record_pick_publication(&marker, &ids, snapshot.built_at, since.timestamp())
+            .is_err()
+        {
+            tracing::warn!("daily picks history pending");
+            return false;
+        }
+        snapshot.pending = false;
+        snapshot.save(self.persistent.as_ref());
+        true
     }
 
-    /// Reads the persisted row for `date`, but only when it was built under the
-    /// same engine-readiness state and genuinely belongs to `date`.
-    fn persistent_hit(
+    /// Recovery runs before replacing even an expired RAM slot. Pending records
+    /// from another scope count only towards that scope's historical suppression.
+    fn reconcile(&self, cache: &mut Option<CachedPicks>) -> bool {
+        if let Some(hit) = cache
+            && !self.acknowledge(&mut hit.snapshot)
+        {
+            return false;
+        }
+        let Some(ns) = &self.persistent else {
+            return true;
+        };
+        let Ok(keys) = ns.keys("daily-picks:v3:*") else {
+            tracing::warn!("daily picks history recovery unavailable");
+            return true; // storage offline: allow RAM-only publication
+        };
+        for key in keys {
+            if let Some(mut snapshot) = Snapshot::read(ns, &key)
+                && !self.acknowledge(&mut snapshot)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn lookup(
         &self,
+        cache: &mut Option<CachedPicks>,
         session: &HomeSession,
-        date: &str,
         limit: usize,
-        engine_ready: bool,
     ) -> Option<Arc<DailyPicksResponse>> {
-        let ns = self.persistent.as_ref()?;
-        let bytes = ns
-            .get(&Self::persistent_key(session, date, limit))
-            .ok()
-            .flatten()?;
-        let row: PersistedPicks = serde_json::from_slice(&bytes).ok()?;
-        if row.engine_ready != engine_ready || row.resp.date != date {
+        if !session.ready() {
             return None;
         }
-        Some(Arc::new(row.resp))
+        if let Some(hit) = cache
+            && &hit.session == session
+            && hit.snapshot.valid(session, SHELF)
+        {
+            self.acknowledge(&mut hit.snapshot);
+            return Some(hit.snapshot.row.prefix(limit));
+        }
+        let mut snapshot =
+            Snapshot::<DailyPicksResponse>::read(self.persistent.as_ref()?, &session.key(SHELF))?;
+        if !snapshot.valid(session, SHELF)
+            || snapshot.row.date != session.date.to_string()
+            || snapshot.row.items.len() > DAILY_PICKS_MAX_LIMIT
+        {
+            return None;
+        }
+        let row = snapshot.row.prefix(limit);
+        // Only this edition needs recovery on a read. Reconcile the entire
+        // pending set before beginning the next selection.
+        if cache
+            .as_mut()
+            .is_none_or(|old| self.acknowledge(&mut old.snapshot))
+        {
+            self.acknowledge(&mut snapshot);
+            *cache = Some(CachedPicks {
+                session: session.clone(),
+                snapshot,
+            });
+        }
+        Some(row)
     }
 
-    /// Best-effort write of a built row; failures log and never block serving.
-    fn persist_picks(
-        &self,
-        session: &HomeSession,
-        date: &str,
-        limit: usize,
-        engine_ready: bool,
-        resp: &DailyPicksResponse,
-    ) {
-        let Some(ns) = self.persistent.as_ref() else {
-            return;
-        };
-        if !session.current(&self.recommend) {
-            return;
-        }
-        let row = PersistedPicks {
-            engine_ready,
-            resp: resp.clone(),
-        };
-        match serde_json::to_vec(&row) {
-            Ok(bytes) => {
-                if let Err(e) = ns.set(
-                    &Self::persistent_key(session, date, limit),
-                    &bytes,
-                    Ttl::After(PERSIST_TTL),
-                ) {
-                    tracing::warn!(error = %e, "failed to persist daily-picks row");
+    /// Only a local projection while loading. This cannot promote itself to
+    /// a provider build if the engine becomes ready during the request.
+    pub(crate) async fn preview(&self, limit: usize) -> Option<Arc<DailyPicksResponse>> {
+        let rec = self.recommend.clone();
+        let session = HomeSession::capture(&rec).filter(|s| !s.ready())?;
+        let generation = rec.catalog.catalog_generation();
+        let key = format!("{}:{generation}", session.key(SHELF));
+        let expected = session.clone();
+        let pending = self.provisional.work(key, async move {
+            tokio::task::spawn_blocking(move || {
+                let cat = &rec.catalog;
+                if !expected.current(&rec) || !cat.clean_local_home_inputs().ok()? {
+                    return None;
                 }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to serialize daily-picks row"),
-        }
+                let seeds = collect_pick_seeds(cat, true).ok()?;
+                library_rediscovery_fallback(
+                    &expected,
+                    cat,
+                    &seeds.suppressed_album_ids,
+                    DAILY_PICKS_MAX_LIMIT,
+                    &expected.date.to_string(),
+                )
+                .map(Arc::new)
+            })
+            .await
+            .map_err(|_| ())?
+            .ok_or(())
+        });
+        let row = tokio::time::timeout(Duration::from_millis(250), pending)
+            .await
+            .ok()?
+            .ok()?;
+        (session.current(&self.recommend)
+            && generation == self.recommend.catalog.catalog_generation())
+        .then(|| row.prefix(limit))
+    }
+
+    pub(crate) async fn cached(&self, limit: usize) -> Option<Arc<DailyPicksResponse>> {
+        let mut cache = self.cache.try_lock().ok()?;
+        let session = HomeSession::capture(&self.recommend)?;
+        let row = self.lookup(&mut cache, &session, limit)?;
+        session.current(&self.recommend).then_some(row)
     }
 
     pub async fn picks(&self, limit: usize) -> Arc<DailyPicksResponse> {
-        let session = HomeSession::capture(self.recommend.qobuz.as_deref());
-        // Serialize the build, including the seen-state write, but fence waiters too.
-        let mut cache = self.cache.lock().await;
-        let today = Local::now().date_naive();
-        let date = today.to_string();
-        let generation = self.recommend.catalog.catalog_generation();
-        let engine_ready = self.recommend.engine().is_some();
-        if !session.current(&self.recommend) {
-            return Arc::new(empty_picks(today));
-        }
-        if let Some(hit) = cache.as_ref()
-            && hit.session == session
-            && hit.date == date
-            && hit.generation == generation
-            && hit.limit == limit
-            && hit.engine_ready == engine_ready
-        {
-            return Arc::clone(&hit.resp);
-        }
-
-        // Same-account persisted shelves deliberately survive mid-day scans.
-        let resp = match self.persistent_hit(&session, &date, limit, engine_ready) {
-            Some(row) => row,
-            None => {
-                let row =
-                    Arc::new(build_for_session(&self.recommend, limit, today, &session).await);
-                if engine_ready {
-                    self.persist_picks(&session, &date, limit, engine_ready, &row);
-                }
-                row
-            }
+        let empty = || Arc::new(empty_picks(Local::now().date_naive()));
+        let Some(session) = HomeSession::capture(&self.recommend) else {
+            return empty();
         };
+        let mut cache = self.cache.lock().await;
         if !session.current(&self.recommend) {
-            return Arc::new(empty_picks(today));
+            return empty();
         }
-        *cache = Some(CachedPicks {
-            session,
-            date,
-            generation,
-            limit,
-            engine_ready,
-            resp: Arc::clone(&resp),
-        });
-        resp
+        if let Some(row) = self.lookup(&mut cache, &session, limit) {
+            return if session.current(&self.recommend) {
+                row
+            } else {
+                empty()
+            };
+        }
+        if session.ready() && !self.reconcile(&mut cache) {
+            return empty();
+        }
+        let catalog = &self.recommend.catalog;
+        let generation = catalog.catalog_generation();
+        if catalog.status().scanning {
+            return empty();
+        }
+        let Some(mut row) = select_row(
+            &self.recommend,
+            DAILY_PICKS_MAX_LIMIT,
+            session.date,
+            &session,
+        )
+        .await
+        else {
+            return empty();
+        };
+        // Do not persist playback, signed streams or membership projections.
+        for album in &mut row.items {
+            album.tracks.clear();
+            album.in_library = false;
+        }
+        let response = row.prefix(limit);
+        if !session.current(&self.recommend) || catalog.catalog_generation() != generation {
+            return empty();
+        }
+        if session.ready() {
+            // Yield before the synchronous commit so cancellation of local-only
+            // work also fences publication. No detached builder survives a drop.
+            tokio::task::yield_now().await;
+            if !session.current(&self.recommend) || catalog.catalog_generation() != generation {
+                return empty();
+            }
+            let mut snapshot = Snapshot::new(&session, SHELF, generation, row, true);
+            snapshot.save(self.persistent.as_ref());
+            self.acknowledge(&mut snapshot);
+            *cache = Some(CachedPicks {
+                session: session.clone(),
+                snapshot,
+            });
+        }
+        if session.current(&self.recommend) {
+            response
+        } else {
+            empty()
+        }
     }
 }
 
@@ -1270,309 +1401,300 @@ impl DailyPicksService {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn simultaneous_cold_requests_share_one_daily_row() {
-        let tmp = tempfile::tempdir().unwrap();
-        let svc = DailyPicksService::new(
-            RecommendService::new(
-                Catalog::new_in_memory(vec![]),
-                None,
-                tmp.path().to_path_buf(),
-                tokio_util::sync::CancellationToken::new(),
-            ),
-            None,
-        );
-        // Put both requests at the cache lookup before either can publish a row.
-        let guard = svc.cache.lock().await;
-        let mut first = Box::pin(svc.picks(6));
-        let mut second = Box::pin(svc.picks(6));
-        assert!(futures_util::poll!(&mut first).is_pending());
-        assert!(futures_util::poll!(&mut second).is_pending());
-        drop(guard);
-        let (a, b) = tokio::join!(first, second);
-        assert!(Arc::ptr_eq(&a, &b));
-    }
-
-    fn mem_cache() -> Arc<crate::cache::Cache> {
-        crate::cache::Cache::open(":memory:", crate::cache::CacheOptions::default()).unwrap()
-    }
-
-    fn seed_picks(
-        home: &Namespaced,
-        date: &str,
-        limit: usize,
-        engine_ready: bool,
-        resp: &DailyPicksResponse,
-    ) {
-        home.set(
-            &format!("daily-picks:v2:local:{limit}:{date}"),
-            &serde_json::to_vec(&PersistedPicks {
-                engine_ready,
-                resp: resp.clone(),
+    fn seed(catalog: &Catalog, provider: &str, count: usize) {
+        let albums: Vec<_> = (0..count)
+            .map(|i| Album {
+                title: format!("Album {i}"),
+                mb_release_group_id: if i % 2 == 0 { "alb-a" } else { "alb-b" }.into(),
+                ..mk_album(&format!("{provider}:{i}"), &format!("Artist {i}"))
             })
-            .unwrap(),
-            crate::cache::Ttl::Never,
+            .collect();
+        let source = if provider == "local" {
+            "local"
+        } else {
+            "remote"
+        };
+        catalog
+            .store()
+            .replace_provider(provider, source, &albums, &[], false)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_edition_serves_prefixes_across_rescan_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Catalog::new_in_memory(vec![]);
+        seed(&cat, "local", 30);
+        let rec = RecommendService::new(cat.clone(), None, tmp.path().into(), Default::default());
+        let _model = rec.install_fixture_engine();
+        let cache = crate::cache::Cache::open(":memory:", Default::default()).unwrap();
+        let service = || DailyPicksService::new(rec.clone(), Some(cache.namespace("home")));
+        let svc = service();
+        let mut cancelled = Box::pin(svc.picks(6));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(svc.cached(6).await.is_none());
+        drop(cancelled);
+        assert!(cat.recent_picked_album_ids(0).is_empty());
+        assert!(cache.keys("*").unwrap().is_empty());
+        let (small, full) = tokio::join!(svc.picks(6), svc.picks(24));
+        assert_eq!(full.items.len(), 24);
+        let ids =
+            |row: &DailyPicksResponse| row.items.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&small), ids(&full)[..6]);
+        assert_eq!(cache.keys("*").unwrap().len(), 1);
+        assert_eq!(cat.recent_picked_album_ids(0).len(), 24);
+        seed(&cat, "local", 0);
+        assert_eq!(ids(svc.picks(24).await.as_ref()), ids(&full));
+        assert_eq!(ids(&service().cached(6).await.unwrap()), ids(&small));
+        rec.set_config(false, None);
+        assert!(svc.cached(6).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn overlapping_grouped_pass_shares_vectors_and_changed_catalog_cannot_publish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Catalog::new_in_memory(vec![]);
+        seed(&cat, "local", 2);
+        let rec = RecommendService::new(cat.clone(), None, tmp.path().into(), Default::default());
+        let _model = rec.install_fixture_engine();
+        let engine = rec.engine().unwrap();
+        let (a, b) = tokio::join!(
+            embedded_albums(&engine, &cat),
+            embedded_albums(&engine, &cat)
+        );
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+        let svc = DailyPicksService::new(rec.clone(), None);
+        let mut pending = Box::pin(svc.picks(6));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        seed(&cat, "local", 1);
+        assert!(pending.await.items.is_empty());
+        assert!(svc.cached(6).await.is_none());
+        assert!(cat.recent_picked_album_ids(0).is_empty());
+        assert_eq!(svc.picks(6).await.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_snapshots_never_restore_as_completed_today() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Catalog::new_in_memory(vec![]);
+        let rec = RecommendService::new(cat, None, tmp.path().into(), Default::default());
+        let _model = rec.install_fixture_engine();
+        let cache = crate::cache::Cache::open(":memory:", Default::default()).unwrap();
+        let home = cache.namespace("home");
+        let svc = DailyPicksService::new(rec.clone(), Some(home.clone()));
+        let session = HomeSession::capture(&rec).unwrap();
+        let row = empty_picks(session.date);
+        let mut snapshot = Snapshot::new(&session, SHELF, 0, row, false);
+        let built = snapshot.built_at;
+        snapshot.built_at += 86_400;
+        snapshot.save(Some(&home));
+        assert!(svc.cached(6).await.is_none());
+        snapshot.built_at = built;
+        snapshot
+            .row
+            .items
+            .push(mk_album("unexpected", "bad checksum"));
+        snapshot.save(Some(&home));
+        assert!(svc.cached(6).await.is_none());
+        snapshot.row.items.clear();
+        snapshot.save(Some(&home));
+        assert!(svc.cached(6).await.unwrap().items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_publication_uses_original_time_and_replays_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Catalog::new_in_memory(vec![]);
+        let rec = RecommendService::new(cat.clone(), None, tmp.path().into(), Default::default());
+        let _model = rec.install_fixture_engine();
+        let cache = crate::cache::Cache::open(":memory:", Default::default()).unwrap();
+        let ns = cache.namespace("home");
+        let svc = DailyPicksService::new(rec.clone(), Some(ns.clone()));
+        let mut previous = HomeSession::capture(&rec).unwrap();
+        previous.date = previous.date.pred_opt().unwrap();
+        let mut row = empty_picks(previous.date);
+        row.items.push(mk_album("a", "Artist"));
+        let mut pending = Snapshot::new(&previous, SHELF, 1, row, true);
+        let original = day_start_unix(previous.date) + 20;
+        pending.built_at = original;
+        pending.save(Some(&ns));
+        assert!(svc.cached(6).await.is_none());
+        assert!(svc.picks(6).await.items.is_empty());
+        assert!(svc.cached(6).await.unwrap().items.is_empty());
+        assert_eq!(
+            previous.recent_picks(&cat, 0, i64::MAX),
+            [("a".into(), original)]
+        );
+        pending.built_at += 50;
+        pending.save(Some(&ns));
+        assert!(svc.reconcile(&mut None));
+        assert_eq!(
+            previous.recent_picks(&cat, 0, i64::MAX),
+            [("a".into(), original)]
+        );
+        assert!(
+            !Snapshot::<DailyPicksResponse>::read(&ns, &previous.key(SHELF))
+                .unwrap()
+                .pending
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_similarity_blocks_topup_but_confirmed_empty_allows_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failing = Arc::new(AtomicBool::new(true));
+        let failed = failing.clone();
+        let app = axum::Router::new().route(
+            "/album/suggest",
+            axum::routing::get(move || {
+                let fail = failed.load(Ordering::SeqCst);
+                async move {
+                    if fail {
+                        return Err(axum::http::StatusCode::BAD_REQUEST);
+                    }
+                    Ok(axum::Json(serde_json::json!({"albums":{"items":[]}})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Advance the provider clock past its per-key failure backoff on retry.
+        let clock = failing.clone();
+        let provider_cache = crate::cache::Cache::open(
+            ":memory:",
+            crate::cache::CacheOptions {
+                now_fn: Some(Arc::new(move || {
+                    if clock.load(Ordering::SeqCst) {
+                        10_000
+                    } else {
+                        15_000
+                    }
+                })),
+                ..Default::default()
+            },
         )
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn account_switch_isolates_daily_picks_in_memory_and_on_disk() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
         let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+            cache: Some(provider_cache),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
             app_id: "app".into(),
             auth_token: "first".into(),
             ..Default::default()
         });
-        let service = || {
-            DailyPicksService::new(
-                RecommendService::new(
-                    Catalog::new_in_memory(vec![]),
-                    Some(qb.clone()),
-                    tmp.path().into(),
-                    Default::default(),
-                ),
-                Some(home.clone()),
-            )
-        };
-        let svc = service();
-        let date = Local::now().date_naive().to_string();
-        svc.persist_picks(
-            &HomeSession::capture(Some(&qb)),
-            &date,
-            6,
-            false,
-            &DailyPicksResponse {
-                date: date.clone(),
-                items: vec![mk_album("first", "First")],
-                signals: vec![],
-            },
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Catalog::new_in_memory(vec![]);
+        seed(&cat, "qobuz", 8);
+        let rec = RecommendService::new(
+            cat.clone(),
+            Some(qb.clone()),
+            tmp.path().into(),
+            Default::default(),
         );
-        let old = HomeSession::capture(Some(&qb));
-        let first = svc.picks(6).await;
-        assert_eq!(first.items[0].id, "first");
-        assert_eq!(service().picks(6).await.items[0].id, "first");
-        let guard = svc.cache.lock().await;
-        let mut late = Box::pin(svc.picks(6));
-        assert!(futures_util::poll!(&mut late).is_pending());
-        qb.set_credentials("", "", "second");
-        drop(guard);
-        assert!(late.await.items.is_empty());
-        svc.persist_picks(&old, &date, 7, false, &first);
-        assert!(svc.persistent_hit(&old, &date, 7, false).is_none());
+        let _model = rec.install_fixture_engine();
+        let cache = crate::cache::Cache::open(":memory:", Default::default()).unwrap();
+        let service = || DailyPicksService::new(rec.clone(), Some(cache.namespace("home")));
+        let svc = service();
         assert!(svc.picks(6).await.items.is_empty());
-        assert!(service().picks(6).await.items.is_empty());
+        assert!(svc.cached(6).await.is_none());
+        assert!(cat.recent_picked_album_ids(0).is_empty());
+        failing.store(false, Ordering::SeqCst);
+        let first = svc.picks(6).await;
+        assert!(!first.items.is_empty());
+        let old = HomeSession::capture(&rec).unwrap();
+        assert!(service().cached(6).await.is_some());
+        qb.set_credentials("", "", "second");
+        assert!(!old.current(&rec));
+        assert!(svc.cached(6).await.is_none());
+        assert!(service().cached(6).await.is_none());
+        let switched = HomeSession::capture(&rec).unwrap();
+        assert!(switched.recent_picks(&cat, 0, i64::MAX).is_empty());
+        assert!(!old.recent_picks(&cat, 0, i64::MAX).is_empty());
+        server.abort();
     }
 
     #[tokio::test]
-    async fn restart_reuses_only_a_verified_epoch_and_scoped_seen_state() {
+    async fn rejected_session_cannot_fall_back_to_synced_rows() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = axum::Router::new().route(
+            "/album/suggest",
+            axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        );
+        let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            app_id: "app".into(),
+            auth_token: "first".into(),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let tmp = tempfile::tempdir().unwrap();
-        let date = Local::now().date_naive().to_string();
-        let open = |token: &str| {
-            let cat =
-                Catalog::open(tmp.path().join("library.db").to_str().unwrap(), vec![]).unwrap();
-            let qb = crate::qobuz::Client::new(crate::qobuz::Config {
-                app_id: "app".into(),
-                auth_token: token.into(),
-                ..Default::default()
-            });
-            qb.reconcile_library_session(&cat, token).unwrap();
-            let cache = crate::cache::Cache::open(
-                tmp.path().join("cache.db").to_str().unwrap(),
-                Default::default(),
+        let cat = Catalog::new_in_memory(vec![]);
+        seed(&cat, "qobuz", 3);
+        let rec = RecommendService::new(
+            cat.clone(),
+            Some(qb.clone()),
+            tmp.path().into(),
+            Default::default(),
+        );
+        let _model = rec.install_fixture_engine();
+        let session = HomeSession::capture(&rec).unwrap();
+        let generation = qb.auth_gen();
+        let svc = DailyPicksService::new(rec.clone(), None);
+        assert!(svc.picks(6).await.items.is_empty());
+        assert_eq!(generation, qb.auth_gen());
+        assert!(!qb.is_connected());
+        assert!(!session.current(&rec));
+        assert!(HomeSession::capture(&rec).is_none());
+        assert!(svc.cached(6).await.is_none());
+        assert!(cat.recent_picked_album_ids(0).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provisional_and_disabled_are_not_publications() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Catalog::new_in_memory(vec![]);
+        cat.store()
+            .replace_provider(
+                "local",
+                "local",
+                &[mk_album("local:1", "artist")],
+                &[],
+                false,
             )
             .unwrap();
-            let svc = DailyPicksService::new(
-                RecommendService::new(cat, Some(qb.clone()), tmp.path().into(), Default::default()),
-                Some(cache.namespace("home")),
-            );
-            (svc, HomeSession::capture(Some(&qb)), cache)
-        };
-        {
-            let (svc, session, _cache) = open("first");
-            let response = DailyPicksResponse {
-                date: date.clone(),
-                items: vec![mk_album("first", "Artist")],
-                signals: vec![],
-            };
-            svc.persist_picks(&session, &date, 6, false, &response);
-            svc.recommend
-                .catalog
-                .record_daily_picks(
-                    &[format!("v2:{}:first", session.scope), "unscoped".into()],
-                    2,
-                    1,
-                )
-                .unwrap();
-        }
-        {
-            let (svc, session, _cache) = open("first");
-            assert_eq!(svc.picks(6).await.items[0].id, "first");
-            assert_eq!(
-                session.recent_picks(&svc.recommend.catalog, 1, 3),
-                [("first".into(), 2)]
-            );
-        }
-        let (svc, session, _cache) = open("second");
-        assert!(svc.picks(6).await.items.is_empty());
-        assert!(
-            session
-                .recent_picks(&svc.recommend.catalog, 1, 3)
-                .is_empty()
-        );
+        let recommend =
+            RecommendService::new(cat.clone(), None, tmp.path().into(), Default::default());
+        let cache = crate::cache::Cache::open(":memory:", Default::default()).unwrap();
+        let service = DailyPicksService::new(recommend.clone(), Some(cache.namespace("home")));
+        let guard = service.cache.lock().await;
+        assert!(service.cached(6).await.is_none());
+        let mut waiting = Box::pin(service.picks(6));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(guard);
+        assert_eq!(waiting.await.items.len(), 1);
+        assert!(service.cached(6).await.is_none());
+        assert!(cat.recent_picked_album_ids(0).is_empty());
+        assert!(cache.keys("*").unwrap().is_empty());
+        recommend.set_config(false, None);
+        assert!(service.picks(6).await.items.is_empty());
     }
 
-    #[tokio::test]
-    async fn persisted_row_is_served_without_a_rebuild() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        seed_picks(
-            &home,
-            &today,
-            6,
-            false,
-            &DailyPicksResponse {
-                date: today.clone(),
-                items: vec![mk_album("sentinel-album", "Sentinel Artist")],
-                signals: vec!["test".to_string()],
-            },
-        );
-
-        let svc = DailyPicksService::new(
-            RecommendService::new(
-                Catalog::new_in_memory(vec![]),
-                None,
-                tmp.path().to_path_buf(),
-                tokio_util::sync::CancellationToken::new(),
-            ),
-            Some(home),
-        );
-        let got = svc.picks(6).await;
+    #[test]
+    fn failed_reads_are_not_confirmed_empty() {
         assert_eq!(
-            got.items.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            ["sentinel-album"],
-            "a persisted same-day row must be served without rebuilding"
+            provider_input::<String>(Err(QobuzError::NotFound)),
+            Some(String::new())
         );
-    }
-
-    #[tokio::test]
-    async fn persisted_row_from_another_day_is_not_served() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        seed_picks(
-            &home,
-            &today,
-            6,
-            false,
-            &DailyPicksResponse {
-                date: "2020-01-01".to_string(),
-                items: vec![mk_album("stale-album", "Stale Artist")],
-                signals: vec![],
-            },
-        );
-
-        let svc = DailyPicksService::new(
-            RecommendService::new(
-                Catalog::new_in_memory(vec![]),
-                None,
-                tmp.path().to_path_buf(),
-                tokio_util::sync::CancellationToken::new(),
-            ),
-            Some(home),
-        );
-        let got = svc.picks(6).await;
-        assert!(
-            got.items.iter().all(|a| a.id != "stale-album"),
-            "a row whose stored date disagrees with its key must not be served"
-        );
-    }
-
-    #[tokio::test]
-    async fn persisted_row_engine_gate_blocks_a_readiness_mismatch() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        seed_picks(
-            &home,
-            &today,
-            6,
-            true,
-            &DailyPicksResponse {
-                date: today.clone(),
-                items: vec![mk_album("engine-row", "Engine Artist")],
-                signals: vec![],
-            },
-        );
-
-        // No engine is loaded here, so a row built with the engine ready must not
-        // leak into this process (same rule as the in-memory slot).
-        let svc = DailyPicksService::new(
-            RecommendService::new(
-                Catalog::new_in_memory(vec![]),
-                None,
-                tmp.path().to_path_buf(),
-                tokio_util::sync::CancellationToken::new(),
-            ),
-            Some(home),
-        );
-        let got = svc.picks(6).await;
-        assert!(got.items.iter().all(|a| a.id != "engine-row"));
-    }
-
-    #[tokio::test]
-    async fn built_row_persistence_round_trips() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = mem_cache();
-        let home = cache.namespace("home");
-        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
-        let rec = || {
-            RecommendService::new(
-                Catalog::new_in_memory(vec![]),
-                None,
-                tmp.path().to_path_buf(),
-                tokio_util::sync::CancellationToken::new(),
-            )
-        };
-
-        let writer = DailyPicksService::new(rec(), Some(home.clone()));
-        // Engine-less test environment: the read gate only serves rows whose
-        // engine-readiness matches, so the written row must carry `false`.
-        writer.persist_picks(
-            &HomeSession::capture(None),
-            &today,
-            6,
-            false,
-            &DailyPicksResponse {
-                date: today.clone(),
-                items: vec![mk_album("written-album", "Written Artist")],
-                signals: vec!["library".to_string()],
-            },
-        );
-
-        let bytes = home
-            .get(&format!("daily-picks:v2:local:6:{today}"))
-            .unwrap()
-            .expect("persist_picks must write the shelf row");
-        let back: PersistedPicks = serde_json::from_slice(&bytes).unwrap();
-        assert!(!back.engine_ready);
-        assert_eq!(back.resp.items[0].id, "written-album");
-
-        // A cold service (empty in-memory slot) picks the row up from the store.
-        let reader = DailyPicksService::new(rec(), Some(home));
-        assert_eq!(reader.picks(6).await.items[0].id, "written-album");
+        assert_eq!(provider_input(Ok(Vec::<String>::new())), Some(vec![]));
+        assert!(provider_input::<String>(Err(QobuzError::RateLimited)).is_none());
+        assert!(provider_input::<Vec<Album>>(Err(QobuzError::Unauthenticated)).is_none());
     }
 
     fn mk_album(id: &str, artist: &str) -> Album {
         Album {
             id: id.to_string(),
             artist: artist.to_string(),
+            available: true,
             ..Default::default()
         }
     }

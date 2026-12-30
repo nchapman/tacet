@@ -47,6 +47,37 @@ paths:
           content:
             application/yaml:
               schema: { type: string }
+  /api/v2/diagnostics/jobs:
+    get:
+      summary: Inspect background jobs from the server host only
+      description: No store. Forwarded connections are denied. No provider or user identifiers.
+      responses:
+        "200":
+          description: Registered jobs with last results, timing, retry and item counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs]
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, running, failures]
+                      properties:
+                        id: { type: string }
+                        running: { type: boolean }
+                        blocked: { type: boolean, description: Waiting for eligible inputs. }
+                        failures: { type: integer }
+                        durationMs: { type: integer }
+                        lastAttempt: { type: [string, "null"], format: date-time }
+                        lastSuccess: { type: [string, "null"], format: date-time }
+                        retryAt: { type: [string, "null"], format: date-time }
+                        nextDue: { type: string, format: date-time }
+                        items: { type: [integer, "null"] }
+                        outcome: { type: [string, "null"] }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
   /api/v2/diagnostics/cache:
     get:
       summary: Read aggregate cache counters from the server host only
@@ -237,7 +268,10 @@ paths:
       description: >
         Emits named SSE events: snapshot, zone.playback, zone.volume, zone.queue,
         zone.error, zones.updated, settings.updated, qobuz.status, library.updated, history.updated, radio.library.updated,
-        groups.updated, playlists.updated, enrichment.status, recommendations.status and resync.
+        groups.updated, playlists.updated, enrichment.status, recommendations.status, home.updated and resync.
+        Global home.updated carries {sections} with affected daily shelf IDs
+        (daily-picks, mixes, new-releases or popular). Expire old editions
+        at homeExpiresAt; invalidate incompatible scopes even without a replacement.
         Pass ?zone=<id> (repeatable) to filter zone events and zones.updated.
         Start each connection with SnapshotEvent; replace state from this snapshot.
         Replace the visible zone list on zones.updated. Partial updates to queue,
@@ -1695,7 +1729,7 @@ paths:
         "400": { $ref: "#/components/responses/ErrorResponse" }
   /api/v2/daily-picks:
     get:
-      summary: Personalized albums for the current UTC day
+      summary: Personalized albums for the current server-local day
       parameters:
         - name: limit
           in: query
@@ -2900,6 +2934,9 @@ components:
       type: object
       required: [libraryEmpty, sections]
       properties:
+        homeScope: { type: string, description: Opaque personalization scope. Discard rows on change. }
+        homeDate: { type: string, format: date, description: Server-local edition. }
+        homeExpiresAt: { type: string, format: date-time, description: Next server-local date boundary. }
         libraryEmpty: { type: boolean, description: Both library album and track counts are zero. }
         sections:
           type: array
@@ -3124,6 +3161,9 @@ components:
       type: object
       required: [date, items, signals]
       properties:
+        homeScope: { type: string, description: Opaque personalization scope. Discard rows on change. }
+        homeDate: { type: string, format: date, description: Server-local edition. }
+        homeExpiresAt: { type: string, format: date-time, description: Next server-local date boundary. }
         date: { type: string, format: date }
         items:
           type: array
@@ -3133,6 +3173,9 @@ components:
       type: object
       required: [date, mixes]
       properties:
+        homeScope: { type: string, description: Opaque personalization scope. Discard rows on change. }
+        homeDate: { type: string, format: date, description: Server-local edition. }
+        homeExpiresAt: { type: string, format: date-time, description: Next server-local date boundary. }
         date: { type: string, format: date }
         mixes:
           type: array
@@ -3159,6 +3202,9 @@ components:
       type: object
       required: [items, updatedAt]
       properties:
+        homeScope: { type: string, description: Opaque personalization scope. Discard rows on change. }
+        homeDate: { type: string, format: date, description: Server-local edition. }
+        homeExpiresAt: { type: string, format: date-time, description: Next server-local date boundary. }
         items:
           type: array
           items: { $ref: "#/components/schemas/Album" }

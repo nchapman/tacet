@@ -7,6 +7,7 @@ import { AppTitlebar } from "@/components/AppTitlebar";
 import { ConnectModal } from "@/components/ConnectModal";
 import { DiscoverShelfView } from "@/components/DiscoverShelfView";
 import { HeavyRotationView } from "@/components/HeavyRotationView";
+import { qobuzSession } from "@/lib/query";
 import { MixesView } from "@/components/MixesView";
 import { MixView } from "@/components/MixView";
 import { PlayerBar } from "@/components/player/PlayerBar";
@@ -370,6 +371,7 @@ export function App({ onAccountStatus, onChangeServer, onConnectionChange, onPla
               path="/mixes"
               element={
                 <MixesView
+                  session={qobuzSession(tacet.qobuzStatus)}
                   onOpenMix={(mix) => void routerNavigate(mixPath(mix.id))}
                   onPlay={handlePlay}
                 />
@@ -379,6 +381,7 @@ export function App({ onAccountStatus, onChangeServer, onConnectionChange, onPla
               path="/mixes/:artistSlug/:variation"
               element={
                 <MixRouteElement
+                  session={qobuzSession(tacet.qobuzStatus)}
                   activeZone={tacet.activeZone}
                   onTogglePlayPause={handleTogglePlayPause}
                   onPlay={handlePlay}
