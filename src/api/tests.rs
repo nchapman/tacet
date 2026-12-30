@@ -2932,6 +2932,121 @@ async fn mix_queue_source_resolves_preview_in_order_and_preserves_context() {
 }
 
 #[tokio::test]
+async fn radio_preview_rejects_account_switch() {
+    assert_radio_account_change(false).await;
+}
+
+#[tokio::test]
+async fn radio_start_rejects_invalidated_session_without_generation_change() {
+    assert_radio_account_change(true).await;
+}
+
+async fn assert_radio_account_change(reject: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qb = crate::qobuz::Client::new(crate::qobuz::Config {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        app_id: "test_app".into(),
+        auth_token: "first".into(),
+        ..Default::default()
+    });
+    let generation = qb.auth_gen();
+    let cat = Catalog::new_in_memory(vec![]);
+    seed_radio_test_catalog(&cat);
+    let mgr = QueueManager::new(
+        Arc::clone(&cat),
+        Some(Arc::clone(&qb)),
+        4320,
+        StreamMode::Relay,
+    );
+    let state = AppState::new(cat, Some(Arc::clone(&qb)), mgr, None, String::new());
+    let app = build_router(Arc::clone(&state));
+    let (zone_id, _, ack) =
+        register_ack_player(&app, &state.players, "Radio Test", "radio_account").await;
+
+    // The first account supplies the seed label. Only local tracks survive the
+    // second lookup, so checking the final track sources alone isn't enough.
+    let provider_state = Arc::clone(&state);
+    let provider = Router::new()
+        .route(
+            "/track/get",
+            get(|| async {
+                Json(serde_json::json!({"id": 42, "title": "First account seed", "duration": 180}))
+            }),
+        )
+        .route(
+            "/album/get",
+            get(move || {
+                let state = Arc::clone(&provider_state);
+                async move {
+                    if reject {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        let _guard = state.qobuz_playlist_lock.try_lock().unwrap();
+                        state
+                            .qobuz
+                            .as_ref()
+                            .unwrap()
+                            .set_credentials("", "", "second");
+                        StatusCode::NOT_FOUND
+                    }
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let zone = format!("/api/v2/zones/{zone_id}");
+    let path = if reject {
+        format!("{zone}/radio")
+    } else {
+        "/api/v2/radio/preview".into()
+    };
+    let response = send_loopback(
+        &app,
+        Method::POST,
+        &path,
+        r#"{"kind":"track","id":"qobuz:42","candidateAlbumIds":["local:a2","qobuz:remote"]}"#,
+    )
+    .await;
+    assert_eq!(qb.auth_gen() == generation, reject);
+    assert_eq!(qb.is_connected(), !reject);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let snapshot = json_body(send_loopback(&app, Method::GET, &zone, "").await).await;
+    assert_eq!(snapshot["queue"], serde_json::json!([]));
+
+    // A new offline request (or explicit local scope while connected) needs
+    // neither authentication nor the publication lock.
+    let _guard = state.qobuz_playlist_lock.lock().await;
+    let body = if reject {
+        r#"{"kind":"track","id":"local:t1"}"#
+    } else {
+        r#"{"kind":"track","id":"local:t1","scope":"local"}"#
+    };
+    let local = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send_loopback(&app, Method::POST, "/api/v2/radio/preview", body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(local.status(), StatusCode::OK);
+    if !reject {
+        // A read-only preview must not queue behind an unrelated playlist sync.
+        let preview = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            send_loopback(
+                &app,
+                Method::POST,
+                "/api/v2/radio/preview",
+                r#"{"kind":"track","id":"local:t1","candidateAlbumIds":["local:a2"]}"#,
+            ),
+        )
+        .await
+        .expect("preview waited for the playlist lock");
+        assert_eq!(preview.status(), StatusCode::OK);
+    }
+    ack.abort();
+    srv.abort();
+}
+
+#[tokio::test]
 async fn radio_preview_and_zone_radio_endpoints_work_and_validate() {
     let cat = Catalog::open(":memory:", vec![]).unwrap();
     seed_radio_test_catalog(&cat);

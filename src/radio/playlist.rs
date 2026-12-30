@@ -443,7 +443,6 @@ fn fallback_playlist_candidates(
     out
 }
 
-#[expect(clippy::too_many_lines)]
 async fn qobuz_playlist_candidates(
     seed_tracks: &[Track],
     catalog: &Arc<Catalog>,
@@ -458,38 +457,30 @@ async fn qobuz_playlist_candidates(
     // Stage 1: resolve each representative cluster medoid to a Qobuz seed in parallel,
     // collecting partial results if any single lookup times out.
     let mut resolve_set = tokio::task::JoinSet::new();
-    for tr in seed_tracks.iter().take(MAX_QOBUZ_DYNAMIC_SEEDS) {
-        if tr.qobuz_track_id > 0
-            && tr.qobuz_artist_id > 0
-            && tr.qobuz_genre_id > 0
-            && tr.qobuz_label_id > 0
-        {
-            let seed = DynamicSuggestSeed {
-                track_id: tr.qobuz_track_id,
-                artist_id: tr.qobuz_artist_id,
-                genre_id: tr.qobuz_genre_id,
-                label_id: tr.qobuz_label_id,
-            };
-            resolve_set.spawn(async move { Some(seed) });
-        } else {
-            let cat = Arc::clone(catalog);
-            let qb = Arc::clone(qobuz);
-            let track = tr.clone();
-            resolve_set.spawn(async move { resolve_cached_qobuz_track(&cat, &qb, &track).await });
+    for (index, tr) in seed_tracks.iter().take(MAX_QOBUZ_DYNAMIC_SEEDS).enumerate() {
+        let cat = Arc::clone(catalog);
+        let qb = Arc::clone(qobuz);
+        let track = tr.clone();
+        resolve_set
+            .spawn(async move { (index, resolve_cached_qobuz_track(&cat, &qb, &track).await) });
+    }
+
+    // A cold search can finish after a later, already-resolved medoid.
+    // Preserve seed priority in both the request body and the anchor cap.
+    let mut resolved = [const { None }; MAX_QOBUZ_DYNAMIC_SEEDS];
+    let deadline = tokio::time::Instant::now() + PLAYLIST_QOBUZ_RESOLVE_TIMEOUT;
+    while let Ok(Some(res)) = tokio::time::timeout_at(deadline, resolve_set.join_next()).await {
+        if let Ok((index, seed)) = res {
+            resolved[index] = seed;
         }
     }
+    resolve_set.abort_all();
 
     let mut dynamic_seeds: Vec<DynamicSuggestSeed> = Vec::new();
     let mut radio_anchors: Vec<i64> = Vec::new();
     let mut seen_tids: HashSet<i64> = HashSet::new();
-    let resolve_deadline = tokio::time::Instant::now() + PLAYLIST_QOBUZ_RESOLVE_TIMEOUT;
-    while let Ok(Some(res)) =
-        tokio::time::timeout_at(resolve_deadline, resolve_set.join_next()).await
-    {
-        if let Ok(Some(ds)) = res
-            && ds.track_id > 0
-            && seen_tids.insert(ds.track_id)
-        {
+    for ds in resolved.into_iter().flatten() {
+        if ds.track_id > 0 && seen_tids.insert(ds.track_id) {
             if radio_anchors.len() < MAX_QOBUZ_RADIO_ANCHORS {
                 radio_anchors.push(ds.track_id);
             }
@@ -498,7 +489,6 @@ async fn qobuz_playlist_candidates(
             }
         }
     }
-    resolve_set.abort_all();
 
     if radio_anchors.is_empty() && dynamic_seeds.is_empty() {
         return Vec::new();
@@ -655,8 +645,6 @@ pub async fn suggest_for_playlist(
     let mut exclude_artist_title: HashSet<(String, String)> = HashSet::new();
     let mut playlist_artists: HashSet<String> = HashSet::new();
     let mut playlist_albums: HashSet<(String, String)> = HashSet::new();
-    let mut listened_qobuz_seen: HashSet<i64> = HashSet::new();
-    let mut listened_qobuz_ids: Vec<i64> = Vec::new();
     for tr in playlist_tracks {
         exclude_ids.insert(tr.id.clone());
         let isrc = normalize_isrc(&tr.isrc);
@@ -747,19 +735,14 @@ pub async fn suggest_for_playlist(
 
     // Prioritize recent cooldowns + sampled playlist Qobuz IDs, deduplicated and capped so
     // huge playlists never send an oversized `listened_tracks_ids` array to Qobuz.
-    for &qid in &cooldowns.qobuz_track_ids {
-        if qid > 0
-            && listened_qobuz_seen.insert(qid)
-            && listened_qobuz_ids.len() < MAX_LISTENED_QOBUZ_IDS
-        {
-            listened_qobuz_ids.push(qid);
-        }
-    }
+    let mut listened_qobuz_ids = super::listened_ids(&cooldowns);
+    listened_qobuz_ids.truncate(MAX_LISTENED_QOBUZ_IDS);
+    let mut seen: HashSet<_> = listened_qobuz_ids.iter().copied().collect();
     for tr in evenly_sample_tracks(playlist_tracks, MAX_LISTENED_QOBUZ_IDS) {
-        if tr.qobuz_track_id > 0
-            && listened_qobuz_seen.insert(tr.qobuz_track_id)
-            && listened_qobuz_ids.len() < MAX_LISTENED_QOBUZ_IDS
-        {
+        if listened_qobuz_ids.len() == MAX_LISTENED_QOBUZ_IDS {
+            break;
+        }
+        if tr.qobuz_track_id > 0 && seen.insert(tr.qobuz_track_id) {
             listened_qobuz_ids.push(tr.qobuz_track_id);
         }
     }
@@ -992,6 +975,70 @@ mod tests {
         let curated = curate_one_per_artist(tracks, 3);
         let ids: Vec<&str> = curated.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["local:1", "local:3", "local:2"]);
+    }
+
+    #[tokio::test]
+    async fn playlist_reuses_candidates_when_seed_lookups_finish_in_different_orders() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+
+        // Only the first medoid needs a provider lookup on the cold build.
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let received = bodies.clone();
+        let provider = Router::new()
+            .route(
+                "/catalog/search",
+                get(|| async {
+                    Json(json!({"tracks":{"items":[{
+                        "id":91, "title":"Song A", "isrc":"USAA11234567",
+                        "performer":{"id":5,"name":"Artist A"},
+                        "album":{"id":"alb1","genre":{"id":3},"label":{"id":4}}
+                    }]}}))
+                }),
+            )
+            .route(
+                "/radio/track",
+                get(|| async { Json(json!({"tracks":{"items":[]}})) }),
+            )
+            .route(
+                "/dynamic/suggest",
+                post(move |Json(body): Json<Value>| async move {
+                    received.lock().unwrap().push(body);
+                    Json(json!({"tracks":{"items":[{"id":999}]}}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qb = QobuzClient::new(crate::qobuz::Config {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            app_id: "test".into(),
+            auth_token: "token".into(),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+        let cat = Catalog::new_in_memory(vec![]);
+        let tracks = [
+            mk_track("local:a", "Artist A", "Album A", "Song A", "USAA11234567"),
+            Track {
+                qobuz_track_id: 7,
+                qobuz_artist_id: 8,
+                qobuz_genre_id: 9,
+                qobuz_label_id: 10,
+                ..Default::default()
+            },
+        ];
+        for _ in 0..2 {
+            let candidates = qobuz_playlist_candidates(&tracks, &cat, &qb, &[], 12).await;
+            assert_eq!(candidates.len(), 1);
+        }
+        let posted = bodies.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["track_to_analyse"][0]["track_id"], 91);
+        assert_eq!(posted[0]["track_to_analyse"][1]["track_id"], 7);
+        server.abort();
     }
 
     #[tokio::test]

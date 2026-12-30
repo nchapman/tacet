@@ -471,6 +471,13 @@ mod tests {
             assert_eq!(seeds[0]["track_id"], 11);
         }
 
+        let again = candidates_from_qobuz(&seed, &catalog, &c, &[7], 10).await;
+        assert_eq!(again.len(), 3);
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        let changed = candidates_from_qobuz(&seed, &catalog, &c, &[7, 8], 10).await;
+        assert_eq!(changed.len(), 3);
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+
         let by_id: HashMap<&str, f32> = cands
             .iter()
             .map(|cd| (cd.track.id.as_str(), cd.score))

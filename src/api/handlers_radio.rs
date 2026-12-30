@@ -6,10 +6,11 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 
-use crate::library::PlayContext;
+use crate::library::{PlayContext, SOURCE_QOBUZ, Track};
+use crate::qobuz::{QobuzError, Status};
 use crate::queue::ZoneSnapshot;
 use crate::radio::{
-    RadioError, RadioRequest, RadioScope, RadioSeed, sources::shelf::MAX_SHELF_SEEDS,
+    RadioError, RadioRequest, RadioScope, RadioSeed, RadioStation, sources::shelf::MAX_SHELF_SEEDS,
 };
 
 use super::AppState;
@@ -114,18 +115,69 @@ fn map_radio_error(err: RadioError) -> ApiError {
     }
 }
 
-pub async fn start_zone_radio(
-    State(state): State<Arc<AppState>>,
-    Path(zone_id): Path<String>,
-    body: Bytes,
-) -> ApiResult<Json<StartRadioResponse>> {
+// Even a station with only local tracks may have a remote seed or ranking
+// signal. Check the session, not just the final track sources.
+pub(super) struct RadioSession {
+    before: Option<Status>,
+    local_only: bool,
+}
+
+impl RadioSession {
+    pub(super) fn capture(state: &AppState, local_only: bool) -> Self {
+        Self {
+            before: state.qobuz.as_ref().map(|qb| qb.status()),
+            local_only,
+        }
+    }
+
+    pub(super) fn check(&self, state: &AppState, tracks: &[Track]) -> ApiResult<()> {
+        let (Some(qb), Some(before)) = (&state.qobuz, &self.before) else {
+            return Ok(());
+        };
+        let remote = tracks.iter().any(|t| t.source == SOURCE_QOBUZ);
+        if self.local_only && !remote {
+            return Ok(());
+        }
+        let now = qb.status();
+        if now.auth_gen != before.auth_gen
+            || now.authenticated != before.authenticated
+            || (remote && !now.authenticated)
+        {
+            return Err(QobuzError::Unauthenticated.into());
+        }
+        Ok(())
+    }
+}
+
+async fn build_station(state: &AppState, body: Bytes) -> ApiResult<(RadioStation, RadioSession)> {
     let req = parse_radio_request(body)?;
+    let session = RadioSession::capture(state, req.scope == RadioScope::Local);
     let station = state
         .radio()
         .build_station(req)
         .await
         .map_err(map_radio_error)?;
+    session.check(state, &station.tracks)?;
+    Ok((station, session))
+}
 
+pub async fn start_zone_radio(
+    State(state): State<Arc<AppState>>,
+    Path(zone_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<StartRadioResponse>> {
+    let (station, session) = build_station(&state, body).await?;
+    // Only queue mutation needs serialization with account transitions. Don't
+    // stall previews and suggestions behind an unrelated playlist sync.
+    let _guard = if session.before.as_ref().is_some_and(|s| s.authenticated)
+        && (!session.local_only || station.tracks.iter().any(|t| t.source == SOURCE_QOBUZ))
+    {
+        let guard = state.qobuz_playlist_lock.lock().await;
+        session.check(&state, &station.tracks)?;
+        Some(guard)
+    } else {
+        None
+    };
     let track_count = station.tracks.len();
     let zone = state
         .manager
@@ -153,12 +205,7 @@ pub async fn start_zone_radio(
 pub async fn preview_radio(
     State(state): State<Arc<AppState>>,
     body: Bytes,
-) -> ApiResult<Json<crate::radio::RadioStation>> {
-    let req = parse_radio_request(body)?;
-    let station = state
-        .radio()
-        .build_station(req)
-        .await
-        .map_err(map_radio_error)?;
+) -> ApiResult<Json<RadioStation>> {
+    let (station, _) = build_station(&state, body).await?;
     Ok(Json(station))
 }

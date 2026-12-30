@@ -535,7 +535,9 @@ impl Client {
             listened_tracks_ids: listened_track_ids,
             track_to_analyse: &valid_seeds,
         };
-        let resp: Resp = self.post_json("/dynamic/suggest", &body).await?;
+        let resp: Resp = self
+            .dynamic_candidates(generation, serde_json::to_vec(&body)?)
+            .await?;
         let items = resp.tracks.map(|t| t.items).unwrap_or_default();
         let tracks = items
             .into_iter()
@@ -1083,6 +1085,111 @@ mod tests {
             Err(QobuzError::NotFound)
         ));
 
+        srv.abort();
+    }
+
+    fn suggest_seed() -> DynamicSuggestSeed {
+        DynamicSuggestSeed {
+            track_id: 123456,
+            artist_id: 2,
+            genre_id: 3,
+            label_id: 4,
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_suggest_shares_only_matching_fresh_account_candidates() {
+        use crate::cache::{Cache, CacheOptions};
+        use std::sync::atomic::AtomicI64;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/dynamic/suggest",
+            post(move || async move {
+                let id = 1 + counter.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"tracks":{"items":[{"id":id}]}}))
+            }),
+        );
+        let (base_url, srv) = spawn_mock(app).await;
+        let clock = Arc::new(AtomicI64::new(1_000));
+        let now = clock.clone();
+        let cache = Cache::open(
+            ":memory:",
+            CacheOptions {
+                now_fn: Some(Arc::new(move || now.load(Ordering::SeqCst))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = Client::new(Config {
+            base_url,
+            app_id: "100".into(),
+            auth_token: "first".into(),
+            cache: Some(cache),
+            ..Default::default()
+        });
+        let seeds = [suggest_seed()];
+        let fetch = || c.dynamic_suggest(&seeds, &[654321], 10);
+        let (a, b, d, e) = tokio::join!(fetch(), fetch(), fetch(), fetch());
+        for response in [a, b, d, e] {
+            assert_eq!(response.unwrap()[0].id, "qobuz:1");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        clock.fetch_add(299_999, Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap()[0].id, "qobuz:1");
+        let stats = c.metadata_cache_stats();
+        let dynamic = &stats["operations"]["dynamic"];
+        assert_eq!(dynamic["joinedFlights"], 3);
+        assert_eq!(dynamic["upstreamAttempts"], 1);
+        assert_eq!(dynamic["freshHits"], 1);
+        assert!(!stats.to_string().contains("654321"));
+        clock.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(fetch().await.unwrap()[0].id, "qobuz:2");
+        c.dynamic_suggest(&seeds, &[654321], 11).await.unwrap();
+        c.dynamic_suggest(&seeds, &[654322], 10).await.unwrap();
+        let other = [DynamicSuggestSeed {
+            label_id: 9,
+            ..suggest_seed()
+        }];
+        c.dynamic_suggest(&other, &[654321], 10).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+        c.set_credentials("100", "sec", "second");
+        assert_eq!(fetch().await.unwrap()[0].id, "qobuz:6");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dynamic_suggest_backs_off_malformed_responses_but_caches_confirmed_empty() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/dynamic/suggest",
+            post(move || async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Json(serde_json::json!({"tracks":{}}))
+                } else {
+                    Json(serde_json::json!({"tracks":{"items":[]}}))
+                }
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = mock_client(base);
+        let seeds = [suggest_seed()];
+        assert!(c.dynamic_suggest(&seeds, &[], 10).await.is_err());
+        assert!(matches!(
+            c.dynamic_suggest(&seeds, &[], 10).await,
+            Err(QobuzError::RateLimited)
+        ));
+        for _ in 0..2 {
+            assert!(
+                c.dynamic_suggest(&seeds, &[1], 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         srv.abort();
     }
 

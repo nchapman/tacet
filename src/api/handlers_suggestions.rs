@@ -32,6 +32,7 @@ pub(super) async fn track_suggestions(
         return Err(ApiError::bad_request("track id is required"));
     }
     let limit = parse_page(&query, 20, 50)?.0 as usize;
+    let session = super::handlers_radio::RadioSession::capture(&st, false);
     let rec = st.recommend();
     let has_profile = rec.as_ref().is_some_and(|r| r.taste_profile().is_some());
     let has_qobuz = rec.as_ref().is_some_and(|r| r.connected_qobuz().is_some());
@@ -71,6 +72,7 @@ pub(super) async fn track_suggestions(
         },
     )
     .await;
+    session.check(&st, &tracks)?;
     Ok(Json(TrackSuggestions {
         tracks,
         effective_mode: mode,

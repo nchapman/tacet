@@ -262,6 +262,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TrackSuggestions" }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED — the Qobuz session changed or was rejected during generation. }
   /api/v2/events:
     get:
       summary: Server-Sent Events stream for multi-zone state updates
@@ -577,14 +578,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [kind, id]
-              properties:
-                kind: { type: string, enum: [track, album, artist] }
-                id: { type: string }
-                limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
-                scope: { type: string, enum: [all, local], default: all }
+            schema: { $ref: "#/components/schemas/RadioRequest" }
       responses:
         "403": { $ref: "#/components/responses/PrivateZone" }
         "200":
@@ -608,6 +602,7 @@ paths:
                         type: object
                         additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED — the Qobuz session changed or was rejected during generation. }
         "404": { $ref: "#/components/responses/ErrorResponse" }
   /api/v2/radio/home:
     get:
@@ -1000,14 +995,7 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [kind, id]
-              properties:
-                kind: { type: string, enum: [track, album, artist] }
-                id: { type: string }
-                limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
-                scope: { type: string, enum: [all, local], default: all }
+            schema: { $ref: "#/components/schemas/RadioRequest" }
       responses:
         "200":
           description: Generated radio station tracks and source breakdown
@@ -1027,6 +1015,7 @@ paths:
                     type: object
                     additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED — the Qobuz session changed or was rejected during generation. }
         "404": { $ref: "#/components/responses/ErrorResponse" }
   /api/v2/zones/{zoneId}/queue:
     put:
@@ -2158,6 +2147,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/PlaylistSuggestions"
         "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: QOBUZ_UNAUTHENTICATED — the Qobuz session changed or was rejected during generation. }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "500": { $ref: "#/components/responses/ErrorResponse" }
   /api/v2/playlists/{playlistId}/copy:
@@ -2831,6 +2821,20 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   schemas:
+    RadioRequest:
+      type: object
+      description: >
+        The server ranks a new station for each request. To constrain it to a
+        suggested shelf, supply either candidateAlbumIds or candidateArtistIds,
+        never both. Only the first 24 nonblank IDs are used.
+      required: [kind, id]
+      properties:
+        kind: { type: string, enum: [track, album, artist] }
+        id: { type: string }
+        limit: { type: integer, minimum: 1, maximum: 50, default: 25 }
+        scope: { type: string, enum: [all, local], default: all }
+        candidateAlbumIds: { type: array, items: { type: string } }
+        candidateArtistIds: { type: array, items: { type: string } }
     RadioLibrary:
       type: object
       required: [favorites, recent]

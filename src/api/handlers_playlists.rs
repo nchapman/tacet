@@ -1057,6 +1057,8 @@ pub async fn playlist_suggestions(
         .take(200)
         .map(ToString::to_string)
         .collect();
+    let session =
+        super::handlers_radio::RadioSession::capture(&st, scope == PlaylistSuggestScope::Local);
     let cat = Arc::clone(&st.catalog);
     let pid = playlist_id.clone();
     let tracks =
@@ -1084,5 +1086,6 @@ pub async fn playlist_suggestions(
     let suggestions = radio
         .suggest_for_playlist(&tracks, limit as usize, scope, &extra_exclude_ids)
         .await;
+    session.check(&st, &suggestions.tracks)?;
     Ok(Json(serde_json::to_value(suggestions).unwrap_or_default()))
 }

@@ -31,6 +31,14 @@ pub(crate) const COOLDOWN_WINDOW_SECS: i64 = 6 * 3600;
 pub(crate) const FEEDBACK_WINDOW_SECS: i64 = 90 * 24 * 3600;
 const DEFAULT_JITTER: f32 = 0.04;
 
+// Cooldowns are a set. A randomized iteration order would make identical
+// listening histories miss the dynamic candidate cache.
+fn listened_ids(cooldowns: &RecentCooldowns) -> Vec<i64> {
+    let mut ids: Vec<_> = cooldowns.qobuz_track_ids.iter().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
 pub struct RadioEngine {
     catalog: Arc<Catalog>,
     qobuz: Option<Arc<QobuzClient>>,
@@ -132,7 +140,7 @@ impl RadioEngine {
             .track_feedback_since(now - FEEDBACK_WINDOW_SECS)
             .unwrap_or_else(|_| HashMap::new());
 
-        let listened_qobuz_ids: Vec<i64> = cooldowns.qobuz_track_ids.iter().copied().collect();
+        let listened_qobuz_ids = listened_ids(&cooldowns);
         let fetch_limit = (limit * 2).max(30);
         let rec_query = self
             .recommend

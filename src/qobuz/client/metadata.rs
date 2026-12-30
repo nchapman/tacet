@@ -13,6 +13,8 @@ pub(crate) async fn prewarm<F: Future>(work: F) -> F::Output {
 
 const MAX_FAILURES: usize = 2048;
 const DEADLINE: Duration = Duration::from_secs(30);
+const DYNAMIC_PATH: &str = "/dynamic/suggest";
+const DYNAMIC_TTL: Duration = Duration::from_secs(5 * 60);
 const HOUR: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(86400);
 
@@ -36,6 +38,7 @@ impl Policy {
             "/genre/list" => ("genres", ttl, 7 * DAY),
             "/album/suggest" | "/artist/getSimilarArtists" => ("similar", 6 * HOUR, DAY),
             "/radio/artist" | "/radio/album" | "/radio/track" => ("radio", ttl, HOUR),
+            DYNAMIC_PATH => ("dynamic", DYNAMIC_TTL, DYNAMIC_TTL),
             "/discover/index"
             | "/discover/newReleases"
             | "/discover/idealDiscography"
@@ -326,11 +329,50 @@ impl Metadata {
     }
 }
 
+// GET parameters stay borrowed on cache hits. Dynamic suggestions are the
+// only read-only POST; login and mutations never enter this pipeline.
+enum Input<P> {
+    Get(P),
+    Dynamic { body: Vec<u8>, generation: u64 },
+}
+
+impl Input<&[(&str, &str)]> {
+    fn key(&self, scope: &Scope, path: &str) -> Result<String> {
+        match self {
+            Self::Get(params) => Ok(scope.key(path, params)),
+            Self::Dynamic { body, generation } => {
+                if *generation != scope.generation {
+                    return Err(QobuzError::Unauthenticated);
+                }
+                // Hash the exact serialized request, never the resolved queue.
+                let hash = Sha256::new()
+                    .chain_update(b"POST ")
+                    .chain_update(path)
+                    .chain_update([0])
+                    .chain_update(body);
+                Ok(format!("{}{:x}", scope.prefix, hash.finalize()))
+            }
+        }
+    }
+
+    fn into_owned(self) -> Input<Vec<(String, String)>> {
+        match self {
+            Self::Get(params) => Input::Get(
+                params
+                    .iter()
+                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            ),
+            Self::Dynamic { body, generation } => Input::Dynamic { body, generation },
+        }
+    }
+}
+
 struct Read {
     scope: Scope,
     key: String,
     path: String,
-    params: Vec<(String, String)>,
+    input: Input<Vec<(String, String)>>,
     policy: Policy,
     refresh: bool,
 }
@@ -355,7 +397,7 @@ fn validate_list(path: &str, raw: &[u8]) -> Result<()> {
         }
         "/album/getFeatured" | "/album/suggest" => "albums",
         "/artist/getSimilarArtists" => "artists",
-        "/radio/artist" | "/radio/album" | "/radio/track" => "tracks",
+        "/radio/artist" | "/radio/album" | "/radio/track" | DYNAMIC_PATH => "tracks",
         "/playlist/search" => "playlists",
         _ => return Ok(()),
     };
@@ -488,7 +530,8 @@ impl Client {
         T: DeserializeOwned,
         F: Fn(&T) -> bool + Send + Sync + 'static,
     {
-        self.read_metadata(path, params, ttl, valid, true).await
+        self.read_metadata(path, Input::Get(params), ttl, valid, true)
+            .await
     }
 
     pub(crate) async fn get_fresh_json_valid<T, F>(
@@ -502,13 +545,29 @@ impl Client {
         T: DeserializeOwned,
         F: Fn(&T) -> bool + Send + Sync + 'static,
     {
-        self.read_metadata(path, params, ttl, valid, false).await
+        self.read_metadata(path, Input::Get(params), ttl, valid, false)
+            .await
+    }
+
+    pub(crate) async fn dynamic_candidates<T: DeserializeOwned>(
+        &self,
+        generation: u64,
+        body: Vec<u8>,
+    ) -> Result<T> {
+        self.read_metadata(
+            DYNAMIC_PATH,
+            Input::Dynamic { body, generation },
+            DYNAMIC_TTL,
+            |_| true,
+            false,
+        )
+        .await
     }
 
     async fn read_metadata<T, F>(
         &self,
         path: &str,
-        params: &[(&str, &str)],
+        input: Input<&[(&str, &str)]>,
         ttl: Duration,
         valid: F,
         allow_stale: bool,
@@ -518,7 +577,7 @@ impl Client {
         F: Fn(&T) -> bool + Send + Sync + 'static,
     {
         let scope = Scope::capture(self)?;
-        let key = scope.key(path, params);
+        let key = input.key(&scope, path)?;
         let policy = Policy::for_read(path, ttl);
         let warming = PREWARM.try_with(|_| ()).is_ok();
         self.metadata.count(policy.label, |c| {
@@ -558,10 +617,7 @@ impl Client {
             scope: scope.clone(),
             key: key.clone(),
             path: path.into(),
-            params: params
-                .iter()
-                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
+            input: input.into_owned(),
             policy,
             refresh,
         };
@@ -636,12 +692,26 @@ impl Client {
         if state.blocked(&read.key, self.metadata_now()) {
             return Err(QobuzError::RateLimited);
         }
-        let params: Vec<_> = read
-            .params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let fetch = self.get_raw_json(&read.path, &params, true, read.scope.generation);
+        let fetch = async {
+            match read.input {
+                Input::Get(params) => {
+                    let pairs: Vec<_> = params
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    self.get_raw_json(&read.path, &pairs, true, read.scope.generation)
+                        .await
+                }
+                Input::Dynamic { body, generation } => {
+                    let request = self
+                        .http
+                        .post(format!("{}{DYNAMIC_PATH}", self.base_url))
+                        .header("Content-Type", "application/json")
+                        .body(body);
+                    self.send_post(request, None, label, generation).await
+                }
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => return Err(QobuzError::Unauthenticated),

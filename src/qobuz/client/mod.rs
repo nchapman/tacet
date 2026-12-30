@@ -786,8 +786,11 @@ impl Client {
             .http
             .post(format!("{}{path}", self.base_url))
             .form(form);
-        self.send_post(request, if with_auth { None } else { Some("") }, "mutation")
-            .await
+        let token = if with_auth { None } else { Some("") };
+        let raw = self
+            .send_post(request, token, "mutation", self.auth_gen())
+            .await?;
+        decode_qobuz_json(&raw)
     }
 
     pub(crate) async fn post_form_json_with_token<T: DeserializeOwned>(
@@ -801,31 +804,22 @@ impl Client {
             .post(format!("{}{path}", self.base_url))
             .form(form);
         // A failed login must not revoke the currently installed session.
-        self.send_post(request, Some(token), "login").await
+        let raw = self
+            .send_post(request, Some(token), "login", self.auth_gen())
+            .await?;
+        decode_qobuz_json(&raw)
     }
 
-    pub(crate) async fn post_json<B: serde::Serialize, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<T> {
-        let request = self
-            .http
-            .post(format!("{}{path}", self.base_url))
-            .json(body);
-        self.send_post(request, None, "dynamic").await
-    }
-
-    async fn send_post<T: DeserializeOwned>(
+    async fn send_post(
         &self,
         request: reqwest::RequestBuilder,
         explicit_token: Option<&str>,
         label: &'static str,
-    ) -> Result<T> {
-        let (generation, app_id, token) = {
+        generation: u64,
+    ) -> Result<Vec<u8>> {
+        let (app_id, token) = {
             let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
             (
-                self.auth_gen(),
                 g.app_id.clone(),
                 explicit_token.unwrap_or(&g.auth_token).to_owned(),
             )
@@ -885,7 +879,7 @@ impl Client {
             });
         }
         self.consecutive_429.store(0, Ordering::Relaxed);
-        decode_qobuz_json(&body)
+        Ok(body.to_vec())
     }
 
     pub(crate) async fn fetch_text(&self, target_url: &str) -> Result<String> {
