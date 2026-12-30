@@ -6,7 +6,7 @@ Design and research notes for `tacet`. User-facing setup and configuration live 
 |---|---|---|
 | [api-client-parity.md](api-client-parity.md) | API v2 | Coordinated upgrade, client responsibilities and contract checks |
 | [qobuz-caching-v2.md](qobuz-caching-v2.md) | API v2 revision 2 | Shared Qobuz metadata and artwork caches, client ownership, rollout and acceptance tests |
-| [scheduled-jobs-and-home-recommendations.md](scheduled-jobs-and-home-recommendations.md) | Proposal | Reusable job scheduling, hourly release shelves, stable daily selections and provider-call budgets |
+| [scheduled-jobs-and-home-recommendations.md](scheduled-jobs-and-home-recommendations.md) | Proposal | Reusable job scheduling, four daily Home shelves, recovery and provider-call budgets |
 | [internet-radio.md](internet-radio.md) | Implemented design | Live broadcasts, station search, location privacy, playback and saved stations |
 | [unified-recommendations.md](unified-recommendations.md) | Current architecture | How `tacet-rec` reranking, the `tacet-resolver` enrichment service, radio, and discovery shelves fit together |
 | [recommendations-and-radio.md](recommendations-and-radio.md) | Design record | Original research and live-API verification for Track/Artist/Album Radio and autoplay |
