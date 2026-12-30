@@ -10,6 +10,8 @@ Extend the existing warm-up runner into a small, reusable scheduler. Home needs 
 
 The [runner](../src/warmup.rs) owns four [Home jobs](../src/home_warmup.rs). They use local midnight, startup, dependency notifications and individual retries. The existing profile refresh path shares its build with readers instead of registering a fifth job. Picks and Mixes share overlapping grouped scans and batch unresolved track lookups. The two release shelves use fresh provider pages and preserve the existing ranking depth. Adaptive anchor shortcuts remain off pending quality comparisons.
 
+When an enrichment pass commits matched or partially matched albums, the worker wakes blocked New Releases and Popular jobs once per pass. They recheck the taste profile without waiting for a Home visit. This does not invalidate a completed edition or bypass retry backoff.
+
 Clients use `homeScope`, `homeDate` and `homeExpiresAt` from the manifest and daily sections, plus global `home.updated` hints. Read `GET /api/v2/diagnostics/jobs` on the server host for current registration, readiness, outcome, counts and retry timing. Use cache diagnostics for provider totals. The detailed per-stage metrics and persistence health below are targets, not current job fields. Page check times indicate successful freshness checks, not necessarily new upstream requests.
 
 The [offline integration tests](../src/api/home_tests.rs) exercise startup publication with a synthetic engine and loopback provider, warm reads, rejected credentials, provisional results and diagnostics access. No live latency, representative-day traffic or recommendation-quality claim is implied. The remaining sections describe the baseline, design and acceptance targets.

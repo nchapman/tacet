@@ -1875,6 +1875,11 @@ paths:
   /api/v2/library/sync:
     post:
       summary: Trigger local scan and/or remote provider favorites sync
+      description: >
+        Overlapping Qobuz refreshes share a favorites and playlist pass for
+        the same session and favorites revision, including the post-login
+        refresh. Later requests fetch again. With wait=true, retry a
+        superseded sync to refresh after a concurrent favorites edit.
       parameters:
         - name: provider
           in: query
@@ -1889,10 +1894,12 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/LibraryStatus" }
         "202":
-          description: Background sync started
+          description: Background sync accepted
           content:
             application/json:
               schema: { $ref: "#/components/schemas/LibraryStatus" }
+        "401": { $ref: "#/components/responses/ErrorResponse", description: Provider disconnected or session changed }
+        "409": { $ref: "#/components/responses/ErrorResponse", description: SYNC_SUPERSEDED — favorites changed before publication }
   /api/v2/library/remote/albums:
     post:
       summary: Add a remote album to the unified library and mirror two-way to remote favorites

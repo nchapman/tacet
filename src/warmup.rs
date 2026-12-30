@@ -148,6 +148,17 @@ impl WarmRegistry {
         }
     }
 
+    /// A dependency may change while work is still sampling it. Queue a
+    /// coalesced follow-up for that case too, without retiring the current pass.
+    pub(crate) fn wake_blocked(&self, name: &str) {
+        use std::sync::atomic::Ordering::Acquire;
+        if let Some(task) = self.tasks().into_iter().find(|t| t.name == name)
+            && (task.running.load(Acquire) || task.blocked.load(Acquire))
+        {
+            task.wake.notify_one();
+        }
+    }
+
     /// Unlike a cache miss, an account or model change retires in-flight work.
     pub fn invalidate(&self) {
         for task in self.tasks() {
@@ -301,8 +312,6 @@ async fn run_pass(
             }
         }
     };
-    task.running
-        .store(false, std::sync::atomic::Ordering::Release);
     let mut record = task.record.lock().unwrap_or_else(|e| e.into_inner());
     let run = &mut record.run;
     let now = Utc::now();
@@ -313,6 +322,8 @@ async fn run_pass(
         outcome == Outcome::NotReady,
         std::sync::atomic::Ordering::Release,
     );
+    task.running
+        .store(false, std::sync::atomic::Ordering::Release);
     let retry = if outcome == Outcome::Failed {
         let secs = (60u64 << run.failures.min(5)).min(1800);
         run.failures = run.failures.saturating_add(1);
@@ -439,6 +450,39 @@ mod tests {
         );
         assert_eq!(b.load(Ordering::SeqCst), 1);
         runner.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dependency_wakes_coalesce_during_work_and_skip_published_jobs() {
+        let registry = Arc::new(WarmRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let weak = Arc::downgrade(&registry);
+        registry.add(WarmTask::new(
+            "profile",
+            Schedule::DailyLocalMidnight,
+            || Some(String::new()),
+            move || {
+                let outcome = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Profile changed after the first check but before NotReady was recorded.
+                    let jobs = weak.upgrade().unwrap();
+                    jobs.wake_blocked("profile");
+                    jobs.wake_blocked("profile");
+                    Outcome::NotReady
+                } else {
+                    Outcome::Published
+                };
+                Box::pin(async move { (outcome, 0) })
+            },
+        ));
+        let shutdown = CancellationToken::new();
+        let runner = spawn(registry.clone(), shutdown.clone());
+        assert!(wait_until(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 2).await);
+        registry.wake_blocked("profile");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        shutdown.cancel();
+        runner.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

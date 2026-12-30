@@ -196,6 +196,12 @@ impl From<LibraryError> for ApiError {
                 format!("provider {p:?} is not connected"),
                 false,
             ),
+            LibraryError::SyncSuperseded => ApiError::new(
+                StatusCode::CONFLICT,
+                "SYNC_SUPERSEDED",
+                "favorites changed during library sync",
+                true,
+            ),
             LibraryError::InvalidArgument(m) => ApiError::bad_request(m),
             other => {
                 tracing::error!(error = %other, "library operation failed");

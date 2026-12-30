@@ -38,6 +38,8 @@ struct WorkerMeta {
     last_run_at: Option<i64>,
     last_error: Option<String>,
     last_emit: Option<Instant>,
+    enriched: bool,
+    on_enriched: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 type StatusCallback = Arc<dyn Fn(EnrichmentStatus) + Send + Sync>;
@@ -77,6 +79,14 @@ impl EnrichmentWorker {
         F: Fn(EnrichmentStatus) + Send + Sync + 'static,
     {
         *self.on_status.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+
+    /// Called once per pass that committed at least one matched or partial album.
+    pub(crate) fn set_on_enriched(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_enriched = Some(Arc::new(f));
     }
 
     fn emit_status(&self) {
@@ -179,7 +189,18 @@ impl EnrichmentWorker {
         }
         self.emit_status();
         let processed = self.run_pending_loop().await;
+        let on_enriched = {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::take(&mut meta.enriched) {
+                meta.on_enriched.clone()
+            } else {
+                None
+            }
+        };
         self.running.store(false, Ordering::SeqCst);
+        if let Some(notify) = on_enriched {
+            notify();
+        }
         self.emit_status();
         processed
     }
@@ -247,8 +268,8 @@ impl EnrichmentWorker {
 
     async fn process_single_album(&self, album: &Album) -> bool {
         match self.enrich_album(album).await {
-            Ok(()) => {
-                self.record_success();
+            Ok(enriched) => {
+                self.record_success(enriched);
                 false
             }
             Err(err) => {
@@ -268,7 +289,7 @@ impl EnrichmentWorker {
         }
     }
 
-    async fn enrich_album(&self, album: &Album) -> Result<(), ResolverError> {
+    async fn enrich_album(&self, album: &Album) -> Result<bool, ResolverError> {
         let tracks = self
             .catalog
             .album(&album.id)
@@ -285,6 +306,7 @@ impl EnrichmentWorker {
                         ..Default::default()
                     },
                 )
+                .map(|()| false)
                 .map_err(|e| ResolverError::Transport(format!("save empty album state: {e}")));
         }
 
@@ -307,7 +329,8 @@ impl EnrichmentWorker {
         let update = build_enrichment_update(&resp, tracks.len(), patches);
         self.catalog
             .apply_album_enrichment(&album.id, &update)
-            .map_err(|e| ResolverError::Transport(format!("save enrichment: {e}")))
+            .map_err(|e| ResolverError::Transport(format!("save enrichment: {e}")))?;
+        Ok(matches!(update.status.as_str(), "matched" | "partial"))
     }
 
     async fn call_resolve_release_with_retry(
@@ -408,11 +431,12 @@ impl EnrichmentWorker {
         }
     }
 
-    fn record_success(&self) {
+    fn record_success(&self, enriched: bool) {
         {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.last_run_at = Some(Utc::now().timestamp());
             meta.last_error = None;
+            meta.enriched |= enriched;
         }
         self.emit_status_throttled();
     }
@@ -744,15 +768,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn enrichment_worker_resolves_album_stragglers_and_handles_429() {
-        let mock_state = MockResolverState {
-            fail_first_with_429: true,
-            ..Default::default()
-        };
-        let base_url = spawn_mock_resolver(mock_state.clone()).await;
-
-        let catalog = Catalog::new_in_memory(vec![]);
+    fn album_fixture() -> (Album, Vec<Track>) {
         let alb = Album {
             id: "local:a19".into(),
             source: SOURCE_LOCAL.into(),
@@ -794,6 +810,19 @@ mod tests {
                 ..Default::default()
             },
         ];
+        (alb, tracks)
+    }
+
+    #[tokio::test]
+    async fn enrichment_worker_resolves_album_stragglers_and_handles_429() {
+        let mock_state = MockResolverState {
+            fail_first_with_429: true,
+            ..Default::default()
+        };
+        let base_url = spawn_mock_resolver(mock_state.clone()).await;
+
+        let catalog = Catalog::new_in_memory(vec![]);
+        let (alb, tracks) = album_fixture();
         catalog
             .store()
             .upsert_album_with_tracks(&alb, &tracks)
@@ -841,6 +870,52 @@ mod tests {
 
         // Second run_once finds no pending albums.
         assert_eq!(worker.run_once().await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_passes_with_committed_matches_notify_once() {
+        let catalog = Catalog::new_in_memory(vec![]);
+        let worker = EnrichmentWorker::new(
+            catalog.clone(),
+            ResolverConfig {
+                base_url: spawn_mock_resolver(Default::default()).await,
+                api_key: "test-key".into(),
+                enabled: true,
+                min_request_gap: Duration::ZERO,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        worker.set_on_enriched(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        for i in 0..2 {
+            let (mut album, mut tracks) = album_fixture();
+            album.id.push_str(&i.to_string());
+            for track in &mut tracks {
+                track.album_id = album.id.clone();
+                track.id.push_str(&i.to_string());
+            }
+            catalog
+                .store()
+                .upsert_album_with_tracks(&album, &tracks)
+                .unwrap();
+        }
+        assert_eq!(worker.run_once().await, 2);
+        assert_eq!(worker.status().stats.matched_albums, 2);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        let (empty, _) = album_fixture();
+        catalog
+            .store()
+            .upsert_album_with_tracks(&empty, &[])
+            .unwrap();
+        assert_eq!(worker.run_once().await, 1);
+        assert_eq!(worker.status().stats.unmatched_albums, 1);
+        assert_eq!(worker.run_once().await, 0);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

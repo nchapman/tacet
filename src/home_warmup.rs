@@ -182,6 +182,17 @@ pub fn invalidate(st: &AppState) {
 
 /// Called once, after attaching the services and before starting the runner.
 pub fn register_home_shelves(state: &Arc<AppState>) {
+    // Only releases wait on a nonempty taste profile. Matched enrichment
+    // advances catalog generation, so reconcile will rebuild a cached miss.
+    if let Some(worker) = state.enrichment() {
+        let jobs = Arc::downgrade(&state.jobs);
+        worker.set_on_enriched(move || {
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.wake_blocked(Shelf::Releases(Feed::NewReleases).job());
+                jobs.wake_blocked(Shelf::Releases(Feed::Popular).job());
+            }
+        });
+    }
     let provider = Arc::new(Semaphore::new(1));
     let date = Arc::new(Mutex::new(Local::now().date_naive()));
     let store = state
@@ -228,5 +239,140 @@ pub fn register_home_shelves(state: &Arc<AppState>) {
             )
             .with_store(store.clone()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::{Album, Catalog, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
+    use crate::queue::{Manager, StreamMode};
+    use crate::resolver::{EnrichmentWorker, ResolverConfig};
+    use crate::{qobuz, recommend::RecommendService, warmup};
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn enrichment_unblocks_release_jobs_without_a_home_request() {
+        let app = Router::new()
+            .route(
+                "/v1/resolve/release",
+                post(|| async {
+                    Json(json!({"matched":true,"release":{"release_group_mbid":"alb-a"}}))
+                }),
+            )
+            .route(
+                "/discover/newReleases",
+                get(|| async { Json(json!({"items":[{"id":"a"}],"has_more":false})) }),
+            )
+            .route(
+                "/album/getFeatured",
+                get(|| async { Json(json!({"albums":{"items":[{"id":"a"}],"total":1}})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let qb = qobuz::Client::new(qobuz::Config {
+            base_url: base_url.clone(),
+            app_id: "app".into(),
+            auth_token: "token".into(),
+            ..Default::default()
+        });
+        let cat = Catalog::new_in_memory(vec![]);
+        let album = Album {
+            id: "local:x".into(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            artist: "Nobody".into(),
+            title: "Nothing".into(),
+            available: true,
+            ..Default::default()
+        };
+        let track = Track {
+            id: "local:t".into(),
+            album_id: album.id.clone(),
+            source: SOURCE_LOCAL.into(),
+            source_type: SOURCE_TYPE_LOCAL.into(),
+            provider: SOURCE_LOCAL.into(),
+            available: true,
+            ..Default::default()
+        };
+        cat.store()
+            .upsert_album_with_tracks(&album, &[track])
+            .unwrap();
+        let mgr = Manager::new(cat.clone(), Some(qb.clone()), 4320, StreamMode::Relay);
+        let st = AppState::new(cat.clone(), Some(qb.clone()), mgr, None, String::new());
+        let rec = RecommendService::new(
+            cat.clone(),
+            Some(qb),
+            Default::default(),
+            st.shutdown.clone(),
+        );
+        let _dir = rec.install_fixture_engine();
+        assert!(rec.taste_profile().is_none());
+        st.set_recommend(rec.clone());
+        let worker = EnrichmentWorker::new(
+            cat,
+            ResolverConfig {
+                base_url,
+                api_key: "test".into(),
+                enabled: true,
+                min_request_gap: Duration::ZERO,
+                ..Default::default()
+            },
+            st.shutdown.clone(),
+        );
+        st.set_enrichment(worker.clone());
+        register_home_shelves(&st);
+        let runner = warmup::spawn(st.jobs.clone(), st.shutdown.clone());
+        wait_for_releases(&st, "notReady").await;
+        let before = st.jobs.diagnostics();
+        assert_eq!(worker.run_once().await, 1);
+        assert_eq!(worker.status().stats.partial_albums, 1);
+        wait_for_releases(&st, "published").await;
+        assert!(rec.taste_profile().is_some());
+        let after = st.jobs.diagnostics();
+        for shelf in [Shelf::Picks, Shelf::Mixes] {
+            assert_eq!(
+                job(&before, shelf)["lastAttempt"],
+                job(&after, shelf)["lastAttempt"]
+            );
+        }
+        st.shutdown.cancel();
+        runner.await.unwrap();
+        server.abort();
+    }
+
+    fn job(jobs: &serde_json::Value, shelf: Shelf) -> &serde_json::Value {
+        jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == shelf.job())
+            .unwrap()
+    }
+
+    async fn wait_for_releases(st: &AppState, outcome: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let jobs = st.jobs.diagnostics();
+                if SHELVES.into_iter().all(|shelf| {
+                    let expected = match shelf {
+                        Shelf::Releases(_) => outcome,
+                        Shelf::Picks | Shelf::Mixes => "published",
+                    };
+                    job(&jobs, shelf)["outcome"] == expected
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {outcome}: {}", st.jobs.diagnostics()));
     }
 }

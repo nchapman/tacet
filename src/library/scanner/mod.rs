@@ -61,6 +61,12 @@ pub(super) fn normalize_upc(raw: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RemoteSyncKey {
+    pub generation: u64,
+    favorites: u64,
+}
+
 pub struct Catalog {
     roots: RwLock<Vec<PathBuf>>,
     pub(super) store: Arc<LibraryStore>,
@@ -68,6 +74,8 @@ pub struct Catalog {
     pub(super) scan_state: Mutex<ScanState>,
     // A previous account can still be draining requests while the new one syncs.
     pub(super) syncing_provs: Mutex<HashMap<(String, u64), usize>>,
+    // Protect only the final SQLite writes, never the provider round trips.
+    favorite_revisions: Mutex<HashMap<String, u64>>,
     on_change: RwLock<Option<OnChangeFn>>,
     on_history_change: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     local_lookup: RwLock<LocalLookupCache>,
@@ -100,6 +108,7 @@ impl Catalog {
                 last_err: None,
             }),
             syncing_provs: Mutex::new(HashMap::new()),
+            favorite_revisions: Mutex::new(HashMap::new()),
             on_change: RwLock::new(None),
             on_history_change: RwLock::new(None),
             local_lookup: RwLock::new(LocalLookupCache {

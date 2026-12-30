@@ -205,8 +205,47 @@ async fn unknown_missing_invalid_and_denied_never_validate() {
     fake.now.fetch_add(30 * DAY, Relaxed);
     fake.reply(Download::Denied);
     assert_eq!(s.serve(&id, 400, &h).await.status(), 404);
+    assert_eq!(s.serve(&id, 400, &h).await.status(), 404);
+    assert_eq!(fake.count(), 4);
+    assert_eq!(s.current(&id).unwrap(), format!("/media/art/qobuz/{id}"));
+    fake.now.fetch_add(300, Relaxed);
     assert_eq!(s.serve(&id, 400, &h).await.status(), 502);
     assert_eq!(fake.count(), 5);
+    let calls = fake.calls.lock().unwrap();
+    assert!(calls[4].etag.is_none() && calls[4].modified.is_none());
+}
+
+#[tokio::test]
+async fn denial_cooldown_survives_restart_and_only_blocks_the_same_source() {
+    let dir = TempDir::new().unwrap();
+    let fake = Arc::new(Fake::default());
+    let s = fake.open(&dir);
+    let id = register(&s, COVER);
+    let h = HeaderMap::new();
+    fake.reply(Download::Denied);
+    assert_eq!(s.serve(&id, 400, &h).await.status(), 404);
+    drop(s);
+
+    let s = fake.open(&dir);
+    fake.now.store(299, Relaxed);
+    assert_eq!(register(&s, COVER), id);
+    assert_eq!(s.serve(&id, 1000, &h).await.status(), 404);
+    assert_eq!(fake.count(), 1);
+    let changed = register(&s, "https://static.qobuz.com/images/covers/new.jpg");
+    fake.reply(image(42));
+    assert_eq!(s.serve(&changed, 400, &h).await.status(), 200);
+
+    fake.now.store(300, Relaxed);
+    fake.reply(Download::Denied);
+    assert_eq!(s.serve(&id, 400, &h).await.status(), 404);
+    assert_eq!(s.serve(&id, 400, &h).await.status(), 404);
+    assert_eq!(fake.count(), 3);
+    fake.now.store(600, Relaxed);
+    fake.reply(image(73));
+    let (a, b) = tokio::join!(s.serve(&id, 400, &h), s.serve(&id, 1000, &h));
+    assert_eq!(a.status(), 200);
+    assert_eq!(b.status(), 200);
+    assert_eq!(fake.count(), 4);
 }
 
 #[test]

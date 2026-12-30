@@ -29,6 +29,7 @@ use store::{Limits, Mapping, Store, valid_hash};
 
 const DAY: i64 = 86400;
 const MAX_AGE: i64 = 90 * DAY;
+const DENIAL_COOLDOWN: i64 = 5 * 60;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const BAD_IMAGE: StatusCode = StatusCode::BAD_GATEWAY;
 
@@ -267,15 +268,15 @@ impl Service {
         let old = mapping.content.as_deref();
         match result {
             Some(Download::Missing | Download::Denied) => {
-                let missing = matches!(result, Some(Download::Missing));
-                self.store.publish(
-                    &id,
-                    old,
-                    None,
-                    0,
-                    Validators::default(),
-                    if missing { now + 3600 } else { 0 },
-                );
+                // A CDN denial may lift sooner than a missing image. In both
+                // cases drop the old revision and retry without validators.
+                let cooldown = if matches!(result, Some(Download::Denied)) {
+                    DENIAL_COOLDOWN
+                } else {
+                    3600
+                };
+                self.store
+                    .publish(&id, old, None, 0, Validators::default(), now + cooldown);
                 return Err(StatusCode::NOT_FOUND);
             }
             Some(Download::Unchanged)

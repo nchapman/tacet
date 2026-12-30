@@ -698,7 +698,42 @@ pub async fn library_sync(
         .into_response())
 }
 
-async fn run_sync_for_provider(st: &AppState, prov: &str) -> ApiResult<()> {
+// Register before returning from login so a client reacting to the new
+// session can join the work. The shared producer survives HTTP cancellation.
+fn start_qobuz_sync(
+    st: &Arc<AppState>,
+    after_login: bool,
+) -> ApiResult<impl Future<Output = ApiResult<()>>> {
+    let key = st.catalog.remote_sync_key(SOURCE_QOBUZ)?;
+    let state = Arc::clone(st);
+    let (_, result) = st.qobuz_sync.start(key, async move {
+        let favorites = state.catalog.sync_remote_at(SOURCE_QOBUZ, key).await;
+        // Login historically populated the independent playlist mirror even
+        // if favorites failed. A normal failed library sync stops immediately.
+        if favorites.is_ok() || after_login {
+            let _ =
+                super::handlers_playlists::sync_qobuz_playlists_inner(&state, key.generation).await;
+            if state
+                .qobuz
+                .as_ref()
+                .is_some_and(|qb| qb.auth_gen() != key.generation)
+            {
+                return Err(crate::qobuz::QobuzError::Unauthenticated.into());
+            }
+            state.prewarm_artists();
+        }
+        favorites?;
+        state.trigger_enrichment();
+        Ok(())
+    });
+    Ok(result)
+}
+
+async fn sync_qobuz(st: &Arc<AppState>) -> ApiResult<()> {
+    start_qobuz_sync(st, false)?.await
+}
+
+async fn run_sync_for_provider(st: &Arc<AppState>, prov: &str) -> ApiResult<()> {
     match prov {
         "all" => {
             if !st.catalog.roots().is_empty() {
@@ -706,16 +741,11 @@ async fn run_sync_for_provider(st: &AppState, prov: &str) -> ApiResult<()> {
                 st.media.prewarm_art();
             }
             if st.qobuz.as_ref().is_some_and(|q| q.is_connected()) {
-                match st.catalog.sync_remote(SOURCE_QOBUZ).await {
-                    Ok(_) => {
-                        let _ = super::handlers_playlists::sync_qobuz_playlists_inner(st).await;
-                        st.prewarm_artists();
-                    }
+                match sync_qobuz(st).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) if st.catalog.roots().is_empty() => return Err(e),
                     Err(e) => {
-                        tracing::warn!(error = %e, "qobuz sync failed during library sync");
-                        if st.catalog.roots().is_empty() {
-                            return Err(e.into());
-                        }
+                        tracing::warn!(error = %e.code, "qobuz sync failed during library sync")
                     }
                 }
             }
@@ -725,11 +755,9 @@ async fn run_sync_for_provider(st: &AppState, prov: &str) -> ApiResult<()> {
             st.media.prewarm_art();
             st.prewarm_artists();
         }
+        SOURCE_QOBUZ => return sync_qobuz(st).await,
         other => {
             st.catalog.sync_remote(other).await?;
-            if other == SOURCE_QOBUZ {
-                let _ = super::handlers_playlists::sync_qobuz_playlists_inner(st).await;
-            }
             st.prewarm_artists();
         }
     }
@@ -1058,12 +1086,7 @@ fn finish_qobuz_login(
         "playlists.updated",
         &serde_json::json!({ "playlistId": "" }),
     );
-    let st_bg = Arc::clone(st);
-    tokio::spawn(async move {
-        let _ = st_bg.catalog.sync_remote(SOURCE_QOBUZ).await;
-        let _ = super::handlers_playlists::sync_qobuz_playlists_inner(&st_bg).await;
-        st_bg.prewarm_artists();
-    });
+    drop(start_qobuz_sync(st, true));
     Ok(status)
 }
 

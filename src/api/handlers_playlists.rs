@@ -249,8 +249,11 @@ fn convert_qobuz_tracks(tracks: Vec<QobuzSyncedPlaylistTrack>) -> Vec<SyncedRemo
 /// endpoint. Library syncs always fetch; this only dampens screen visits.
 const ON_DEMAND_SYNC_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
-pub async fn sync_qobuz_playlists_inner(st: &AppState) -> ApiResult<usize> {
+pub(super) async fn sync_qobuz_playlists_inner(st: &AppState, generation: u64) -> ApiResult<usize> {
     let _guard = st.qobuz_playlist_lock.lock().await;
+    if require_qobuz_connected(st)?.auth_gen() != generation {
+        return Err(crate::qobuz::QobuzError::Unauthenticated.into());
+    }
     sync_qobuz_playlists_locked(st).await
 }
 

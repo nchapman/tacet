@@ -39,6 +39,8 @@ pub enum LibraryError {
     ProviderNotFound(String),
     #[error("remote source provider is not connected: {0}")]
     ProviderOffline(String),
+    #[error("favorites changed during library sync")]
+    SyncSuperseded,
     #[error("invalid library argument: {0}")]
     InvalidArgument(String),
     #[error("sqlite error: {0}")]

@@ -1,19 +1,55 @@
 use std::collections::HashMap;
 
-use super::Catalog;
+use super::{Catalog, RemoteSyncKey};
 use crate::library::types::{
     Album, LibraryError, RemoteCollection, Result, SOURCE_TYPE_REMOTE, Track,
     format_name_from_mime_or_ext,
 };
 
 impl Catalog {
+    fn favorite_revision(&self, provider: &str) -> u64 {
+        self.favorite_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(provider)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    // A sync that fetched its snapshot before this edit must not undo it.
+    // Advance the revision even if the remote write's outcome is uncertain.
+    fn commit_favorite(&self, provider: &str, change: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut revisions = self
+            .favorite_revisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *revisions.entry(provider.to_owned()).or_default() += 1;
+        change()
+    }
+
+    pub(crate) fn remote_sync_key(&self, provider: &str) -> Result<RemoteSyncKey> {
+        let src = self
+            .remote_source(provider)
+            .ok_or_else(|| LibraryError::ProviderNotFound(provider.to_owned()))?;
+        Ok(RemoteSyncKey {
+            generation: src.auth_gen(),
+            favorites: self.favorite_revision(provider),
+        })
+    }
+
     pub async fn sync_remote(&self, provider: &str) -> Result<usize> {
         let prov = provider.trim().to_ascii_lowercase();
+        let key = self.remote_sync_key(&prov)?;
+        self.sync_remote_at(&prov, key).await
+    }
+
+    pub(crate) async fn sync_remote_at(&self, provider: &str, key: RemoteSyncKey) -> Result<usize> {
+        let prov = provider.to_owned();
         let src = self
             .remote_source(&prov)
             .ok_or_else(|| LibraryError::ProviderNotFound(prov.clone()))?;
-        let generation = src.auth_gen();
-        if !src.is_connected() {
+        let generation = key.generation;
+        if src.auth_gen() != generation || !src.is_connected() {
             return Err(LibraryError::ProviderOffline(prov));
         }
 
@@ -56,22 +92,36 @@ impl Catalog {
             .map(|coll| merge_remote_collection(&prov, coll));
         src.publish_sync(
             generation,
-            Box::new(|| match result {
-                Ok((albums, tracks)) => {
-                    self.store.replace_provider(
-                        &prov,
-                        SOURCE_TYPE_REMOTE,
-                        &albums,
-                        &tracks,
-                        true,
-                    )?;
-                    Ok(tracks.len())
+            Box::new(|| {
+                let revisions = self
+                    .favorite_revisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if revisions.get(&prov).copied().unwrap_or_default() != key.favorites {
+                    // Preserve fetch errors for waiters, but don't overwrite a
+                    // newer sync's status with an obsolete attempt's failure.
+                    result?;
+                    return Err(LibraryError::SyncSuperseded);
                 }
-                Err(e) => {
-                    let _ =
-                        self.store
-                            .touch_provider_sync(&prov, SOURCE_TYPE_REMOTE, &e.to_string());
-                    Err(e)
+                match result {
+                    Ok((albums, tracks)) => {
+                        self.store.replace_provider(
+                            &prov,
+                            SOURCE_TYPE_REMOTE,
+                            &albums,
+                            &tracks,
+                            true,
+                        )?;
+                        Ok(tracks.len())
+                    }
+                    Err(e) => {
+                        let _ = self.store.touch_provider_sync(
+                            &prov,
+                            SOURCE_TYPE_REMOTE,
+                            &e.to_string(),
+                        );
+                        Err(e)
+                    }
                 }
             }),
         )
@@ -105,14 +155,17 @@ impl Catalog {
             return Err(LibraryError::ProviderOffline(prov));
         }
         let mut album = src.get_album(external_id).await?;
-        src.add_favorite("album", external_id).await?;
         normalize_remote_album(&prov, &mut album);
         let aid = album.id.clone();
         let mut tracks = std::mem::take(&mut album.tracks);
         for t in &mut tracks {
             normalize_remote_track(&prov, &aid, t);
         }
-        self.store.upsert_album_with_tracks(&album, &tracks)?;
+        let result = src.add_favorite("album", external_id).await;
+        self.commit_favorite(&prov, || {
+            result?;
+            self.store.upsert_album_with_tracks(&album, &tracks)
+        })?;
         self.notify_change();
         Ok(self.store.get_album(&aid)?.unwrap_or(album))
     }
@@ -130,13 +183,18 @@ impl Catalog {
                 "cannot remove local album via remote endpoint".into(),
             ));
         }
-        if let Some(src) = self.remote_source(&prov)
+        let result = if let Some(src) = self.remote_source(&prov)
             && src.is_connected()
         {
             let raw_id = id.strip_prefix(&format!("{prov}:")).unwrap_or(&id);
-            src.remove_favorite("album", raw_id).await?;
-        }
-        self.store.delete_album(&id)?;
+            src.remove_favorite("album", raw_id).await
+        } else {
+            Ok(())
+        };
+        self.commit_favorite(&prov, || {
+            result?;
+            self.store.delete_album(&id)
+        })?;
         self.notify_change();
         Ok(())
     }
@@ -150,7 +208,6 @@ impl Catalog {
             return Err(LibraryError::ProviderOffline(prov));
         }
         let mut track = src.get_track(external_id).await?;
-        src.add_favorite("track", external_id).await?;
         // Some single-track responses omit the album. Prefer the already
         // indexed track's parent over moving it out of a saved album.
         let aid = if track.album_id.is_empty() {
@@ -165,8 +222,12 @@ impl Catalog {
         normalize_remote_track(&prov, &aid, &mut track);
         track.saved_individually = true;
         let album = build_partial_remote_album(&prov, &aid, &track);
-        self.store
-            .upsert_album_with_tracks(&album, std::slice::from_ref(&track))?;
+        let result = src.add_favorite("track", external_id).await;
+        self.commit_favorite(&prov, || {
+            result?;
+            self.store
+                .upsert_album_with_tracks(&album, std::slice::from_ref(&track))
+        })?;
         self.notify_change();
         Ok(track)
     }
@@ -184,13 +245,18 @@ impl Catalog {
                 "cannot remove local track via remote endpoint".into(),
             ));
         }
-        if let Some(src) = self.remote_source(&prov)
+        let result = if let Some(src) = self.remote_source(&prov)
             && src.is_connected()
         {
             let raw_id = id.strip_prefix(&format!("{prov}:")).unwrap_or(&id);
-            src.remove_favorite("track", raw_id).await?;
-        }
-        self.store.delete_track(&id)?;
+            src.remove_favorite("track", raw_id).await
+        } else {
+            Ok(())
+        };
+        self.commit_favorite(&prov, || {
+            result?;
+            self.store.delete_track(&id)
+        })?;
         self.notify_change();
         Ok(())
     }

@@ -1,3 +1,5 @@
+mod library_sync;
+
 use super::*;
 use crate::library::{Album, SOURCE_LOCAL, SOURCE_TYPE_LOCAL, Track};
 use crate::queue::AudioQuality;
