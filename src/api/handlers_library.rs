@@ -777,8 +777,11 @@ fn start_qobuz_sync(
         // Login historically populated the independent playlist mirror even
         // if favorites failed. A normal failed library sync stops immediately.
         if favorites.is_ok() || session_start {
-            let _ =
-                super::handlers_playlists::sync_qobuz_playlists_inner(&state, key.generation).await;
+            if let Err(e) =
+                super::handlers_playlists::sync_qobuz_playlists_inner(&state, key.generation).await
+            {
+                tracing::warn!(error = %e.code, "Qobuz playlist sync failed; keeping the previous mirror");
+            }
             if state
                 .qobuz
                 .as_ref()

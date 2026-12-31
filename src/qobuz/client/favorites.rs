@@ -137,10 +137,20 @@ impl Client {
                     summary.available = false;
                     Ok((idx, summary))
                 }
-                Err(e @ (QobuzError::Unauthenticated | QobuzError::RateLimited)) => Err(e),
+                // A rejected catalog item shouldn't block the rest of the library.
+                Err(QobuzError::Api { status: status @ (400 | 403 | 410 | 422), .. }) => {
+                    tracing::warn!(album_id = %qa.id, status, "qobuz favorites sync: album rejected; using summary");
+                    let mut summary = self.public_album(qa.to_library_album(true));
+                    if matches!(status, 403 | 410) {
+                        summary.available = false;
+                    }
+                    Ok((idx, summary))
+                }
+                // A temporary or unclassified failure does not authorize
+                // replacing indexed tracks with an empty album summary.
                 Err(e) => {
-                    tracing::warn!(album_id = %qa.id, error = %e, "qobuz favorites sync: album detail fetch failed; using summary");
-                    Ok((idx, self.public_album(qa.to_library_album(true))))
+                    tracing::warn!(album_id = %qa.id, error = %e, "qobuz favorites sync: album detail fetch failed");
+                    Err(e)
                 }
             }
         }))
@@ -431,6 +441,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_album_detail_keeps_the_last_complete_favorites_mirror_until_retry() {
+        use crate::cache::{Cache, CacheOptions};
+        use std::sync::atomic::{AtomicBool, AtomicI64};
+
+        let offline = Arc::new(AtomicBool::new(true));
+        let unavailable = offline.clone();
+        let app = Router::new()
+            .route("/favorite/getUserFavorites", get(|| async {
+                Json(serde_json::json!({
+                    "albums": {"total": 1, "items": [{"id": "a1", "title": "Album", "tracks_count": 1}]},
+                    "tracks": {"total": 0, "items": []}
+                }))
+            }))
+            .route("/album/get", get(move || async move {
+                if unavailable.load(Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Json(serde_json::json!({
+                    "id": "a1", "title": "Album", "tracks": {"items": [{"id": 2, "title": "Updated"}]}
+                })).into_response()
+            }));
+        let (base, srv) = spawn_mock(app).await;
+        let clock = Arc::new(AtomicI64::new(1000));
+        let now = clock.clone();
+        let cache = Cache::open(
+            ":memory:",
+            CacheOptions {
+                now_fn: Some(Arc::new(move || now.load(Ordering::SeqCst))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = Client::new(Config {
+            base_url: base,
+            app_id: "100".into(),
+            auth_token: "tok".into(),
+            cache: Some(cache),
+            ..Default::default()
+        });
+        let catalog = crate::library::Catalog::new_in_memory(vec![]);
+        catalog.register_remote_source(c.as_remote_source());
+        let album = Album {
+            id: "qobuz:a1".into(),
+            available: true,
+            ..Default::default()
+        };
+        let track = Track {
+            id: "qobuz:1".into(),
+            album_id: album.id.clone(),
+            available: true,
+            ..Default::default()
+        };
+        catalog
+            .store()
+            .replace_provider(SOURCE_QOBUZ, "remote", &[album], &[track], true)
+            .unwrap();
+        assert_eq!(catalog.status().remote_tracks, 1);
+
+        assert!(catalog.sync_remote(SOURCE_QOBUZ).await.is_err());
+        assert_eq!(catalog.status().remote_tracks, 1);
+        assert!(catalog.track("qobuz:1").is_some());
+        assert!(!catalog.status().providers[0].last_error.is_empty());
+
+        offline.store(false, Ordering::SeqCst);
+        clock.fetch_add(60_000, Ordering::SeqCst);
+        assert_eq!(catalog.sync_remote(SOURCE_QOBUZ).await.unwrap(), 1);
+        assert!(catalog.track("qobuz:2").is_some());
+        assert!(catalog.status().providers[0].last_error.is_empty());
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn favorites_sync_rejects_logout_and_reconnect_during_fetch() {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let server_barrier = Arc::clone(&barrier);
@@ -528,7 +610,7 @@ mod tests {
         // 404 -> summary marked unavailable.
         assert!(!coll.albums[1].available);
         assert!(coll.albums[1].tracks.is_empty());
-        // Other API error -> summary kept available.
+        // An album-specific 400 must not prevent unrelated favorites from syncing.
         assert!(coll.albums[2].available);
         assert!(coll.albums[2].tracks.is_empty());
 

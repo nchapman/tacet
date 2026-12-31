@@ -1172,10 +1172,17 @@ impl LibraryStore {
 
         let mut keep_ids = HashSet::with_capacity(playlists.len());
         for pl in playlists {
-            let pid = ext_to_id
-                .get(&pl.external_id)
-                .cloned()
-                .unwrap_or_else(|| format!("{source}:{}", pl.external_id));
+            let pid = if let Some(id) = ext_to_id.get(&pl.external_id) {
+                id.clone()
+            } else {
+                // A demoted or relinked playlist can still own the original mirror ID.
+                let mut id = format!("{source}:{}", pl.external_id);
+                while fetch_raw_playlist(&tx, &id)?.is_some() {
+                    id = new_id(SOURCE_LOCAL);
+                }
+                ext_to_id.insert(pl.external_id.clone(), id.clone());
+                id
+            };
             keep_ids.insert(pid.clone());
             let created = if pl.created_at > 0 {
                 pl.created_at
@@ -1677,6 +1684,73 @@ mod tests {
             .unwrap();
         assert_eq!(unlinked.summary.source, SOURCE_LOCAL);
         assert_eq!(unlinked.items.len(), 2);
+    }
+
+    #[test]
+    fn repeated_remote_sync_keeps_demoted_playlist_and_its_items_separate() {
+        let store = LibraryStore::open(":memory:").unwrap();
+        let mut remote = [SyncedRemotePlaylist {
+            external_id: "42".into(),
+            name: "Remote".into(),
+            description: String::new(),
+            artwork_url: String::new(),
+            is_read_only: false,
+            created_at: 1,
+            updated_at: 1,
+            items: vec![SyncedRemotePlaylistItem {
+                external_item_id: "9001".into(),
+                track: Track {
+                    id: "qobuz:10".into(),
+                    ..Default::default()
+                },
+            }],
+        }];
+        store
+            .replace_remote_playlists(SOURCE_QOBUZ, &remote)
+            .unwrap();
+        let local_id = "qobuz:42";
+        store
+            .add_playlist_items(local_id, &[mk_input("local:1", "One")], false)
+            .unwrap();
+        store.clear_remote_playlists(SOURCE_QOBUZ).unwrap();
+        let demoted = store
+            .update_playlist(local_id, Some("Keep me"), None)
+            .unwrap();
+        assert_eq!(demoted.summary.source, SOURCE_LOCAL);
+        assert_eq!(demoted.items.len(), 1);
+
+        let mut mirror_id = None;
+        for name in ["Remote", "Updated remote"] {
+            remote[0].name = name.into();
+            store
+                .replace_remote_playlists(SOURCE_QOBUZ, &remote)
+                .unwrap();
+
+            let local = store.get_playlist(local_id).unwrap().unwrap();
+            assert_eq!(local.summary.name, "Keep me");
+            assert_eq!(local.summary.source, SOURCE_LOCAL);
+            assert!(local.summary.external_id.is_empty());
+            assert_eq!(local.items.len(), 1);
+            assert_eq!(local.items[0].id, demoted.items[0].id);
+            assert_eq!(local.items[0].track_id, "local:1");
+
+            let playlists = store.list_playlists().unwrap();
+            assert_eq!(playlists.len(), 2);
+            let mirror = playlists.iter().find(|p| p.source == SOURCE_QOBUZ).unwrap();
+            assert_eq!(mirror.external_id, "42");
+            assert_eq!(mirror.name, name);
+            assert_ne!(mirror.id, local_id);
+            assert_eq!(mirror_id.get_or_insert(mirror.id.clone()), &mirror.id);
+            let detail = store.get_playlist(&mirror.id).unwrap().unwrap();
+            assert_eq!(detail.items.len(), 1);
+            assert_eq!(detail.items[0].track_id, "qobuz:10");
+            assert_eq!(
+                store
+                    .get_playlist_item_external_id(&mirror.id, &detail.items[0].id)
+                    .unwrap(),
+                Some(("9001".into(), 0))
+            );
+        }
     }
 
     #[test]

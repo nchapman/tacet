@@ -46,15 +46,39 @@ pub struct QobuzPlaylistSummary {
 #[derive(Deserialize, Default)]
 struct UserPlaylistsResp {
     #[serde(default)]
-    playlists: Option<UserPlaylistsList>,
+    playlists: Option<MirrorPage<QPlaylistMeta>>,
 }
 
-#[derive(Deserialize, Default)]
-struct UserPlaylistsList {
-    #[serde(default)]
+#[derive(Deserialize)]
+struct MirrorPage<T> {
     total: usize,
-    #[serde(default)]
-    items: Vec<QPlaylistMeta>,
+    offset: Option<usize>,
+    items: Vec<T>,
+}
+
+fn incomplete_playlist() -> QobuzError {
+    QobuzError::Api {
+        status: 502,
+        body: "incomplete or inconsistent Qobuz playlist response".into(),
+    }
+}
+
+impl<T> MirrorPage<T> {
+    // The store reconciles by deletion. Only a complete sequence of raw
+    // provider rows (before filtering unsupported tracks) authorizes that.
+    fn is_last(&self, received: usize, expected: &mut Option<usize>) -> Result<bool> {
+        let end = received + self.items.len();
+        if self.offset.is_some_and(|offset| offset != received)
+            || self.total != *expected.get_or_insert(self.total)
+            || self.total > PAGE_SIZE * MAX_PLAYLIST_PAGES
+            || self.items.len() > PAGE_SIZE
+            || end > self.total
+            || (self.items.is_empty() && end < self.total)
+        {
+            return Err(incomplete_playlist());
+        }
+        Ok(end == self.total)
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -95,15 +119,7 @@ impl QPlaylistMeta {
 #[derive(Deserialize, Default)]
 struct PlaylistDetailResp {
     #[serde(default)]
-    tracks: Option<PlaylistTracksList>,
-}
-
-#[derive(Deserialize, Default)]
-struct PlaylistTracksList {
-    #[serde(default)]
-    total: usize,
-    #[serde(default)]
-    items: Vec<QPlaylistTrack>,
+    tracks: Option<MirrorPage<QPlaylistTrack>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -117,7 +133,13 @@ struct QPlaylistTrack {
 #[derive(Deserialize, Default)]
 struct PublicPlaylistSearchResp {
     #[serde(default)]
-    playlists: Option<UserPlaylistsList>,
+    playlists: Option<PlaylistSearchItems>,
+}
+
+#[derive(Deserialize)]
+struct PlaylistSearchItems {
+    #[serde(default)]
+    items: Vec<QPlaylistMeta>,
 }
 
 impl Client {
@@ -159,10 +181,11 @@ impl Client {
         filter: Option<&str>,
     ) -> Result<Vec<QPlaylistMeta>> {
         let mut out = Vec::new();
-        let mut offset = 0usize;
-        for page in 0..MAX_PLAYLIST_PAGES {
+        let mut expected = None;
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_PLAYLIST_PAGES {
             let lim = PAGE_SIZE.to_string();
-            let off = offset.to_string();
+            let off = out.len().to_string();
             let mut params: Vec<(&str, &str)> = vec![("limit", &lim), ("offset", &off)];
             if let Some(f) = filter {
                 params.push(("filter", f));
@@ -170,26 +193,20 @@ impl Client {
             let resp: UserPlaylistsResp = self
                 .get_json("/playlist/getUserPlaylists", &params, true)
                 .await?;
-            let Some(wrap) = resp.playlists else {
-                if page == 0 {
-                    return Err(QobuzError::Api {
-                        status: 502,
-                        body: "qobuz getUserPlaylists response missing playlists field".into(),
-                    });
-                }
-                break;
-            };
-            let count = wrap.items.len();
+            let wrap = resp.playlists.ok_or_else(|| QobuzError::Api {
+                status: 502,
+                body: "qobuz getUserPlaylists response missing playlists field".into(),
+            })?;
+            let done = wrap.is_last(out.len(), &mut expected)?;
+            if wrap.items.iter().any(|p| p.id <= 0 || !seen.insert(p.id)) {
+                return Err(incomplete_playlist());
+            }
             out.extend(wrap.items);
-            offset += count;
-            if count == 0
-                || (wrap.total > 0 && out.len() >= wrap.total)
-                || (wrap.total == 0 && count < PAGE_SIZE)
-            {
-                break;
+            if done {
+                return Ok(out);
             }
         }
-        Ok(out)
+        Err(incomplete_playlist())
     }
 
     pub async fn get_qobuz_playlist_tracks(
@@ -201,8 +218,9 @@ impl Client {
         let mut seen_ptids = HashSet::new();
         let mut cached = Vec::new();
         let mut offset = 0usize;
+        let mut expected = None;
         let pid = playlist_id.to_string();
-        for page in 0..MAX_PLAYLIST_PAGES {
+        for _ in 0..MAX_PLAYLIST_PAGES {
             let lim = PAGE_SIZE.to_string();
             let off = offset.to_string();
             if self.auth_gen() != generation {
@@ -219,17 +237,30 @@ impl Client {
                     ],
                     true,
                 )
-                .await?;
-            let Some(wrap) = resp.tracks else {
-                if page == 0 {
-                    return Err(QobuzError::Api {
-                        status: 502,
-                        body: "qobuz playlist/get response missing tracks field".into(),
-                    });
-                }
-                break;
-            };
-            let count = wrap.items.len();
+                .await
+                .map_err(|err| match err {
+                    // Only skip an inaccessible playlist before we've begun
+                    // reading it. A later failure invalidates the whole pass.
+                    QobuzError::NotFound | QobuzError::Api { status: 403, .. } if offset > 0 => {
+                        incomplete_playlist()
+                    }
+                    other => other,
+                })?;
+            let wrap = resp.tracks.ok_or_else(|| QobuzError::Api {
+                status: 502,
+                body: "qobuz playlist/get response missing tracks field".into(),
+            })?;
+            let done = wrap.is_last(offset, &mut expected)?;
+            // Some pages contain duplicate rows, but an occurrence shared
+            // across page boundaries signals a repeated or shifted page.
+            if wrap
+                .items
+                .iter()
+                .any(|item| seen_ptids.contains(&item.playlist_track_id))
+            {
+                return Err(incomplete_playlist());
+            }
+            offset += wrap.items.len();
             for item in wrap.items {
                 if item.track.id <= 0 {
                     continue;
@@ -244,16 +275,12 @@ impl Client {
                     track: tr,
                 });
             }
-            offset += count;
-            if count == 0
-                || (wrap.total > 0 && offset >= wrap.total)
-                || (wrap.total == 0 && count < PAGE_SIZE)
-            {
-                break;
+            if done {
+                self.cache_session_tracks(generation, &cached)?;
+                return Ok(out);
             }
         }
-        self.cache_session_tracks(generation, &cached)?;
-        Ok(out)
+        Err(incomplete_playlist())
     }
 
     /// Fetch all owned (editable) and subscribed (read-only) Qobuz playlists with their tracks.
@@ -1016,6 +1043,77 @@ mod api_tests {
         assert_eq!(tracks[0].track.id, "qobuz:1");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(c.cached_track(1).is_some());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn incomplete_playlist_track_pages_fail_before_caching() {
+        let app = Router::new().route(
+            "/playlist/get",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let offset = q["offset"].parse::<usize>().unwrap();
+                let id = q["playlist_id"].as_str();
+                let total = if id == "5" { MAX_PLAYLIST_PAGES + 1 } else { 2 };
+                let page = serde_json::json!({"tracks":{"total":total, "offset":offset,
+                    "items":[{"playlist_track_id":offset+10, "id":offset+1}]}});
+                if offset == 0 {
+                    return axum::Json(page);
+                }
+                axum::Json(match id {
+                    "1" => serde_json::json!({"tracks":{"total":2,"items":[]}}),
+                    "2" => serde_json::json!({}),
+                    "3" => serde_json::json!({"tracks":{"total":1,"items":[{"id":2}]}}),
+                    "4" => serde_json::json!({"tracks":{"total":2,"offset":0,"items":[{"id":2}]}}),
+                    "6" => serde_json::json!({"tracks":{"total":2,"items":[{"playlist_track_id":10,"id":1}]}}),
+                    _ => page,
+                })
+            }),
+        );
+        let (base, srv) = spawn_mock(app).await;
+        let c = client(&base);
+        for id in 1..=6 {
+            assert!(
+                c.get_qobuz_playlist_tracks(id).await.is_err(),
+                "playlist {id}"
+            );
+            assert!(c.cached_track(1).is_none());
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn incomplete_playlist_detail_is_not_an_inaccessible_playlist() {
+        let app = Router::new()
+            .route("/playlist/getUserPlaylists", get(|| async {
+                axum::Json(serde_json::json!({"playlists":{"total":1,"items":[{"id":1,"name":"First"}]}}))
+            }))
+            .route("/playlist/get", get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["offset"] == "0" {
+                    axum::Json(serde_json::json!({"tracks":{"total":2,"items":[{"id":1}]}})).into_response()
+                } else {
+                    StatusCode::FORBIDDEN.into_response()
+                }
+            }));
+        let (base, srv) = spawn_mock(app).await;
+        assert!(client(&base).sync_user_playlists().await.is_err());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn incomplete_playlist_listing_aborts_mirror_sync() {
+        let app = Router::new()
+            .route("/playlist/getUserPlaylists", get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q["offset"] == "0" {
+                    axum::Json(serde_json::json!({"playlists":{"total":2,"items":[{"id":1,"name":"First"}]}}))
+                } else {
+                    axum::Json(serde_json::json!({}))
+                }
+            }))
+            .route("/playlist/get", get(|| async {
+                axum::Json(serde_json::json!({"tracks":{"total":0,"items":[]}}))
+            }));
+        let (base, srv) = spawn_mock(app).await;
+        assert!(client(&base).sync_user_playlists().await.is_err());
         srv.abort();
     }
 
