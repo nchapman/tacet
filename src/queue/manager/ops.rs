@@ -17,6 +17,25 @@ use crate::queue::types::{
     check_radio_mime, is_dsd_track, normalize_mime, radio_lossy_container, resolve_radio_quality,
 };
 
+// Invalidate under the queue lock. Only a completed preload needs a device
+// command; pending builds will fail the generation check under op_mu.
+fn invalidate_preload(zi: &mut super::ZoneInner) -> Option<Arc<dyn Controller>> {
+    let armed = !zi.next_uri.is_empty();
+    zi.next_preloaded = false;
+    zi.next_uri.clear();
+    zi.next_index = -1;
+    armed.then(|| Arc::clone(&zi.ctrl))
+}
+
+// Keep op_mu held until the clear completes so it cannot erase a newer preload.
+async fn clear_renderer_preload(ctrl: Option<Arc<dyn Controller>>) {
+    if let Some(ctrl) = ctrl
+        && let Err(error) = ctrl.set_next_uri(&MediaItem::default()).await
+    {
+        tracing::warn!(zone = %ctrl.info().id, %error, "failed to clear renderer preload");
+    }
+}
+
 impl Manager {
     pub async fn set_queue(
         &self,
@@ -69,6 +88,7 @@ impl Manager {
         };
         let starts_live = start >= 0 && items[start as usize].track.is_live();
 
+        let clear_next;
         let (ctrl, q_ev, flushed) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let flushed = flush_active_listen(&mut zi, zone_id, FlushReason::Interrupted);
@@ -77,9 +97,7 @@ impl Manager {
             zi.native_media.clear();
             zi.native_index_override = None;
             zi.current_index = start;
-            zi.next_preloaded = false;
-            zi.next_uri.clear();
-            zi.next_index = -1;
+            clear_next = invalidate_preload(&mut zi);
             zi.revision += 1;
             let q_ev = Self::make_items_event(zone_id, &zi);
             (Arc::clone(&zi.ctrl), q_ev, flushed)
@@ -89,6 +107,7 @@ impl Manager {
         }
         self.emit("zone.queue", zone_id, &q_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
 
         if start >= 0 && autoplay {
             let result = self.start_current_locked(zone_id, z, &ctrl, true).await;
@@ -231,6 +250,7 @@ impl Manager {
                     .await;
             }
 
+            let clear_next;
             let q_ev = {
                 let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
                 for item in zi.queue.split_off(cur_idx + 1) {
@@ -238,14 +258,14 @@ impl Manager {
                 }
                 zi.queue.extend(tail_items);
                 zi.original_queue = zi.queue.clone();
-                zi.next_preloaded = false;
-                zi.next_uri.clear();
-                zi.next_index = -1;
+                clear_next = invalidate_preload(&mut zi);
                 zi.revision += 1;
                 Self::make_items_event(zone_id, &zi)
             };
             self.emit("zone.queue", zone_id, &q_ev);
             self.persist_zone_queues();
+            clear_renderer_preload(clear_next).await;
+
             paused
         };
 
@@ -288,6 +308,7 @@ impl Manager {
             return Ok(self.snapshot_zone(zone_id, &z));
         }
 
+        let mut clear_next = None;
         let (ctrl, was_empty, q_ev, requested_q) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let was_empty = zi.queue.is_empty();
@@ -296,13 +317,16 @@ impl Manager {
             if was_empty {
                 zi.current_index = 0;
             }
-            zi.next_preloaded = false;
+            if zi.next_preloaded && super::compute_next_index(&zi) != Some(zi.next_index) {
+                clear_next = invalidate_preload(&mut zi);
+            }
             zi.revision += 1;
             let q_ev = Self::make_items_event(zone_id, &zi);
             (Arc::clone(&zi.ctrl), was_empty, q_ev, zi.audio_quality)
         };
         self.emit("zone.queue", zone_id, &q_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
 
         if was_empty {
             if autoplay {
@@ -369,6 +393,7 @@ impl Manager {
             return Ok(self.snapshot_zone(zone_id, &z));
         }
 
+        let clear_next;
         let (ctrl, was_empty, insert_at, prev_len, q_ev) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let was_empty = zi.queue.is_empty();
@@ -384,15 +409,14 @@ impl Manager {
                 zi.original_queue.extend(new_items.iter().cloned());
                 ins
             };
-            zi.next_preloaded = false;
-            zi.next_uri.clear();
-            zi.next_index = -1;
+            clear_next = invalidate_preload(&mut zi);
             zi.revision += 1;
             let q_ev = Self::make_items_event(zone_id, &zi);
             (Arc::clone(&zi.ctrl), was_empty, insert_at, prev_len, q_ev)
         };
         self.emit("zone.queue", zone_id, &q_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
 
         if was_empty {
             if autoplay {
@@ -478,6 +502,7 @@ impl Manager {
         z: &Zone,
         index: usize,
     ) -> Result<ZoneSnapshot> {
+        let clear_next;
         let (ctrl, removed_current, q_ev, flushed) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             if index >= zi.queue.len() {
@@ -500,9 +525,7 @@ impl Manager {
             } else if removed_current && zi.current_index >= zi.queue.len() as i32 {
                 zi.current_index = zi.queue.len() as i32 - 1;
             }
-            zi.next_preloaded = false;
-            zi.next_uri.clear();
-            zi.next_index = -1;
+            clear_next = invalidate_preload(&mut zi);
             zi.revision += 1;
             let q_ev = Self::make_items_event(zone_id, &zi);
             (Arc::clone(&zi.ctrl), removed_current, q_ev, flushed)
@@ -512,6 +535,7 @@ impl Manager {
         }
         self.emit("zone.queue", zone_id, &q_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
 
         if let Some(qc) = ctrl.as_queue_controller()
             && let Err(e) = qc.remove_queue_range(index, index).await
@@ -574,6 +598,7 @@ impl Manager {
         from: usize,
         to: usize,
     ) -> Result<ZoneSnapshot> {
+        let mut clear_next = None;
         let (ctrl, q_ev, pb_ev) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             if from >= zi.queue.len() || to >= zi.queue.len() {
@@ -592,9 +617,7 @@ impl Manager {
                         zi.current_index += 1;
                     }
                 }
-                zi.next_preloaded = false;
-                zi.next_uri.clear();
-                zi.next_index = -1;
+                clear_next = invalidate_preload(&mut zi);
                 zi.revision += 1;
             }
             let q_ev = Self::make_items_event(zone_id, &zi);
@@ -604,6 +627,7 @@ impl Manager {
         self.emit("zone.queue", zone_id, &q_ev);
         self.emit("zone.playback", zone_id, &pb_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
 
         if from != to
             && let Some(qc) = ctrl.as_queue_controller()
@@ -624,6 +648,7 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
+        let clear_next;
         let (ctrl, prev_len, q_ev, pb_ev, flushed) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let flushed = flush_active_listen(&mut zi, zone_id, FlushReason::Interrupted);
@@ -634,9 +659,7 @@ impl Manager {
             zi.current_uri.clear();
             zi.external_track = None;
             zi.external_artwork_url = None;
-            zi.next_preloaded = false;
-            zi.next_uri.clear();
-            zi.next_index = -1;
+            clear_next = invalidate_preload(&mut zi);
             zi.native_queue_dirty = false;
             zi.native_quality_changed = false;
             zi.native_media.clear();
@@ -663,6 +686,8 @@ impl Manager {
         self.emit("zone.queue", zone_id, &q_ev);
         self.emit("zone.playback", zone_id, &pb_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
+
         if prev_len > 0
             && let Some(qc) = ctrl.as_queue_controller()
         {
@@ -903,19 +928,16 @@ impl Manager {
             return;
         };
         let _op = z.op_mu.lock().await;
-        let Some((ctrl, item, quality)) = Self::paused_current_for_resync(&z) else {
+        let Some((ctrl, track, quality, position)) = Self::paused_current_for_resync(&z) else {
             return;
         };
-        let Ok((media, eff_q)) = self.build_media_item(&item.track, &ctrl, quality).await else {
-            tracing::debug!(zone_id, "player resync: media build failed");
+        let Ok((media, eff_q, restored)) = self
+            .load_paused_media(&track, &ctrl, quality, position)
+            .await
+        else {
+            tracing::debug!(zone_id, "player resync: media load failed");
             return;
         };
-        // set_uri loads the element without autoplaying; the track stays paused
-        // until an explicit play command arrives.
-        if ctrl.set_uri(&media).await.is_err() {
-            tracing::debug!(zone_id, "player resync: set_uri failed");
-            return;
-        }
         let pb = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             zi.current_uri = media.url.clone();
@@ -924,7 +946,10 @@ impl Manager {
             zi.engine_dirty = false;
             zi.loaded_at = Instant::now();
             zi.status.state = "PAUSED_PLAYBACK".into();
-            zi.status.position = Duration::ZERO;
+            zi.status.position = restored;
+            if !restored.is_zero() {
+                zi.last_seek_at = Instant::now();
+            }
             zi.status.duration = media.duration;
             zi.position_updated_at = Utc::now();
             zi.last_command_at = Instant::now();
@@ -938,23 +963,45 @@ impl Manager {
         tracing::info!(zone_id, "player reattached: reloaded current track paused");
     }
 
-    /// Snapshot for [`Self::resync_player_controller`]: the current track of a
-    /// paused zone that has one loaded, else None.
-    fn paused_current_for_resync(z: &Zone) -> Option<(Arc<dyn Controller>, Item, AudioQuality)> {
+    async fn load_paused_media(
+        &self,
+        track: &Track,
+        ctrl: &Arc<dyn Controller>,
+        quality: AudioQuality,
+        position: Duration,
+    ) -> Result<(MediaItem, AudioQuality, Duration)> {
+        let (media, effective) = self.build_media_item(track, ctrl, quality).await?;
+        // set_uri loads without autoplay. A failed seek still leaves usable
+        // media parked at the start until the next explicit play command.
+        ctrl.set_uri(&media).await.map_err(QueueError::playback)?;
+        let restored = if !position.is_zero()
+            && !media.live
+            && media.seekable
+            && ctrl.info().supports_seek
+            && ctrl.seek(position).await.is_ok()
+        {
+            position
+        } else {
+            Duration::ZERO
+        };
+        Ok((media, effective, restored))
+    }
+
+    // Snapshot before set_uri: its acknowledgement may report position zero.
+    fn paused_current_for_resync(
+        z: &Zone,
+    ) -> Option<(Arc<dyn Controller>, Track, AudioQuality, Duration)> {
         let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(
-            PlaybackState::normalize(&zi.status.state),
-            PlaybackState::Paused
-        ) || zi.external_track.is_some()
-            || zi.current_index < 0
-            || zi.current_index as usize >= zi.queue.len()
+        if PlaybackState::normalize(&zi.status.state) != PlaybackState::Paused
+            || zi.external_track.is_some()
         {
             return None;
         }
         Some((
             Arc::clone(&zi.ctrl),
-            zi.queue[zi.current_index as usize].clone(),
+            super::current_queue_track(&zi)?.clone(),
             zi.audio_quality,
+            zi.status.position,
         ))
     }
 
@@ -1605,6 +1652,7 @@ impl Manager {
         let _op = z.op_mu.lock().await;
         let now_unix = Utc::now().timestamp();
         let recency = self.load_shuffle_recency(enabled, now_unix);
+        let mut clear_next = None;
         let (changed, prev_len, old_cur_idx, tail_items, q_ev, pb_ev) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_len = zi.queue.len();
@@ -1653,9 +1701,7 @@ impl Manager {
                         .map(|i| i as i32)
                         .unwrap_or(if zi.queue.is_empty() { -1 } else { 0 });
                 }
-                zi.next_preloaded = false;
-                zi.next_uri.clear();
-                zi.next_index = -1;
+                clear_next = invalidate_preload(&mut zi);
                 zi.revision += 1;
             }
             let tail_items: Vec<Item> = if changed
@@ -1683,6 +1729,8 @@ impl Manager {
         self.emit("zone.queue", zone_id, &q_ev);
         self.emit("zone.playback", zone_id, &pb_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
+
         if changed
             && prev_len > 1
             && old_cur_idx >= 0
@@ -1783,12 +1831,15 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
+        let clear_next;
         let (ctrl, pb_ev) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             zi.repeat = mode;
-            zi.next_preloaded = false;
-            zi.next_uri.clear();
-            zi.next_index = -1;
+            clear_next = if super::compute_next_index(&zi) == Some(zi.next_index) {
+                None
+            } else {
+                invalidate_preload(&mut zi)
+            };
             zi.revision += 1;
             (Arc::clone(&zi.ctrl), self.make_playback_event(zone_id, &zi))
         };
@@ -1798,6 +1849,8 @@ impl Manager {
         }
         self.emit("zone.playback", zone_id, &pb_ev);
         self.persist_zone_queues();
+        clear_renderer_preload(clear_next).await;
+
         Ok(self.snapshot_zone(zone_id, &z))
     }
 
@@ -1810,13 +1863,16 @@ impl Manager {
             .get_zone(zone_id)
             .ok_or_else(|| QueueError::ZoneNotFound(zone_id.into()))?;
         let _op = z.op_mu.lock().await;
+        let clear_next;
         let (ctrl, need_reload, pb_ev, device_id) = {
             let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
             let changed = zi.audio_quality != quality;
             zi.audio_quality = quality;
-            zi.next_preloaded = false;
-            zi.next_uri.clear();
-            zi.next_index = -1;
+            clear_next = if changed {
+                invalidate_preload(&mut zi)
+            } else {
+                None
+            };
             zi.revision += 1;
             let has_native_q = zi.ctrl.as_queue_controller().is_some()
                 && zi.external_track.is_none()
@@ -1850,6 +1906,8 @@ impl Manager {
             }
         }
         self.emit("zone.playback", zone_id, &pb_ev);
+
+        clear_renderer_preload(clear_next).await;
         if need_reload && ctrl.as_queue_controller().is_some() {
             let _ = self.start_current_locked(zone_id, &z, &ctrl, true).await;
         }

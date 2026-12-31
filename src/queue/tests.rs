@@ -206,6 +206,134 @@ async fn by_id_queue_ops_repeat_and_shuffle() {
     h.mgr.close();
 }
 
+fn report_near_end(h: &TestPlayerHarness, seconds: f64) {
+    let url = h.played_urls.lock().unwrap().last().unwrap().clone();
+    h.rp.report_state(StateReport {
+        stream_id: h.stream_id,
+        state: "PLAYING".into(),
+        track_uri: url,
+        position_sec: Some(seconds),
+        duration_sec: Some(120.),
+        ..Default::default()
+    });
+}
+
+async fn wait_for_preload(h: &TestPlayerHarness) {
+    let zone = h.mgr.get_zone(&h.zone_id).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while zone.inner.lock().unwrap().next_uri.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("preload not acknowledged");
+}
+
+#[tokio::test]
+async fn gapless_duplicate_waits_for_natural_stop() {
+    let h = setup_player_harness("duplicate");
+    h.mgr
+        .set_queue(&h.zone_id, vec![test_track(1), test_track(1)], 0, true)
+        .await
+        .unwrap();
+    for sec in [105., 106.] {
+        report_near_end(&h, sec);
+        let snap = h.mgr.zone_snapshot(&h.zone_id).unwrap();
+        assert_eq!(snap.current_index, 0);
+        assert!(!snap.gapless_armed);
+    }
+    let zone = h.mgr.get_zone(&h.zone_id).unwrap();
+    {
+        let mut zi = zone.inner.lock().unwrap();
+        zi.loaded_at -= std::time::Duration::from_secs(120);
+        zi.last_command_at = zi.loaded_at;
+    }
+    h.rp.report_state(StateReport {
+        stream_id: h.stream_id,
+        state: "STOPPED".into(),
+        ..Default::default()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while h.played_urls.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("duplicate did not start after natural end");
+    assert_eq!(h.mgr.zone_snapshot(&h.zone_id).unwrap().current_index, 1);
+    assert!(h.next_urls.lock().unwrap().is_empty());
+    h.mgr.close();
+}
+
+#[tokio::test]
+async fn gapless_removal_and_repeat_one_clear_renderer_standby() {
+    for remove in [true, false] {
+        let h = setup_player_harness("clear-next");
+        h.mgr
+            .set_queue(&h.zone_id, vec![test_track(1), test_track(2)], 0, true)
+            .await
+            .unwrap();
+        report_near_end(&h, 105.);
+        wait_for_preload(&h).await;
+        let snap = if remove {
+            h.mgr.remove_item(&h.zone_id, 1).await.unwrap()
+        } else {
+            h.mgr.set_repeat(&h.zone_id, RepeatMode::One).await.unwrap()
+        };
+        assert!(!snap.gapless_armed);
+        // Two set_next_uri commands, only the first carrying media.
+        assert_eq!(h.preload_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(h.next_urls.lock().unwrap().len(), 1);
+        h.mgr.close();
+    }
+}
+
+#[tokio::test]
+async fn gapless_append_only_clears_a_wrapping_successor() {
+    for start in [0, 1] {
+        let h = setup_player_harness("wrap");
+        h.mgr
+            .set_queue(&h.zone_id, vec![test_track(1), test_track(2)], start, true)
+            .await
+            .unwrap();
+        h.mgr.set_repeat(&h.zone_id, RepeatMode::All).await.unwrap();
+        report_near_end(&h, 105.);
+        wait_for_preload(&h).await;
+        h.mgr
+            .enqueue(&h.zone_id, vec![test_track(3)])
+            .await
+            .unwrap();
+        let expected = if start == 0 { 1 } else { 2 };
+        assert_eq!(
+            h.preload_count.load(std::sync::atomic::Ordering::SeqCst),
+            expected
+        );
+        assert_eq!(h.next_urls.lock().unwrap().len(), 1);
+        h.mgr.close();
+    }
+}
+
+#[tokio::test]
+async fn gapless_pending_preload_cannot_target_reused_indices() {
+    let h = setup_player_harness("replace-next");
+    h.mgr
+        .set_queue(&h.zone_id, vec![test_track(1), test_track(2)], 0, true)
+        .await
+        .unwrap();
+    // On the current-thread runtime both builds are queued before either gets to run.
+    report_near_end(&h, 105.);
+    h.mgr
+        .play_next(&h.zone_id, vec![test_track(3)])
+        .await
+        .unwrap();
+    report_near_end(&h, 106.);
+    wait_for_preload(&h).await;
+    let next = h.next_urls.lock().unwrap().clone();
+    assert_eq!(next.len(), 1);
+    assert!(next[0].ends_with("local:3.flac"), "{next:?}");
+    h.mgr.close();
+}
+
 #[tokio::test]
 async fn gapless_preload_fires_once_and_advances_on_uri_change() {
     let h = setup_player_harness("qgapless");
@@ -3097,6 +3225,46 @@ async fn detached_stream_pauses_active_zone_and_next_play_reloads_track() {
     assert_eq!(h.loads.lock().unwrap().len(), loads_after_start + 1);
     h.mgr.close();
     let _ = tokio::time::timeout(std::time::Duration::from_millis(10), ack).await;
+}
+
+#[tokio::test]
+async fn resync_restores_paused_position_only_when_seek_succeeds() {
+    for seek_ok in [true, false] {
+        let h = setup_player_harness("resume");
+        h.mgr
+            .set_queue(&h.zone_id, vec![test_track(1)], 0, true)
+            .await
+            .unwrap();
+        h.mgr.seek(&h.zone_id, 45).await.unwrap();
+        h.mgr.pause(&h.zone_id).await.unwrap();
+        let mut stream = h.rp.attach_stream();
+        let engine = async {
+            for expected in ["set_uri", "seek"] {
+                let cmd = stream.commands.recv().await.unwrap();
+                assert_eq!(cmd.cmd_type, expected);
+                if expected == "seek" {
+                    assert_eq!(cmd.position_sec, Some(45));
+                }
+                h.rp.report_state(StateReport {
+                    stream_id: stream.id,
+                    cmd_id: cmd.id,
+                    ok: Some(expected != "seek" || seek_ok),
+                    state: "PAUSED".into(),
+                    position_sec: Some(0.),
+                    ..Default::default()
+                });
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(h.mgr.resync_player_controller(&h.zone_id), engine);
+        })
+        .await
+        .expect("expected only set_uri and seek on reattach");
+        let snap = h.mgr.zone_snapshot(&h.zone_id).unwrap();
+        assert_eq!(snap.state, PlaybackState::Paused);
+        assert_eq!(snap.position_sec, if seek_ok { 45 } else { 0 });
+        h.mgr.close();
+    }
 }
 
 /// Attaching a fresh engine to a paused zone reloads its current track parked

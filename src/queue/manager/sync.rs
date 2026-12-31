@@ -17,6 +17,16 @@ struct PreloadTarget {
     track: Track,
     quality: AudioQuality,
     expected_cur: i32,
+    generation: u64,
+}
+
+impl PreloadTarget {
+    fn matches(&self, zi: &ZoneInner) -> bool {
+        zi.next_preloaded
+            && zi.preload_generation == self.generation
+            && zi.current_index == self.expected_cur
+            && zi.next_index == self.next_index
+    }
 }
 
 impl Manager {
@@ -216,30 +226,35 @@ impl Manager {
             .build_media_item(&target.track, ctrl, target.quality)
             .await
         else {
-            clear_preload_if_matching(z, target.expected_cur, target.next_index, false);
+            clear_preload_if_matching(z, &target, false);
             return;
         };
         let _op = z.op_mu.lock().await;
         {
-            let zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if zi.current_index != target.expected_cur || zi.next_index != target.next_index {
+            let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !target.matches(&zi) {
+                return;
+            }
+            // Identical URLs give us no way to tell a handoff from another
+            // position tick. Let natural-stop advancement load this occurrence.
+            if mi.url == zi.current_uri {
+                zi.next_preloaded = false;
+                zi.next_index = -1;
                 return;
             }
         }
         match ctrl.set_next_uri(&mi).await {
             Ok(()) => {
                 let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if zi.current_index == target.expected_cur && zi.next_index == target.next_index {
-                    zi.next_preloaded = true;
+                if target.matches(&zi) {
                     zi.next_uri = mi.url;
-                    zi.next_index = target.next_index;
                 }
             }
             Err(e) if e.is_action_unsupported() => {
-                clear_preload_if_matching(z, target.expected_cur, target.next_index, true);
+                clear_preload_if_matching(z, &target, true);
             }
             Err(_) => {
-                clear_preload_if_matching(z, target.expected_cur, target.next_index, false);
+                clear_preload_if_matching(z, &target, false);
             }
         }
     }
@@ -1047,7 +1062,12 @@ fn arm_gapless_preload(
         && let Some(n) = compute_next_index(zi)
         && n != zi.current_index
         && !zi.queue[n as usize].track.is_live()
+        // Avoid resolving the same track again on every tick near its end.
+        && let Some(current) = super::current_queue_track(zi)
+        && (current.id.is_empty() || current.id != zi.queue[n as usize].track.id)
     {
+        // Queue edits can re-arm the very same indices while media is resolving.
+        zi.preload_generation += 1;
         zi.next_preloaded = true;
         zi.next_index = n;
         return Some(PreloadTarget {
@@ -1055,17 +1075,16 @@ fn arm_gapless_preload(
             track: zi.queue[n as usize].track.clone(),
             quality: zi.audio_quality,
             expected_cur: zi.current_index,
+            generation: zi.preload_generation,
         });
     }
     None
 }
 
-fn clear_preload_if_matching(z: &Zone, expected_cur: i32, next_index: i32, mark_unsupported: bool) {
+fn clear_preload_if_matching(z: &Zone, target: &PreloadTarget, mark_unsupported: bool) {
     let mut zi = z.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if mark_unsupported {
-        zi.set_next_unsupported = true;
-    }
-    if zi.current_index == expected_cur && zi.next_index == next_index {
+    if target.matches(&zi) {
+        zi.set_next_unsupported |= mark_unsupported;
         zi.next_preloaded = false;
         zi.next_uri.clear();
         zi.next_index = -1;
@@ -1142,6 +1161,7 @@ mod tests {
             audio_quality: AudioQuality::default(),
             active_quality: None,
             next_preloaded: false,
+            preload_generation: 0,
             set_next_unsupported: false,
             native_queue_dirty: false,
             native_index_override: None,

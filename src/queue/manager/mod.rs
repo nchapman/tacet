@@ -46,6 +46,7 @@ pub(super) struct ZoneInner {
     pub(super) audio_quality: AudioQuality,
     pub(super) active_quality: Option<AudioQuality>,
     pub(super) next_preloaded: bool,
+    pub(super) preload_generation: u64,
     pub(super) set_next_unsupported: bool,
     pub(super) native_queue_dirty: bool,
     // A partial native load or single-item fallback can start at a different device index.
@@ -747,6 +748,7 @@ impl Manager {
                         audio_quality: saved_q,
                         active_quality: None,
                         next_preloaded: false,
+                        preload_generation: 0,
                         set_next_unsupported: !info.supports_set_next,
                         native_queue_dirty: false,
                         native_index_override: None,
