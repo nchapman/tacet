@@ -12,6 +12,7 @@ export interface ServerFailoverOptions {
   primaryUrl: string;
   tailscaleUrl: string;
   initialActiveUrl: string;
+  knownServerId: string;
   onSwitchUrl: (nextUrl: string) => void;
   probeReachable?: (
     primaryUrl: string,
@@ -47,9 +48,10 @@ export function createServerFailoverController(
     primaryUrl,
     tailscaleUrl,
     onSwitchUrl,
+    knownServerId,
     probeReachable = probeReachableServer,
     checkHealth = async (baseUrl, signal) =>
-      Boolean(await probeServerInfo(baseUrl, { signal, timeoutMs: 2000 })),
+      (await probeServerInfo(baseUrl, { signal, timeoutMs: 2000 }))?.serverId === knownServerId,
     now = () => Date.now(),
     isHidden = () => typeof document !== "undefined" && document.hidden,
   } = options;
@@ -57,7 +59,6 @@ export function createServerFailoverController(
   let activeUrl = options.initialActiveUrl;
   let connection: ConnectionStatus = "connecting";
   let playbackActive = false;
-  let knownServerId: string | null = null;
   let stopped = false;
 
   let retryAttempt = 0;
@@ -102,18 +103,15 @@ export function createServerFailoverController(
       });
       if (stopped || controller.signal.aborted) return;
 
-      if (outcome.serverId) {
-        knownServerId = outcome.serverId;
-      }
-
-      if (outcome.url && outcome.url !== activeUrl) {
+      const nextUrl = outcome.serverId === knownServerId ? outcome.url : null;
+      if (nextUrl && nextUrl !== activeUrl) {
         retryAttempt = 0;
-        activeUrl = outcome.url;
-        onSwitchUrl(outcome.url);
+        activeUrl = nextUrl;
+        onSwitchUrl(nextUrl);
         return;
       }
 
-      if (outcome.url === activeUrl) {
+      if (nextUrl === activeUrl) {
         // Current URL is reachable; let EventSource recover in place without remounting.
         retryAttempt = 0;
         if (connection !== "live") {

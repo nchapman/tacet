@@ -69,14 +69,21 @@ export function accountScope(status: QobuzStatus): string | null {
   return !status.configured && !status.authenticated ? "unconfigured" : null;
 }
 
+function requireServerId(info: ServerInfo): string {
+  if (typeof info.serverId !== "string" || !info.serverId.trim()) throw new Error("Cannot verify Tacet server identity.");
+  return info.serverId;
+}
+
+const identityMismatch = "This is not the selected Tacet server. Choose Change server to select a replacement.";
+
 /** Called before mounting even the hosted app: hydration must never race verification. */
-export async function verifyServerScope(client: TacetClient) {
+export async function verifyServerScope(client: TacetClient, knownServerId?: string) {
   const info = await client.info({ timeoutMs: 5000 });
   if (!isCompatibleInfo(info)) throw new Error("Incompatible Tacet server. API v2 contract revision 2 required.");
-  if (typeof info.serverId !== "string" || !info.serverId.trim()) throw new Error("Cannot verify Tacet server identity.");
+  const serverId = requireServerId(info);
+  if (knownServerId && serverId !== knownServerId) throw new Error(identityMismatch);
   const account = accountScope(await client.qobuzStatus({ timeoutMs: 5000 }));
   if (!account) throw new Error("Cannot verify Qobuz cache epoch.");
-  const serverId = info.serverId;
   const buster = JSON.stringify([QUERY_PERSIST_BUSTER, serverId, account]);
   return { serverId, account, buster };
 }
@@ -102,7 +109,12 @@ export async function connectToServer(input: string, signal: AbortSignal) {
     throw new Error("This address did not return a compatible Tacet server (API v2, contract revision 2).");
   }
   const tailscaleUrl = normalizeTailscaleUrl(info.tailscaleUrl);
-  return { baseUrl, tailscaleUrl: tailscaleUrl && tailscaleUrl !== baseUrl ? tailscaleUrl : null, client };
+  return {
+    baseUrl,
+    serverId: requireServerId(info),
+    tailscaleUrl: tailscaleUrl && tailscaleUrl !== baseUrl ? tailscaleUrl : null,
+    client,
+  };
 }
 
 export interface ServerProbeOutcome {
@@ -114,8 +126,8 @@ export interface ServerProbeOutcome {
 
 /**
  * Probes the primary (local/LAN) URL first and falls back to the remembered Tailscale URL.
- * Guards against colliding with an unrelated Tacet server at the same RFC1918 IP on another LAN
- * by verifying either the advertised `tailscaleUrl` (stable across server restarts) or `serverId`.
+ * A pinned identity takes precedence over advertised URLs. Only legacy URL-only selections
+ * need the Tailscale heuristics before their first verified boot.
  */
 export async function probeReachableServer(
   primaryUrl: string,
@@ -124,12 +136,24 @@ export async function probeReachableServer(
 ): Promise<ServerProbeOutcome> {
   const { signal, knownServerId } = options;
 
-  if (!fallbackTailscaleUrl || fallbackTailscaleUrl === primaryUrl) {
-    const info = await probeServerInfo(primaryUrl, { signal, timeoutMs: 1500 });
-    return { url: info ? primaryUrl : null, serverId: info?.serverId ?? null };
+  const primaryInfo = await probeServerInfo(primaryUrl, { signal, timeoutMs: 1500 });
+  const hasFallback = fallbackTailscaleUrl && fallbackTailscaleUrl !== primaryUrl;
+  if (knownServerId) {
+    if (primaryInfo?.serverId === knownServerId) return { url: primaryUrl, serverId: knownServerId };
+    const foreign = primaryInfo ? { primaryForeign: true } : {};
+    if (hasFallback) {
+      const fallback = await probeServerInfo(fallbackTailscaleUrl, { signal, timeoutMs: 3500 });
+      if (fallback?.serverId === knownServerId) {
+        return { url: fallbackTailscaleUrl, serverId: knownServerId, ...foreign };
+      }
+    }
+    return { url: null, serverId: null, ...foreign };
   }
 
-  const primaryInfo = await probeServerInfo(primaryUrl, { signal, timeoutMs: 1500 });
+  if (!hasFallback) {
+    return { url: primaryInfo ? primaryUrl : null, serverId: primaryInfo?.serverId ?? null };
+  }
+
   if (primaryInfo) {
     const primaryTs = normalizeTailscaleUrl(primaryInfo.tailscaleUrl);
     // Fast path: advertised Tailscale URL matches our remembered server (survives restarts).
@@ -144,10 +168,6 @@ export async function probeReachableServer(
         serverId: tsInfo?.serverId ?? null,
         primaryForeign: true,
       };
-    }
-    // Primary has no tailscaleUrl right now: trust in-session serverId match.
-    if (knownServerId && primaryInfo.serverId && primaryInfo.serverId === knownServerId) {
-      return { url: primaryUrl, serverId: primaryInfo.serverId };
     }
     // Otherwise cross-check Tailscale to make sure primary isn't a different server on another LAN.
     const tsInfo = await probeServerInfo(fallbackTailscaleUrl, { signal, timeoutMs: 3500 });
@@ -178,12 +198,14 @@ export async function resolveReachableServer(
   primaryUrl: string,
   fallbackTailscaleUrl: string | null,
   signal?: AbortSignal,
+  knownServerId?: string,
 ): Promise<string> {
   if (!fallbackTailscaleUrl || fallbackTailscaleUrl === primaryUrl) {
     return primaryUrl;
   }
-  const result = await probeReachableServer(primaryUrl, fallbackTailscaleUrl, { signal });
+  const result = await probeReachableServer(primaryUrl, fallbackTailscaleUrl, { signal, knownServerId });
   if (result.url) return result.url;
+  if (knownServerId && result.primaryForeign) throw new Error(identityMismatch);
   return result.primaryForeign ? fallbackTailscaleUrl : primaryUrl;
 }
 
@@ -201,7 +223,7 @@ export function canonicalServerKey(activeResolvedRoot: string): string {
 export function initialServer(
   mode: string,
   configuredUrl?: string,
-): { baseUrl: string; tailscaleUrl: string | null; remembered: boolean } | null {
+): { baseUrl: string; tailscaleUrl: string | null; remembered: boolean; serverId?: string } | null {
   const baked = bakedServer(mode, configuredUrl);
   if (baked !== null) return { baseUrl: baked, tailscaleUrl: null, remembered: false };
   const saved = rememberedServer();
@@ -217,6 +239,7 @@ export function initialServer(
       baseUrl,
       tailscaleUrl: tailscaleUrl && tailscaleUrl !== baseUrl ? tailscaleUrl : null,
       remembered: true,
+      serverId: localStorage.getItem(identityKey) || undefined,
     };
   } catch {
     rememberServer(null);
@@ -225,6 +248,7 @@ export function initialServer(
 }
 
 const key = "tacet.serverUrl";
+const identityKey = "tacet.serverId";
 const tailscaleKey = "tacet.tailscaleUrl";
 
 export function rememberedServer(): string {
@@ -235,12 +259,15 @@ export function rememberedServer(): string {
   }
 }
 
-export function rememberServer(url: string | null) {
+export function rememberServer(url: string | null, serverId?: string) {
   try {
     if (url === null) {
       localStorage.removeItem(key);
+      localStorage.removeItem(identityKey);
       localStorage.removeItem(tailscaleKey);
     } else {
+      if (serverId) localStorage.setItem(identityKey, serverId);
+      else localStorage.removeItem(identityKey);
       localStorage.setItem(key, url);
     }
   } catch {

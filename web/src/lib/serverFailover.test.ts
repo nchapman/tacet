@@ -14,11 +14,39 @@ describe("createServerFailoverController", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the verified identity through conflicting probes and subsequent switches", async () => {
+    const probeReachable = vi.fn()
+      .mockResolvedValueOnce({ url: TAILSCALE, serverId: "other" })
+      .mockResolvedValueOnce({ url: TAILSCALE, serverId: "srv-1" })
+      .mockResolvedValueOnce({ url: PRIMARY, serverId: "other" });
+    const onSwitchUrl = vi.fn();
+    const ctrl = createServerFailoverController({
+      primaryUrl: PRIMARY,
+      tailscaleUrl: TAILSCALE,
+      initialActiveUrl: PRIMARY,
+      knownServerId: "srv-1",
+      onSwitchUrl,
+      probeReachable,
+      isHidden: () => false,
+    });
+    ctrl.setConnection("reconnecting");
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(onSwitchUrl).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(onSwitchUrl).toHaveBeenCalledWith(TAILSCALE);
+    ctrl.notifyNetworkWake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSwitchUrl).toHaveBeenCalledTimes(1);
+    expect(probeReachable.mock.calls.map(call => call[2].knownServerId)).toEqual(["srv-1", "srv-1", "srv-1"]);
+    ctrl.stop();
+  });
+
   it("ignores transient reconnecting blips shorter than the debounce window", async () => {
     const probeReachable = vi.fn(async () => ({ url: TAILSCALE, serverId: "srv-1" }));
     const onSwitchUrl = vi.fn();
 
     const ctrl = createServerFailoverController({
+      knownServerId: "srv-1",
       primaryUrl: PRIMARY,
       tailscaleUrl: TAILSCALE,
       initialActiveUrl: PRIMARY,
@@ -43,6 +71,7 @@ describe("createServerFailoverController", () => {
     const onSwitchUrl = vi.fn();
 
     const ctrl = createServerFailoverController({
+      knownServerId: "srv-1",
       primaryUrl: PRIMARY,
       tailscaleUrl: TAILSCALE,
       initialActiveUrl: PRIMARY,
@@ -69,6 +98,7 @@ describe("createServerFailoverController", () => {
     const onSwitchUrl = vi.fn();
 
     const ctrl = createServerFailoverController({
+      knownServerId: "srv-1",
       primaryUrl: PRIMARY,
       tailscaleUrl: TAILSCALE,
       initialActiveUrl: PRIMARY,
@@ -100,6 +130,7 @@ describe("createServerFailoverController", () => {
     const onSwitchUrl = vi.fn();
 
     const ctrl = createServerFailoverController({
+      knownServerId: "srv-1",
       primaryUrl: PRIMARY,
       tailscaleUrl: TAILSCALE,
       initialActiveUrl: PRIMARY,
@@ -129,6 +160,7 @@ describe("createServerFailoverController", () => {
     const onSwitchUrl = vi.fn();
 
     const ctrl = createServerFailoverController({
+      knownServerId: "srv-1",
       primaryUrl: PRIMARY,
       tailscaleUrl: TAILSCALE,
       initialActiveUrl: TAILSCALE,
@@ -174,6 +206,7 @@ describe("createServerFailoverController", () => {
     const onSwitchUrl = vi.fn();
 
     const ctrl = createServerFailoverController({
+      knownServerId: "srv-1",
       primaryUrl: PRIMARY,
       tailscaleUrl: TAILSCALE,
       initialActiveUrl: PRIMARY,

@@ -67,6 +67,7 @@ describe("ServerPicker", () => {
           name: "tacet",
           version: "0.11.0",
           apiVersion: 2, contractRevision: 2,
+          serverId: "music-nas-id",
           tailscaleUrl: "https://music-nas.tail123.ts.net",
           capabilities: { localLibrary: true, qobuz: false, gena: false },
         }),
@@ -97,6 +98,7 @@ describe("ServerPicker", () => {
     });
 
     expect(onConnect).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("tacet.serverId")).toBe("music-nas-id");
     expect(localStorage.getItem("tacet.serverUrl")).toBe("http://192.168.1.42:4320");
     expect(localStorage.getItem("tacet.tailscaleUrl")).toBe("https://music-nas.tail123.ts.net");
   });

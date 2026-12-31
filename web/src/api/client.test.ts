@@ -242,6 +242,70 @@ describe("TacetClient v2", () => {
     });
   });
 
+  it("leaves native retries alone and replaces only terminal SSE streams with capped backoff", () => {
+    const sources: Source[] = [];
+    class Source extends EventTarget {
+      static CLOSED = 2;
+      readyState = 0;
+      onerror: (() => void) | null = null;
+      onopen: (() => void) | null = null;
+      close = vi.fn();
+      constructor(readonly url: string) {
+        super();
+        sources.push(this);
+      }
+    }
+    const client = new TacetClient({ eventSourceImpl: Source as unknown as typeof EventSource });
+    const onOpen = vi.fn();
+    const onError = vi.fn();
+    const onSnapshot = vi.fn();
+    vi.useFakeTimers();
+    const unsubscribe = client.subscribeEvents({ onOpen, onError, onSnapshot }, ["room"]);
+    try {
+      sources[0].onerror?.(); // CONNECTING: the browser owns the retry.
+      vi.advanceTimersByTime(120_000);
+      expect(onError).toHaveBeenCalledOnce();
+      expect(sources).toHaveLength(1);
+      expect(sources[0].close).not.toHaveBeenCalled();
+
+      for (const delay of [1000, 2000, 4000, 8000, 10000, 10000]) {
+        const count = sources.length;
+        const current = sources[count - 1];
+        current.readyState = Source.CLOSED;
+        current.onerror?.();
+        current.onerror?.();
+        vi.advanceTimersByTime(delay - 1);
+        expect(sources).toHaveLength(count);
+        vi.advanceTimersByTime(1);
+        expect(sources).toHaveLength(count + 1);
+        expect(current.close).toHaveBeenCalledOnce();
+      }
+      const recovered = sources.at(-1)!;
+      expect(recovered.url).toBe(sources[0].url);
+      recovered.onopen?.();
+      expect(onOpen).toHaveBeenCalledOnce();
+      for (const source of [sources[0], recovered]) {
+        source.dispatchEvent(new MessageEvent("snapshot", { data: "{}" }));
+      }
+      expect(onSnapshot).toHaveBeenCalledOnce();
+      const count = sources.length;
+      recovered.readyState = Source.CLOSED;
+      recovered.onerror?.();
+      vi.advanceTimersByTime(1000);
+      expect(sources).toHaveLength(count + 1);
+      const last = sources.at(-1)!;
+      last.readyState = Source.CLOSED;
+      last.onerror?.();
+      unsubscribe();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(120_000);
+      expect(sources).toHaveLength(count + 1);
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+    }
+  });
+
   it("subscribes to split SSE events using injectable EventSource", () => {
     const listeners = new Map<string, (ev: MessageEvent<string>) => void>();
     const closeSpy = vi.fn();

@@ -99,7 +99,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   onSnapshotZonesRef.current = onSnapshotZones;
   const onRendererUnreachableRef = useRef(opts.onRendererUnreachable);
   onRendererUnreachableRef.current = opts.onRendererUnreachable;
-  const [zones, setZones] = useState<ZoneSnapshot[]>([]);
+  const [zones, updateZones] = useState<ZoneSnapshot[]>([]);
+  const zoneRequest = useRef<AbortController | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
   // Manually added renderers (host-only). Unlike zones this includes entries whose
   // device is offline, so they can be seen and removed from the picker.
@@ -142,6 +143,18 @@ export function useTacet(options?: UseTacetOptions | string | null) {
     }
   }, []);
 
+  // A zone GET can predate a live update or even a server revision reset.
+  // Invalidate it synchronously, before React processes the state update.
+  const cancelZoneRequest = useCallback(() => {
+    zoneRequest.current?.abort();
+    zoneRequest.current = null;
+  }, []);
+
+  const setZones = useCallback<typeof updateZones>((next) => {
+    cancelZoneRequest();
+    updateZones(next);
+  }, [cancelZoneRequest]);
+
   // Apply full snapshot only if its revision is >= our current zone revision.
   const upsertZone = useCallback((incoming: ZoneSnapshot) => {
     setZones((prev) => {
@@ -152,7 +165,7 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       next[idx] = incoming;
       return next;
     });
-  }, []);
+  }, [setZones]);
 
   // Never overwrite the persisted localStorage preference here: a temporarily
   // absent zone (e.g. local browser player still registering, or UPnP renderer
@@ -169,7 +182,21 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         return incoming;
       });
     });
-  }, []);
+  }, [setZones]);
+
+  const refreshZones = useCallback((force = false) => {
+    cancelZoneRequest();
+    const request = new AbortController();
+    zoneRequest.current = request;
+    void tacetClient
+      .listZones({ signal: request.signal })
+      .then((res) => {
+        if (request.signal.aborted) return;
+        zoneRequest.current = null;
+        replaceZones(res.zones ?? [], force);
+      })
+      .catch(() => {});
+  }, [cancelZoneRequest, replaceZones]);
 
   const runAction = useCallback(
     async <T,>(fn: () => Promise<T>, onSuccess?: (result: T) => void): Promise<T | undefined> => {
@@ -209,14 +236,16 @@ export function useTacet(options?: UseTacetOptions | string | null) {
   // SSE subscription is the single live source of truth (initial `snapshot` event
   // delivers zones, settings, qobuz, and library status immediately on connect).
   useEffect(() => {
-    const resyncAll = () => {
+    let rendererRequest: AbortController | undefined;
+    const refreshSavedRenderers = () => {
+      rendererRequest?.abort();
+      rendererRequest = new AbortController();
+      const { signal } = rendererRequest;
       void tacetClient
-        .listZones()
-        .then((res) => replaceZones(res.zones ?? [], true))
-        .catch(() => {});
-      void tacetClient
-        .listSavedRenderers()
-        .then((res) => setSavedRenderers(res.savedRenderers ?? []))
+        .listSavedRenderers({ signal })
+        .then((res) => {
+          if (!signal.aborted) setSavedRenderers(res.savedRenderers ?? []);
+        })
         // 403 for remote (non-host) viewers: there is nothing to manage there.
         .catch(() => {});
     };
@@ -258,7 +287,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
         reconnecting = false;
         setConnection("live");
         // The SSE snapshot carries zones/groups but not the host-only saved list.
-        resyncAll();
+        cancelZoneRequest();
+        refreshSavedRenderers();
       },
       onError: () => {
         reconnecting = true;
@@ -267,7 +297,8 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onResync: () => {
         resetHome(queryClient);
         void refreshHistory();
-        resyncAll();
+        refreshZones(true);
+        refreshSavedRenderers();
       },
       onSnapshot: (snap) => {
         if (queryClient.getQueryData(queryKeys.radio.library)) void refreshRadioLibrary();
@@ -384,8 +415,12 @@ export function useTacet(options?: UseTacetOptions | string | null) {
       onRecommendationsStatus: applyRecommendationsStatus,
     });
 
-    return unsubscribe;
-  }, [queryClient, replaceZones, setQobuzStatus, syncClockOffset]);
+    return () => {
+      unsubscribe();
+      cancelZoneRequest();
+      rendererRequest?.abort();
+    };
+  }, [cancelZoneRequest, queryClient, refreshZones, replaceZones, setQobuzStatus, setZones, syncClockOffset]);
 
   const activeZone = useMemo<ZoneSnapshot | null>(
     () => resolveActiveZone(zones, selectedZoneId, defaultZoneId, ignoredZoneIds),
@@ -429,15 +464,12 @@ export function useTacet(options?: UseTacetOptions | string | null) {
           }
           // The source zone's stop arrives via SSE; refetch once as a safety net
           // in case this client missed it (revision-guarded merge).
-          void tacetClient
-            .listZones()
-            .then((r) => replaceZones(r.zones ?? []))
-            .catch(() => {});
+          refreshZones();
         },
       );
       return Boolean(res);
     },
-    [replaceZones, runAction, selectZone, upsertZone],
+    [refreshZones, runAction, selectZone, upsertZone],
   );
 
   const discoverZones = useCallback(async () => {

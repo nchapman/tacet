@@ -17,9 +17,6 @@ import {
   accountScope,
   verifyServerScope,
   initialServer,
-  normalizeTailscaleUrl,
-  rememberedServer,
-  rememberedTailscaleServer,
   rememberServer,
   resolveReachableServer,
 } from "./lib/serverConnection";
@@ -72,9 +69,10 @@ function TacetRoot({ scope, initialActiveUrl, primaryUrl, tailscaleUrl, onChange
       primaryUrl,
       tailscaleUrl,
       initialActiveUrl: activeUrl,
+      knownServerId: scope.serverId,
       onSwitchUrl: (nextUrl) => {
         const next = new TacetClient({ baseUrl: nextUrl });
-        void verifyServerScope(next).then(verified => {
+        void verifyServerScope(next, scope.serverId).then(verified => {
           if (controllerRef.current !== controller) return;
           if (verified.buster !== scope.buster) return restartSession();
           void queryClient.cancelQueries();
@@ -110,7 +108,7 @@ function TacetRoot({ scope, initialActiveUrl, primaryUrl, tailscaleUrl, onChange
     if (status !== "live" || !reconnecting.current) return;
     reconnecting.current = false;
     const current = tacetClient;
-    void verifyServerScope(current).then(verified => {
+    void verifyServerScope(current, scope.serverId).then(verified => {
       if (tacetClient !== current) return;
       if (verified.buster !== scope.buster) return restartSession();
       void queryClient.invalidateQueries({ predicate: q => !isDailyHomeQuery(q) });
@@ -142,13 +140,23 @@ function TacetRoot({ scope, initialActiveUrl, primaryUrl, tailscaleUrl, onChange
   );
 }
 
-async function startApp(
-  client: TacetClient,
-  options: { primaryUrl: string; tailscaleUrl: string | null; onChangeServer?: () => void },
-) {
+async function startApp(options: {
+  baseUrl: string;
+  tailscaleUrl: string | null;
+  serverId?: string;
+  client?: TacetClient;
+  onChangeServer?: () => void;
+}) {
   let scope: TacetRootProps["scope"];
+  let client = options.client;
   try {
-    scope = await verifyServerScope(client);
+    if (!client) {
+      const baseUrl = await resolveReachableServer(options.baseUrl, options.tailscaleUrl, undefined, options.serverId);
+      client = new TacetClient({ baseUrl });
+    }
+    scope = await verifyServerScope(client, options.serverId);
+    // Only ServerPicker may persist a new identity. A legacy URL alone can't
+    // prove that today's responder is the server the user originally chose.
   } catch (error) {
     renderStartup(
       <div className="flex min-h-full items-center justify-center gap-4 text-sm text-rose-200">
@@ -173,7 +181,7 @@ async function startApp(
           <TacetRoot
             scope={scope}
             initialActiveUrl={initialActiveUrl}
-            primaryUrl={options.primaryUrl}
+            primaryUrl={options.baseUrl}
             tailscaleUrl={options.tailscaleUrl}
             onChangeServer={options.onChangeServer}
           />
@@ -202,33 +210,10 @@ try {
   const startup = initialServer(import.meta.env.MODE, import.meta.env.VITE_TACET_SERVER_URL);
   if (startup === null) {
     renderStartup(
-      <ServerPicker
-        onConnect={(client) => {
-          const primaryUrl = rememberedServer().replace(/\/+$/, "") || client.resolveUrl("/").replace(/\/+$/, "");
-          const tailscaleUrl = normalizeTailscaleUrl(rememberedTailscaleServer());
-          startApp(client, {
-            primaryUrl,
-            tailscaleUrl: tailscaleUrl && tailscaleUrl !== primaryUrl ? tailscaleUrl : null,
-            onChangeServer: changeServer,
-          });
-        }}
-      />,
+      <ServerPicker onConnect={selection => void startApp({ ...selection, onChangeServer: changeServer })} />,
     );
-  } else if (startup.remembered && startup.tailscaleUrl) {
-    // Prefer local/LAN and seamlessly fall back to the server's Tailscale URL when away from home.
-    void resolveReachableServer(startup.baseUrl, startup.tailscaleUrl).then((resolvedUrl) => {
-      startApp(new TacetClient({ baseUrl: resolvedUrl }), {
-        primaryUrl: startup.baseUrl,
-        tailscaleUrl: startup.tailscaleUrl,
-        onChangeServer: changeServer,
-      });
-    });
   } else {
-    startApp(new TacetClient({ baseUrl: startup.baseUrl }), {
-      primaryUrl: startup.baseUrl,
-      tailscaleUrl: startup.tailscaleUrl,
-      onChangeServer: startup.remembered ? changeServer : undefined,
-    });
+    void startApp({ ...startup, onChangeServer: startup.remembered ? changeServer : undefined });
   }
 } catch (err) {
   renderStartup(

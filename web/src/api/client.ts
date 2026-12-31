@@ -519,41 +519,73 @@ export class TacetClient {
   // Live SSE stream
   subscribeEvents(handlers: EventHandlers, zoneIds?: string[]): () => void {
     const ES = this.eventSourceImpl ?? globalThis.EventSource;
-    const es = new ES(this.url("/api/v2/events", zoneIds?.length ? { zone: zoneIds } : undefined));
-    es.onopen = () => handlers.onOpen?.();
-    es.onerror = () => handlers.onError?.();
+    const url = this.url("/api/v2/events", zoneIds?.length ? { zone: zoneIds } : undefined);
+    let active: EventSource | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delayMs = 1000;
 
-    const bind = <T>(eventName: string, cb?: (data: T) => void) => {
-      if (!cb) return;
-      es.addEventListener(eventName, (ev) => {
-        try {
-          cb(JSON.parse((ev as MessageEvent<string>).data) as T);
-        } catch {
-          // Malformed SSE frame; request resync
-          handlers.onResync?.();
+    const connect = () => {
+      retry = undefined;
+      const es = new ES(url);
+      active = es;
+      es.onopen = () => {
+        if (active !== es) return;
+        delayMs = 1000;
+        handlers.onOpen?.();
+      };
+      es.onerror = () => {
+        if (active !== es) return;
+        // CONNECTING already has a native retry, including Last-Event-ID.
+        if (typeof es.readyState === "number" && es.readyState === ES.CLOSED) {
+          active = null;
+          es.close();
+          retry = setTimeout(connect, delayMs);
+          delayMs = Math.min(delayMs * 2, 10_000);
         }
+        handlers.onError?.();
+      };
+
+      const bind = <T>(eventName: string, cb?: (data: T) => void) => {
+        if (!cb) return;
+        es.addEventListener(eventName, (ev) => {
+          if (active !== es) return;
+          try {
+            cb(JSON.parse((ev as MessageEvent<string>).data) as T);
+          } catch {
+            // Malformed SSE frame; request resync
+            handlers.onResync?.();
+          }
+        });
+      };
+
+      bind<SnapshotEvent>("snapshot", handlers.onSnapshot);
+      bind<PlaybackEvent>("zone.playback", handlers.onPlayback);
+      bind<VolumeEvent>("zone.volume", handlers.onVolume);
+      bind<QueueEvent>("zone.queue", handlers.onQueue);
+      bind<ZoneErrorEvent>("zone.error", handlers.onZoneError);
+      bind<ZonesUpdatedEvent>("zones.updated", handlers.onZonesUpdated);
+      bind<GroupsUpdatedEvent>("groups.updated", handlers.onGroupsUpdated);
+      bind<Settings>("settings.updated", handlers.onSettingsUpdated);
+      bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
+      bind<null>("radio.library.updated", handlers.onRadioLibraryUpdated);
+      bind<{ sections: string[] }>("home.updated", handlers.onHomeUpdated);
+      bind<Record<string, never>>("history.updated", handlers.onHistoryUpdated);
+      bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
+      bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);
+      bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
+      bind<RecommendStatus>("recommendations.status", handlers.onRecommendationsStatus);
+      es.addEventListener("resync", () => {
+        if (active === es) handlers.onResync?.();
       });
     };
 
-    bind<SnapshotEvent>("snapshot", handlers.onSnapshot);
-    bind<PlaybackEvent>("zone.playback", handlers.onPlayback);
-    bind<VolumeEvent>("zone.volume", handlers.onVolume);
-    bind<QueueEvent>("zone.queue", handlers.onQueue);
-    bind<ZoneErrorEvent>("zone.error", handlers.onZoneError);
-    bind<ZonesUpdatedEvent>("zones.updated", handlers.onZonesUpdated);
-    bind<GroupsUpdatedEvent>("groups.updated", handlers.onGroupsUpdated);
-    bind<Settings>("settings.updated", handlers.onSettingsUpdated);
-    bind<QobuzStatus>("qobuz.status", handlers.onQobuzStatus);
-    bind<null>("radio.library.updated", handlers.onRadioLibraryUpdated);
-    bind<{ sections: string[] }>("home.updated", handlers.onHomeUpdated);
-    bind<Record<string, never>>("history.updated", handlers.onHistoryUpdated);
-    bind<LibraryStatus>("library.updated", handlers.onLibraryUpdated);
-    bind<PlaylistsUpdatedEvent>("playlists.updated", handlers.onPlaylistsUpdated);
-    bind<EnrichmentStatus>("enrichment.status", handlers.onEnrichmentStatus);
-    bind<RecommendStatus>("recommendations.status", handlers.onRecommendationsStatus);
-    es.addEventListener("resync", () => handlers.onResync?.());
-
-    return () => es.close();
+    connect();
+    return () => {
+      clearTimeout(retry);
+      const es = active;
+      active = null;
+      es?.close();
+    };
   }
 
   // Remote HTTP/SSE audio player endpoints

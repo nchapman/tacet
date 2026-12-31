@@ -62,7 +62,7 @@ describe("React server selection", () => {
   });
 
   it("probes the chosen server and resolves subsequent media against the same address", async () => {
-    const fetch = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2 }));
+    const fetch = vi.fn().mockResolvedValue(Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2, serverId: "nas" }));
     vi.stubGlobal("fetch", fetch);
     const { client } = await connectToServer("http://nas.local:4320/", new AbortController().signal);
     expect(fetch.mock.calls[0][0]).toBe("http://nas.local:4320/api/v2/info");
@@ -111,6 +111,75 @@ describe("React server selection", () => {
     expect(initialServer("standalone")).toBeNull();
     expect(localStorage.getItem("tacet.serverUrl")).toBeNull();
     expect(localStorage.getItem("tacet.tailscaleUrl")).toBeNull();
+  });
+
+  it("pins the selection across boots until an explicit change, even at the same address", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    });
+    rememberServer("http://nas", "home");
+    expect(initialServer("standalone")?.serverId).toBe("home");
+    expect(initialServer("standalone", "http://other")?.serverId).toBeUndefined();
+    rememberServer(null);
+    expect(localStorage.getItem("tacet.serverId")).toBeNull();
+    rememberServer("http://nas", "replacement");
+    expect(initialServer("standalone")?.serverId).toBe("replacement");
+  });
+
+  it("rejects a replacement before requesting account scope, even after a successful probe", async () => {
+    const info = { name: "tacet", apiVersion: 2, contractRevision: 2 };
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ...info, serverId: "home" }))
+      .mockResolvedValueOnce(Response.json({ ...info, serverId: "other" }));
+    vi.stubGlobal("fetch", fetch);
+    const selected = await connectToServer("http://nas", new AbortController().signal);
+    await expect(verifyServerScope(selected.client, selected.serverId)).rejects.toThrow("Change server");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  describe("known server identity", () => {
+    const lan = "http://192.168.1.42:4320";
+    const ts = "http://100.88.10.5:4320";
+    const info = (serverId?: string, tailscaleUrl?: string) =>
+      Response.json({ name: "tacet", apiVersion: 2, contractRevision: 2, serverId, tailscaleUrl });
+
+    it("rejects another LAN server with no advertised URL when fallback is offline", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(info("other")).mockRejectedValueOnce(new Error("offline")));
+      expect(await probeReachableServer(lan, ts, { knownServerId: "home" }))
+        .toEqual({ url: null, serverId: null, primaryForeign: true });
+    });
+
+    it.each(["other", undefined])("rejects an unverified identity (%s) on either route", async serverId => {
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => info(serverId, ts)));
+      for (const fallback of [null, lan, ts]) {
+        expect((await probeReachableServer(lan, fallback, { knownServerId: "home" })).url).toBeNull();
+      }
+    });
+
+    it("rejects a foreign fallback when LAN is offline", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(info("other")));
+      expect((await probeReachableServer(lan, ts, { knownServerId: "home" })).url).toBeNull();
+    });
+
+    it("asks for an explicit change when neither route matches at boot", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => info("other")));
+      await expect(resolveReachableServer(lan, ts, undefined, "home")).rejects.toThrow("Change server");
+    });
+
+    it("prefers a matching LAN identity without requiring Tailscale", async () => {
+      const fetch = vi.fn().mockResolvedValueOnce(info("home"));
+      vi.stubGlobal("fetch", fetch);
+      expect(await resolveReachableServer(lan, ts, undefined, "home")).toBe(lan);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("boots via the matching fallback despite a foreign LAN server advertising the same URL", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(info("other", ts)).mockResolvedValueOnce(info("home")));
+      expect(await resolveReachableServer(lan, ts, undefined, "home")).toBe(ts);
+    });
   });
 
   it("validates Tailscale fallback URLs and prefers local before falling back to Tailscale", async () => {

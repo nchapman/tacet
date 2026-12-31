@@ -1,6 +1,5 @@
 import { AlertCircle, ChevronRight, Laptop, Loader2, Lock, RefreshCw, Wifi } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { TacetClient } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { desktop } from "@/lib/platform";
@@ -126,7 +125,7 @@ function UltraBlurCanvas() {
 }
 
 export interface ServerPickerProps {
-  onConnect: (client: TacetClient) => void;
+  onConnect: (selection: Awaited<ReturnType<typeof connectToServer>>) => void;
   /** Override desktop discovery runner (primarily for testing). */
   discoverServers?: typeof discoverDesktopServers;
   /** Override whether auto-discovery UI is enabled (defaults to desktop runtime). */
@@ -154,11 +153,11 @@ export function ServerPicker({
     if (attempt === null) return;
     const controller = new AbortController();
     void connectToServer(attempt, controller.signal)
-      .then(({ baseUrl, tailscaleUrl, client }) => {
+      .then((selection) => {
         if (controller.signal.aborted) return;
-        rememberServer(baseUrl);
-        rememberTailscaleServer(tailscaleUrl);
-        onConnectRef.current(client);
+        rememberServer(selection.baseUrl, selection.serverId);
+        rememberTailscaleServer(selection.tailscaleUrl);
+        onConnectRef.current(selection);
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;

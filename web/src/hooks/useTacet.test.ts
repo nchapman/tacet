@@ -393,6 +393,7 @@ describe("useTacet (hook)", () => {
     });
     vi.spyOn(tacetClient, "zone").mockReturnValue(zoneApi as unknown as ReturnType<TacetClient["zone"]>);
     vi.spyOn(tacetClient, "listZones").mockResolvedValue({ zones: [] });
+    vi.spyOn(tacetClient, "listSavedRenderers").mockResolvedValue({ savedRenderers: [] });
     vi.spyOn(tacetClient, "discoverZones").mockResolvedValue({ discovered: 0, zones: [] });
     vi.spyOn(tacetClient, "patchSettings").mockImplementation(async (patch) => ({ ...baseSettings, ...patch }));
   });
@@ -405,6 +406,58 @@ describe("useTacet (hook)", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     selectTacetClient(new TacetClient());
+  });
+
+  it("uses the stream snapshot on open and fetches only the host-only renderer list", async () => {
+    await render();
+    await emit(() => handlers.onOpen?.());
+    expect(tacetClient.listSavedRenderers).toHaveBeenCalledTimes(1);
+    expect(tacetClient.listZones).not.toHaveBeenCalled();
+  });
+
+  function delayZoneList() {
+    let finish!: (zones: ZoneSnapshot[]) => void;
+    vi.mocked(tacetClient.listZones).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = (zones) => resolve({ zones });
+    }));
+    return (zones: ZoneSnapshot[]) => emit(() => finish(zones));
+  }
+
+  it("keeps a newer queue revision when a delayed zone resync completes", async () => {
+    await render();
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([{ ...local, revision: 2 }])));
+    const finish = delayZoneList();
+    await emit(() => handlers.onResync?.());
+    await emit(() => handlers.onQueue?.({ zoneId: LOCAL_ID, revision: 3, currentIndex: -1, items: [] }));
+    await finish([local]);
+    expect(zoneById(LOCAL_ID).revision).toBe(3);
+  });
+
+  it("ignores a pre-reconnect zone GET even when its revisions exceed the reset snapshot", async () => {
+    await renderWithZones();
+    const finish = delayZoneList();
+    await emit(() => handlers.onResync?.());
+    await emit(() => handlers.onError?.());
+    await emit(() => handlers.onOpen?.());
+    await emit(() => handlers.onSnapshot?.(makeSnapshot([local])));
+    await finish([{ ...local, revision: 99 }, wiim]);
+    expect(state!.zones).toEqual([local]);
+  });
+
+  it("aborts pending zone resyncs on supersession and unmount", async () => {
+    await render();
+    const first = delayZoneList();
+    const second = delayZoneList();
+    await emit(() => handlers.onResync?.());
+    await emit(() => handlers.onResync?.());
+    const calls = vi.mocked(tacetClient.listZones).mock.calls;
+    expect(calls[0][0]?.signal?.aborted).toBe(true);
+    expect(calls[1][0]?.signal?.aborted).toBe(false);
+    await act(() => root.unmount());
+    expect(calls[1][0]?.signal?.aborted).toBe(true);
+    expect(vi.mocked(tacetClient.listSavedRenderers).mock.lastCall?.[0]?.signal?.aborted).toBe(true);
+    await first([]);
+    await second([]);
   });
 
   it("reports connecting → live → reconnecting and unsubscribes on unmount", async () => {
