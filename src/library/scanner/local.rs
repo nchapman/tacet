@@ -150,11 +150,6 @@ fn scan_roots_blocking(store: &LibraryStore, roots: &[PathBuf]) -> Result<(usize
         .filter(|p| !seen_paths.contains(*p))
         .count();
 
-    if to_probe.is_empty() && missing_count == 0 {
-        let _ = store.touch_provider_sync(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, "");
-        return Ok((reused.len(), false));
-    }
-
     let dir_art_cache: Mutex<HashMap<PathBuf, (String, String)>> = Mutex::new(HashMap::new());
     let lookup_dir_art = |dir: &Path| -> (String, String) {
         if let Some(v) = dir_art_cache
@@ -164,13 +159,7 @@ fn scan_roots_blocking(store: &LibraryStore, roots: &[PathBuf]) -> Result<(usize
         {
             return v.clone();
         }
-        let found = find_folder_art(dir);
-        let hash = if found.is_empty() {
-            String::new()
-        } else {
-            hash_cover_file(Path::new(&found))
-        };
-        let pair = (found, hash);
+        let pair = find_folder_art(dir);
         dir_art_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -179,6 +168,25 @@ fn scan_roots_blocking(store: &LibraryStore, roots: &[PathBuf]) -> Result<(usize
     };
 
     let mut all_tracks = reused;
+    // Retry missing covers once per directory without re-reading audio tags or
+    // invalidating the whole catalog while a file remains empty or oversized.
+    let mut repaired = false;
+    for track in &mut all_tracks {
+        if track.artwork_url.is_empty()
+            && let Some(dir) = Path::new(&track.file_path).parent()
+        {
+            let (path, hash) = lookup_dir_art(dir);
+            if !hash.is_empty() {
+                track.folder_art = path;
+                track.artwork_url = format!("/media/art/{hash}");
+                repaired = true;
+            }
+        }
+    }
+    if !repaired && to_probe.is_empty() && missing_count == 0 {
+        let _ = store.touch_provider_sync(SOURCE_LOCAL, SOURCE_TYPE_LOCAL, "");
+        return Ok((all_tracks.len(), false));
+    }
     for pf in to_probe {
         if let Some(tr) = scan_file_with_art(&pf, &lookup_dir_art) {
             all_tracks.push(tr);
@@ -364,8 +372,6 @@ fn scan_file_with_art(
         t.artwork_url = format!("/media/art/{embed_art_hash}");
     } else if !folder_art_hash.is_empty() {
         t.artwork_url = format!("/media/art/{folder_art_hash}");
-    } else if t.has_embed_art || !t.folder_art.is_empty() {
-        t.artwork_url = format!("/media/art/{}", t.id);
     }
 
     Some(t)
@@ -611,9 +617,9 @@ pub(super) fn load_track_cover_art(t: &Track) -> Option<(Vec<u8>, String)> {
     None
 }
 
-fn find_folder_art(dir: &Path) -> String {
+fn find_folder_art(dir: &Path) -> (String, String) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return String::new();
+        return Default::default();
     };
     let mut by_lower: HashMap<String, PathBuf> = HashMap::new();
     for e in entries.flatten() {
@@ -625,10 +631,13 @@ fn find_folder_art(dir: &Path) -> String {
     }
     for name in COVER_ART_NAMES {
         if let Some(full) = by_lower.get(*name) {
-            return full.to_string_lossy().to_string();
+            let hash = hash_cover_file(full);
+            if !hash.is_empty() {
+                return (full.to_string_lossy().into_owned(), hash);
+            }
         }
     }
-    String::new()
+    Default::default()
 }
 
 fn hash_cover_file(path: &Path) -> String {

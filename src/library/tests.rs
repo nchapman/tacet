@@ -51,6 +51,58 @@ fn store_prefs_credentials_and_search() {
 }
 
 #[tokio::test]
+async fn empty_folder_cover_is_not_advertised_and_can_be_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = dir.path().join("cover.jpg");
+    std::fs::write(dir.path().join("01.flac"), b"fLaC").unwrap();
+    std::fs::write(&cover, []).unwrap();
+    let cat = Catalog::new_in_memory(vec![dir.path().to_path_buf()]);
+    cat.scan().await.unwrap();
+    let album = cat
+        .query_albums(&AlbumFilter::default())
+        .unwrap()
+        .0
+        .remove(0);
+    assert!(album.artwork_url.is_empty(), "{}", album.artwork_url);
+    assert!(
+        cat.album(&album.id).unwrap().tracks[0]
+            .artwork_url
+            .is_empty()
+    );
+
+    let generation = cat.catalog_generation();
+    cat.scan().await.unwrap();
+    assert_eq!(
+        cat.catalog_generation(),
+        generation,
+        "still-empty covers must not invalidate the catalog"
+    );
+
+    // No change to the audio file: a later scan must still notice a repaired cover.
+    image::RgbImage::new(4, 4).save(&cover).unwrap();
+    cat.scan().await.unwrap();
+    let art = cat.album(&album.id).unwrap().artwork_url;
+    assert!(
+        cat.cover_art_by_hash(art.strip_prefix("/media/art/").unwrap())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn incremental_scan_finds_new_art_even_if_the_first_scan_had_no_cover_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("01.flac"), b"fLaC").unwrap();
+    let cat = Catalog::new_in_memory(vec![dir.path().to_path_buf()]);
+    cat.scan().await.unwrap();
+    image::RgbImage::new(4, 4)
+        .save(dir.path().join("folder.jpg"))
+        .unwrap();
+    cat.scan().await.unwrap();
+    let tracks = cat.query_tracks(&TrackFilter::default()).unwrap().0;
+    assert!(tracks[0].artwork_url.starts_with("/media/art/"));
+}
+
+#[tokio::test]
 async fn scan_local_wav_and_fts_search() {
     let dir = tempfile::tempdir().unwrap();
     let alb_dir = dir.path().join("Kind of Blue");

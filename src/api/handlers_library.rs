@@ -509,6 +509,11 @@ pub async fn recently_played(
 ) -> ApiResult<Json<serde_json::Value>> {
     let (limit, _) = parse_page(&qv, crate::home_warmup::HOME_SHELF_LIMIT as i32, 100)?;
     let items = st.catalog.recently_played_albums(limit as usize)?;
+    st.repair_history_art(
+        items
+            .iter()
+            .map(|a| (a.id.as_str(), a.artwork_url.as_str())),
+    );
     Ok(Json(serde_json::json!({ "items": items })))
 }
 
@@ -530,6 +535,11 @@ pub async fn library_history(
     };
     let zone_id = qv.get("zoneId").map(|s| s.trim()).filter(|s| !s.is_empty());
     let (items, total) = st.catalog.play_history(limit, offset, outcome, zone_id)?;
+    st.repair_history_art(
+        items
+            .iter()
+            .map(|t| (t.album_id.as_str(), t.artwork_url.as_str())),
+    );
     Ok(Json(serde_json::json!({
         "items": items,
         "total": total,

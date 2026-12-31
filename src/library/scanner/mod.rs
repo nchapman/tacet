@@ -366,6 +366,14 @@ impl Catalog {
         }
     }
 
+    pub(crate) fn repair_history_art(&self, covers: &[(String, String)]) {
+        match self.store.repair_history_art(covers) {
+            Ok(0) => (),
+            Ok(_) => self.notify_history_change(),
+            Err(e) => tracing::warn!(error = %e, "failed to update history artwork"),
+        }
+    }
+
     pub fn recently_played_albums(&self, limit: usize) -> Result<Vec<Album>> {
         self.store.recently_played_albums(limit)
     }

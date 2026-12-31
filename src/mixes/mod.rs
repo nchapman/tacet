@@ -216,6 +216,40 @@ impl MixService {
         }
     }
 
+    // A pre-upgrade shelf can point to a track whose folder cover was
+    // unhashable (e.g. zero bytes). Repair the art, not the daily draw.
+    fn fill_missing_art(&self, row: &mut MixesResponse) {
+        let qb = self.recommend.connected_qobuz();
+        let usable = |url: &str| {
+            url.strip_prefix("/media/art/")
+                .is_some_and(crate::media::is_art_hash)
+                || (url.starts_with("/media/art/qobuz/")
+                    && qb.is_some_and(|q| q.current_art(url).is_some()))
+        };
+        for mix in &mut row.mixes {
+            if usable(&mix.artwork_url) || mix.artist_name.trim().is_empty() {
+                continue;
+            }
+            let filter = crate::library::AlbumFilter {
+                artist: mix.artist_name.clone(),
+                ..Default::default()
+            };
+            mix.artwork_url = self
+                .recommend
+                .catalog
+                .query_albums(&filter)
+                .ok()
+                .and_then(|(albums, _)| {
+                    albums
+                        .into_iter()
+                        .map(|a| a.artwork_url)
+                        .find(|url| usable(url))
+                })
+                .or_else(|| qb.map(|q| q.cached_artist_portrait(&mix.artist_name)))
+                .unwrap_or_default();
+        }
+    }
+
     fn lookup(
         &self,
         cache: &mut Option<CachedMixes>,
@@ -238,7 +272,9 @@ impl MixService {
         {
             return None;
         }
-        let row = Arc::new(snapshot.row);
+        let mut restored = snapshot.row;
+        self.fill_missing_art(&mut restored);
+        let row = Arc::new(restored);
         *cache = Some(CachedMixes {
             session: session.clone(),
             built_at: snapshot.built_at,
@@ -298,10 +334,11 @@ impl MixService {
                 artwork_url: seed.artwork_url,
             })
             .collect();
-        let shelf = MixesResponse {
+        let mut shelf = MixesResponse {
             date: session.date.to_string(),
             mixes,
         };
+        self.fill_missing_art(&mut shelf);
         tokio::task::yield_now().await;
         if !session.current(&self.recommend) || generation != catalog.catalog_generation() {
             return empty();
@@ -518,6 +555,44 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &svc.detail_state().unwrap()));
         svc.recommend.set_config(false, None);
         assert!(svc.detail_state().is_err());
+    }
+
+    #[tokio::test]
+    async fn broken_mix_cover_uses_another_album_without_changing_the_edition() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = mem_cache().namespace("home");
+        let svc = mix_service(dir.path(), Some(home.clone()));
+        let albums = ["/media/art/local:broken", "/media/art/1234567890abcdef"].map(|art| {
+            crate::library::Album {
+                id: format!("local:{}", art.rsplit('/').next().unwrap()),
+                title: art.into(),
+                artist: "Tonic".into(),
+                artwork_url: art.into(),
+                available: true,
+                ..Default::default()
+            }
+        });
+        svc.recommend
+            .catalog
+            .store()
+            .replace_provider("local", "local", &albums, &[], false)
+            .unwrap();
+        let _engine = svc.recommend.install_fixture_engine();
+        let session = HomeSession::capture(&svc.recommend).unwrap();
+        let row = MixesResponse {
+            date: session.date.to_string(),
+            mixes: vec![MixSummary {
+                id: "tonic:2".into(),
+                artist_name: "Tonic".into(),
+                source: "daily".into(),
+                mix_number: 2,
+                artwork_url: albums[0].artwork_url.clone(),
+            }],
+        };
+        Snapshot::new(&session, SHELF, 1, row, false).save(Some(&home));
+        let restored = svc.cached().await.unwrap();
+        assert_eq!(restored.mixes[0].id, "tonic:2");
+        assert_eq!(restored.mixes[0].artwork_url, albums[1].artwork_url);
     }
 
     #[tokio::test]

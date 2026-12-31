@@ -1,3 +1,4 @@
+mod history_art;
 mod library_sync;
 
 use super::*;

@@ -8,6 +8,7 @@ pub mod handlers_radio;
 pub mod handlers_search;
 mod handlers_suggestions;
 pub mod handlers_zones;
+mod history_art;
 mod radio_catalog;
 #[cfg(test)]
 mod tests;
@@ -95,6 +96,7 @@ pub struct AppState {
     pub oauth_state: Mutex<HashMap<String, Instant>>,
     settings_write_lock: Mutex<()>,
     pub qobuz_playlist_lock: tokio::sync::Mutex<()>,
+    history_art: history_art::Repairs,
     qobuz_sync:
         crate::singleflight::SingleFlight<crate::library::scanner::RemoteSyncKey, (), ApiError>,
     /// Last remote playlist fetch time, used to throttle on-demand sync requests.
@@ -190,6 +192,7 @@ impl AppState {
             oauth_state: Mutex::new(HashMap::new()),
             settings_write_lock: Mutex::new(()),
             qobuz_playlist_lock: tokio::sync::Mutex::new(()),
+            history_art: history_art::Repairs::default(),
             qobuz_sync: crate::singleflight::SingleFlight::new(),
             last_playlist_sync: Mutex::new(None),
         });

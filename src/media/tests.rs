@@ -56,6 +56,8 @@ async fn media_handler_serves_range_wav_cover_art_and_rejects_symlink_and_ssrf()
     std::fs::write(alb1.join("01 - Tone.wav"), &wav).unwrap();
     std::fs::write(alb2.join("01 - Sym.wav"), &wav).unwrap();
 
+    // A higher-priority empty cover must not hide a usable alternate.
+    std::fs::write(alb1.join("cover.jpg"), []).unwrap();
     // Write a real 4x4 PNG cover in alb1
     let mut png_bytes = Vec::new();
     let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]));

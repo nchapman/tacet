@@ -488,6 +488,25 @@ impl LibraryStore {
         Ok(out)
     }
 
+    /// Patch legacy snapshot covers only; never replace a newer local or
+    /// provider reference, change play counts, or add an album to the library.
+    pub(crate) fn repair_history_art(&self, covers: &[(String, String)]) -> Result<usize> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = inner.conn.as_mut().ok_or(LibraryError::NotFound)?;
+        let tx = conn.transaction()?;
+        let mut changed = 0;
+        for (id, art) in covers {
+            changed += tx.execute(
+                "UPDATE play_events SET artwork_url = ?2
+                 WHERE album_id = ?1 AND (artwork_url = '' OR artwork_url LIKE 'https://%'
+                     OR artwork_url LIKE 'http://%' OR artwork_url LIKE '/media/art/remote%')",
+                params![id, art],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Walk idx_play_events_recent only until we have enough distinct albums.
     /// Limiting the events first would let repeat plays displace older albums.
     pub fn recently_played_albums(&self, limit: usize) -> Result<Vec<Album>> {
@@ -516,7 +535,19 @@ impl LibraryStore {
                 .query_row([id], |r| row_to_album(r, false))
                 .optional()?
             {
-                Some(album) => album,
+                Some(mut album) => {
+                    // A removed library entry can still have a legacy URL even
+                    // after its play snapshot has been repaired.
+                    if id.starts_with("qobuz:")
+                        && !album.artwork_url.starts_with("/media/art/qobuz/")
+                    {
+                        let snapshot: String = row.get(4)?;
+                        if snapshot.starts_with("/media/art/qobuz/") {
+                            album.artwork_url = snapshot;
+                        }
+                    }
+                    album
+                }
                 None => album_from_play(id, row)?,
             };
             seen.insert(album.id.clone());
